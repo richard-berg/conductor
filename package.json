@@ -1,0 +1,19 @@
+{
+  "name": "local-conductor",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.12.0"
+  },
+  "scripts": {
+    "start": "node src/main.ts status",
+    "test": "node --test test/*.test.ts",
+    "check": "tsc && node --test test/*.test.ts",
+    "format": "prettier --write src test *.json README.md"
+  },
+  "devDependencies": {
+    "typescript": "7.0.2",
+    "@types/node": "26.6.5",
+    "prettier": "3.10.1"
+  }
+}

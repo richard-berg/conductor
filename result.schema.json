@@ -1,0 +1,25 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "verdict": {
+      "type": "string",
+      "enum": ["complete", "blocked", "approve", "changes"]
+    },
+    "report": { "type": "string" },
+    "edits": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "path": { "type": "string" },
+          "before": { "type": "string" },
+          "after": { "type": "string" }
+        },
+        "required": ["path", "before", "after"]
+      }
+    }
+  },
+  "required": ["verdict", "report", "edits"]
+}
