@@ -521,7 +521,8 @@ points per weekly point and excludes missing or reset-crossing pairs.
 Partial future windows count proportionally. The estimate assumes work is
 available and cannot predict the exact cost of a future turn.
 To cover meter lag, a claim records an estimated usage floor for each window
-until ten minutes after completion. A new window resets its own floor. Each
+until ten minutes after that model turn ends. Later turns and offline
+verification do not extend it. A new window resets its own floor. Each
 decision uses the greater of observed and estimated usage. The default job
 estimate is at least three weekly points and, for Standard, fifteen five-hour
 points. These estimates cannot cap the cost of an individual turn. Check

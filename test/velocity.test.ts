@@ -400,7 +400,7 @@ test("dashboard previews the same unblocked task as routing, without making a cl
   );
   assert.equal(view.upNext[0]!.wait, null);
   assert.match(view.upNext[1]!.wait!, /image/);
-  assert.equal(q.db.prepare("SELECT count(*) n FROM usage_floors").get()!.n, 0);
+  assert.equal(q.db.prepare("SELECT count(*) n FROM usage_turns").get()!.n, 0);
   assert.equal(
     q.route([{ lane: "premium-1", m: meter() }], now, undefined, new Set())
       ?.task.id,

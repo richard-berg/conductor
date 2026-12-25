@@ -1086,3 +1086,41 @@ test("blocked output cannot count as success. Apply changes only after checking 
   response("complete", [edit]);
   assert.equal(readFileSync(file, "utf8"), "zero\ntwo\n");
 });
+
+test("successive turns age out separately without double counting fresh readings", () => {
+  const q = queue(),
+    lane = "premium-1";
+  const read = (minutes: number, used = 5) => ({
+    ...meter(used),
+    at: now + minutes * 60000,
+  });
+  const budget = (minutes: number, used = 5) =>
+    q.budget(lane, read(minutes, used), now + minutes * 60000).windows[0]!
+      .usedPercent;
+  for (const n of [0, 4, 8]) {
+    const t = { ...task, id: "turn-" + n },
+      m = read(n);
+    q.add(t);
+    assert.equal(q.claim(lane, m, m.at)?.id, t.id);
+    q.finish(t, lane, "complete", "ok", 12, m, m, m.at);
+  }
+  assert.equal(budget(9), 14);
+  assert.equal(budget(11), 11);
+  assert.equal(budget(11, 12), 12);
+  assert.equal(budget(15), 8);
+  assert.equal(budget(19), 5);
+  q.db.close();
+});
+test("offline verification finishing later does not extend model reservations", () => {
+  const q = queue(),
+    m = meter();
+  q.add(task);
+  assert(q.claim("premium-1", m, now));
+  q.release(task, "premium-1", now + 60000);
+  q.finish(task, "premium-1", "complete", "ok", 100, m, m, now + 9 * 60000);
+  assert.equal(
+    q.budget("premium-1", m, now + 12 * 60000).windows[0]!.usedPercent,
+    5,
+  );
+  q.db.close();
+});

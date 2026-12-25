@@ -27,6 +27,7 @@ export class Queue {
  CREATE TABLE IF NOT EXISTS native_routes(lane TEXT PRIMARY KEY REFERENCES workers(lane), enabled INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS profile_homes(lane TEXT PRIMARY KEY, home TEXT NOT NULL UNIQUE);
  CREATE TABLE IF NOT EXISTS usage_floors(lane TEXT NOT NULL, minutes INTEGER NOT NULL, reset INTEGER NOT NULL, expires INTEGER NOT NULL, used REAL NOT NULL, PRIMARY KEY(lane,minutes));
+ CREATE TABLE IF NOT EXISTS usage_turns(job TEXT NOT NULL,lane TEXT NOT NULL,minutes INTEGER NOT NULL,reset INTEGER NOT NULL,expires INTEGER NOT NULL,observed REAL NOT NULL,estimate REAL NOT NULL,released INTEGER NOT NULL DEFAULT 0);
  CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,project TEXT NOT NULL,task TEXT NOT NULL,priority INTEGER NOT NULL,status TEXT NOT NULL, lane TEXT,started INTEGER,ended INTEGER,reason TEXT,tokens INTEGER,weekly REAL,short REAL);
  CREATE UNIQUE INDEX IF NOT EXISTS one_worker ON jobs(lane) WHERE status='running';
  DROP INDEX IF EXISTS one_writer;
@@ -67,9 +68,7 @@ export class Queue {
         )
         .run(t.id, lane);
       if (!r.changes) throw Error("Lost verification ownership");
-      this.db
-        .prepare("UPDATE usage_floors SET expires=? WHERE lane=?")
-        .run(now + 600000, lane);
+      this.endTurn(t.id, lane, now);
       this.record(t.id, "verifying");
     });
   }
@@ -246,25 +245,41 @@ export class Queue {
   // A provider meter can lag behind a just-completed turn. Keep its estimated
   // consumption across process restarts, without adding it to billed usage.
   budget(lane: Lane, m: Meter, now: number): Meter {
+    // Carry any pre-upgrade aggregate until its original expiry. New
+    // turns record the raw reading at claim time, never a cumulative floor.
     const rows = this.db
       .prepare(
-        "SELECT minutes,reset,used FROM usage_floors WHERE lane=? AND expires>?",
+        `SELECT minutes,used FROM usage_floors
+       WHERE lane=? AND expires>? AND reset*1000>?`,
       )
-      .all(lane, now);
+      .all(lane, now, now);
+    const turns = this.db
+      .prepare(
+        `SELECT minutes,observed,estimate FROM usage_turns
+       WHERE lane=? AND expires>? AND reset*1000>? ORDER BY rowid`,
+      )
+      .all(lane, now, now);
     return {
       ...m,
       windows: m.windows.map((w) => {
-        // An unused window's projected reset may move with each probe.
-        // Do not release the estimate until the previous boundary passes.
-        const row = rows.find(
-          (r) =>
-            r.minutes === w.windowDurationMins && Number(r.reset) * 1000 > now,
+        let floor = Number(
+          rows.find((r) => r.minutes === w.windowDurationMins)?.used ?? 0,
         );
-        return row
-          ? { ...w, usedPercent: Math.max(w.usedPercent, Number(row.used)) }
-          : w;
+        for (const turn of turns)
+          if (turn.minutes === w.windowDurationMins)
+            floor =
+              Math.max(floor, Number(turn.observed)) + Number(turn.estimate);
+        return { ...w, usedPercent: Math.max(w.usedPercent, floor) };
       }),
     };
+  }
+  private endTurn(job: string, lane: Lane, now: number) {
+    // A later offline verification cannot renew a released model turn.
+    this.db
+      .prepare(
+        "UPDATE usage_turns SET expires=?,released=1 WHERE job=? AND lane=? AND released=0",
+      )
+      .run(now + 600000, job, lane);
   }
   // Both deltas must be observed on the same turn with no intervening
   // reset. finish() writes NULL for missing or reset-crossing readings.
@@ -283,25 +298,32 @@ export class Queue {
     return { lane, m, budget, ratio, ...placement(budget, now, ratio) };
   }
   private reserveTurn(
+    job: string,
     lane: Lane,
-    budget: Meter,
+    reading: Meter,
     now: number,
     weekly: number,
     short: number,
   ) {
+    // The lane is idle at claim time. Its previous model turns have ended.
+    this.db
+      .prepare(
+        "DELETE FROM usage_turns WHERE lane=? AND (expires<=? OR reset*1000<=?)",
+      )
+      .run(lane, now, now);
     const save = this.db.prepare(
-      "INSERT OR REPLACE INTO usage_floors(lane,minutes,reset,expires,used) VALUES(?,?,?,?,?)",
+      "INSERT INTO usage_turns(job,lane,minutes,reset,expires,observed,estimate) VALUES(?,?,?,?,?,?,?)",
     );
-    for (const w of budget.windows) {
-      const estimate = w.windowDurationMins === 300 ? short : weekly;
+    for (const w of reading.windows)
       save.run(
+        job,
         lane,
         w.windowDurationMins,
         w.resetsAt,
-        now + 10 * 60000,
-        w.usedPercent + estimate,
+        now + 600000,
+        w.usedPercent,
+        w.windowDurationMins === 300 ? short : weekly,
       );
-    }
   }
   recover(now: number) {
     this.tx(() => this.holdInterrupted(now));
@@ -363,8 +385,8 @@ export class Queue {
       )) {
         if (!option.claim) continue;
         const t = option.task,
-          { lane, budget, m, weekly, short } = option.claim;
-        this.reserveTurn(lane, budget, now, weekly, short);
+          { lane, m, weekly, short } = option.claim;
+        this.reserveTurn(t.id, lane, m, now, weekly, short);
         this.db
           .prepare(
             "UPDATE jobs SET status='running',lane=?,started=? WHERE id=?",
@@ -530,7 +552,7 @@ export class Queue {
         yield {
           task: t,
           wait: null,
-          claim: { lane, m, budget, weekly, short },
+          claim: { lane, m, weekly, short },
         };
         break;
       }
@@ -693,14 +715,7 @@ export class Queue {
         )
         .run(status, reason, ended, tokens, cost(10080), cost(300), t.id, lane);
       if (!r.changes) throw Error("Lost job ownership");
-      if (
-        !this.db
-          .prepare("SELECT 1 FROM jobs WHERE lane=? AND status='running'")
-          .get(lane)
-      )
-        this.db
-          .prepare("UPDATE usage_floors SET expires=? WHERE lane=?")
-          .run(ended + 10 * 60000, lane);
+      this.endTurn(t.id, lane, ended);
       this.db.prepare("DELETE FROM pulses WHERE id=?").run(t.id);
       this.record(t.id, status);
       this.event(t.id, status + " " + reason);

@@ -209,7 +209,7 @@ test("periodic telemetry refreshes idle and busy profiles, skips disabled and fr
   assert.equal(snapshot(q, at).accounts[0]!.lastKnown, "91% / 168h");
   assert.equal(snapshot(q, at).accounts[1]!.status, "inactive");
   assert.equal(q.status().length, 0);
-  assert.equal(q.db.prepare("SELECT count(*) n FROM usage_floors").get()!.n, 0);
+  assert.equal(q.db.prepare("SELECT count(*) n FROM usage_turns").get()!.n, 0);
   q.add(task);
   q.claim("premium-1", meter(at, 9), at);
   at += 60000;
