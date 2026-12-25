@@ -1,3 +1,4 @@
+import { localProposal, validateFiles, productFile } from "./scope.ts";
 import { roles, risk, type Role } from "./risk.ts";
 import { createHash } from "node:crypto";
 export const briefHash = (body: string) =>
@@ -32,6 +33,9 @@ export type Task = {
   objective: string;
   kind: "audit" | "build" | "review";
   paths: string[];
+  // Host-assigned work. The export is bound before verification.
+  work?: "issue" | "maintenance" | "initiative" | "goal";
+  human?: true;
   reviewSources?: string[];
   adjacent?: string;
   priority: number;
@@ -60,7 +64,7 @@ export function newTestFile(path: string) {
   );
 }
 export function creates(t: Task, path: string) {
-  return t.manual ? !!t.create?.includes(path) : newTestFile(path);
+  return t.work || t.manual ? !!t.create?.includes(path) : newTestFile(path);
 }
 // Exact paths are granted by local operator manifests only. Nothing in a
 // board description, worker response or planner output can opt into this.
@@ -97,6 +101,7 @@ export function manualSource(project: Project, path: string) {
   );
 }
 export function localOnly(t: Task) {
+  if (t.work) return t.paths.some(localProposal);
   return (
     t.manual &&
     t.paths.some(
@@ -138,7 +143,28 @@ export function checkTask(t: Task) {
     (t.kind !== "review" && t.parent !== undefined)
   )
     throw Error("Invalid task or unpinned base");
-  if (
+  if (t.work !== undefined) {
+    if (
+      !["issue", "maintenance", "initiative", "goal"].includes(t.work) ||
+      t.manual !== undefined ||
+      t.brief ||
+      t.fixture ||
+      t.adjacent ||
+      t.planning ||
+      (t.human !== undefined && t.human !== true) ||
+      (t.kind === "audit" && !t.specialist) ||
+      (!t.specialist && (t.work === "issue") !== !!t.boardDigest) ||
+      (t.create &&
+        (!Array.isArray(t.create) ||
+          t.create.some((p) => !t.paths.includes(p)))) ||
+      (t.paths.length && !t.create) ||
+      (t.kind !== "build" && !t.paths.length) ||
+      t.reviewSources ||
+      t.regression !== undefined
+    )
+      throw Error("Invalid product assignment");
+    if (t.paths.length) validateFiles(t.paths);
+  } else if (
     t.manual !== undefined ||
     t.create !== undefined ||
     t.fixture !== undefined ||
@@ -165,15 +191,19 @@ export function checkTask(t: Task) {
             (t.fixture === "response" && t.project === "cantori-attendance")
           ))) ||
       (t.brief !== undefined &&
-        (t.project !== "tactus" ||
-          ![43, 49, 71].includes(t.brief.issue) ||
+        (!Number.isSafeInteger(t.brief.issue) ||
+          t.brief.issue < 1 ||
           !/^[0-9a-f]{64}$/.test(t.brief.hash))) ||
       (t.publish && localOnly(t))
     )
       throw Error("Invalid mandatory review scope");
   }
   const allowed = (p: string) =>
-    t.manual ? manualSource(t.project, p) : allowedSource(t.project, p);
+    t.work
+      ? productFile(p)
+      : t.manual
+        ? manualSource(t.project, p)
+        : allowedSource(t.project, p);
   if (
     (t.planning || t.specialist || t.subject) &&
     (t.kind !== "audit" ||
@@ -222,9 +252,10 @@ export function checkTask(t: Task) {
   if (
     t.boardDigest !== undefined &&
     (!t.issue ||
-      !projects[t.project].board ||
+      (!t.work && !projects[t.project].board) ||
       !/^[a-f0-9]{64}$/.test(t.boardDigest) ||
-      (t.regression !== true &&
+      (!t.work &&
+        t.regression !== true &&
         !(t.regression === false && t.paths.every(newTestFile))) ||
       t.kind === "audit" ||
       t.lane !== undefined ||
@@ -261,15 +292,13 @@ export function checkTask(t: Task) {
   if (
     t.kind !== "audit" &&
     ((t.kind === "build" && t.id.length > 73) ||
-      !t.paths.length ||
+      (!t.paths.length && !t.work) ||
       new Set(t.paths).size !== t.paths.length ||
       t.paths.some((p) => !allowed(p)))
   )
     throw Error("Expected explicitly approved source files for this project");
   if (risk(t) === "R4")
     throw Error("Operator decision required before execution");
-  if (t.project === "tactus" && (t.issue === 129 || t.brief?.issue === 129))
-    throw Error("Tactus #129 reserved for operator");
   if (t.issue !== undefined && (!Number.isSafeInteger(t.issue) || t.issue < 1))
     throw Error("Invalid issue");
   if (

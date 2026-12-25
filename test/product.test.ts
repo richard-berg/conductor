@@ -1,0 +1,178 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { bindFiles, validateFiles, discoveryAllowed } from "../src/scope.ts";
+import { autonomy, projects } from "../src/registry.ts";
+import { checkTask, creates, localOnly, type Task } from "../src/policy.ts";
+import { risk, conflicts, panel } from "../src/risk.ts";
+import { Queue } from "../src/state.ts";
+import { schedulePanel } from "../src/quality.ts";
+import { flow, onOutcome, requiresHuman } from "../src/delivery.ts";
+const assignment: Task = {
+  id: "feature",
+  base: "a".repeat(40),
+  kind: "build",
+  project: "tactus",
+  work: "issue",
+  objective: "Show a detail page",
+  priority: 1,
+  boardDigest: "a".repeat(64),
+  issue: 52,
+  paths: [],
+};
+function exportPaths(paths: string[], t = assignment, tree = "") {
+  return bindFiles(
+    t,
+    paths.map((path) => ({ path, before: "", after: "" })),
+    tree,
+  );
+}
+test("host binds files across packages and distinguishes existing tests from additions", () => {
+  const file = "apps/web/src/page.test.ts";
+  const task = exportPaths(
+    [file, "packages/common/src/util.ts", "docs/new.md"],
+    assignment,
+    "100644 blob " + assignment.base + "\t" + file + "\0",
+  );
+  checkTask(task);
+  assert.ok(!creates(task, file));
+  assert.ok(creates(task, "docs/new.md"));
+  assert.equal(risk(task), "R2");
+  assert.equal(localOnly(task), false);
+  assert.ok(conflicts(assignment, task));
+  assert.throws(() => checkTask({ ...task, manual: true }));
+  assert.throws(() =>
+    checkTask({
+      ...assignment,
+      kind: "review",
+      parent: "feature",
+      id: "feature-review",
+    }),
+  );
+  assert.throws(() =>
+    bindFiles(assignment, [{ path: file, before: "", after: "raw body" }], ""),
+  );
+  assert.throws(() =>
+    exportPaths(
+      [file],
+      assignment,
+      "120000 blob " + assignment.base + "\t" + file + "\0",
+    ),
+  );
+  assert.throws(() =>
+    exportPaths(
+      ["db/migrations/a.sql"],
+      assignment,
+      "100644 blob " + assignment.base + "\tdb/migrations/a.sql\0",
+    ),
+  );
+  const q = new Queue(":memory:");
+  try {
+    q.add(task);
+    schedulePanel(q, task);
+    for (const { task: raw } of q.db.prepare("SELECT task FROM jobs").all())
+      checkTask(JSON.parse(String(raw)));
+  } finally {
+    q.db.close();
+  }
+});
+test("reject traversal, git internals, secrets, aliases and collisions before copying", () => {
+  for (const p of [
+    "../src",
+    "/etc/passwd",
+    "C:/a",
+    "dir//file",
+    "api\\path",
+    "-o",
+    "tmp,foo",
+    "foo/CON.txt",
+    "x/.git/config",
+    "GIT~1/hooks",
+    "BASE.TXT",
+    "named:stream",
+    "secrets/.env.local",
+    "abc.key",
+    "node_modules/test.js",
+  ])
+    assert.throws(() => validateFiles([p]), p);
+  for (const files of [
+    [],
+    ["a", "a"],
+    ["dir/a", "Dir/b"],
+    ["dir/a", "dir"],
+    ["a", "A"],
+  ])
+    assert.throws(() => validateFiles(files));
+});
+test("sensitive work can reach a PR but never automatic merge, CI inputs stay local", () => {
+  for (const file of [
+    "apps/api/src/auth/login.ts",
+    "packages/db/migrations/new.sql",
+    "packages/audience/src/types.ts",
+    "src/roles.ts",
+  ]) {
+    const t = exportPaths([file]);
+    checkTask(t);
+    assert.equal(risk(t), "R3");
+    assert.ok(panel(t).includes("security"));
+    assert.equal(localOnly(t), false);
+  }
+  for (const file of [
+    ".github/workflows/test.yml",
+    "infra/main.tf",
+    "apps/web/package.json",
+    "deploy/compose/compose.yaml",
+    "scripts/verify.ts",
+    "AGENTS.md",
+  ]) {
+    const t = exportPaths([file]);
+    checkTask(t);
+    assert.equal(risk(t), "R3");
+    assert.equal(localOnly(t), true);
+  }
+  assert.throws(() =>
+    checkTask({ ...assignment, objective: "Deploy to production" }),
+  );
+});
+test("a reviewer can escalate ordinary work and a later repair cannot clear that decision", () => {
+  const q = new Queue(":memory:");
+  try {
+    for (const [id, path, stage] of [
+      ["ordinary", "src/ordinary.ts", "publish"],
+      ["workflow", ".github/workflows/tests.yml", "local"],
+    ] as const) {
+      const t = exportPaths([path], { ...assignment, id });
+      q.add(t);
+      onOutcome(q, t, "review", "patch", undefined, true);
+      onOutcome(
+        q,
+        { ...t, id: id + "-review", kind: "review", parent: id },
+        "ready",
+        "",
+        {
+          verdict: "approve",
+          disposition: "manual-pr",
+          report: "Needs human judgment",
+        },
+        true,
+      );
+      assert.equal(flow(q, t)?.stage, stage);
+      assert.ok(requiresHuman(q, assignment, id));
+    }
+  } finally {
+    q.db.close();
+  }
+});
+test("managed is the default and directed projects never initiate work", () => {
+  const p = projects.tactus;
+  assert.equal(autonomy("tactus"), "managed");
+  assert.ok(discoveryAllowed("tactus", "issue"));
+  assert.ok(!discoveryAllowed("tactus", "initiative"));
+  try {
+    p.autonomy = "directed";
+    assert.ok(!discoveryAllowed("tactus", "maintenance"));
+    assert.ok(!discoveryAllowed("tactus", "issue"));
+    assert.ok(discoveryAllowed("tactus", "goal"));
+  } finally {
+    delete p.autonomy;
+  }
+});

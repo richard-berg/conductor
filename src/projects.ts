@@ -139,6 +139,34 @@ export function boardPriority(row: { Priority: string; Unlocks?: number }) {
   return (row.Unlocks ?? 0) > 0 ? Math.max(1, rank - 1) : rank;
 }
 export function boardQueue(project: Project, board: number) {
+  if (!board) {
+    // A Ready label is the approval signal for repositories without a project board.
+    const pages = JSON.parse(
+      run("gh", [
+        "api",
+        "graphql",
+        "--paginate",
+        "--slurp",
+        "-F",
+        "repo=" + project,
+        "-f",
+        'query=query($repo:String!, $endCursor:String){repository(owner:"richard-berg",name:$repo){issues(first:50,after:$endCursor,states:OPEN,labels:["ready"]){pageInfo{hasNextPage endCursor} nodes{number title state repository{nameWithOwner} blockedBy(first:50){totalCount nodes{number state repository{nameWithOwner}}}}}}}',
+      ]),
+    );
+    return boardRows(
+      project,
+      pages.flatMap(
+        (page: {
+          data: { repository: { issues: { nodes: BoardItem["content"][] } } };
+        }) =>
+          page.data.repository.issues.nodes.map((content) => ({
+            status: { name: "Ready" },
+            executor: { name: "Agent" },
+            content,
+          })),
+      ),
+    );
+  }
   const pages = JSON.parse(
     run("gh", [
       "api",
@@ -180,7 +208,7 @@ export function snapshot(project: Project) {
     "--json",
     "number,title,headRefName,mergeStateStatus,isDraft",
   ]);
-  const queue = board ? boardQueue(project, board) : [];
+  const queue = boardQueue(project, board);
   const ready = queue.filter(
     (r: { Issue: number; BlockedBy: string }) =>
       !r.BlockedBy &&
@@ -369,7 +397,7 @@ export function assertScope(t: Task) {
       readFileSync(join(cwd, structure), "utf8"),
     );
   }
-  if (paths.includes(cookRoute))
+  if (!t.work && paths.includes(cookRoute))
     assertCookEdit(
       git(cwd, "show", t.base + ":" + cookRoute),
       readFileSync(join(cwd, cookRoute), "utf8"),
@@ -674,7 +702,7 @@ function runTypeScript(t: Task) {
   return inWorker(
     t,
     async (id) => {
-      if (t.manual && t.project === "tactus") {
+      if ((t.manual || t.work) && t.project === "tactus") {
         const extra: string[] = [];
         const check = async (command: string[]) => {
           const { status, log } = await workerCheck(id, command, 60);

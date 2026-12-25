@@ -69,8 +69,11 @@ export async function inWorker<T>(
       task.id,
       "-Base",
       task.base,
-      ...(task.manual ? ["-Manual"] : []),
-      ...(task.paths.some((p) => p.startsWith("infra/")) ? ["-Tofu"] : []),
+      ...(task.manual || task.work ? ["-Manual"] : []),
+      ...(task.project === "tactus" &&
+      task.paths.some((p) => p.startsWith("infra/"))
+        ? ["-Tofu"]
+        : []),
       ...(candidate.length ? ["-Candidate", candidate.join(",")] : []),
     ],
     {
@@ -117,7 +120,7 @@ export function exportWorker(task: Task, cwd: string, id: string) {
     id,
     "-Files",
     task.paths.join(","),
-    ...(task.manual ? ["-Manual"] : []),
+    ...(task.manual || task.work ? ["-Manual"] : []),
   ]);
   if (
     readFileSync(join(folder, "base.txt"), "utf8").trim() !==

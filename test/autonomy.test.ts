@@ -58,7 +58,8 @@ test("all catalog paths are checked, with no additions to privileged scope", () 
     checkTask({
       ...t,
       project: "tactus",
-      issue: 129,
+      issue: -1,
+
       paths: [
         "packages/synthetic/src/calendar.ts",
         "packages/synthetic/src/calendar-boundary.test.ts",

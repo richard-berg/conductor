@@ -82,40 +82,22 @@ function task(): Task {
   if (typeof t === "string") throw Error(t);
   return t;
 }
-test("board scope comes from local rules, includes fresh tests and preserves review checks", () => {
+test("an approved issue binds the objective, never commands or filenames", () => {
   const t = task();
   assert.equal(t.priority, 2);
-  assert.ok(t.regression);
-  assert.ok(t.paths.includes(cookRoute));
-  assert.ok(t.paths.includes("apps/api/test/issue-42.test.ts"));
-  assert.ok(t.paths.includes("packages/engines/test/issue-42.test.ts"));
-  assert.ok(!t.paths.some((p) => p.includes("foo")));
-  const review: Task = {
-    ...t,
-    kind: "review",
-    id: t.id + "-review",
-    parent: t.id,
-    priority: 0,
-  };
-  checkTask(review);
-  assertPlan(review, plan());
-  assert.throws(() => checkTask({ ...t, regression: false }));
-  for (const path of [
-    "apps/api/src/routes/library.ts",
-    "apps/api/test/../test/a.test.ts",
-    "apps/api/test/nul.test.ts",
-    "apps/api/test/foo.ts",
-  ])
-    assert.throws(() => checkTask({ ...t, paths: [...t.paths, path] }));
+  assert.equal(t.work, "issue");
+  assert.deepEqual(t.paths, []);
+  checkTask(t);
+  assertPlan(t, plan());
   for (const altered of [
     plan({ body: issue.body + "!" }),
     { ...t, base: "b".repeat(40) },
-    { ...t, paths: t.paths.slice(1) },
-    "not eligible",
+    "ineligible",
   ])
-    assert.throws(() => assertPlan(review, altered));
+    assert.throws(() => assertPlan(t, altered));
+  assert.throws(() => checkTask({ ...t, paths: ["../../foo"], create: [] }));
 });
-test("unknown labels, stale approvals, partial data, contracts and claimed work are never builds", () => {
+test("stale approvals, partial data and claimed work are never builds", () => {
   const denied: Partial<Issue>[] = [
     { state: "CLOSED" },
     { author: null },
@@ -125,17 +107,6 @@ test("unknown labels, stale approvals, partial data, contracts and claimed work 
     { assignees: { totalCount: 1 } },
     { closedByPullRequestsReferences: { totalCount: 1 } },
     { labels: { ...issue.labels, totalCount: 3 } },
-    {
-      labels: {
-        totalCount: 2,
-        nodes: [{ name: "area:engines" }, { name: "sensitive-data" }],
-      },
-    },
-    { title: "Change deployment" },
-    { body: "no criteria" },
-    { body: issue.body + "\n- [x] done" },
-    { body: issue.body + "\n### Agent brief" },
-    { body: issue.body + " specs/42/foo.test.ts" },
   ];
   for (const i of denied) assert.equal(typeof plan(i), "string");
   assert.equal(
@@ -242,7 +213,7 @@ test("Honest Onions baseline needs a Vitest assertion failure", () => {
 });
 test("reverification holds failures and cannot override an existing review", async () => {
   const q = new Queue(":memory:");
-  const t = task();
+  const t = { ...task(), paths: ["src/ui.ts"], create: [] };
   try {
     q.add(t);
     const ok = async () => {};
@@ -271,155 +242,55 @@ test("reverification holds failures and cannot override an existing review", asy
     q.db.close();
   }
 });
-test("synthetic Tactus UUIDs, scheduling and graph scopes stay isolated", () => {
-  const title = "Reject invalid UUID timestamps";
-  const synthetic = {
-    ...issue,
-    title,
-    body: "### Acceptance criteria\n- [ ] Reject overflow in synthetic UUIDs",
-    labels: {
-      totalCount: 2,
-      nodes: [{ name: "type:bug" }, { name: "area:foundations" }],
-    },
-  };
-  const t = planIssue("tactus", base, { ...row, Title: title }, synthetic, []);
-  if (typeof t === "string") throw Error(t);
-  assert.deepEqual(t.paths, [
-    "packages/synthetic/src/random.ts",
-    "packages/synthetic/src/issue-42.test.ts",
-  ]);
-  assert.throws(() => checkTask({ ...t, paths: [...t.paths, cookRoute] }));
-  for (const [title, folder] of [
-    ["Order a recipe graph", "core/"],
-    ["Fix scheduler", "schedule/"],
-  ] as const) {
-    const t = plan({ title });
+test("ordinary prose, additional labels and existing briefs no longer block ready issues", () => {
+  for (const title of [
+    "Compiler fuzz and equivalence tests",
+    "Add a web form",
+    "Local Compose stack",
+    "Fix RSVP export",
+  ]) {
+    const i = {
+      ...issue,
+      title,
+      body: "Preserve constraints in specs/42. See the Agent brief.",
+      labels: {
+        totalCount: 3,
+        nodes: [...issue.labels.nodes, { name: "area:web" }],
+      },
+    };
+    const t = planIssue("tactus", base, { ...row, Title: title }, i, []);
     if (typeof t === "string") throw Error(t);
-    assert.ok(
-      t.paths.every(
-        (p) =>
-          p.startsWith("packages/engines/src/" + folder) ||
-          p === "packages/engines/test/issue-42.test.ts",
-      ),
-    );
+    assert.deepEqual(t.paths, []);
   }
-});
-
-function syntheticPlan(title: string, overrides: Partial<Issue> = {}) {
-  const i = {
-    ...issue,
-    title,
-    body: "### Acceptance criteria\r\r\n- [ ] Check synthetic rows",
-    labels: {
-      totalCount: 2,
-      nodes: [{ name: "type:task" }, { name: "area:foundations" }],
-    },
-    ...overrides,
-  };
-  return planIssue("tactus", base, { ...row, Title: title }, i, []);
-}
-test("synthetic board tasks get a specific existing module and a new test", () => {
-  for (const [subject, module] of [
-    ["org shape validation", "shape"],
-    ["calendar", "calendar"],
-    ["RNG", "random"],
-    ["stage ordering", "generate"],
-    ["validation", "validate"],
-    ["RSVPs", "stages/rsvps"],
-  ] as const) {
-    const t = syntheticPlan("Correct synthetic " + subject);
-    if (typeof t === "string") throw Error(t);
-    checkTask(t);
-    assert.deepEqual(t.paths, [
-      "packages/synthetic/src/" + module + ".ts",
-      ...(subject === "RSVPs" ? ["packages/synthetic/src/validate.ts"] : []),
-      "packages/synthetic/src/issue-42.test.ts",
-    ]);
-    assert.equal(t.regression, true);
-    assert.throws(() => checkTask({ ...t, regression: false }));
-    assert.throws(() =>
-      checkTask({
-        ...t,
-        paths: [...t.paths, "packages/synthetic/src/seed/seed.ts"],
-      }),
-    );
-  }
-});
-test("operator decisions, assignments and sensitive flags stay out of Tactus", () => {
-  const title = "Fix synthetic RSVPs";
-  for (const label of [
+  for (const name of [
     "needs-operator",
-    "sensitive-data",
     "needs-review",
     "external",
-    "agent-brief",
-  ]) {
-    const names = ["type:task", "area:foundations", label];
+    "type:operator",
+    "blocked",
+  ])
     assert.equal(
-      typeof syntheticPlan(title, {
-        labels: {
-          totalCount: names.length,
-          nodes: names.map((name) => ({ name })),
-        },
-      }),
+      typeof plan({ labels: { totalCount: 1, nodes: [{ name }] } }),
       "string",
     );
-  }
+});
+test("python projects require a ready label and complete unblocked dependencies", () => {
+  const i = { ...issue, labels: { totalCount: 1, nodes: [{ name: "Ready" }] } };
   assert.equal(
-    typeof syntheticPlan(title, { assignees: { totalCount: 1 } }),
+    typeof planIssue("monday-to-azure", base, row, issue, []),
     "string",
   );
-  assert.match(
-    String(
-      syntheticPlan(title, {
-        body: "**To decide: how to count.**\n" + issue.body,
-      }),
+  assert.equal(typeof planIssue("monday-to-azure", base, row, i, []), "object");
+  assert.equal(
+    typeof planIssue(
+      "monday-to-azure",
+      base,
+      { ...row, BlockedBy: "incomplete" },
+      i,
+      [],
     ),
-    /operator/,
-  );
-  assert.equal(typeof syntheticPlan("Local Compose stack"), "string");
-  assert.equal(
-    typeof syntheticPlan("Seed CLI and multi-org load set"),
     "string",
   );
-  assert.equal(
-    typeof syntheticPlan("Compiler fuzz and equivalence tests"),
-    "string",
-  );
-});
-test("explicit coverage tasks only export new tests and recheck read-only context", () => {
-  for (const t of [
-    syntheticPlan("[Task] Add tests for synthetic stage isolation"),
-    plan({ title: "Add test coverage for allergens" }),
-  ]) {
-    if (typeof t === "string") throw Error(t);
-    assert.equal(t.regression, false);
-    assert.equal(t.paths.length, 1);
-    assert.match(t.paths[0]!, /issue-42\.test\.ts$/);
-    assert.equal(t.reviewSources?.length, 1);
-    assert.throws(() =>
-      checkTask({ ...t, paths: [...t.paths, ...t.reviewSources!] }),
-    );
-    assert.throws(() =>
-      checkTask({ ...t, reviewSources: ["packages/audience/src/index.ts"] }),
-    );
-    assert.throws(() => assertPlan({ ...t, reviewSources: [] }, t));
-    assertPlan({ ...t, kind: "review", parent: t.id, id: t.id + "-review" }, t);
-  }
-});
-test("engine scopes keep rendering, shopping, allergens and diffs separate", () => {
-  for (const [title, module] of [
-    ["Fix render output", "render/index"],
-    ["Fix shopping list", "scale/index"],
-    ["Filter allergens", "core/allergens"],
-    ["Correct recipe diff", "core/diff"],
-  ] as const) {
-    const t = plan({ title });
-    if (typeof t === "string") throw Error(t);
-    assert.equal(t.paths[0], "packages/engines/src/" + module + ".ts");
-    assert.ok(!t.paths.includes(cookRoute));
-    assert.ok(t.regression);
-  }
 });
 test("Tactus image reuse also requires the same regular database setup blob", () => {
   const tree = ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"]

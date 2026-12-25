@@ -18,7 +18,10 @@ const python = (
   coverageOnly,
 });
 
+export type Autonomy = "directed" | "managed" | "autonomous";
 type Entry = {
+  autonomy?: Autonomy;
+  productGoal?: string;
   folder: string;
   board: number;
   mode: "observe" | "active";
@@ -50,6 +53,7 @@ const focus = {
 const pyChecks = ["typecheck", "lint", "test"];
 function define(entry: Entry) {
   if (
+    (entry.autonomy === "autonomous" && !entry.productGoal?.trim()) ||
     !entry.checks.length ||
     new Set(entry.checks).size !== entry.checks.length ||
     !/^[a-zA-Z0-9_][\w.-]*$/.test(entry.folder) ||
@@ -191,6 +195,9 @@ export type Project = keyof typeof projects;
 export const projectNames = Object.keys(projects) as Project[];
 for (const name of projectNames) {
   if (!/^[a-z][a-z0-9-]{0,35}$/.test(name)) throw Error("Invalid project key");
+}
+export function autonomy(project: Project): Autonomy {
+  return projects[project].autonomy ?? "managed";
 }
 export const pythonProject = (project: Project) =>
   projects[project].runner === "python";

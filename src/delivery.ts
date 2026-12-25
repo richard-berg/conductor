@@ -1,3 +1,4 @@
+import { discoveryAllowed } from "./scope.ts";
 import { kind } from "./report.ts";
 import { projects } from "./registry.ts";
 import { requestExtension, expanded } from "./extension.ts";
@@ -158,8 +159,22 @@ export function onOutcome(
       outcome === "ready" &&
       decision.verdict === "approve" &&
       (decision.disposition === "low-risk" ||
-        (decision.disposition === "manual-pr" && risk(t) === "R3"))
+        (decision.disposition === "manual-pr" && (t.work || risk(t) === "R3")))
     ) {
+      if (t.work && (risk(t) === "R3" || decision.disposition === "manual-pr"))
+        q.db
+          .prepare("INSERT OR REPLACE INTO controls VALUES(?,?)")
+          .run("human:" + f.root, "required");
+      if (t.work && localOnly(t)) {
+        stage(
+          q,
+          f,
+          "local",
+          "Reviewed proposal requires safe CI approval before publication. Patch SHA-256 " +
+            f.digest,
+        );
+        return;
+      }
       if (
         projects[t.project].automaticDelivery &&
         (t.boardDigest || t.publish) &&
@@ -200,6 +215,57 @@ export function onOutcome(
       );
     else q.notice(t.id, "Job held. Inspect status and run artifacts");
   }
+}
+export function requiresHuman(q: Queue, t: Task, root: string) {
+  return !!(
+    t.manual ||
+    risk(t) >= "R3" ||
+    q.db.prepare("SELECT 1 FROM controls WHERE name=?").get("human:" + root)
+  );
+}
+function safeCI(q: Queue, t: Task, digest: string) {
+  return !!q.db
+    .prepare("SELECT 1 FROM controls WHERE name=? AND value=?")
+    .get("safe-ci:" + t.id, t.base + ":" + digest);
+}
+// Approval is bound to this exact local proposal. Integration or repair
+// generates a new job and invalidates it. Never promote a legacy local grant.
+export function approveProposal(q: Queue, id: string, hash: string) {
+  const row = q.db
+    .prepare("SELECT task FROM jobs WHERE id=? AND status='ready'")
+    .get(id);
+  if (!row || !/^[a-f0-9]{64}$/.test(hash))
+    throw Error("Expected reviewed build and full patch digest");
+  const t: Task = JSON.parse(String(row.task));
+  const f = flow(q, t);
+  if (
+    !f ||
+    f.stage !== "local" ||
+    f.digest !== hash ||
+    !t.work ||
+    !localOnly(t) ||
+    !(t.boardDigest || t.publish) ||
+    !projects[t.project].automaticDelivery ||
+    q.paused(t.project) ||
+    q.db.prepare("SELECT 1 FROM controls WHERE name=?").get("local:" + f.root)
+  )
+    throw Error("Ineligible local proposal");
+  gate(t, f);
+  sealedPatch(t, hash);
+  q.tx(() => {
+    q.db
+      .prepare("INSERT INTO controls VALUES(?,?)")
+      .run("safe-ci:" + id, t.base + ":" + hash);
+    q.db
+      .prepare("INSERT OR REPLACE INTO controls VALUES(?,?)")
+      .run("human:" + f.root, "required");
+    stage(
+      q,
+      f,
+      "publish",
+      "Safe CI approved by operator for reviewed proposal",
+    );
+  });
 }
 export function repair(
   q: Queue,
@@ -248,6 +314,7 @@ function gate(t: Task, f: Flow) {
   if (
     t.kind !== "build" ||
     t.project !== f.project ||
+    !discoveryAllowed(t.project, t.work) ||
     t.id !== f.job ||
     !f.digest
   )
@@ -300,13 +367,14 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
       );
       return;
     }
-    if (requestExtension(q, t, f.feedback ?? "", f.digest!, patch)) return;
+    if (!t.work && requestExtension(q, t, f.feedback ?? "", f.digest!, patch))
+      return;
     repair(q, t, f, f.feedback ?? "", patch);
     return;
   }
   if (
     !projects[t.project].automaticDelivery ||
-    localOnly(t) ||
+    (localOnly(t) && (!t.work || !safeCI(q, t, f.digest!))) ||
     !(t.boardDigest || t.publish)
   )
     throw Error("Local-only job");
@@ -389,7 +457,7 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
     repair(q, t, f, result.reason, patch);
     return;
   }
-  if (t.manual || risk(t) === "R3") {
+  if (requiresHuman(q, t, f.root)) {
     stage(q, f, "held", "Green PR requires operator approval and merge");
     return;
   }
@@ -431,12 +499,12 @@ export function recheckCI(
   const f = row as Flow,
     t: Task = JSON.parse(String(row.task));
   if (
-    t.manual ||
-    !t.publish ||
-    risk(t) >= "R3" ||
+    requiresHuman(q, t, f.root) ||
+    !(t.publish || t.boardDigest) ||
     !f.head ||
     !f.tree ||
     !f.digest ||
+    !discoveryAllowed(t.project, t.work) ||
     t.id !== f.job ||
     t.project !== project ||
     t.kind !== "build"

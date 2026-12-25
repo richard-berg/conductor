@@ -1,6 +1,7 @@
 // Read only tracked public source at the supervisor-selected commit. No
 // worktree paths, branch selectors, shell arguments or ignored local files.
 import { createInterface } from "node:readline";
+import { productFile } from "./scope.ts";
 import { projects, type Project } from "./policy.ts";
 import { run, data } from "./host.ts";
 import { join } from "node:path";
@@ -11,12 +12,10 @@ const git = (...args: string[]) =>
   run("git", ["--git-dir=" + join(data, "repos", project + ".git"), ...args]);
 const files = new Map<string, string>();
 for (const line of git("ls-tree", "-r", base).split("\n")) {
-  const m =
-    /^100644 blob ([a-f0-9]{40})\t((?:(?:packages|apps|docs)\/[a-zA-Z0-9_./-]+|[a-zA-Z0-9_-]+)\.(?:ts|tsx|py|md))$/.exec(
-      line,
-    );
+  const m = /^100644 blob ([a-f0-9]{40})\t([^\t]+)$/.exec(line);
   if (
     m &&
+    productFile(m[2]!) &&
     !/(?:^|\/)(?:AGENTS|CLAUDE|SKILL|prompts?|research|decisions)(?:\.|\/)/i.test(
       m[2]!,
     )

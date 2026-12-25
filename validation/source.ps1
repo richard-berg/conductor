@@ -8,7 +8,7 @@ function Assert-SourceFile([string]$Directory, [string]$File, [string]$Project, 
   }
   if ($Manual) {
     # Validate with the exact same policy as checkout, from the trusted release.
-    node --input-type=module -e 'const {manualSource}=await import((await import("node:url")).pathToFileURL(process.argv[1]).href);if(!manualSource(process.argv[2],process.argv[3]))process.exit(1)' (Join-Path (Split-Path $PSScriptRoot) 'src/policy.ts') $Project $File
+    node --input-type=module -e 'const {productFile}=await import((await import("node:url")).pathToFileURL(process.argv[1]).href);if(!productFile(process.argv[3]))process.exit(1)' (Join-Path (Split-Path $PSScriptRoot) 'src/scope.ts') $Project $File
     if ($LASTEXITCODE -ne 0) {throw 'Unauthorized manual source path'}
   } elseif ($File -cnotmatch $pattern -or $File -match '(^|/)(con|prn|aux|nul|com[0-9]|lpt[0-9])\.') {
     throw 'Unexpected source path'

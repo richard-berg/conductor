@@ -46,7 +46,7 @@ export function candidate(t: Task, patch: string, cwd = work(t.id)): Candidate {
     });
   git(["read-tree", t.base]);
   git(["apply", "--cached", "--whitespace=error", "-"], patch);
-  if (pythonProject(t.project)) {
+  if (!t.work && pythonProject(t.project)) {
     // Compare tracked files in the reconstructed index, independent of worker output.
     const stats = git([
       "diff-index",

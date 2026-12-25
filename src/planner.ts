@@ -130,11 +130,7 @@ export function strategize(q: Queue, retry?: string) {
       const issues = [];
       if (!config)
         for (const row of board?.ready?.slice(0, 3) ?? []) {
-          if (
-            !Number.isSafeInteger(row.Issue) ||
-            (project === "tactus" && row.Issue === 129)
-          )
-            continue;
+          if (!Number.isSafeInteger(row.Issue)) continue;
           try {
             const i = detail(project, row.Issue);
             if (

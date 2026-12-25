@@ -21,6 +21,16 @@ const questions: Record<Role, string> = {
     "Verify complexity, scale assumptions and measurement quality. Request evidence for unsupported improvement claims.",
 };
 export function challengePath(t: Task) {
+  if (t.work && t.project === "tactus") {
+    const pkg = t.paths.find((p) =>
+      /^(apps|packages)\/[^/]+\/src\/.*\.tsx?$/.test(p),
+    );
+    if (pkg)
+      return (
+        pkg.split("/").slice(0, 2).join("/") +
+        "/src/conductor-challenge.test.ts"
+      );
+  }
   if (t.project === "tactus") {
     const folder = t.paths.some((p) => p.startsWith("packages/db/"))
       ? "packages/db"
@@ -65,6 +75,7 @@ export function schedulePanel(q: Queue, t: Task) {
             ...(t.create ? { create: t.create } : {}),
           }
         : {}),
+      ...(t.work ? { work: t.work, create: t.create ?? [] } : {}),
       subject: t.id,
       project: t.project,
       base: t.base,
@@ -86,6 +97,7 @@ export function subject(q: Queue, t: Task): Task {
     b.kind !== "build" ||
     b.project !== t.project ||
     b.base !== t.base ||
+    b.work !== t.work ||
     b.manual !== t.manual ||
     JSON.stringify(b.create) !== JSON.stringify(t.create) ||
     JSON.stringify(b.paths) !== JSON.stringify(t.paths)

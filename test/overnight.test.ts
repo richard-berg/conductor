@@ -31,7 +31,9 @@ test("explicit manifests unlock controlled areas and cannot confer automatic mer
   assert.throws(() => checkTask(ordinary));
   assert.throws(() => checkTask({ ...ordinary, create: create! }));
   assert.throws(() => checkTask({ ...b, create: ["extra.ts"] }));
-  assert.throws(() => checkTask({ ...b, brief: { issue: 129, hash: b.base } }));
+  assert.throws(() =>
+    checkTask({ ...b, brief: { issue: -1, hash: "a".repeat(64) } }),
+  );
   assert.throws(() =>
     checkTask({ ...b, objective: "Require production credentials" }),
   );

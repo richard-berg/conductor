@@ -1,3 +1,4 @@
+import { discoveryAllowed } from "./scope.ts";
 import { conflicts } from "./risk.ts";
 import { observer } from "./registry.ts";
 import { DatabaseSync } from "node:sqlite";
@@ -382,6 +383,7 @@ export class Queue {
         if (t.kind === "build" && readyBuilds && !readyBuilds.has(t.id))
           continue;
         if (
+          !discoveryAllowed(t.project, t.work) ||
           this.paused(t.project) ||
           replaying.has(t.project) ||
           running.some((other) => conflicts(other, t))

@@ -2,6 +2,8 @@ import { lstatSync, readFileSync, writeFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { newTestFile, type Task } from "./policy.ts";
 export function contextFiles(t: Task, cwd: string) {
+  // Product reviewers have pinned read-only source access and the exact diff.
+  if (t.work) return "";
   const folder = "packages/synthetic/src/";
   const sources = [
     ...t.paths.filter((p) => !newTestFile(p)),
@@ -106,7 +108,7 @@ export function accept(t: Task, cwd: string, dir: string, linux = false) {
   if (t.kind !== "build" && edits.length)
     throw Error("Read-only task proposed edits");
   if (linux) {
-    if (t.kind !== "build" || edits.length)
+    if (t.kind !== "build" || (!t.work && edits.length))
       throw Error("Expected edits only in the devcontainer");
     return;
   }

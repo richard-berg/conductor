@@ -1,4 +1,4 @@
-import { projects, type Project } from "./registry.ts";
+import { autonomy, projects, type Project } from "./registry.ts";
 import { githubReport } from "./github.ts";
 import { boardQueue } from "./projects.ts";
 import { prepare, scopeError, treeAt, trustedTip } from "./intake.ts";
@@ -12,6 +12,7 @@ export function projectCheck(q: Queue, project: Project) {
   const result = {
     project,
     mode: spec.mode,
+    autonomy: autonomy(project),
     paused: q.paused(project),
     runner: spec.runner,
     automaticDelivery: spec.automaticDelivery,

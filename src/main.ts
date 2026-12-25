@@ -3,6 +3,9 @@ import { projectCheck } from "./onboarding.ts";
 import { projectNames } from "./registry.ts";
 import { collectSessions } from "./sessions.ts";
 import { collectWorkspace } from "./openrouter.ts";
+import { bindFiles } from "./scope.ts";
+import { treeAt } from "./intake.ts";
+import { checkTask } from "./policy.ts";
 import { replenish } from "./reserve.ts";
 import { finishExtension } from "./extension.ts";
 import {
@@ -76,6 +79,7 @@ import {
   buildContext,
   checkEvidence,
   current,
+  approveProposal,
   deliveryFlag,
   enabled as deliveryEnabled,
   onOutcome,
@@ -162,6 +166,7 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
       } catch (e) {
         if (
           worker &&
+          !t.work &&
           e instanceof Error &&
           e.message === "Worker reported a blocker. See result.md"
         ) {
@@ -175,7 +180,23 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
         }
         throw e;
       }
-      if (worker) exportWorker(t, work(t.id), worker);
+      if (worker) {
+        if (t.work) {
+          const { edits } = JSON.parse(
+            readFileSync(join(reports(t.id), "answer.json"), "utf8"),
+          );
+          const bound = bindFiles(t, edits, treeAt(t.project, t.base));
+          checkTask(bound);
+          const updated = db.db
+            .prepare(
+              "UPDATE jobs SET task=? WHERE id=? AND task=? AND status='running'",
+            )
+            .run(JSON.stringify(bound), t.id, JSON.stringify(t));
+          if (updated.changes !== 1) throw Error("Lost build reservation");
+          Object.assign(t, bound);
+        }
+        exportWorker(t, work(t.id), worker);
+      }
     };
     if (t.kind === "build") await inWorker(t, executeModel);
     else await executeModel();
@@ -294,6 +315,10 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
   }
 }
 async function main() {
+  if (command === "approve-pr" && arg && process.argv[4]) {
+    approveProposal(db, arg, process.argv[4]);
+    return;
+  }
   if (command === "check-project") {
     if (arg && !projectNames.includes(arg as Project))
       throw Error("Unknown project");
@@ -493,6 +518,8 @@ async function main() {
     db.tx(() =>
       tasks.forEach((t) => {
         if (
+          t.work !== undefined ||
+          t.human !== undefined ||
           t.adjacent ||
           t.specialist ||
           t.subject ||
@@ -713,7 +740,7 @@ async function main() {
     return;
   }
   throw Error(
-    "Use status, report, meters, handoffs, strategize [PROJECT], goal FILE, reconcile JOB, inbox [all | ack ID], delivery on|off, check-project [PROJECT], recheck-ci PROJECT PR... [--resume], check-github, check-routes [--all], connect-all [--resume], connect LANE, disable LANE, once LANE JOB, scan, plan, board-builds on|off, add FILE [--deliver | --reviewed-manifest], recover-patches FILE [--deliver], reverify JOB, tick, cycle, stop or resume",
+    "Use approve-pr BUILD_ID PATCH_SHA256, status, report, meters, handoffs, strategize [PROJECT], goal FILE, reconcile JOB, inbox [all | ack ID], delivery on|off, check-project [PROJECT], recheck-ci PROJECT PR... [--resume], check-github, check-routes [--all], connect-all [--resume], connect LANE, disable LANE, once LANE JOB, scan, plan, board-builds on|off, add FILE [--deliver | --reviewed-manifest], recover-patches FILE [--deliver], reverify JOB, tick, cycle, stop or resume",
   );
 }
 try {
