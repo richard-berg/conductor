@@ -96,13 +96,24 @@ Production changes get a blind challenge test in a disposable guest. The author 
 
 Legacy [operator manifests](README.md#operator-approved-work) retain their original file and publication constraints. New work can span related files. [Publication decisions](README.md#publication-decisions) separate local implementation, permission to open a PR and authority to merge.
 
+## Project adapters
+
+[Registrations](projects/) supply repository identity, default branch,
+work intake, guide hashes, verification and delivery settings. The
+[GitHub adapter](adapters/github.ts) discovers candidate settings. The
+[onboarding command](src/onboarding.ts) proposes an observer registration
+and can exercise an approved image without dispatching a model.
+[Execution adapters](adapters/) provide trusted commands and interpret
+evidence. Scheduling, autonomy, review, credentials and publication remain
+shared. A repository cannot supply host commands through its registration.
+
 ## How product instructions stay scoped
 
 The [prompt builder](src/host.ts) runs from Conductor. The [guide selector](src/instructions.ts) supplies the TypeScript project's shared rules and domain guide. Builds and reviews also receive test guidance and, for Honest Onions, engine conventions. The [read-only source bundle](src/response.ts) excludes raw agent guides. Python jobs receive the reviewed `AGENTS.md` for their project. Conductor checks its digest before each turn and leaves operator-only README procedures out of the source bundle.
 
 Python verification requires at least 30 MondaySync or 40 Cantori tests with no skips. The historical test helper grants apply only to legacy fixed-scope work. Product reviewers assess changes to tests against the original contract.
 
-The [scoped copies](instructions/) support the pre-migration files on [Tactus main](https://github.com/richard-berg/tactus/tree/2a41ddfba5c54bc2a39d7eb2fcde6d59e5d906d5) and [Honest Onions main](https://github.com/richard-berg/honest-onions/tree/cce7e45e38fba7fe9722dcd66d33ae86ab53e589). The selector recognizes the old file by content hash or accepts the identical scoped replacement, normalizing line endings. Unknown selected guidance holds the job before model launch. Review the changed rules and update the selector when that happens. Once the product changes land, retire the corresponding compatibility copies in favor of reviewed upstream guides.
+The [scoped copies](instructions/) support the pre-migration files on [Tactus main](https://github.com/richard-berg/tactus/tree/2a41ddfba5c54bc2a39d7eb2fcde6d59e5d906d5) and [Honest Onions main](https://github.com/richard-berg/honest-onions/tree/cce7e45e38fba7fe9722dcd66d33ae86ab53e589). The selector recognizes the old file by content hash or accepts the identical scoped replacement, normalizing line endings. Unknown selected guidance holds the job before model launch. Review the changed rules and update the registered guide hash when that happens. Once the product changes land, retire the corresponding compatibility copies in favor of reviewed upstream guides.
 
 The standalone driver retains its own Claude and Pi instructions. Conductor never invokes it. The worker has a real shell and can see tracked files in its guest. The request to ignore other workflow prompts is behavioral. Isolation, tool selection, export checks and independent verification enforce the actual boundaries.
 

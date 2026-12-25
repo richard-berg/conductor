@@ -1,8 +1,40 @@
 # Project integrations
 
-The [registry](../src/registry.ts) lists the enrolled projects, review focus,
+The [project registrations](../projects/) list the enrolled projects, review focus,
 autonomy, test floors and required checks. Review the
 [onboarding steps](../README.md#onboarding-a-project) before adding a project.
+
+## Standard adapters
+
+Each filename is a lowercase repository key with up to 36 letters, digits
+and hyphens, starting with a letter. The [loader](../src/registry.ts)
+validates registrations before scheduling. The local `folder` labels
+session usage. Workers use separate bare mirrors and disposable worktrees.
+Product decisions belong in the product repository. Review any proposed
+`AGENTS.md`, roadmap or requirements guide before accepting its hash.
+Guide checks normalize CRLF. New projects can use pinned Markdown guides
+without adding a scoped compatibility copy.
+
+| Layout | Image inputs | Verification |
+| --- | --- | --- |
+| Python 3.13 | Optional root `requirements.txt` and `requirements-dev.txt`, binary wheels only | `python -m unittest` or `python -m pytest`, with `minimumTests` and no skips |
+| Node 26 with npm | `package.json` and `package-lock.json` | `npm run verify` or `npm run test` |
+| Node 26 with pnpm | `package.json` with a pinned pnpm version and `pnpm-lock.yaml` | `pnpm run verify` or `pnpm run test` |
+
+The [discovery adapter](../adapters/discovery.ts) reports workflows and
+devcontainer files for review. The [image builder](../adapters/images.ts)
+uses named Git blobs and disables Node installation scripts. It never runs
+a product Dockerfile. The host fixes the [suite arguments](../adapters/execution.ts).
+For a standard Node project the exit status of the selected script is
+the evidence. Confirm the script actually runs meaningful checks before
+enabling work. A changed install plan or input invalidates the approval.
+
+Custom workspaces, services, native builds or other package managers may
+need a reviewed execution adapter. Existing registrations retain their
+approved recipes in `validation/build.ps1`. The [workspace checks](../adapters/workspaces.ts),
+[legacy work orders](../adapters/historical.ts) and
+[CI exceptions](../adapters/review.ts) cover existing special cases.
+New projects cannot select another project's legacy profile.
 
 ## Board build scope
 

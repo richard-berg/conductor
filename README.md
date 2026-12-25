@@ -174,32 +174,56 @@ and migrate it with `./deploy.ps1 -Install` once idle.
 
 ### Onboarding a project
 
-Start in [the project registry](src/registry.ts). A project key names a
-repository under `richard-berg`. Set `mode` to `observe` and
-`automaticDelivery` to false initially. Set the local folder, board number
-(zero for no board), validation runner, test floor, required checks, watch
-paths and audit focus. The supervisor can include an
-observation project in board snapshots without admitting model jobs or
-publishing changes. The dashboard cannot override this setting.
+Run discovery from the Conductor source checkout. Replace `example` with
+the repository key. The current GitHub integration uses `richard-berg`.
 
-Run `node src/main.ts check-project PROJECT` to inspect verified main,
-board access, branch protections and the approved validation
-image. Omit the name for all registered projects. The diagnostic can
-fetch a missing revision into the local mirror. It never approves an
-image, enables a project, starts a model or writes to GitHub.
+```powershell
+.\conductor.ps1 onboard richard-berg/example --preview
+.\conductor.ps1 onboard richard-berg/example
+```
 
-Before activation, check the project's pinned instruction files,
-source and test conventions, risk classification and isolated runner.
-The Windows validation scripts and Linux worker independently restrict
-supported repositories. New repositories need those adapters reviewed
-even when they share a language. Recheck changed validation inputs and
-approve the exact image before work starts. Verify a local-only candidate
-with independent review before enabling delivery. Board scope and
-publication permissions come from the host, never issue text.
+Preview reads GitHub and caches Git objects locally. The second command
+creates [`projects/example.json`](projects/) with Managed autonomy,
+`mode: observe` and `automaticDelivery: false`. Repeating the command
+checks an existing registration without overwriting it. Observation allows
+board snapshots. The scheduler and dashboard cannot start work for an
+observer. No discovery command installs dependencies or changes GitHub.
+
+Review the default branch, board (zero uses the Ready label), check names,
+guide contents and hashes, test command, test floor and dependency inputs.
+The [adapter guide](docs/projects.md#standard-adapters) describes supported
+layouts. Use the full reviewed commit ID printed by discovery.
+
+```powershell
+$sha = '<reviewed 40-character SHA>'
+.\conductor.ps1 prepare-image example $sha
+```
+
+Image preparation can access the network. Inspect the result before
+recording its approval. Then run the local trial.
+
+```powershell
+.\conductor.ps1 approve-image example $sha
+.\conductor.ps1 onboard richard-berg/example --trial
+.\conductor.ps1 check-project example
+```
+
+The trial uses the verified branch tip and an approved image. It writes a
+temporary Markdown file inside an offline worker, exports it, runs a fresh
+verification and reconstructs the review patch and candidate. It removes
+the trial worktree and retains evidence under `data/runs/trial-*`. It makes
+no model calls, queues no jobs and publishes nothing. A passing trial can
+still report unresolved GitHub protections. Check those separately.
+
+To start local work, review the registration, set `mode` to `active`,
+commit it and run `./deploy.ps1`. Keep delivery off through a real local
+build and independent review. Enabling `automaticDelivery` is a separate
+decision requiring named checks and the usual publication safeguards.
+Use `.\conductor.ps1 check-project` to inspect all registered projects.
 
 ### Project autonomy
 
-Set `autonomy` in the [registry](src/registry.ts). Each project's dashboard
+Set `autonomy` in the [project registration](projects/). Each project's dashboard
 button shows the current level. The separate `observe` mode prevents all
 dispatch. The delivery switch and project publication settings apply at
 every level.

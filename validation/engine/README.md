@@ -14,9 +14,10 @@ toolchain, Linux packages, npm dependencies and PostgreSQL. The smoke test
 uses the existing audit worktree for this revision and makes no model calls.
 
 ```powershell
-$job = (Get-Content -Raw ./tactus-uuid-range.json | ConvertFrom-Json)[0]
-./validation/build.ps1 -Project tactus -Base $job.base
-node validation/engine/smoke.ts
+$worktree = 'watch-tactus-2a41ddfba5c54bc2'
+$sha = git -C "data/work/$worktree" rev-parse HEAD
+./validation/build.ps1 -Project tactus -Base $sha
+node validation/engine/smoke.ts $worktree
 ```
 
 The build checks the image digest in Tactus's Testcontainers setup against
@@ -50,16 +51,10 @@ before stopping its launcher and worker.
 
 ## Job scope
 
-[The example task](../../tactus-uuid-range.json) permits an edit to
-`packages/synthetic/src/random.ts` and one new test. Existing TypeScript tests,
-dependencies, harness code, schema and migrations cannot be exported.
-Use `node src/main.ts add FILE.json` only for reviewed tasks on current main.
+[Product work](../../README.md#project-autonomy) selects related files inside
+the worker. Fixed paths and baseline regression tests apply to legacy work
+orders. For routine onboarding use the [local trial](../../README.md#onboarding-a-project).
 
-The allowed source modules under `packages/synthetic/src/` are `random.ts`,
-`generate.ts`, `shape.ts`, `calendar.ts`, `validate.ts` and `stages/rsvps.ts`.
-Each job selects a subset. New files must be top-level `*.test.ts` files in
-that package's source directory. Explicit coverage jobs can pass source files
-to the reviewer through `reviewSources` without granting export permission.
 For a newer verified main, automatic intake can reuse the local dependency
 image of a reviewed build only if all install inputs, archive attributes and
 `packages/test-db/src/global-setup.ts` match. The database pin must still
@@ -74,4 +69,4 @@ resulting file bytes to the exported patch. Review sees that evidence.
 The Tactus worker and verifier allow 18 minutes for this command, including
 the reference seed cases whose individual limits are 180 and 720 seconds.
 This does not certify the entire monorepo. The pre-push command remains
-`pnpm verify --all`. No Conductor job pushes or merges.
+`pnpm verify --all`. The smoke test never publishes.

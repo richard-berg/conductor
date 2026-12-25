@@ -6,10 +6,23 @@ import { data, root, run } from "../../src/host.ts";
 import { inWorker, exportWorker } from "../../src/linux.ts";
 import type { Task } from "../../src/policy.ts";
 
-const [task]: [Task] = JSON.parse(
-  readFileSync(join(root, "onions-topo-order.json"), "utf8"),
+const project = "honest-onions";
+const id = process.argv[2] ?? "";
+assert(
+  new RegExp("^watch-" + project + "-[a-f0-9]{16}$").test(id),
+  "Pass an existing audit worktree ID",
 );
-task.id = "watch-honest-onions-" + task.base.slice(0, 16);
+const base = run("git", ["-C", join(data, "work", id), "rev-parse", "HEAD"]);
+assert(id.endsWith(base.slice(0, 16)));
+const task: Task = {
+  id,
+  project,
+  base,
+  kind: "build",
+  objective: "Test offline worker isolation",
+  priority: 1,
+  paths: ["packages/engines/test/conductor-smoke.test.ts"],
+};
 const dest = mkdtempSync(join(data, "onions-export-"));
 mkdirSync(join(dest, "packages/engines/test"), { recursive: true });
 const file = task.paths[0]!;
