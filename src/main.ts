@@ -519,7 +519,7 @@ async function main() {
       tasks.forEach((t) => {
         if (
           t.work !== undefined ||
-          t.human !== undefined ||
+          t.idea !== undefined ||
           t.adjacent ||
           t.specialist ||
           t.subject ||

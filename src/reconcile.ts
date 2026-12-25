@@ -14,7 +14,13 @@ import {
   github,
 } from "./publisher.ts";
 import { assertCurrent, reports, work, verify, checkout } from "./projects.ts";
-import { flow, onOutcome, current, initialBase } from "./delivery.ts";
+import {
+  flow,
+  onOutcome,
+  current,
+  initialBase,
+  initiativeLink,
+} from "./delivery.ts";
 import { schedulePanel } from "./quality.ts";
 
 export function refreshed(t: Task, base: string): Task {
@@ -144,7 +150,7 @@ export async function reconcile(q: Queue, active: () => boolean) {
           ...f,
           base,
           initialBase: initialBase(q, f.root) ?? previous.base,
-          ...(t.issue ? { issue: t.issue } : {}),
+          ...(t.issue ? { issue: t.issue } : initiativeLink(q, f.root)),
         },
         github(t.project, active),
         previous.base,

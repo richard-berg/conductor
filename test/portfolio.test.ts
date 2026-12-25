@@ -1,14 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { Queue } from "../src/state.ts";
-import {
-  acceptReserve,
-  contract,
-  free,
-  menuFor,
-  portfolio,
-  queueTarget,
-} from "../src/reserve.ts";
+import { acceptReserve, queueTarget } from "../src/reserve.ts";
 import { recordIntake } from "../src/intake.ts";
 import { snapshot } from "../src/dashboard.ts";
 import { summary } from "../src/report.ts";
@@ -18,10 +11,23 @@ import { projects, type Task } from "../src/policy.ts";
 
 const project = "honest-onions",
   base = "a".repeat(40),
-  area = portfolio(project)[0]!;
+  area = {
+    source: "packages/engines/src/core/allergens.ts",
+    test: "packages/engines/test/allergens.test.ts",
+  };
 const acceptance =
   "Test propagation of a declared allergen across nested recipe components through the public API.";
-const original = contract(project, base, area, "fix", acceptance);
+const original: Task = {
+  id: "maintenance-a",
+  kind: "build",
+  work: "maintenance",
+  project,
+  base,
+  paths: [area.source, area.test],
+  create: [area.test],
+  priority: 6,
+  objective: acceptance,
+};
 const planner: Task = {
   id: "reserve-test",
   base,
@@ -34,14 +40,13 @@ const planner: Task = {
 };
 const tree = "100644 blob " + base + "\t" + area.source + "\0";
 const choice = {
-  key: area.key,
+  title: "Nested allergen check",
+  source: area.source,
   mode: "test",
   acceptance,
   dependsOn: null,
   decision: null,
   line: 1,
-  counterexample: "A nested ingredient containing fish",
-  expected: "Parent includes fish",
 };
 test("a refreshed PR gets its CI turn before other queued heads on the previous base", () => {
   const q = new Queue(":memory:");
@@ -60,74 +65,43 @@ test("a refreshed PR gets its CI turn before other queued heads on the previous 
   assert.equal(nextPublished(q, project), "job2");
   q.db.close();
 });
-test("only a completed merge can renew an area with new tests and a host-bound source revision", () => {
+test("planner checks source evidence, rejects grants and deduplicates titles and blobs", () => {
   const q = new Queue(":memory:");
-  q.add(original);
-  const options = () => free(q, project).filter((a) => a.key === area.key);
-  assert.equal(options().length, 0);
-  q.db.prepare("UPDATE jobs SET status='held'").run();
-  assert.equal(options().length, 0);
-  q.db
-    .prepare(
-      "INSERT INTO deliveries(root,project,job,stage,branch,updated) VALUES(?,?,?,'held','branch',?)",
-    )
-    .run(original.id, project, original.id, Date.now());
-  assert.equal(options().length, 0);
-  q.db.exec("UPDATE deliveries SET stage='merged'");
-  assert.equal(options().length, 0);
-  q.db.exec("UPDATE deliveries SET updated=1");
-  assert.equal(options()[0]?.round, 2);
-  const menu = menuFor(q, project, tree, options());
-  assert.equal(menu.length, 1);
-  assert.equal(
-    menuFor(
-      q,
-      project,
-      tree + tree.replace(area.source, options()[0]!.test),
-      options(),
-    ).length,
-    0,
-  );
-  q.db
-    .prepare("INSERT INTO controls VALUES(?,?)")
-    .run("menu:" + planner.id, JSON.stringify(menu));
-  const send = (delta: object) =>
-    acceptReserve(q, planner, JSON.stringify([{ ...choice, ...delta }]));
-  assert.equal(send({ line: 0 }), 0);
-  assert.equal(send({ counterexample: "" }), 0);
-  assert.equal(send({ dependsOn: "#1" }), 0);
-  assert.equal(send({ paths: ["secret"], publish: false }), 1);
-  assert.equal(send({}), 0);
-  const next = JSON.parse(
-    String(
-      q.db.prepare("SELECT task FROM jobs WHERE id=?").get(original.id + "-r2")!
-        .task,
-    ),
-  );
-  assert.deepEqual(next.paths, [area.test.replace(".test.ts", "-r2.test.ts")]);
-  assert.equal(next.publish, true);
-  q.db.exec("UPDATE jobs SET status='ready'");
-  q.db
-    .prepare(
-      "INSERT INTO deliveries(root,project,job,stage,branch,updated) VALUES(?,?,?,'merged','branch-2',1)",
-    )
-    .run(next.id, project, next.id);
-  assert.equal(options()[0]?.round, 3);
-  assert.equal(menuFor(q, project, tree, options()).length, 0);
-  const changed = menuFor(
-    q,
-    project,
-    tree.replace(base, "b".repeat(40)),
-    options(),
-  );
-  assert.equal(changed.length, 1);
-  assert.equal(send({}), 0);
-  q.db
-    .prepare("UPDATE controls SET value=? WHERE name=?")
-    .run(JSON.stringify(changed), "menu:" + planner.id);
-  assert.equal(send({}), 0);
-  assert.equal(send({ expected: "A different documented result" }), 1);
-  q.db.close();
+  try {
+    const submit = (change: object = {}, input = tree) =>
+      acceptReserve(
+        q,
+        planner,
+        JSON.stringify([{ ...choice, ...change }]),
+        input,
+      );
+    for (const bad of [
+      { mode: "initiative" },
+      { source: "not-present" },
+      { decision: "operator" },
+      { dependsOn: 82 },
+      { paths: [".github/a"] },
+      { publish: true },
+      { line: 0 },
+    ])
+      assert.equal(submit(bad), 0);
+    assert.equal(submit(), 1);
+    assert.equal(submit({ title: "Same implementation again" }), 0);
+    const updated = tree.replace(base, "b".repeat(40));
+    assert.equal(submit({}, updated), 0);
+    assert.equal(submit({ title: "New allergen behavior test" }, updated), 1);
+    const t = JSON.parse(
+      String(q.db.prepare("SELECT task FROM jobs LIMIT 1").get()!.task),
+    );
+    assert.equal(t.work, "maintenance");
+    assert.deepEqual(t.paths, []);
+    assert.equal(t.publish, true);
+    assert.throws(() =>
+      acceptReserve(q, planner, JSON.stringify(Array(5).fill(choice)), tree),
+    );
+  } finally {
+    q.db.close();
+  }
 });
 test("portfolio reporting counts merged roots and keeps missing evidence separate from zero defects", () => {
   const q = new Queue(":memory:");

@@ -4,7 +4,7 @@ import { sign } from "node:crypto";
 import { existsSync, readFileSync, lstatSync } from "node:fs";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
-import type { Project } from "./policy.ts";
+import { autonomy, type Project } from "./registry.ts";
 import { env, root } from "./host.ts";
 
 const folder = join(process.env.LOCALAPPDATA ?? "", "Conductor", "publisher");
@@ -79,7 +79,11 @@ export function publisherEnvironment(project: Project) {
       "app/installations/" + app.installationId + "/access_tokens",
       {
         repositories: [project],
-        permissions: { contents: "write", pull_requests: "write" },
+        permissions: {
+          contents: "write",
+          pull_requests: "write",
+          ...(autonomy(project) === "autonomous" ? { issues: "write" } : {}),
+        },
       },
     );
     if (

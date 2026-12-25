@@ -18,7 +18,6 @@ export function risk(t: Task): Risk {
     return "R4";
   if (
     t.manual ||
-    t.human ||
     (t.work &&
       t.paths.some((p) =>
         sensitiveFile(t.project, p, !!t.create?.includes(p)),

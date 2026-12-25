@@ -229,7 +229,7 @@
             if (p.mode === "observe")
               return el("small", p.name + " · observation only");
             let a = p.paused ? "resume" : "pause";
-            let b = el("button", p.name + " · " + a, p.paused ? "pause" : "");
+            let b = el("button", p.name + " · " + p.autonomy + " · " + a, p.paused ? "pause" : "");
             b.onclick = async () => {
               b.disabled = true;
               let r = await fetch("/" + a + "/" + p.name, {

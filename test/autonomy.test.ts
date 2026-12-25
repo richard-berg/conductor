@@ -10,19 +10,25 @@ import {
   finishExtension,
   expanded,
 } from "../src/extension.ts";
-import {
-  acceptReserve,
-  portfolio,
-  contract,
-  backlog,
-  target,
-} from "../src/reserve.ts";
+import { backlog } from "../src/reserve.ts";
 const base = "a".repeat(40);
 const acceptance =
   "Verify that a specific documented and previously untested input produces the expected output through the public API.";
 const project = "honest-onions";
-const area = portfolio(project).find((a) => a.key === "core-expand")!;
-const t = contract(project, base, area, "fix", acceptance);
+const t: Task = {
+  id: "contract-honest-onions-core-expand",
+  base,
+  project,
+  kind: "build",
+  priority: 6,
+  objective: acceptance,
+  paths: [
+    "packages/engines/src/core/expand.ts",
+    "packages/engines/test/contract-core-expand.test.ts",
+  ],
+  publish: true,
+  regression: true,
+};
 function db() {
   const q = new Queue(":memory:");
   q.add(t);
@@ -43,82 +49,6 @@ function attach(q: Queue, stage: string) {
       Date.now(),
     );
 }
-test("all catalog paths are checked, with no additions to privileged scope", () => {
-  for (const p of Object.keys(projects) as Project[])
-    for (const a of portfolio(p)) {
-      checkTask(contract(p, base, a, "test", acceptance));
-      if (a.coverageOnly)
-        assert.throws(() => contract(p, base, a, "fix", acceptance));
-      else checkTask(contract(p, base, a, "fix", acceptance));
-    }
-  assert.throws(() =>
-    contract(project, base, area, "fix", acceptance + " credentials"),
-  );
-  assert.throws(() =>
-    checkTask({
-      ...t,
-      project: "tactus",
-      issue: -1,
-
-      paths: [
-        "packages/synthetic/src/calendar.ts",
-        "packages/synthetic/src/calendar-boundary.test.ts",
-      ],
-    }),
-  );
-});
-test("planner cannot smuggle paths, duplicate an area, schedule dependencies or overfill the reserve", () => {
-  const q = db(),
-    p: Task = {
-      ...t,
-      kind: "audit",
-      planning: true,
-      id: "reserve-plan",
-      paths: [],
-    };
-  const choices = portfolio(project);
-  q.db
-    .prepare("INSERT INTO controls VALUES(?,?)")
-    .run("menu:" + p.id, JSON.stringify(choices.map((a) => a.key)));
-  const item = {
-    key: "core-graph",
-    mode: "test",
-    dependsOn: null,
-    decision: null,
-    acceptance,
-    paths: [".github/workflows/change.yml"],
-  };
-  assert.equal(
-    acceptReserve(
-      q,
-      p,
-      JSON.stringify([
-        item,
-        item,
-        { ...item, key: "core-order", dependsOn: "x" },
-        { ...item, key: "core-expand" },
-        { ...item, key: "core-merge", decision: "operator" },
-        { ...item, key: "auth" },
-      ]),
-    ),
-    1,
-  );
-  assert.doesNotMatch(
-    JSON.stringify(q.db.prepare("SELECT task FROM jobs").all()),
-    /workflows/,
-  );
-  for (let i = 0; i < target - 3; i++) q.add({ ...t, id: "queued-" + i });
-  assert.equal(
-    acceptReserve(
-      q,
-      p,
-      JSON.stringify(choices.slice(-3).map((x) => ({ ...item, key: x.key }))),
-    ),
-    1,
-  );
-  assert.equal(backlog(q), target);
-  q.db.close();
-});
 test("independent scope decision is digest-bound and only permits one ordinary sibling", () => {
   const q = db();
   attach(q, "repair");

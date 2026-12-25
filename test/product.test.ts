@@ -176,3 +176,106 @@ test("managed is the default and directed projects never initiate work", () => {
     delete p.autonomy;
   }
 });
+
+import { acceptReserve, queueTarget } from "../src/reserve.ts";
+import { openInitiative } from "../src/delivery.ts";
+import { registerGoal, propose } from "../src/planner.ts";
+const plan: Task = {
+  id: "reserve-test",
+  base: assignment.base,
+  project: "tactus",
+  kind: "audit",
+  paths: [],
+  priority: 6,
+  objective: "Look for useful work",
+  planning: true,
+};
+const proposal = {
+  mode: "initiative",
+  title: "Filter the event list",
+  source: "docs/design.md",
+  line: 5,
+  decision: null,
+  dependsOn: null,
+  acceptance:
+    "An empty filter shows every permitted event in its original order.",
+};
+const tree = "100644 blob " + plan.base + "\t" + proposal.source + "\0";
+test("product ownership is opt-in and publication rechecks the goal and reuses the issue", () => {
+  const q = new Queue(":memory:"),
+    spec = projects.tactus;
+  const submit = (change: object = {}) =>
+    acceptReserve(q, plan, JSON.stringify([{ ...proposal, ...change }]), tree);
+  let calls = 0;
+  const api = <T>(path: string, method?: string, body?: unknown) => {
+    assert.equal(path, "issues");
+    assert.equal(method, "POST");
+    assert.deepEqual(body, {
+      title: proposal.title,
+      body: proposal.acceptance,
+    });
+    calls++;
+    return { number: 54 } as T;
+  };
+  try {
+    assert.equal(submit(), 0);
+    spec.autonomy = "autonomous";
+    assert.equal(submit(), 0);
+    spec.productGoal = "Make events easier to find";
+    assert.equal(submit({ acceptance: proposal.acceptance + " @someone" }), 0);
+    assert.equal(submit(), 1);
+    const t: Task = JSON.parse(
+      String(q.db.prepare("SELECT task FROM jobs").get()!.task),
+    );
+    assert.equal(t.work, "initiative");
+    assert.equal(calls, 0);
+    assert.equal(openInitiative(q, t, t.id, api), 54);
+    assert.equal(openInitiative(q, t, t.id, api), 54);
+    spec.productGoal = "A changed mandate";
+    assert.throws(() => openInitiative(q, t, t.id, api));
+    spec.autonomy = "managed";
+    assert.throws(() => openInitiative(q, t, t.id, api));
+    assert.equal(calls, 1);
+  } finally {
+    delete spec.productGoal;
+    delete spec.autonomy;
+    q.db.close();
+  }
+});
+test("directed allows decomposition only on assignment and never adopts proposed permissions", () => {
+  const q = new Queue(":memory:");
+  const spec = projects.tactus;
+  try {
+    spec.autonomy = "directed";
+    assert.equal(
+      acceptReserve(
+        q,
+        plan,
+        JSON.stringify([{ ...proposal, mode: "fix" }]),
+        tree,
+      ),
+      0,
+    );
+    assert.equal(queueTarget(q), 12);
+    const g = {
+      id: "event-list",
+      project: plan.project,
+      objective: "Filter events",
+      limit: 1,
+    };
+    registerGoal(q, g);
+    const [task] = propose(
+      g,
+      plan.base,
+      JSON.stringify([
+        { acceptance: proposal.acceptance, publish: true, paths: ["invented"] },
+      ]),
+    );
+    assert.equal(task?.work, "goal");
+    assert.equal(task?.publish, undefined);
+    assert.deepEqual(task?.paths, []);
+  } finally {
+    delete spec.autonomy;
+    q.db.close();
+  }
+});

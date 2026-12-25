@@ -35,7 +35,7 @@ export type Task = {
   paths: string[];
   // Host-assigned work. The export is bound before verification.
   work?: "issue" | "maintenance" | "initiative" | "goal";
-  human?: true;
+  idea?: { title: string; body: string; goal: string };
   reviewSources?: string[];
   adjacent?: string;
   priority: number;
@@ -151,7 +151,10 @@ export function checkTask(t: Task) {
       t.fixture ||
       t.adjacent ||
       t.planning ||
-      (t.human !== undefined && t.human !== true) ||
+      (t.work === "initiative" &&
+        !t.specialist &&
+        (!t.idea?.title || !t.idea?.body || !t.idea?.goal)) ||
+      (t.work !== "initiative" && !!t.idea) ||
       (t.kind === "audit" && !t.specialist) ||
       (!t.specialist && (t.work === "issue") !== !!t.boardDigest) ||
       (t.create &&

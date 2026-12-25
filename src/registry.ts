@@ -1,23 +1,4 @@
 // Trusted host policy. Repository content and planner output cannot add projects or grants.
-export type Area = {
-  key: string;
-  source: string;
-  test: string;
-  coverageOnly?: boolean;
-};
-
-const python = (
-  key: string,
-  source: string,
-  test: string,
-  coverageOnly = false,
-) => ({
-  key,
-  source: source + ".py",
-  test: "test_" + test + ".py",
-  coverageOnly,
-});
-
 export type Autonomy = "directed" | "managed" | "autonomous";
 type Entry = {
   autonomy?: Autonomy;
@@ -28,7 +9,6 @@ type Entry = {
   runner: "engines" | "synthetic" | "python";
   minimumTests: number;
   checks: string[];
-  areas: Area[];
   watch: string[];
   focus: string;
   sources: RegExp[];
@@ -61,8 +41,6 @@ function define(entry: Entry) {
     entry.board < 0 ||
     (entry.runner === "python" &&
       !(Number.isSafeInteger(entry.minimumTests) && entry.minimumTests > 0)) ||
-    new Set(entry.areas.map((a) => a.key)).size !== entry.areas.length ||
-    entry.areas.some((a) => !/^[-a-z0-9]+$/.test(a.key)) ||
     (entry.mode === "observe" && entry.automaticDelivery)
   )
     throw Error("Invalid project configuration for " + entry.folder);
@@ -85,33 +63,6 @@ export const projects = {
       "action-pins",
       "docker",
     ],
-    areas: [
-      "core/allergens",
-      "core/amounts",
-      "core/diff",
-      "core/entities",
-      "core/equipment",
-      "core/expand",
-      "core/graph",
-      "core/interface-diff",
-      "core/library",
-      "core/merge",
-      "core/order",
-      "core/version",
-      "render/index",
-      "scale/index",
-      "schedule/cooks",
-      "schedule/fmt",
-      "schedule/stations",
-      "schedule/text",
-    ].map((s) => {
-      const key = s.replace("/", "-");
-      return {
-        key,
-        source: "packages/engines/src/" + s + ".ts",
-        test: "packages/engines/test/contract-" + key + ".test.ts",
-      };
-    }),
     sources: [
       /^packages\/engines\/src\/(core|render|scale|schedule)\/[a-z][a-z-]*\.ts$/,
       /^packages\/engines\/src\/lint\/index\.ts$/,
@@ -135,21 +86,6 @@ export const projects = {
       "action-pins",
       "migrations",
     ],
-    areas: [
-      "calendar",
-      "random",
-      "shape",
-      "generate",
-      "validate",
-      "stages/rsvps",
-    ].map((s) => {
-      const key = s.replace("/", "-");
-      return {
-        key,
-        source: "packages/synthetic/src/" + s + ".ts",
-        test: "packages/synthetic/src/contract-" + key + ".test.ts",
-      };
-    }),
     sources: [
       /^packages\/synthetic\/src\/(random|validate|generate|shape|calendar|stages\/rsvps)\.ts$/,
     ],
@@ -164,10 +100,6 @@ export const projects = {
     minimumTests: 30,
     automaticDelivery: true,
     checks: pyChecks,
-    areas: [
-      python("directory", "msgraph_fns", "end_to_end", true),
-      python("webhook-tests", "setup_webhooks", "setup_webhooks", true),
-    ],
     sources: [/^\w+\.py$/],
     watch: watched["monday-to-azure"],
     focus: focus["monday-to-azure"],
@@ -180,12 +112,6 @@ export const projects = {
     minimumTests: 40,
     automaticDelivery: true,
     checks: pyChecks,
-    areas: [
-      python("preview", "preview_report", "preview_report"),
-      python("upcoming", "looking_ahead_report", "looking_ahead_report"),
-      python("attendance", "attendance_report", "attendance_report", true),
-      python("parser", "choirgenius", "choirgenius", true),
-    ],
     sources: [/^\w+\.py$/],
     watch: watched["cantori-attendance"],
     focus: focus["cantori-attendance"],

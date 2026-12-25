@@ -1,4 +1,5 @@
 import { summary as morningSummary } from "./report.ts";
+import { autonomy } from "./registry.ts";
 import { ciBlocks } from "./delivery.ts";
 import { activityReader } from "./activity.ts";
 import { sessionReport } from "./sessions.ts";
@@ -72,6 +73,7 @@ export function snapshot(q: Queue, now = Date.now()) {
     projects: Object.keys(projects).map((name) => ({
       name,
       mode: projects[name as keyof typeof projects].mode,
+      autonomy: autonomy(name as keyof typeof projects),
       paused: q.paused(name),
     })),
     accounts:

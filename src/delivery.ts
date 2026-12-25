@@ -8,7 +8,8 @@ import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { data } from "./host.ts";
-import { assertBoardCurrent, trustedTip } from "./intake.ts";
+import { author } from "./identity.ts";
+import { detail, assertBoardCurrent, trustedTip } from "./intake.ts";
 import { assertCurrent, reviewContext } from "./projects.ts";
 import { checkTask, localOnly, type Task } from "./policy.ts";
 import type { Queue } from "./state.ts";
@@ -47,12 +48,50 @@ export function initialBase(q: Queue, root: string) {
     .get("base:" + root);
   return row ? String(row.value) : undefined;
 }
+export function initiativeLink(q: Queue, root: string) {
+  const row = q.db
+    .prepare("SELECT value FROM controls WHERE name=?")
+    .get("idea:" + root);
+  return row ? { issue: Number(row.value) } : {};
+}
+// Run only after the publisher has reserved its write. A network failure
+// leaves an ambiguous submission for operator reconciliation, never a retry.
+export function openInitiative(
+  q: Queue,
+  t: Task,
+  root: string,
+  api: ReturnType<typeof github>,
+) {
+  const idea = t.idea;
+  if (
+    t.work !== "initiative" ||
+    !idea ||
+    !discoveryAllowed(t.project, t.work) ||
+    !projects[t.project].automaticDelivery ||
+    idea.goal !== projects[t.project].productGoal
+  )
+    throw Error("Product mandate changed");
+  const prior = initiativeLink(q, root);
+  if (prior.issue) return prior.issue;
+  const { number } = api<{ number: number }>("issues", "POST", {
+    title: idea.title,
+    body: idea.body,
+  });
+  if (!Number.isSafeInteger(number) || number <= 0)
+    throw Error("Initiative issue creation unconfirmed");
+  q.db
+    .prepare("INSERT INTO controls VALUES(?,?)")
+    .run("idea:" + root, String(number));
+  return number;
+}
 function target(q: Queue, t: Task, f: Flow): Target {
   return {
     ...f,
     initialBase: initialBase(q, f.root) ?? t.base,
     base: t.base,
-    ...(t.boardDigest && t.issue ? { issue: t.issue } : {}),
+    ...(t.boardDigest && t.issue
+      ? { issue: t.issue }
+      : initiativeLink(q, f.root)),
   };
 }
 function stage(q: Queue, f: Flow, next: string, reason?: string) {
@@ -383,6 +422,22 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
   if (api<{ login: string }>("user").login !== "richard-berg")
     throw Error("GitHub identity mismatch");
   const project = t.project;
+  if (t.work === "initiative") {
+    if (t.idea?.goal !== projects[t.project].productGoal)
+      throw Error("Initiative goal changed");
+    if (dest.issue) {
+      const i = detail(t.project, dest.issue);
+      if (
+        i.state !== "OPEN" ||
+        i.author?.login !== author() ||
+        i.labels.totalCount ||
+        i.assignees.totalCount ||
+        i.title !== t.idea?.title ||
+        i.body !== t.idea?.body
+      )
+        throw Error("Initiative changed");
+    } else if (f.pr) throw Error("No issue for existing initiative PR");
+  }
   if (f.stage === "sync") {
     const change = candidate(t, patch);
     const sha = confirmSync(dest, change.tree, api);
@@ -415,6 +470,7 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
     if (f.tree === change.tree) throw Error("Repair did not change the tree");
     if (!active()) return;
     stage(q, f, "publishing");
+    if (t.work === "initiative") dest.issue = openInitiative(q, t, f.root, api);
     const published = publish(dest, change, api);
     q.tx(() => {
       q.db
