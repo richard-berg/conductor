@@ -245,7 +245,13 @@ test("product ownership is opt-in and publication rechecks the goal and reuses t
 test("directed allows decomposition only on assignment and never adopts proposed permissions", () => {
   const q = new Queue(":memory:");
   const spec = projects.tactus!;
+  // Leave one active project so the shared cap cannot hide the exclusion.
+  const others = Object.values(projects).filter(
+    (p) => p !== spec && p.mode === "active",
+  );
   try {
+    for (const p of others) p.mode = "observe";
+    assert.equal(queueTarget(q), 4);
     spec.autonomy = "directed";
     assert.equal(
       acceptReserve(
@@ -256,7 +262,7 @@ test("directed allows decomposition only on assignment and never adopts proposed
       ),
       0,
     );
-    assert.equal(queueTarget(q), 12);
+    assert.equal(queueTarget(q), 0);
     const g = {
       id: "event-list",
       project: plan.project,
@@ -275,6 +281,7 @@ test("directed allows decomposition only on assignment and never adopts proposed
     assert.equal(task?.publish, undefined);
     assert.deepEqual(task?.paths, []);
   } finally {
+    for (const p of others) p.mode = "active";
     delete spec.autonomy;
     q.db.close();
   }

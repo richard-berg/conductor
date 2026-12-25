@@ -130,18 +130,24 @@ test("portfolio reporting counts merged roots and keeps missing evidence separat
 test("observation excludes admission and dispatch, and the reserve follows project capacity", () => {
   const q = new Queue(":memory:");
   const spec = projects[project]!;
+  // Leave one active project so the shared cap cannot hide the exclusion.
+  const others = Object.values(projects).filter(
+    (p) => p !== spec && p.mode === "active",
+  );
   q.add(original);
   try {
+    for (const p of others) p.mode = "observe";
+    assert.equal(queueTarget(q), 4);
     spec.mode = "observe";
     assert.equal(q.paused(project), true);
-    assert.equal(queueTarget(q), 12);
+    assert.equal(queueTarget(q), 0);
     assert.throws(() => q.add({ ...original, id: "new" }), /observation/);
     assert.equal(
       snapshot(q).projects.find((p) => p.name === project)?.mode,
       "observe",
     );
   } finally {
-    spec.mode = "active";
+    for (const p of [spec, ...others]) p.mode = "active";
     q.db.close();
   }
 });
