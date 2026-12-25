@@ -31,9 +31,15 @@ const repositories = Object.fromEntries(
 function references(q: Queue, keys: Set<string>, cards: Set<string>) {
   const rows = q.db
     .prepare(
-      `SELECT j.id,j.project,coalesce(s.task,j.task) AS assignment,d.pr,c.value idea,d.attempt,coalesce(json_extract(original.task,'$.issue'),json_extract(original.task,'$.brief.issue')) AS originalIssue
+      `WITH RECURSIVE related(root,job) AS (
+   SELECT root,job FROM deliveries
+   UNION SELECT root,root FROM deliveries
+   UNION SELECT r.root,i.previous FROM related r JOIN integrations i ON i.job=r.job
+ )
+ SELECT j.id,j.project,coalesce(s.task,j.task) AS assignment,d.pr,c.value idea,d.attempt,coalesce(json_extract(original.task,'$.issue'),json_extract(original.task,'$.brief.issue')) AS originalIssue
  FROM jobs j LEFT JOIN jobs s ON s.id=coalesce(json_extract(j.task,'$.subject'),json_extract(j.task,'$.parent')) AND s.project=j.project
- LEFT JOIN deliveries d ON d.project=j.project AND (d.job=coalesce(s.id,j.id) OR d.root=coalesce(s.id,j.id))
+ LEFT JOIN related r ON r.job=coalesce(s.id,j.id)
+ LEFT JOIN deliveries d ON d.project=j.project AND d.root=r.root
  LEFT JOIN jobs original ON original.id=d.root AND original.project=j.project
  LEFT JOIN controls c ON c.name='idea:'||d.root
  WHERE j.id IN (SELECT value FROM json_each(?))`,
@@ -42,6 +48,7 @@ function references(q: Queue, keys: Set<string>, cards: Set<string>) {
   return Object.fromEntries(
     rows.map((row) => {
       const b = JSON.parse(String(row.assignment)) as Task;
+      const details = workDetails(b);
       return [
         String(row.id),
         {
@@ -54,8 +61,10 @@ function references(q: Queue, keys: Set<string>, cards: Set<string>) {
             (Number(row.idea) || null),
           pr: row.pr,
           base: b.base,
+          source: details.source,
+          line: details.line,
           ...(cards.has(String(row.id))
-            ? { details: workDetails(b), attempt: Number(row.attempt) || 0 }
+            ? { details, attempt: Number(row.attempt) || 0 }
             : {}),
         },
       ];
@@ -177,9 +186,15 @@ export function snapshot(q: Queue, now = Date.now()) {
       "SELECT j.id AS job,j.project,coalesce(json_extract(j.task,'$.specialist'),CASE WHEN json_extract(j.task,'$.planning') THEN 'planner' ELSE json_extract(j.task,'$.kind') END) AS role,j.status,CASE WHEN j.status='running' THEN j.lane END AS account,p.phase,round((coalesce(j.ended,unixepoch()*1000)-j.started)/60000.0,1) AS minutes FROM jobs j LEFT JOIN pulses p ON p.id=j.id ORDER BY j.status IN ('running','verifying','queued','review') DESC,j.rowid DESC LIMIT 35",
     ),
     deliveryQueue: rows(
-      "SELECT d.root AS change,d.project,d.stage,d.attempt AS repairs,d.pr,substr(d.head,1,9) AS head,s.state github,s.verified,s.checked FROM deliveries d LEFT JOIN pull_status s ON s.job=d.job ORDER BY d.updated DESC LIMIT 25",
+      `SELECT change,project,stage,repairs,pr,head,github,verified,checked,base FROM (
+       SELECT d.root AS change,d.project,d.stage,d.attempt AS repairs,d.pr,d.head,
+       s.state github,s.verified,s.checked,json_extract(j.task,'$.base') base,d.updated,
+       row_number() OVER (PARTITION BY d.pr IS NULL ORDER BY d.updated DESC) AS position
+       FROM deliveries d LEFT JOIN pull_status s ON s.job=d.job LEFT JOIN jobs j ON j.id=d.job
+      ) WHERE position<=25 ORDER BY updated DESC`,
     ).map(({ verified, checked, github, ...row }) => ({
       ...row,
+      change: row.change,
       github:
         row.stage === "held" && checked && Number(checked) < now - 120000
           ? "stale"
@@ -221,13 +236,33 @@ export function snapshot(q: Queue, now = Date.now()) {
         )
           keys.add(value);
   }
+  const refs = references(
+    q,
+    keys,
+    new Set([...activeWork, ...upNext].map((item) => String(item.job))),
+  );
   return {
     ...view,
-    references: references(
-      q,
-      keys,
-      new Set([...activeWork, ...upNext].map((item) => String(item.job))),
-    ),
+    references: refs,
+    jobs: view.jobs.map((row) => {
+      const ref = refs[String(row.job)];
+      return {
+        job: row.job,
+        project: row.project,
+        issue: ref?.issue ?? null,
+        pr: ref?.pr ?? null,
+        base: ref?.base ?? null,
+        role: row.role,
+        status: row.status,
+        account: row.account,
+        phase: row.phase,
+        minutes: row.minutes,
+      };
+    }),
+    deliveryQueue: view.deliveryQueue.map((row) => ({
+      ...row,
+      issue: refs[String(row.change)]?.issue ?? null,
+    })),
   };
 }
 export function dashboard(q: Queue, port = 43127) {

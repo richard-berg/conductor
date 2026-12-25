@@ -436,6 +436,31 @@ test("dashboard gives specialists the parent title and links, excluding issue co
   assert.equal(ref.title, "Support time zones");
   assert.equal(ref.issue, 101);
   assert.equal(ref.pr, 105);
+  const job = s.jobs.find((j) => j.job === s.upNext[0]!.job)!;
+  assert.equal(job.issue, 101);
+  assert.equal(job.pr, 105);
+  assert.equal(job.base, base);
+  assert.equal(s.deliveryQueue[0]?.issue, 101);
   assert.ok(!JSON.stringify(s).includes("confidential"));
+  q.db.close();
+});
+
+test("execution links rechecked changes to the published PR and keeps each job's actual base", () => {
+  const q = db();
+  q.add(task);
+  q.add({ ...task, id: "intermediate", base: tip });
+  q.add({ ...task, id: "latest", base: "f".repeat(40) });
+  q.db
+    .prepare(
+      "INSERT INTO deliveries(root,project,job,stage,branch,updated,pr) VALUES(?,?,?,'merged','topic',1,?)",
+    )
+    .run(task.id, task.project, "latest", 75);
+  q.db.exec(
+    "INSERT INTO integrations VALUES ('latest','intermediate','digest','replay')",
+  );
+  const s = snapshot(q, now);
+  assert.equal(s.jobs.find((j) => j.job === "intermediate")?.pr, 75);
+  assert.equal(s.jobs.find((j) => j.job === "intermediate")?.base, tip);
+  assert.equal(s.jobs.find((j) => j.job === task.id)?.pr, 75);
   q.db.close();
 });

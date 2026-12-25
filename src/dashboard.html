@@ -590,7 +590,7 @@
       const title = el("h3");
       title.append(ref ? github.destination(repo, ref, boardNumber) : item.job);
       box.append(meta, title);
-      const details=context(box, item, ref, repo, boardNumber, expanded);
+      const details = context(box, item, ref, repo, boardNumber, expanded);
       box.append(caption);
       if (details) box.append(details);
       return box;
@@ -683,7 +683,8 @@
       const project = row.project || ref?.project || row.job,
         repo = repoFor(project);
       if (v == null) {
-        td.textContent = "–";
+        td.textContent =
+          key === "pr" ? "No PR" : key === "issue" ? "No issue" : "–";
         return td;
       }
       if (key === "project") td.append(github.link(repo, v));
@@ -691,13 +692,27 @@
         td.append(github.link(repo, "PR #" + v, "pull", v));
       else if (key === "issue")
         td.append(github.link(repo, "#" + v, "issues", v));
-      else if (key === "head") td.append(github.link(repo, v, "commit", v));
-      else if (["job", "change", "evidence"].includes(key) && reference(v)) {
+      else if (key === "head" || key === "base") {
+        td.append(
+          /^0+$/.test(v)
+            ? "–"
+            : github.link(repo, String(v).slice(0, 9), "commit", v),
+        );
+      } else if (["job", "change", "evidence"].includes(key) && reference(v)) {
         const job = reference(v);
         td.title = v;
         if (key !== "evidence") {
-          td.append(github.text(repo, job.title));
-          badges(td, repo, { ...job, pr: row.pr ? null : job.pr });
+          if (job.pr || job.issue) td.append(github.destination(repo, job));
+          else if (job.source)
+            td.append(
+              github.source(repo, job.title, job.base, job.source, job.line),
+            );
+          else td.append(github.text(repo, job.title));
+          badges(td, repo, {
+            ...job,
+            issue: "issue" in row ? null : job.issue,
+            pr: "pr" in row ? null : job.pr,
+          });
         } else if (job.base && !/^0+$/.test(job.base))
           td.append(
             github.link(repo, job.base.slice(0, 8), "commit", job.base),
@@ -722,6 +737,48 @@
         td.className = "held";
       if (["ready", "running", "merged"].includes(v)) td.className = v;
       return td;
+    }
+    function deliveryRows(rows, published) {
+      const progress = {
+        review: "In review",
+        repair: "Correction requested",
+        repairing: "Repair in progress",
+        scope: "Scope review",
+        held: "On hold",
+        local: "Local only",
+        superseded: "Superseded",
+        publish: "Awaiting publication",
+        publishing: "Publication unconfirmed",
+        refresh: "Awaiting new base",
+        replaying: "Rechecking on new base",
+        "image-wait": "Waiting for image",
+      };
+      return rows
+        .filter((r) => (r.pr != null) === published)
+        .map((r) => {
+          const common = {
+            change: r.change,
+            project: r.project,
+            issue: r.issue,
+          };
+          return published
+            ? {
+                ...common,
+                pr: r.pr,
+                head: r.head,
+                stage: r.stage,
+                repairs: r.repairs,
+                github: r.github,
+                lastVerified: r.lastVerified,
+              }
+            : {
+                ...common,
+                base: r.base,
+                stage: progress[r.stage] || r.stage,
+                repairs: r.repairs,
+                head: r.head,
+              };
+        });
     }
     function table(name, rows) {
       const box = el("section");
@@ -821,7 +878,11 @@
               ? [table("New PRs paused by repeated CI failures", s.ciBlocks)]
               : []),
             table("Delivery · last 24 hours", s.report.results),
-            table("Pull requests and integration", s.deliveryQueue),
+            table("Pull requests", deliveryRows(s.deliveryQueue, true)),
+            table(
+              "Changes without a recorded PR",
+              deliveryRows(s.deliveryQueue, false),
+            ),
             table("Execution", s.jobs),
             table("Subscription headroom", s.accounts),
             table("Planned work", s.plans),
