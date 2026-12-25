@@ -1,5 +1,9 @@
 import { challengePath, workspaceChallenge } from "../adapters/workspaces.ts";
 export { challengePath } from "../adapters/workspaces.ts";
+import {
+  pythonChallenge,
+  pythonChallengePassed,
+} from "../adapters/execution.ts";
 import { spec } from "./registry.ts";
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -242,14 +246,7 @@ export async function challenge(q: Queue, t: Task) {
             file,
           ]);
         else if (!python) log = docker(workspaceChallenge(b, file));
-        if (python) {
-          // unittest normally writes to stderr. Run with a checked combined stream.
-          log = docker([
-            "sh",
-            "-ec",
-            "timeout 120 python -m unittest test_conductor_challenge.py 2>&1",
-          ]);
-        }
+        if (python) log = docker(pythonChallenge(spec(b.project), file));
       } catch (e) {
         const r = e as { stdout?: string; stderr?: string };
         log = (r.stdout ?? "") + (r.stderr ?? "");
@@ -259,7 +256,7 @@ export async function challenge(q: Queue, t: Task) {
       }
       if (
         !(python
-          ? /Ran [1-9]\d* tests?/.test(log) && /\bOK\s*$/.test(log)
+          ? pythonChallengePassed(spec(b.project), log)
           : !spec(b.project).legacy
             ? /^# pass [1-9]\d*$/m.test(log)
             : /Tests\s+[1-9]\d* passed/.test(log))

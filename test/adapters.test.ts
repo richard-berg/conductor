@@ -45,6 +45,37 @@ test("worker suites use fixed argument arrays and require recorded success", () 
     assert.equal(standardEvidence(py, log), undefined);
 });
 
+import {
+  pythonChallenge,
+  pythonChallengePassed,
+} from "../adapters/execution.ts";
+test("independent Python tests use the project's own runner and must prove execution", () => {
+  const file = "test_conductor_challenge.py";
+  const pytest = {
+    ...standard,
+    adapter: "python",
+    verification: "pytest",
+  } as const;
+  const unittest = { ...pytest, verification: "unittest" } as const;
+  assert.match(pythonChallenge(pytest, file).join(" "), /-m pytest /);
+  assert.match(pythonChallenge(unittest, file).join(" "), /-m unittest /);
+  assert.equal(pythonChallenge(pytest, file).at(-1), file);
+  assert(pythonChallengePassed(pytest, "=== 2 passed in 0.03s ==="));
+  for (const log of [
+    "",
+    "no tests ran in 0.01s",
+    "1 failed, 2 passed in 0.03s",
+    "2 passed, 1 skipped in 0.03s",
+    "2 passed, 1 xfailed in 0.03s",
+    "1 error in 0.03s",
+    "Ran 1 test in 0.1s\n\nOK\n",
+  ])
+    assert(!pythonChallengePassed(pytest, log), log);
+  assert(pythonChallengePassed(unittest, "Ran 1 test in 0.1s\n\nOK\n"));
+  assert(!pythonChallengePassed(unittest, "Ran 0 tests in 0.1s\n\nOK\n"));
+  assert(!pythonChallengePassed(unittest, "2 passed in 0.03s"));
+});
+
 import { installPlan } from "../adapters/images.ts";
 const entry = (name: string, id = "1", mode = "100644") =>
   mode + " blob " + id.repeat(40) + "\t" + name + "\0";
