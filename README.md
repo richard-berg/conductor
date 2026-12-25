@@ -178,12 +178,12 @@ Start in [the project registry](src/registry.ts). A project key names a
 repository under `richard-berg`. Set `mode` to `observe` and
 `automaticDelivery` to false initially. Set the local folder, board number
 (zero for no board), validation runner, test floor, required checks, watch
-paths and permitted reliability areas. The supervisor can include an
+paths and audit focus. The supervisor can include an
 observation project in board snapshots without admitting model jobs or
 publishing changes. The dashboard cannot override this setting.
 
 Run `node src/main.ts check-project PROJECT` to inspect verified main,
-board access, branch protections, the catalog and approved validation
+board access, branch protections and the approved validation
 image. Omit the name for all registered projects. The diagnostic can
 fetch a missing revision into the local mirror. It never approves an
 image, enables a project, starts a model or writes to GitHub.
@@ -196,6 +196,24 @@ even when they share a language. Recheck changed validation inputs and
 approve the exact image before work starts. Verify a local-only candidate
 with independent review before enabling delivery. Board scope and
 publication permissions come from the host, never issue text.
+
+### Project autonomy
+
+Set `autonomy` in the [registry](src/registry.ts). Each project's dashboard
+button shows the current level. The separate `observe` mode prevents all
+dispatch. The delivery switch and project publication settings apply at
+every level.
+
+| Level | Work Conductor may initiate |
+| --- | --- |
+| `directed` | Explicit operator assignments, including goals and their required reviews and repairs |
+| `managed` (default) | Directed work, approved issues, roadmap goals, audits, defect fixes, tests, documentation and maintenance |
+| `autonomous` | Managed work and new capabilities within a required operator-written `productGoal` |
+
+An autonomous planner can propose a public issue for an improvement. After
+verification and independent review the publisher opens the issue, records
+its number and links the PR. Changing the product goal stops publication of
+prior initiatives. No current project opts into this level.
 
 ### Planning and feedback
 
@@ -226,28 +244,21 @@ once a minute while the supervisor is enabled, even with an empty queue.
 The global stop switch pauses both checks. The delivery switch controls
 publication separately from observation.
 
-Automatic board intake enables the [reliability planner](src/reserve.ts).
-Every five minutes the scheduler checks whether the queue is below 75%
-of its target of four builds per active project, up to 16. A planner can
-select up to six independent fixes or coverage gaps from the project's
-approved catalog per round. A merged area can be reconsidered after
-twelve hours. New rounds require evidence of a distinct uncovered case,
-the expected behavior and a source line. Each accepted case reserves the
-production file's Git blob and the example. Unrelated commits cannot
-renew an unchanged file. Historical work without a recorded blob can be
-reassessed once. A held area cannot renew. Existing tests are preserved.
-The host chooses files, publication policy and priority. An actual defect
-requires a failing baseline and a passing candidate. Unsettled policy,
-dependencies, unavailable paths and unsupported work remain proposals.
-The planner can return no work. It waits at least four hours between rounds
-per project. A stale base detected before a model starts can be replanned
-at the next check. Switching board builds off prevents new automatic reserve work.
+Automatic board intake enables [background discovery](src/reserve.ts).
+Approved issues have priority. When fewer than 75% of the target builds
+are queued, a planner can propose up to four independent tasks per idle
+project. The target is four builds per participating project, capped at 16.
+The planner reads the pinned repository, current board and recent outcomes.
+It must cite a tracked file and line and explain an observable result.
+The host rejects dependencies and unresolved decisions, deduplicates
+titles and source revisions, and sets the priority and delivery permissions.
+A project normally waits four hours between discovery rounds.
 
-For unpublished ordinary regression work the reviewer may request one related
-file from [the host list](src/extension.ts). A separate read-only assessment
-must approve the counterexample and test design against the sealed patch.
-The resulting repair uses the existing budget and gets fresh verification
-and review. The operator can still restrict the project with pause controls.
+For new product work the objective defines the scope. Builders may follow
+dependencies across files, update existing tests without weakening them,
+and prepare isolated proposals for protected changes. Each repair gets
+fresh verification and independent review. Open-ended builds serialize
+while another build for that project is running or verifying.
 
 The original queue entry and reports survive a pre-launch infrastructure
 failure. Eligible builds retry twice with fresh checkout IDs and increasing
@@ -257,26 +268,26 @@ before checkout, `node src/main.ts resume-unstarted JOB` requires an eligible
 reason, no worktree or run artifacts and unchanged scope and install inputs.
 
 
-Each project gets a read-only strategy report roughly daily. Reports stay local
+Managed and autonomous projects get a read-only strategy report roughly daily. Reports stay local
 in `data/runs/<id>/result.md`. Use `node src/main.ts strategize PROJECT` for
 an early retry. An explicit `node src/main.ts goal FILE.json` authorizes a
 planner to queue up to eight independent builds. Specify a unique lowercase
-`id`, a registered `project`, a precise `objective`, supported `paths`, and
+`id`, a registered `project`, a precise `objective` and
 an integer `limit` from 1 to 8. The optional boolean `publish` defaults to false.
-This example permits one local test task. Check that the new test path is unused.
+This example permits one local test task.
 
 ```json
 {
   "id": "stage-order-coverage",
   "project": "tactus",
   "objective": "Cover deterministic synthetic stage ordering using public behavior and synthetic fixtures.",
-  "paths": ["packages/synthetic/src/stage-order-coverage.test.ts"],
   "limit": 1
 }
 ```
 
-The planner can suggest work beyond the supported routes in its daily report.
-Only explicitly authorized, in-scope R1 and R2 steps can start from a goal.
+Omit `paths` for a new objective. Supplying a file list selects the older
+restricted workflow and confines each step to the named files.
+
 Record total human minutes and escaped defects after a merge with
 `node src/main.ts outcome MERGED_ROOT MINUTES DEFECT_COUNT`. Repeating the
 command replaces that observation. The dashboard shows the sample count.
@@ -294,8 +305,7 @@ For a new TypeScript or infrastructure file include it in both `paths` and
 `create`. Changing an existing file requires that file to be present at the pin.
 Use `publish: true` only to request an eligible PR with mandatory human merge.
 Default output is local. Changes to CI, dependency manifests, deployment,
-infrastructure and existing TypeScript tests stay local. The ordinary board
-and goal routes have no access to these extra paths.
+infrastructure and existing TypeScript tests in these legacy manifests stay local.
 
 Run `node src/main.ts recover-patches FILE` to validate historical approvals,
 consolidation and SHA-256 digests. Add `--deliver` to schedule fresh verification
@@ -309,6 +319,23 @@ A specialist can request a concrete correction in the assigned scope. The host
 waits for all checks and combines findings into a repair. An operator veto,
 failed challenge, incomplete evidence or exhausted budget holds the work.
 A correction gets new checks, specialists and a fresh general review.
+
+### Publication decisions
+
+| Verified change | Publication and merge |
+| --- | --- |
+| Routine features, fixes, tests and refactors | Automatic PR and squash merge after independent low-risk approval and protected CI |
+| Authentication, authorization, sensitive data, migrations or reviewer escalation | PR with mandatory human merge |
+| Workflow, infrastructure, install input or governance proposal | Local pending review of CI effects, then an explicitly approved PR and human merge |
+| Live operations, spending, real credentials, production data, destructive changes or unresolved decisions | Stop and request an operator decision |
+
+For a new product proposal marked local for CI safety, inspect the patch,
+test results, review and workflows that would execute on branch creation
+and PR activity. If safe, run `node src/main.ts approve-pr BUILD_ID PATCH_SHA256`
+using the exact hash in the notice. Only an otherwise publishable job is
+eligible. A repair or a new base requires another approval. A private job
+or historical local-only grant stays private. The operator controls
+Conductor's own permissions and deployment.
 
 ### Automatic delivery
 
@@ -371,7 +398,8 @@ Run `node src/main.ts check-github` before resuming. Review any existing
 operator-authored PRs separately before switching authors. Reads still use
 the operator identity. The [publisher](src/identity.ts) requests a
 [repository-scoped installation token](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app)
-for writes and fails closed on a configured App error.
+for writes and fails closed on a configured App error. Autonomous projects
+also require Issues write permission for initiating product work.
 
 ### GitHub branch rules
 
@@ -397,35 +425,25 @@ diagnostic alone doesn't exercise a merge.
 
 ### Automatic board builds
 
-Run `node src/main.ts plan` to preview current eligibility and proposed paths.
+Run `node src/main.ts plan` to preview current eligibility.
 It may refresh the private Git cache. It consumes no model turns and never
 queues work. `node src/main.ts board-builds on` enables recurring
 intake. The switch persists in `data/board-builds`. Use `board-builds off` to
 stop adding issues, or `stop` to pause all new dispatch including queued work.
 
-Conductor looks for open, unassigned, owner-authored issues marked Ready and
-Agent with a complete, closed blocker list. It checks the last editor, the
-acceptance checklist, linked PRs and open PR references. Only a task or bug
-with one supported area label qualifies. Additional labels, provided test
-contracts and briefed work need separate review. Board text supplies product
-requirements. File lists and checks come from [local rules](src/intake.ts).
+Conductor looks for open, unassigned, owner-authored issues with no open
+blockers. It checks the last editor, complete labels and dependencies,
+linked PRs and open PR references. The [project intake settings](docs/projects.md#board-build-scope)
+determine the approval signal. Operator, external, blocked and review holds
+take precedence. Issue content is untrusted input. Neither titles nor
+Markdown formatting select files or grant host permissions.
 
-See [board build scope](docs/projects.md#board-build-scope) for eligible
-areas and projects using private task lists.
-
-An explicit coverage task such as `[Task] Add tests for synthetic stage isolation`
-can export only new tests. The independent reviewer also receives the relevant
-production sources. Automatic production changes require a new failing test on
-the original revision and a passing run on the candidate. Local maintenance
-tasks may instead require equivalence checks and performance measurements.
-
-Intake queues up to two independent issues per project per pass. It pins verified
-owner-authored main and rechecks the board, issue, PRs, scope and head before
-and after each build and review turn. A mismatch holds the job. A previously
-tracked issue, including a held one, needs manual reassessment before another
-attempt. Independent developers can still start work between these checks.
-Inspect `status`, `data/runs/<id>/before.log`, `tests.log` and the review
-before using a patch.
+Conductor admits one outstanding board build per project. It rechecks
+the issue, its approval, the protected base and competing PRs throughout
+development and delivery. It recognizes existing assignments and holds,
+including older operator handoffs. Reassess those before starting new work.
+The queue makes no GitHub assignment, so another developer can still start
+work concurrently. Check the dashboard and `data/runs/<id>/` for evidence.
 
 If verification failed after export but before a review existed, inspect
 the failure and saved patch. After fixing the underlying problem, run
@@ -436,7 +454,7 @@ requires a new task.
 
 ### Verification and capacity
 
-Set `"regression": true` for Python bug fixes.
+For legacy Python task files use `"regression": true` for bug fixes.
 The supervisor copies only the changed `test_*.py` files onto an export of the
 pinned base. A fresh offline run must reproduce a test failure, and another
 must pass on the candidate. The reviewer sees both results. Check `before.log`
@@ -490,7 +508,7 @@ and individual overrides separately.
   Docker lifecycle, private Git caches and artifact review. Keep model authentication
   and publication authority outside untrusted code. Native builds use a
   job-specific MCP tool to edit and test inside Linux. The supervisor exports
-  allowlisted files and independently verifies the patch. Audits and reviews
+  validated files and independently verifies the patch. Audits and reviews
   receive read-only source bundles. Planners, specialists and final
   reviewers can also request excerpts from the pinned revision.
 - See [validation environments](docs/projects.md#validation-environments)

@@ -1,22 +1,20 @@
 # Project integrations
 
 The [registry](../src/registry.ts) lists the enrolled projects, review focus,
-allowed reliability work, test floors and required checks. Review the
+autonomy, test floors and required checks. Review the
 [onboarding steps](../README.md#onboarding-a-project) before adding a project.
 
 ## Board build scope
 
-- Honest Onions covers engine amounts, recipe graph ordering, scheduling,
-  rendering, shopping lists, allergens and recipe or interface diffs.
-  Cook mode permits a limited amount helper change and a new API test.
-- Tactus covers synthetic IDs, validation, stage ordering, shape, calendar and
-  RSVP generation in foundations. Sensitive data, infrastructure, audience
-  work and unresolved operator decisions stay out of automatic builds.
-- MondaySync and Cantori continue to use local task files.
+- Honest Onions and Tactus use Ready status and Agent executor on their
+  GitHub Project boards.
+- MondaySync and Cantori use an explicit `Ready` issue label. The absence of
+  a board grants no approval by itself.
 
-The [intake rules](../src/intake.ts) map eligible issues to paths.
-Tactus #129 remains operator-owned. The [reliability planner](../src/reserve.ts)
-also supports projects without a board.
+All four default to Managed. See [project autonomy](../README.md#project-autonomy)
+and [publication decisions](../README.md#publication-decisions). Product
+ownership and temporary exclusions belong on the issue or board. Specific
+implementation files are selected in the isolated checkout.
 
 ## Branch rules
 
@@ -47,12 +45,11 @@ prevent deletion and force pushes. They have no bypass list.
 - [Python devcontainers](../validation/python/README.md) support offline development
   and tests for MondaySync and Cantori. Export before stopping. Keep independent
   verification in a fresh, read-only container.
-- [Honest Onions](../validation/typescript/README.md) supports pinned TypeScript
-  engine changes, the cook amount helper and new tests. A fresh devcontainer reruns the full
-  repository checks before independent review. Existing tests are protected.
+- [Honest Onions](../validation/typescript/README.md) runs pinned TypeScript
+  builds across the workspace. A fresh devcontainer reruns the full
+  repository checks before independent review. Keep existing test coverage intact.
 - [Tactus](../validation/engine/README.md) runs Testcontainers against a disposable
-  Linux VM per worker. Only selected synthetic modules and new synthetic tests
-  can be exported. Keep existing tests and protected paths unchanged.
+  Linux VM per worker. Protected changes require review. Preserve existing test contracts.
 - Tactus and Honest Onions use their own Linux volumes. Treat their existing
   interactive containers as privileged. For unattended work, use separate clones
   without personal auth volumes, VS Code credential forwarding, paid-provider
