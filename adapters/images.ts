@@ -65,7 +65,7 @@ export function installPlan(
     add("requirements-dev.txt", true);
     const args = [...inputs.keys()].map((k) => "-r " + k).join(" ");
     recipe =
-      "FROM python:3.13-slim\nENV PYTHONDONTWRITEBYTECODE=1 PIP_DISABLE_PIP_VERSION_CHECK=1\nWORKDIR /deps\n" +
+      "FROM python:3.13-slim\nENV PYTHONDONTWRITEBYTECODE=1 PIP_DISABLE_PIP_VERSION_CHECK=1\nRUN apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/* && git --version\nWORKDIR /deps\n" +
       (args
         ? "COPY " +
           [...inputs.keys()].join(" ") +

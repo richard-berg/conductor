@@ -17,7 +17,7 @@ without adding a scoped compatibility copy.
 
 | Layout | Image inputs | Verification |
 | --- | --- | --- |
-| Python 3.13 | Optional root `requirements.txt` and `requirements-dev.txt`, binary wheels only | `python -m unittest` or `python -m pytest`, with `minimumTests` and no skips |
+| Python 3.13 | Optional root `requirements.txt` and `requirements-dev.txt`, binary wheels only | `python -m unittest` or `python -m pytest`, with `minimumTests` and no skips. The image includes Git |
 | Node 26 with npm | `package.json` and `package-lock.json` | `npm run verify` or `npm run test` |
 | Node 26 with pnpm | `package.json` with a pinned pnpm version and `pnpm-lock.yaml` | `pnpm run verify` or `pnpm run test` |
 

@@ -82,6 +82,10 @@ test("installation uses only regular, reviewed inputs and ignores product edits"
   } as const;
   assert.equal(installPlan(python, "", () => Buffer.alloc(0)).inputs.size, 0);
   assert.match(
+    installPlan(python, "", () => Buffer.alloc(0)).recipe,
+    /install -y --no-install-recommends git\b/,
+  );
+  assert.match(
     installPlan(python, entry("requirements.txt"), () =>
       Buffer.from("example==1"),
     ).recipe,
