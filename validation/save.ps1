@@ -9,10 +9,11 @@ $PSNativeCommandUseErrorActionPreference = $true
 . "$PSScriptRoot/source.ps1"
 $info = docker inspect $Container | ConvertFrom-Json
 if (!$info.Config.Labels.'conductor.session' -or
-    $info.Config.Image -cnotmatch '^conductor-(monday-to-azure|cantori-attendance|honest-onions|tactus):[a-f0-9]{40}$') {
+    $info.Config.Image -cnotmatch '^conductor-([a-z][a-z0-9-]{0,35}):[a-f0-9]{40}$') {
   throw 'Expected a Conductor session'
 }
 $project = $Matches[1]
+$null = Get-WorkerProfile $project
 $root = Split-Path $PSScriptRoot
 $manifest = Join-Path $root 'release.json'
 $storage = if(Test-Path -LiteralPath $manifest){(Get-Content -Raw -LiteralPath $manifest | ConvertFrom-Json).data}else{Join-Path $root 'data'}

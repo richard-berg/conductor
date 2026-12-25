@@ -2,16 +2,18 @@
 param([Parameter(Mandatory)][ValidatePattern('\A[a-f0-9]{64}\z')][string]$Worker)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
+. "$PSScriptRoot/../source.ps1"
 $digest = Get-Content -LiteralPath "$PSScriptRoot/postgres.sha256"
 if ($digest -cnotmatch '\A[a-f0-9]{64}\z') { throw 'Invalid PostgreSQL digest' }
 $image = "conductor-engine:$digest"
 $info = docker inspect $Worker | ConvertFrom-Json
 if ($info.Config.Labels.'conductor.session' -cnotmatch '^[a-f0-9]{32}$' -or
-    $info.Config.Image -cnotmatch '^conductor-tactus:[a-f0-9]{40}$' -or
+    $info.Config.Image -cnotmatch '^conductor-([a-z][a-z0-9-]{0,35}):[a-f0-9]{40}$' -or
     $info.HostConfig.NetworkMode -ne 'none' -or $info.HostConfig.Privileged -or
     $info.HostConfig.Devices.Count -or !$info.HostConfig.ReadonlyRootfs) {
-  throw 'Expected an offline Tactus worker'
+  throw 'Expected an offline worker'
 }
+if (!(Get-WorkerProfile $Matches[1]).engine) {throw 'Worker has no engine capability'}
 # Only the trusted VM launcher receives KVM. There is no published host port.
 $argsCommon = @('--rm', '--pull=never', '--read-only', '--user=nobody', '--cap-drop=ALL',
   '--security-opt=no-new-privileges', '--device=/dev/kvm:/dev/kvm:rw')

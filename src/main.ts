@@ -1,6 +1,6 @@
 import { summary } from "./report.ts";
 import { projectCheck } from "./onboarding.ts";
-import { projectNames } from "./registry.ts";
+import { pythonProject, projectNames } from "./registry.ts";
 import { collectSessions } from "./sessions.ts";
 import { collectWorkspace } from "./openrouter.ts";
 import { bindFiles } from "./scope.ts";
@@ -146,11 +146,7 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
         db.paused(t.project)
       )
         throw Error("Stopped or reading expired before dispatch");
-      if (
-        worker &&
-        t.regression &&
-        (t.project === "tactus" || t.project === "honest-onions")
-      )
+      if (worker && t.regression && !pythonProject(t.project))
         warm = prewarm(t);
       launched = true;
       db.record(t.id, "model");

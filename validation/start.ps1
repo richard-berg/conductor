@@ -1,6 +1,6 @@
 #Requires -Version 7.4
 param(
-  [Parameter(Mandatory)][ValidateSet('monday-to-azure','cantori-attendance','honest-onions','tactus')][string]$Project,
+  [Parameter(Mandatory)][ValidatePattern('^[a-z][a-z0-9-]{0,35}$')][string]$Project,
   [Parameter(Mandatory)][ValidatePattern('^[a-z0-9-]+$')][string]$Worktree,
   [ValidatePattern('\A[0-9a-f]{40}\z')][string]$Base,
   [string]$Candidate,
@@ -14,7 +14,8 @@ $PSNativeCommandUseErrorActionPreference = $true
 $root = Split-Path $PSScriptRoot
 $manifest = Join-Path $root 'release.json'
 $storage = if(Test-Path -LiteralPath $manifest){(Get-Content -Raw -LiteralPath $manifest | ConvertFrom-Json).data}else{Join-Path $root 'data'}
-$typescript = $Project -in 'honest-onions','tactus'
+$workerProfile = Get-WorkerProfile $Project
+$typescript = $workerProfile.adapter -eq 'typescript'
 $config = Join-Path $PSScriptRoot $(if ($typescript) { 'typescript' } else { 'python' })
 $dir = Join-Path $storage "work/$Worktree"
 $repo = Join-Path $storage "repos/$Project.git"
@@ -65,15 +66,15 @@ try {
       git -c user.name=Conductor -c user.email=worker@localhost commit -qm baseline
       git update-ref refs/remotes/origin/main HEAD
       cp -a --no-preserve=ownership /deps/node_modules .
-      for d in /deps/*/*/node_modules; do cp -a --no-preserve=ownership "$d" "${d#/deps/}"; done
+      for d in /deps/*/*/node_modules; do [ -d "$d" ] || continue; cp -a --no-preserve=ownership "$d" "${d#/deps/}"; done
       # The harness suite executes its temporary shell fixtures.
       mkdir -p "$TMPDIR"
       # The frozen install was verified at build time. Its path changes on copy.
-      pnpm config set --global verifyDepsBeforeRun false
+      if command -v pnpm >/dev/null; then pnpm config set --global verifyDepsBeforeRun false; fi
     '
   }
   if ($Tofu) {
-    if (!$Manual -or $Project -ne 'tactus') { throw 'OpenTofu is restricted to reviewed Tactus proposals' }
+    if (!$Manual -or !$workerProfile.engine) { throw 'OpenTofu is restricted to reviewed engine proposals' }
     docker run --pull=never --rm --network=none --read-only --user nobody --cap-drop=ALL --entrypoint cat ghcr.io/opentofu/opentofu@sha256:d81dd6c4c57a513130c322e491ee88aa0524ff210e84a0b2f117f36f789bcf5a /usr/local/bin/tofu | docker exec -i -w /source $id sh -ec 'cat > node_modules/.bin/tofu; chmod 755 node_modules/.bin/tofu; test "$(node_modules/.bin/tofu version | head -1)" = "OpenTofu v1.13.13"'
   }
   if ($changed.Count) {
@@ -84,16 +85,13 @@ try {
       if ($digest -ne ($copied -split ' ')[0]) { throw 'Candidate copy mismatch' }
     }
   }
-  if ($Project -eq 'tactus') {
+  if ($workerProfile.engine) {
     $vm = & "$PSScriptRoot/engine/start.ps1" -Worker $id
   }
   if ($Test) {
-    if ($typescript) {
-      $seconds = if ($Project -eq 'tactus') { 1800 } else { 540 }
-      docker exec -w /source $id timeout -k 5 $seconds pnpm verify --all
-    } else {
-      docker exec -w /source $id python -m unittest
-    }
+    $seconds = if ($workerProfile.engine) { 1800 } else { 600 }
+    $suite = $workerProfile.command
+    docker exec -w /source $id timeout -k 5 $seconds @suite
   } else {
     $keep = $true
     Write-Output $id

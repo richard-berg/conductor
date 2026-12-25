@@ -1,6 +1,6 @@
+import { isolatedEngine, autonomy, observer } from "./registry.ts";
 import { discoveryAllowed } from "./scope.ts";
 import { conflicts } from "./risk.ts";
-import { autonomy, observer } from "./registry.ts";
 import { DatabaseSync } from "node:sqlite";
 import {
   checkTask,
@@ -409,11 +409,11 @@ export class Queue {
         )
           continue;
         if (
-          t.project === "tactus" &&
+          isolatedEngine(t.project) &&
           (t.kind === "build" || t.specialist === "challenge") &&
           running.some(
             (a) =>
-              a.project === "tactus" &&
+              a.project === t.project &&
               (a.kind === "build" || a.specialist === "challenge"),
           )
         )

@@ -1,3 +1,4 @@
+import { isolatedEngine } from "./registry.ts";
 import { join } from "node:path";
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
@@ -11,7 +12,7 @@ export function imageReady(task: Task) {
   checkTask(task);
   if (task.kind !== "build") return false;
   try {
-    if (task.project === "tactus") {
+    if (isolatedEngine(task.project)) {
       const pg = readFileSync(
         join(root, "validation/engine/postgres.sha256"),
         "utf8",
@@ -70,7 +71,7 @@ export async function inWorker<T>(
       "-Base",
       task.base,
       ...(task.manual || task.work ? ["-Manual"] : []),
-      ...(task.project === "tactus" &&
+      ...(isolatedEngine(task.project) &&
       task.paths.some((p) => p.startsWith("infra/"))
         ? ["-Tofu"]
         : []),
@@ -90,7 +91,7 @@ export async function inWorker<T>(
     return await fn(id);
   } finally {
     try {
-      if (task.project === "tactus") {
+      if (isolatedEngine(task.project)) {
         const vm = run("docker", [
           "ps",
           "-q",

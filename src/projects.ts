@@ -1,4 +1,5 @@
-import { spec } from "./registry.ts";
+import { isolatedEngine, spec, pythonProject } from "./registry.ts";
+import { suite, receipt, standardEvidence } from "../adapters/execution.ts";
 import {
   copyFileSync,
   existsSync,
@@ -20,7 +21,6 @@ import {
   type Project,
 } from "./policy.ts";
 import { createHash } from "node:crypto";
-import { pythonProject } from "./registry.ts";
 import {
   inWorker,
   sourceDestination,
@@ -382,7 +382,7 @@ export function assertScope(t: Task) {
   const structure = "apps/api/src/structure.test.ts";
   if (
     t.kind === "build" &&
-    t.project === "tactus" &&
+    isolatedEngine(t.project) &&
     t.brief?.issue === 49 &&
     t.paths.includes(structure)
   ) {
@@ -524,8 +524,11 @@ function runTests(t: Task, source: string) {
   return { status: result.status, log };
 }
 export function testEvidence(project: Project, log: string) {
+  const p = spec(project);
+  if (!p.legacy && p.verification !== "unittest")
+    return standardEvidence(p, log);
   if (!pythonProject(project)) {
-    const tactus = project === "tactus";
+    const tactus = isolatedEngine(project);
     const steps = tactus
       ? ["landed migrations unchanged", "typecheck", "lint", "test", "format"]
       : [
@@ -627,7 +630,7 @@ export function regressionEvidence(
   // failing test and a stack from the named production file into that test.
   const failures = log.split(/^\s*FAIL\s+/m).slice(1);
   const relative = (p: string) =>
-    project === "tactus" ? p.replace(/^packages\/synthetic\//, "") : p;
+    isolatedEngine(project) ? p.replace(/^packages\/synthetic\//, "") : p;
   return (
     failures.length === Number(count[1]) &&
     failures.every((f) => {
@@ -675,13 +678,13 @@ async function verifyTypeScriptRegression(
         "env",
         "NO_COLOR=1",
         "pnpm",
-        ...(t.project === "tactus" ? ["--filter", "@tactus/synthetic"] : []),
+        ...(isolatedEngine(t.project) ? ["--filter", "@tactus/synthetic"] : []),
         "exec",
         "vitest",
         "run",
         "--reporter=dot",
         ...tests.map((p) =>
-          t.project === "tactus" ? p.slice("packages/synthetic/".length) : p,
+          isolatedEngine(t.project) ? p.slice("packages/synthetic/".length) : p,
         ),
       ],
       120,
@@ -698,12 +701,12 @@ async function verifyTypeScriptRegression(
   if (status !== 1 || !regressionEvidence(t.project, log, paths))
     throw Error("Missing regression. See before.log");
 }
-function runTypeScript(t: Task) {
+function runSuite(t: Task) {
   const paths = assertScope(t);
   return inWorker(
     t,
     async (id) => {
-      if ((t.manual || t.work) && t.project === "tactus") {
+      if ((t.manual || t.work) && isolatedEngine(t.project)) {
         const extra: string[] = [];
         const check = async (command: string[]) => {
           const { status, log } = await workerCheck(id, command, 60);
@@ -740,11 +743,15 @@ function runTypeScript(t: Task) {
       }
       const result = await workerCheck(
         id,
-        t.project === "tactus"
-          ? ["pnpm", "verify"]
-          : ["pnpm", "verify", "--all"],
-        t.project === "tactus" ? 1080 : 600,
+        suite(spec(t.project)),
+        isolatedEngine(t.project) ? 1080 : 600,
       );
+      if (
+        !result.status &&
+        !spec(t.project).legacy &&
+        !pythonProject(t.project)
+      )
+        result.log += "\n" + receipt(spec(t.project)) + "\n";
       // Tactus formats files before testing. Reject any difference from the patch.
       if (!result.status)
         for (const file of paths) {
@@ -769,9 +776,10 @@ function runTypeScript(t: Task) {
   );
 }
 export async function validate(t: Task) {
-  const { status, log } = !pythonProject(t.project)
-    ? await runTypeScript(t)
-    : runTests(t, work(t.id));
+  const { status, log } =
+    spec(t.project).legacy !== "python"
+      ? await runSuite(t)
+      : runTests(t, work(t.id));
   writeFileSync(join(reports(t.id), "tests.log"), log);
   if (status !== 0 || !testEvidence(t.project, log))
     throw Error("Offline verification failed or skipped. See tests.log");

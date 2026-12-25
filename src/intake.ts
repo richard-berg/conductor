@@ -1,6 +1,5 @@
-import { spec } from "./registry.ts";
+import { isolatedEngine, spec, pythonProject } from "./registry.ts";
 import { discoveryAllowed } from "./scope.ts";
-import { pythonProject } from "./registry.ts";
 import { execFileSync } from "node:child_process";
 import { author } from "./identity.ts";
 import { conflicts } from "./risk.ts";
@@ -278,7 +277,7 @@ export function dependencyInputs(
     .split("\0")
     .filter(
       (line) =>
-        (project === "tactus" && line.endsWith("\t" + pgSetup)) ||
+        (isolatedEngine(project) && line.endsWith("\t" + pgSetup)) ||
         /\t(?:(?:apps|packages|tooling)\/[^/]+\/package\.json|package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|(?:(?:apps|packages|tooling)\/(?:[^/]+\/)?)?\.gitattributes)$/.test(
           line,
         ),
@@ -287,7 +286,7 @@ export function dependencyInputs(
     "package.json",
     "pnpm-lock.yaml",
     "pnpm-workspace.yaml",
-    ...(project === "tactus" ? [pgSetup] : []),
+    ...(isolatedEngine(project) ? [pgSetup] : []),
   ])
     if (!inputs.some((l) => l.endsWith("\t" + name)))
       throw Error("Incomplete workspace");
@@ -385,7 +384,7 @@ export function scopeError(t: Task, tree: string) {
     if (creates(t, path) ? !!entry : !entry?.startsWith("100644 blob "))
       return "scope does not match pinned files";
   }
-  if (t.project === "tactus") {
+  if (isolatedEngine(t.project)) {
     const pg = readFileSync(
       join(root, "validation/engine/postgres.sha256"),
       "utf8",
@@ -429,7 +428,7 @@ export function fingerprint(project: Project, base: string, tree: string) {
     "build.ps1",
     pythonProject(project) ? "Dockerfile" : "typescript/Dockerfile",
   ];
-  if (project === "tactus")
+  if (isolatedEngine(project))
     files.push(
       "engine/Dockerfile",
       "engine/postgres.sha256",
@@ -483,7 +482,7 @@ function imageId(name: string) {
   return value.slice(6);
 }
 function engine(project: Project) {
-  if (project !== "tactus") return "";
+  if (!isolatedEngine(project)) return "";
   const pin = readFileSync(
     join(root, "validation/engine/postgres.sha256"),
     "utf8",

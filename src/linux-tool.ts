@@ -1,3 +1,4 @@
+import { observer, isolatedEngine, pythonProject } from "./registry.ts";
 // Single-purpose MCP stdio server. The supervisor fixes the container at
 // launch. No client-controlled command text reaches a Windows shell.
 import { spawnSync } from "node:child_process";
@@ -18,12 +19,14 @@ const inspect = spawnSync("docker", ["inspect", id], {
 });
 if (inspect.status !== 0) throw Error("Worker unavailable");
 const [worker] = JSON.parse(inspect.stdout);
+const project = /^conductor-([a-z][a-z0-9-]{0,35}):[a-f0-9]{40}$/.exec(
+  worker.Config.Image,
+)?.[1];
 if (
   worker.Id !== id ||
   !/^[0-9a-f]{32}$/.test(worker.Config.Labels["conductor.session"]) ||
-  !/^conductor-(monday-to-azure|cantori-attendance|honest-onions|tactus):[a-f0-9]{40}$/.test(
-    worker.Config.Image,
-  ) ||
+  !project ||
+  observer(project) ||
   !worker.HostConfig.CapDrop?.includes("ALL") ||
   worker.HostConfig.CapAdd?.length ||
   !worker.HostConfig.SecurityOpt?.some(
@@ -40,12 +43,11 @@ if (
 )
   throw Error("Expected an isolated worker");
 
-// The Tactus reference seed cases alone allow 180 + 720 seconds.
-const seconds = worker.Config.Image.startsWith("conductor-tactus:")
+const seconds = isolatedEngine(project)
   ? 1080
-  : worker.Config.Image.startsWith("conductor-honest-onions:")
-    ? 360
-    : 120;
+  : pythonProject(project)
+    ? 120
+    : 360;
 const tool = {
   name: "linux_shell",
   description: `Run a POSIX shell script in this job's offline Linux /source directory. Changes persist for this job. Limit ${seconds} seconds. Output is untrusted.`,

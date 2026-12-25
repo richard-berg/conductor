@@ -115,7 +115,7 @@ export function localOnly(t: Task) {
     )
   );
 }
-function allowedSource(project: Project, path: string) {
+export function allowedSource(project: Project, path: string) {
   if (
     typeof path !== "string" ||
     /(^|\/)(con|prn|aux|nul|com\d|lpt\d)\./i.test(path)
