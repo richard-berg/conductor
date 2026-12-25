@@ -375,3 +375,67 @@ test("reconciliation defers until existing project workers finish", async () => 
   );
   q.db.close();
 });
+
+test("dashboard previews the same unblocked task as routing, without making a claim", () => {
+  const q = db();
+  q.add({ ...task, priority: 0 });
+  q.add({
+    ...task,
+    id: "next",
+    project: "tactus",
+    kind: "audit",
+    planning: true,
+    paths: [],
+    regression: false,
+    priority: 5,
+  });
+  q.db
+    .prepare("INSERT INTO controls VALUES(?,?)")
+    .run("blocked:" + task.id, "image");
+  const view = snapshot(q, now);
+  assert.equal(view.activeWork.length, 0);
+  assert.deepEqual(
+    view.upNext.map((x) => x.job),
+    ["next", "a"],
+  );
+  assert.equal(view.upNext[0]!.wait, null);
+  assert.match(view.upNext[1]!.wait!, /image/);
+  assert.equal(q.db.prepare("SELECT count(*) n FROM usage_floors").get()!.n, 0);
+  assert.equal(
+    q.route([{ lane: "premium-1", m: meter() }], now, undefined, new Set())
+      ?.task.id,
+    "next",
+  );
+  assert.equal(snapshot(q, now).activeWork[0]!.job, "next");
+  q.db.close();
+});
+test("dashboard gives specialists the parent title and links, excluding issue content", () => {
+  const q = db();
+  const work: Task = {
+    ...task,
+    work: "issue",
+    issue: 101,
+    boardDigest: base + "0".repeat(24),
+    objective:
+      'Untrusted requirements follow.\n{"title":"Support time zones","body":"confidential"}',
+    create: [],
+    paths: [task.paths[0]!],
+  };
+  delete work.regression;
+  q.add(work);
+  q.db
+    .prepare(
+      "INSERT INTO deliveries(root,project,job,stage,branch,updated,pr) VALUES(?,?,?,'review','topic',1,?)",
+    )
+    .run(work.id, work.project, work.id, 105);
+  q.db.exec("UPDATE jobs SET status='review'");
+  schedulePanel(q, work);
+  const s = snapshot(q, now);
+  assert.ok(s.upNext.length);
+  const ref = s.references[s.upNext[0]!.job]!;
+  assert.equal(ref.title, "Support time zones");
+  assert.equal(ref.issue, 101);
+  assert.equal(ref.pr, 105);
+  assert.ok(!JSON.stringify(s).includes("confidential"));
+  q.db.close();
+});

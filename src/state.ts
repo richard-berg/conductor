@@ -354,51 +354,112 @@ export class Queue {
         .map(({ lane, m }) => this.placement(lane, m, now))
         .sort((a, b) => b.score - a.score);
       this.holdInterrupted(now);
-      const busy = this.db
-        .prepare("SELECT * FROM jobs WHERE status IN ('running','verifying')")
-        .all();
-      const replaying = new Set(
+      for (const option of this.choices(
+        candidates,
+        now,
+        false,
+        onlyJob,
+        readyBuilds,
+      )) {
+        if (!option.claim) continue;
+        const t = option.task,
+          { lane, budget, m, weekly, short } = option.claim;
+        this.reserveTurn(lane, budget, now, weekly, short);
         this.db
-          .prepare("SELECT project FROM deliveries WHERE stage='replaying'")
-          .all()
-          .map((row) => row.project),
-      );
-      if (
-        busy.filter((b) => b.status === "running").length >= 4 ||
-        busy.length + replaying.size >= 7
+          .prepare(
+            "UPDATE jobs SET status='running',lane=?,started=? WHERE id=?",
+          )
+          .run(lane, now, t.id);
+        this.event(t.id, "claimed " + lane);
+        this.record(t.id, "running");
+        return { task: t, lane, before: m };
+      }
+    });
+  }
+
+  // Use cached readings and known image waits for display only. Dispatch
+  // still probes profiles and images before reserving a turn in SQLite.
+  preview(now: number) {
+    const candidates = this.db
+      .prepare(
+        `SELECT w.lane,w.reading,w.owner,m.verified FROM workers w
+    JOIN meter_status m ON m.lane=w.lane JOIN native_routes r ON r.lane=w.lane
+    WHERE r.enabled=1 AND m.problem IS NULL AND m.verified IS NOT NULL`,
       )
-        return;
-      const running = busy.map((b) => JSON.parse(String(b.task)) as Task);
-      const queued = this.db
-        .prepare(
-          `SELECT task FROM jobs j WHERE status='queued' ORDER BY priority,
+      .all()
+      .flatMap((row) => {
+        const lane = row.lane as Lane,
+          m: Meter = {
+            owner: String(row.owner),
+            at: Number(row.verified),
+            windows: JSON.parse(String(row.reading)),
+          };
+        return validReading(m, lane, now) ? [this.placement(lane, m, now)] : [];
+      });
+    return Array.from(
+      this.choices(candidates, now, true),
+      ({ task, wait }) => ({ task, wait }),
+    ).sort((a, b) => Number(!!a.wait) - Number(!!b.wait));
+  }
+  private *choices(
+    candidates: ReturnType<Queue["placement"]>[],
+    now: number,
+    preview: boolean,
+    onlyJob?: string,
+    readyBuilds?: ReadonlySet<string>,
+  ) {
+    const busy = this.db
+      .prepare("SELECT * FROM jobs WHERE status IN ('running','verifying')")
+      .all();
+    const replaying = new Set(
+      this.db
+        .prepare("SELECT project FROM deliveries WHERE stage='replaying'")
+        .all()
+        .map((row) => row.project),
+    );
+    const full =
+      busy.filter((b) => b.status === "running").length >= 4 ||
+      busy.length + replaying.size >= 7;
+    const running = busy.map((b) => JSON.parse(String(b.task)) as Task);
+    const queued = this.db
+      .prepare(
+        `SELECT task FROM jobs j WHERE status='queued' ORDER BY priority,
             CASE WHEN j.priority>0 THEN coalesce((SELECT max(k.started) FROM jobs k WHERE k.project=j.project AND k.priority=j.priority),0) ELSE 0 END,
             j.rowid`,
+      )
+      .all();
+    for (const row of queued) {
+      const t: Task = JSON.parse(String(row.task));
+      if (!preview) checkTask(t);
+      if (onlyJob !== undefined && t.id !== onlyJob) continue;
+      if (t.kind === "build" && readyBuilds && !readyBuilds.has(t.id)) continue;
+      const blocked = () => {
+        if (
+          preview &&
+          t.kind === "build" &&
+          this.db
+            .prepare("SELECT 1 FROM controls WHERE name=?")
+            .get("blocked:" + t.id)
         )
-        .all();
-      for (const row of queued) {
-        const t: Task = JSON.parse(String(row.task));
-        checkTask(t);
-        if (onlyJob !== undefined && t.id !== onlyJob) continue;
-        if (t.kind === "build" && readyBuilds && !readyBuilds.has(t.id))
-          continue;
+          return "Waiting for validation image";
         if (
           !discoveryAllowed(t.project, t.work) ||
           (autonomy(t.project) === "directed" &&
             ((t.planning && !t.proposal) ||
               /^(?:watch|contract|board)-/.test(t.id))) ||
-          this.paused(t.project) ||
-          replaying.has(t.project) ||
-          running.some((other) => conflicts(other, t))
+          this.paused(t.project)
         )
-          continue;
+          return "Project paused or restricted";
+        if (replaying.has(t.project)) return "Waiting for integration";
+        if (running.some((other) => conflicts(other, t)))
+          return "Waiting for overlapping work";
         if (
           t.specialist &&
           !this.db
             .prepare("SELECT 1 FROM jobs WHERE id=? AND status='review'")
             .get(t.subject!)
         )
-          continue;
+          return "Waiting for review subject";
         if (
           t.kind === "review" &&
           this.db
@@ -407,7 +468,7 @@ export class Queue {
             )
             .get(t.parent!)
         )
-          continue;
+          return "Waiting for specialists";
         if (
           isolatedEngine(t.project) &&
           (t.kind === "build" || t.specialist === "challenge") &&
@@ -417,7 +478,7 @@ export class Queue {
               (a.kind === "build" || a.specialist === "challenge"),
           )
         )
-          continue;
+          return "Private engine busy";
         if (
           t.kind === "build" &&
           running.filter(
@@ -427,50 +488,60 @@ export class Queue {
               busy[i]?.status === "running",
           ).length >= 2
         )
-          continue;
+          return "Project build limit";
         if (
           running.filter(
             (a, i) => a.kind === t.kind && busy[i]?.status === "running",
           ).length >= (t.kind === "build" ? 3 : 2)
         )
-          continue;
-        for (const { lane, m, budget, ratio } of candidates) {
-          if (busy.some((b) => b.status === "running" && b.lane === lane))
-            continue;
-          const history = this.db
-            .prepare(
-              "SELECT weekly,short FROM jobs WHERE lane=? AND json_extract(task,'$.kind')=? AND project=? AND weekly IS NOT NULL ORDER BY ended DESC LIMIT 30",
-            )
-            .all(lane, t.kind, t.project);
-          const weekly = Math.max(
-            t.estimate ?? defaultCost.weekly,
-            cost75(
-              history.map((a) => Number(a.weekly)),
-              t.estimate ?? defaultCost.weekly,
-            ),
-          );
-          const short = Math.max(
-            defaultCost.short,
-            cost75(
-              history
-                .filter((a) => a.short !== null)
-                .map((a) => Number(a.short)),
-              defaultCost.short,
-            ),
-          );
-          if (!eligible(budget, lane, t, now, weekly, short, ratio)) continue;
-          this.reserveTurn(lane, budget, now, weekly, short);
-          this.db
-            .prepare(
-              "UPDATE jobs SET status='running',lane=?,started=? WHERE id=?",
-            )
-            .run(lane, now, t.id);
-          this.event(t.id, "claimed " + lane);
-          this.record(t.id, "running");
-          return { task: t, lane, before: m };
-        }
+          return "Role limit";
+        if (full) return "Worker limit";
+      };
+      const wait = blocked();
+      if (wait) {
+        if (preview) yield { task: t, wait };
+        continue;
       }
-    });
+      let fits = false;
+      for (const { lane, m, budget, ratio } of candidates) {
+        if (busy.some((b) => b.status === "running" && b.lane === lane))
+          continue;
+        const history = this.db
+          .prepare(
+            "SELECT weekly,short FROM jobs WHERE lane=? AND json_extract(task,'$.kind')=? AND project=? AND weekly IS NOT NULL ORDER BY ended DESC LIMIT 30",
+          )
+          .all(lane, t.kind, t.project);
+        const weekly = Math.max(
+          t.estimate ?? defaultCost.weekly,
+          cost75(
+            history.map((a) => Number(a.weekly)),
+            t.estimate ?? defaultCost.weekly,
+          ),
+        );
+        const short = Math.max(
+          defaultCost.short,
+          cost75(
+            history.filter((a) => a.short !== null).map((a) => Number(a.short)),
+            defaultCost.short,
+          ),
+        );
+        if (!eligible(budget, lane, t, now, weekly, short, ratio)) continue;
+        fits = true;
+        yield {
+          task: t,
+          wait: null,
+          claim: { lane, m, budget, weekly, short },
+        };
+        break;
+      }
+      if (preview && !fits)
+        yield {
+          task: t,
+          wait: t.lane
+            ? "Waiting for " + t.lane
+            : "Waiting for profile capacity",
+        };
+    }
   }
   private requestReview(t: Task) {
     this.add({

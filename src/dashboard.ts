@@ -1,6 +1,9 @@
-import { spec } from "./registry.ts";
+import { spec, autonomy, projectNames } from "./registry.ts";
+import { workLabel } from "./work-label.ts";
+import { nextReserve } from "./reserve.ts";
+import { intakeFlag } from "./intake.ts";
+import type { Task } from "./policy.ts";
 import { summary as morningSummary } from "./report.ts";
-import { autonomy } from "./registry.ts";
 import { ciBlocks } from "./delivery.ts";
 import { activityReader } from "./activity.ts";
 import { sessionReport } from "./sessions.ts";
@@ -22,6 +25,35 @@ import type { Queue } from "./state.ts";
 function timestamp(at: unknown) {
   return typeof at === "number" ? new Date(at).toISOString() : null;
 }
+const repositories = Object.fromEntries(
+  projectNames.map((p) => [p, spec(p).repository]),
+);
+function references(q: Queue, keys: Set<string>) {
+  const rows = q.db
+    .prepare(
+      `SELECT j.id,j.project,coalesce(s.task,j.task) AS assignment,d.pr,c.value idea
+ FROM jobs j LEFT JOIN jobs s ON s.id=coalesce(json_extract(j.task,'$.subject'),json_extract(j.task,'$.parent')) AND s.project=j.project
+ LEFT JOIN deliveries d ON d.project=j.project AND (d.job=coalesce(s.id,j.id) OR d.root=coalesce(s.id,j.id))
+ LEFT JOIN controls c ON c.name='idea:'||d.root
+ WHERE j.id IN (SELECT value FROM json_each(?))`,
+    )
+    .all(JSON.stringify([...keys]));
+  return Object.fromEntries(
+    rows.map((row) => {
+      const b = JSON.parse(String(row.assignment)) as Task;
+      return [
+        String(row.id),
+        {
+          project: String(row.project),
+          title: workLabel(b),
+          issue: b.issue ?? b.brief?.issue ?? (Number(row.idea) || null),
+          pr: row.pr,
+          base: b.base,
+        },
+      ];
+    }),
+  );
+}
 export function snapshot(q: Queue, now = Date.now()) {
   const rows = (sql: string) => q.db.prepare(sql).all();
   const merges = rows(
@@ -35,32 +67,41 @@ export function snapshot(q: Queue, now = Date.now()) {
     )
     .get()!;
   const path = join(root, "release.json");
-  return {
+  const paused = existsSync(stopFile);
+  const service =
+    q.db.prepare("SELECT phase FROM pulses WHERE id='@supervisor'").get()
+      ?.phase ?? "online";
+  const activeWork =
+    rows(`SELECT j.id AS job,j.project,j.status,j.lane AS account,p.phase,j.started,
+   coalesce(json_extract(j.task,'$.specialist'),CASE WHEN json_extract(j.task,'$.planning') THEN 'planner' ELSE json_extract(j.task,'$.kind') END) AS role
+   FROM jobs j LEFT JOIN pulses p ON p.id=j.id WHERE j.status IN ('running','verifying') ORDER BY j.started,j.rowid`);
+  const upNext = q.preview(now).map(({ task: t, wait }) => ({
+    job: t.id,
+    project: t.project,
+    role: t.specialist ?? (t.planning ? "planner" : t.kind),
+    wait: paused
+      ? "Supervisor paused"
+      : service === "draining"
+        ? "Release handoff"
+        : wait,
+  }));
+  const view = {
+    repositories,
+    activeWork,
+    upNext,
+    service,
     version: existsSync(path)
       ? JSON.parse(readFileSync(path, "utf8")).version
       : "development",
-    paused: existsSync(stopFile),
+    paused,
     delivery: existsSync(join(data, "delivery")),
     ciBlocks: ciBlocks(q),
-    active: Number(
-      q.db
-        .prepare(
-          "SELECT count(*) AS n FROM jobs WHERE status IN ('running','verifying')",
-        )
-        .get()!.n,
-    ),
-    queued: Number(
-      q.db
-        .prepare("SELECT count(*) AS n FROM jobs WHERE status='queued'")
-        .get()!.n,
-    ),
+    active: activeWork.length,
+    queued: upNext.length,
     unread: Number(
       q.db.prepare("SELECT count(*) AS n FROM pending_notices").get()!.n,
     ),
     report: morningSummary(q, now),
-    service:
-      q.db.prepare("SELECT phase FROM pulses WHERE id='@supervisor'").get()
-        ?.phase ?? "online",
     merged: merges.length,
     median: merges.length
       ? Math.round(
@@ -76,6 +117,8 @@ export function snapshot(q: Queue, now = Date.now()) {
       mode: spec(name as keyof typeof projects).mode,
       autonomy: autonomy(name as keyof typeof projects),
       paused: q.paused(name),
+      board: spec(name).board,
+      refill: existsSync(intakeFlag) ? (nextReserve(q, name) ?? null) : null,
     })),
     accounts:
       rows(`SELECT w.lane,w.reading,w.owner,m.verified,m.problem,r.enabled,
@@ -151,6 +194,26 @@ export function snapshot(q: Queue, now = Date.now()) {
       "SELECT job,detail FROM events WHERE detail LIKE 'Waiting %' OR detail LIKE 'Reconciled %' ORDER BY rowid DESC LIMIT 10",
     ),
   };
+  const keys = new Set<string>();
+  for (const group of [
+    view.activeWork,
+    view.upNext,
+    view.jobs,
+    view.alerts,
+    view.waiting,
+    view.deliveryQueue,
+    view.report.decisions,
+    view.report.results,
+  ]) {
+    for (const item of group)
+      for (const [field, value] of Object.entries(item))
+        if (
+          ["job", "change", "evidence"].includes(field) &&
+          typeof value === "string"
+        )
+          keys.add(value);
+  }
+  return { ...view, references: references(q, keys) };
 }
 export function dashboard(q: Queue, port = 43127) {
   const activity = activityReader(q, join(data, "runs"));
@@ -197,7 +260,11 @@ export function dashboard(q: Queue, port = 43127) {
       ) {
         res.setHeader("Content-Type", "application/json");
         res.end(
-          JSON.stringify(req.url === "/state" ? snapshot(q) : activity()),
+          JSON.stringify(
+            req.url === "/state"
+              ? snapshot(q)
+              : { ...activity(), repositories },
+          ),
         );
         return;
       }
@@ -208,7 +275,7 @@ export function dashboard(q: Queue, port = 43127) {
         );
         return;
       }
-      const match = /^\/(pause|resume)\/([a-z-]+)$/.exec(req.url ?? "");
+      const match = /^\/(pause|resume)\/([a-z][a-z0-9-]*)$/.exec(req.url ?? "");
       if (
         req.method !== "POST" ||
         req.headers.origin !== "http://" + address ||
