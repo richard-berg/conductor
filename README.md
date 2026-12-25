@@ -153,13 +153,18 @@ six, twelve and finally fifteen minutes. A change or read error resets it.
 The dashboard displays the most recent decisions and the current delay.
 These are minimum intervals. Slow work can extend them.
 
-Use PowerShell 7.4+ and `fnm use` for Node 24.21.0. Run `./deploy.ps1` to
+Use PowerShell 7.4+ and `fnm use` for Node 24.21.0. Run `pnpm check` and
+commit each verified change locally before deployment. Run `./deploy.ps1` to
 typecheck, copy a release, run its tests, check SQLite and select the new
 version. The old supervisor drains before restarting. Check the console for
 activation. `./deploy.ps1 -StageOnly` validates without activation.
 `./deploy.ps1 -Rollback VERSION` checks and selects a previous compatible
 release. Rollback preserves SQLite, artifacts, jobs and remote changes.
-The launcher checks release file hashes under `%LOCALAPPDATA%\Conductor`.
+The deploy script records the checkout commit and dirty flag in
+`release.json` when Git is available. It warns about uncommitted changes
+and never stages or commits files. The release inventory identifies the
+exact bytes copied from the checkout. The launcher checks release file
+hashes under `%LOCALAPPDATA%\Conductor`.
 Keep the launcher, version pointer and state writable only by trusted users.
 The development checkout and each release share the original `data` directory
 so registered worktrees and queue state stay valid. Run operational commands

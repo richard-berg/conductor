@@ -2,6 +2,21 @@
 param([ValidatePattern('^[0-9]{8}-[0-9]{6}-[0-9a-f]{8}$')][string]$Rollback,[switch]$StageOnly,[switch]$Install)
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$true
+
+function Get-ConductorSource {
+  try {
+    $status = @(git --no-optional-locks status --porcelain=v2 --branch --untracked-files=normal)
+    if ($status[0] -notmatch '^# branch\.oid ([0-9a-f]{40,64})$') { throw 'No Git commit found' }
+    $commit = $Matches[1]
+    $dirty = [bool]($status -match '^[^#]')
+    if ($dirty) { Write-Warning "Uncommitted Conductor changes at $commit. Check the release inventory and commit the intended changes." }
+    return @{commit=$commit;dirty=$dirty}
+  } catch {
+    Write-Warning "Unable to record the Conductor checkout state. $_"
+    return $null
+  }
+}
+
 $base=Join-Path $env:LOCALAPPDATA 'Conductor'
 $node=node -p 'require("node:fs").realpathSync(process.execPath)'
 if((& $node -v) -ne 'v24.21.0'){throw 'Use the pinned Node installation'}
@@ -28,7 +43,7 @@ if($Rollback){
       if(($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or ($item.PSIsContainer -and (Get-ChildItem -LiteralPath $f -Recurse -Force -Attributes ReparsePoint))){throw 'Unexpected link in release'}
       Copy-Item -LiteralPath $f -Destination $folder -Recurse
     }
-    @{version=$version;data=(Join-Path $PSScriptRoot 'data')}|ConvertTo-Json|Set-Content -LiteralPath "$folder/release.json" -Encoding utf8NoBOM
+    @{version=$version;data=(Join-Path $PSScriptRoot 'data');source=(Get-ConductorSource)}|ConvertTo-Json|Set-Content -LiteralPath "$folder/release.json" -Encoding utf8NoBOM
     $files=@{}
     Get-ChildItem -LiteralPath $folder -Recurse -Force -File|ForEach-Object{
       $files[[IO.Path]::GetRelativePath($folder,$_.FullName)]=(Get-FileHash -LiteralPath $_.FullName).Hash
