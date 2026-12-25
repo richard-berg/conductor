@@ -1,4 +1,5 @@
 import { isolatedEngine, spec, pythonProject } from "./registry.ts";
+import { imageKey } from "../adapters/images.ts";
 import { discoveryAllowed } from "./scope.ts";
 import { execFileSync } from "node:child_process";
 import { author } from "./identity.ts";
@@ -421,6 +422,7 @@ export function archivePayload(bytes: Buffer, base: string) {
   return bytes.subarray(1024);
 }
 export function fingerprint(project: Project, base: string, tree: string) {
+  if (!spec(project).legacy) return imageKey(project, tree);
   const hash = createHash("sha256")
     .update(project)
     .update(dependencyInputs(tree, project));

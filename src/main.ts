@@ -1,3 +1,4 @@
+import { buildImage } from "../adapters/images.ts";
 import { summary } from "./report.ts";
 import { projectCheck } from "./onboarding.ts";
 import { pythonProject, projectNames } from "./registry.ts";
@@ -68,6 +69,7 @@ import { watch } from "./watch.ts";
 import { dispatch } from "./dispatch.ts";
 import {
   approveImage,
+  trustedTip,
   dispatchImageReady,
   intake,
   intakeFlag,
@@ -313,6 +315,22 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
 async function main() {
   if (command === "approve-pr" && arg && process.argv[4]) {
     approveProposal(db, arg, process.argv[4]);
+    return;
+  }
+  if (command === "prepare-image") {
+    const base = process.argv[4];
+    if (
+      !arg ||
+      !projectNames.includes(arg) ||
+      !base ||
+      base !== trustedTip(arg)
+    )
+      throw Error(
+        "Use prepare-image PROJECT REVIEWED_FULL_SHA at the verified branch tip",
+      );
+    console.log(
+      JSON.stringify(buildImage(arg, base, treeAt(arg, base)), null, 2),
+    );
     return;
   }
   if (command === "check-project") {
