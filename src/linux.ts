@@ -1,0 +1,214 @@
+import { join } from "node:path";
+import { execFile, execFileSync } from "node:child_process";
+import { promisify } from "node:util";
+import { mkdirSync, lstatSync, readFileSync, writeFileSync } from "node:fs";
+import { env, run, root } from "./host.ts";
+import { checkTask, creates, newTestFile, type Task } from "./policy.ts";
+
+// Docker Desktop may still be starting when the login trigger fires.
+// Check the exact local image without pulling or executing it.
+export function imageReady(task: Task) {
+  checkTask(task);
+  if (task.kind !== "build") return false;
+  try {
+    if (task.project === "tactus") {
+      const pg = readFileSync(
+        join(root, "validation/engine/postgres.sha256"),
+        "utf8",
+      ).trim();
+      if (
+        !/^[a-f0-9]{64}$/.test(pg) ||
+        run(
+          "docker",
+          ["image", "inspect", "--format", "{{.Os}}", "conductor-engine:" + pg],
+          root,
+          10000,
+        ) !== "linux"
+      )
+        return false;
+    }
+    return (
+      run(
+        "docker",
+        [
+          "image",
+          "inspect",
+          "--format",
+          "{{.Os}}",
+          "conductor-" + task.project + ":" + task.base,
+        ],
+        root,
+        10000,
+      ) === "linux"
+    );
+  } catch {
+    return false;
+  }
+}
+
+export async function inWorker<T>(
+  task: Task,
+  fn: (id: string) => Promise<T>,
+  candidate: string[] = [],
+) {
+  checkTask(task);
+  if (task.kind !== "build") throw Error("Expected a build");
+  if (candidate.some((file) => !task.paths.includes(file)))
+    throw Error("Unapproved candidate");
+  // Waiting for a cold VM must not block other model streams and heartbeats.
+  const { stdout } = await promisify(execFile)(
+    "pwsh",
+    [
+      "-NoProfile",
+      "-NonInteractive",
+      "-File",
+      join(root, "validation/start.ps1"),
+      "-Project",
+      task.project,
+      "-Worktree",
+      task.id,
+      "-Base",
+      task.base,
+      ...(task.manual ? ["-Manual"] : []),
+      ...(task.paths.some((p) => p.startsWith("infra/")) ? ["-Tofu"] : []),
+      ...(candidate.length ? ["-Candidate", candidate.join(",")] : []),
+    ],
+    {
+      cwd: root,
+      env: env(),
+      windowsHide: true,
+      timeout: 120000,
+      encoding: "utf8",
+    },
+  );
+  const id = stdout.trim();
+  if (!/^[a-f0-9]{64}$/.test(id)) throw Error("Invalid worker ID");
+  try {
+    return await fn(id);
+  } finally {
+    try {
+      if (task.project === "tactus") {
+        const vm = run("docker", [
+          "ps",
+          "-q",
+          "--no-trunc",
+          "--filter",
+          "label=conductor.engine=" + id,
+        ]);
+        if (!/^[a-f0-9]{64}$/.test(vm))
+          throw Error("Missing dedicated database engine");
+        run("docker", ["stop", "--timeout", "2", vm]);
+      }
+    } finally {
+      run("docker", ["stop", "--timeout", "2", id]);
+    }
+  }
+}
+
+export function exportWorker(task: Task, cwd: string, id: string) {
+  checkTask(task);
+  if (task.kind !== "build" || !/^[a-f0-9]{64}$/.test(id))
+    throw Error("Expected a build worker");
+  const folder = run("pwsh", [
+    "-NoProfile",
+    "-File",
+    join(root, "validation/save.ps1"),
+    "-Container",
+    id,
+    "-Files",
+    task.paths.join(","),
+    ...(task.manual ? ["-Manual"] : []),
+  ]);
+  if (
+    readFileSync(join(folder, "base.txt"), "utf8").trim() !==
+    "conductor-" + task.project + ":" + task.base
+  )
+    throw Error("Worker revision mismatch");
+  const edits = task.paths.map((file) => {
+    const dest = sourceDestination(cwd, file, creates(task, file));
+    const bytes = readFileSync(join(folder, file));
+    return { dest, bytes, create: creates(task, file) };
+  });
+  for (const { dest, bytes, create } of edits)
+    writeFileSync(dest, bytes, { flag: create ? "wx" : "w" });
+}
+
+// Called only for paths accepted by checkTask. Existing tests are golden.
+export function sourceDestination(
+  cwd: string,
+  file: string,
+  create = newTestFile(file),
+) {
+  let dir = cwd;
+  for (const part of file.split("/").slice(0, -1)) {
+    dir = join(dir, part);
+    if (create && !lstatSync(dir, { throwIfNoEntry: false })) mkdirSync(dir);
+    if (!lstatSync(dir).isDirectory()) throw Error("Invalid source directory");
+  }
+  const dest = join(cwd, file);
+  const entry = lstatSync(dest, { throwIfNoEntry: false });
+  if (create ? entry !== undefined : !entry?.isFile() || entry.nlink !== 1)
+    throw Error("Expected a new test or a regular existing source file");
+  return dest;
+}
+// A verification guest is prepared during the build. It receives only exact
+// candidate bytes, is used once and is torn down even on cancellation.
+export function prewarm(t: Task) {
+  let resume!: (value: ((id: string) => Promise<void>) | undefined) => void;
+  const gate = new Promise<((id: string) => Promise<void>) | undefined>((r) => {
+    resume = r;
+  });
+  const ready = inWorker(t, async (id) => {
+    const fn = await gate;
+    if (fn) await fn(id);
+  });
+  ready.catch(() => {}); // consumed on use or cancellation
+  return {
+    async use(fn: (id: string) => Promise<void>) {
+      resume(fn);
+      await ready;
+    },
+    async dispose() {
+      resume(undefined);
+      await ready.catch(() => {});
+    },
+  };
+}
+export function copyCandidate(
+  id: string,
+  t: Task,
+  cwd: string,
+  paths: string[],
+) {
+  if (!/^[a-f0-9]{64}$/.test(id)) throw Error("Invalid guest");
+  checkTask(t);
+  for (const path of paths) {
+    if (!t.paths.includes(path)) throw Error("Unexpected warm input");
+    const bytes = readFileSync(join(cwd, path));
+    const result = execFileSync(
+      "docker",
+      [
+        "exec",
+        "-i",
+        "-w",
+        "/source",
+        id,
+        "sh",
+        "-ec",
+        'test ! -L "$1"; cat > "$1"; cat "$1"',
+        "copy",
+        path,
+      ],
+      {
+        env: env(),
+        cwd: root,
+        windowsHide: true,
+        stdio: "pipe",
+        timeout: 20000,
+        input: bytes,
+        maxBuffer: 3000000,
+      },
+    );
+    if (!bytes.equals(result)) throw Error("Warm guest mismatch");
+  }
+}

@@ -1,0 +1,148 @@
+import type { Lane, Meter, Task } from "./policy.ts";
+import { available } from "./router.ts";
+import type { Queue } from "./state.ts";
+
+type Options = {
+  stopped: () => boolean;
+  read: (lane: Lane) => Promise<Meter>;
+  execute: (task: Task, lane: Lane, before: Meter) => Promise<string>;
+  imageReady: (task: Task) => boolean;
+  clock?: () => number;
+  deadline: number;
+  reviewDeadline?: number;
+  limit: number;
+};
+
+// One process per scheduled cycle. SQLite enforces cross-process reservations.
+// Recheck usage on each refill, including a build's independent review.
+export async function dispatch(db: Queue, options: Options) {
+  const { stopped, read, execute, deadline, limit, clock = Date.now } = options;
+  const running = new Map<Lane, Promise<Lane>>();
+  const failed = new Set<Lane>();
+  const readyBuilds = new Set<string>();
+  const followups = new Set<string>();
+  const reviewDeadline = options.reviewDeadline ?? deadline;
+  const images = new Map<string, boolean>();
+  const results: string[] = [];
+  let started = 0;
+  let idle = "paused";
+  const open = () =>
+    !stopped() &&
+    started < limit &&
+    (clock() < deadline || (followups.size > 0 && clock() < reviewDeadline));
+  try {
+    if (open()) db.recover(clock());
+    while (open()) {
+      const queued = db.db
+        .prepare("SELECT task FROM jobs WHERE status='queued'")
+        .all()
+        .map((row) => JSON.parse(String(row.task)) as Task)
+        .filter((t) => !db.paused(t.project))
+        .filter(
+          (t) =>
+            clock() < deadline || (t.kind === "review" && followups.has(t.id)),
+        );
+      // Probe outside the SQLite write transaction, once per pinned revision.
+      for (const task of queued) {
+        if (task.kind !== "build" || !open() || clock() >= deadline) continue;
+        const key = task.project + ":" + task.base;
+        if (!images.has(key)) {
+          const ready = options.imageReady(task);
+          images.set(key, ready);
+          if (
+            !ready &&
+            !db.db
+              .prepare("SELECT 1 FROM controls WHERE name=?")
+              .get("blocked:" + task.id)
+          )
+            db.event(
+              task.id,
+              "Waiting for Docker or local image conductor-" + key,
+            );
+        }
+        if (images.get(key)) {
+          readyBuilds.add(task.id);
+          db.db
+            .prepare("DELETE FROM controls WHERE name=?")
+            .run("blocked:" + task.id);
+        } else if (images.has(key)) {
+          readyBuilds.delete(task.id);
+          db.db
+            .prepare("INSERT OR IGNORE INTO controls VALUES(?,?)")
+            .run("blocked:" + task.id, key);
+        }
+      }
+      if (
+        queued.some((t) => t.kind !== "build" || readyBuilds.has(t.id)) &&
+        open()
+      ) {
+        const profiles = (db.routes() ?? []).filter(
+          (lane) =>
+            !running.has(lane) &&
+            !failed.has(lane) &&
+            !db.db
+              .prepare("SELECT 1 FROM jobs WHERE status='running' AND lane=?")
+              .get(lane),
+        );
+        const readings = await available(db, profiles, read, clock);
+        idle = !profiles.length
+          ? "no free native profile"
+          : !readings.length
+            ? "no verified profile above reserve"
+            : "waiting for quota, project or worker capacity";
+        while (open() && readings.length) {
+          // A long database suite can outlast the new-work window. Only
+          // review builds finished by this cycle after that window closes.
+          const at = clock();
+          if (at >= deadline && at >= reviewDeadline) break;
+          let claim;
+          if (at < deadline)
+            claim = db.route(readings, at, undefined, readyBuilds);
+          else
+            for (const id of followups) {
+              claim = db.route(readings, at, id, readyBuilds);
+              if (claim) break;
+            }
+          if (!claim) break;
+          const { task, lane, before } = claim;
+          followups.delete(task.id);
+          readings.splice(
+            readings.findIndex((r) => r.lane === lane),
+            1,
+          );
+          started++;
+          running.set(
+            lane,
+            execute(task, lane, before).then(
+              (result) => {
+                if (task.kind === "build") followups.add(task.id + "-review");
+                results.push(result);
+                return lane;
+              },
+              () => {
+                failed.add(lane);
+                return lane;
+              },
+            ),
+          );
+        }
+      } else
+        idle = queued.length
+          ? "waiting for Docker or pinned image"
+          : "queue empty";
+      if (!running.size) break;
+      running.delete(await Promise.race(running.values()));
+    }
+  } finally {
+    // A stop, deadline or scheduler error must not close SQLite under a worker.
+    await Promise.all(running.values());
+  }
+  if (failed.size)
+    throw Error(
+      "Worker failed. Inspect held jobs on " + [...failed].join(", "),
+    );
+  return (
+    results.join(", ") ||
+    (stopped() ? "paused" : clock() >= deadline ? "dispatch deadline" : idle)
+  );
+}

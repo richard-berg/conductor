@@ -1,0 +1,230 @@
+import { summary as morningSummary } from "./report.ts";
+import { activityReader } from "./activity.ts";
+import { sessionReport } from "./sessions.ts";
+import { readWorkspace } from "./openrouter.ts";
+import { createServer } from "node:http";
+import { randomBytes } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { root, data, stopFile } from "./host.ts";
+import {
+  projects,
+  budgetStatus,
+  validReading,
+  type Lane,
+  type Meter,
+} from "./policy.ts";
+import type { Queue } from "./state.ts";
+
+function timestamp(at: unknown) {
+  return typeof at === "number" ? new Date(at).toISOString() : null;
+}
+export function snapshot(q: Queue, now = Date.now()) {
+  const rows = (sql: string) => q.db.prepare(sql).all();
+  const merges = rows(
+    "SELECT d.root,d.updated-j.started AS ms FROM deliveries d JOIN jobs j ON j.id=d.root WHERE d.stage='merged' AND j.started IS NOT NULL",
+  )
+    .map((r) => Number(r.ms))
+    .sort((a, b) => a - b);
+  const summary = q.db
+    .prepare(
+      "SELECT count(*) reviews,sum(status='ready') approved FROM jobs WHERE id LIKE '%-review' AND status IN ('ready','held') AND json_extract(task,'$.generation') IS NULL AND id NOT LIKE '%-fix-%'",
+    )
+    .get()!;
+  const path = join(root, "release.json");
+  return {
+    version: existsSync(path)
+      ? JSON.parse(readFileSync(path, "utf8")).version
+      : "development",
+    paused: existsSync(stopFile),
+    delivery: existsSync(join(data, "delivery")),
+    active: Number(
+      q.db
+        .prepare(
+          "SELECT count(*) AS n FROM jobs WHERE status IN ('running','verifying')",
+        )
+        .get()!.n,
+    ),
+    queued: Number(
+      q.db
+        .prepare("SELECT count(*) AS n FROM jobs WHERE status='queued'")
+        .get()!.n,
+    ),
+    unread: Number(
+      q.db.prepare("SELECT count(*) AS n FROM pending_notices").get()!.n,
+    ),
+    report: morningSummary(q, now),
+    service:
+      q.db.prepare("SELECT phase FROM pulses WHERE id='@supervisor'").get()
+        ?.phase ?? "online",
+    merged: merges.length,
+    median: merges.length
+      ? Math.round(
+          (merges[Math.floor(merges.length / 2)]! +
+            merges[Math.floor((merges.length - 1) / 2)]!) /
+            120000,
+        )
+      : null,
+    reviews: Number(summary.reviews),
+    approved: Number(summary.approved),
+    projects: Object.keys(projects).map((name) => ({
+      name,
+      paused: q.paused(name),
+    })),
+    accounts:
+      rows(`SELECT w.lane,w.reading,w.owner,m.verified,m.problem,r.enabled,
+     EXISTS(SELECT 1 FROM jobs WHERE lane=w.lane AND status='running') AS busy
+     FROM workers w LEFT JOIN meter_status m ON w.lane=m.lane LEFT JOIN native_routes r ON w.lane=r.lane ORDER BY w.lane`).map(
+        (r) => {
+          const lane = r.lane as Lane;
+          const m: Meter = {
+            at: Number(r.verified),
+            owner: String(r.owner),
+            windows: JSON.parse(String(r.reading)),
+          };
+          let status = "inactive";
+          if (r.enabled) {
+            if (r.problem) status = String(r.problem);
+            else if (!r.verified || !validReading(m, lane, now))
+              status = "stale";
+            else if (r.busy) status = "busy";
+            else {
+              const { budget, ratio } = q.placement(lane, m, now);
+              status = budgetStatus(
+                budget,
+                lane,
+                now,
+                undefined,
+                undefined,
+                ratio,
+              );
+            }
+          }
+          return {
+            lane,
+            status,
+            lastKnown: m.windows
+              .map(
+                (w) =>
+                  Math.round(100 - w.usedPercent) +
+                  "% / " +
+                  w.windowDurationMins / 60 +
+                  "h",
+              )
+              .join(" · "),
+            lastVerified: timestamp(r.verified),
+          };
+        },
+      ),
+    jobs: rows(
+      "SELECT j.id AS job,j.project,coalesce(json_extract(j.task,'$.specialist'),CASE WHEN json_extract(j.task,'$.planning') THEN 'planner' ELSE json_extract(j.task,'$.kind') END) AS role,j.status,CASE WHEN j.status='running' THEN j.lane END AS account,p.phase,round((coalesce(j.ended,unixepoch()*1000)-j.started)/60000.0,1) AS minutes FROM jobs j LEFT JOIN pulses p ON p.id=j.id ORDER BY j.status IN ('running','verifying','queued','review') DESC,j.rowid DESC LIMIT 35",
+    ),
+    deliveryQueue: rows(
+      "SELECT d.root AS change,d.project,d.stage,d.attempt AS repairs,d.pr,substr(d.head,1,9) AS head,s.state github,s.verified,s.checked FROM deliveries d LEFT JOIN pull_status s ON s.job=d.job ORDER BY d.updated DESC LIMIT 25",
+    ).map(({ verified, checked, github, ...row }) => ({
+      ...row,
+      github:
+        row.stage === "held" && checked && Number(checked) < now - 120000
+          ? "stale"
+          : github,
+      lastVerified: timestamp(verified),
+    })),
+    alerts: rows(
+      "SELECT id,job,detail FROM pending_notices ORDER BY id DESC LIMIT 30",
+    ),
+    plans: rows(
+      "SELECT id,project,state,substr(plan,1,300) AS proposal FROM proposals ORDER BY created DESC LIMIT 16",
+    ),
+    intake: rows(
+      "SELECT job AS project,detail FROM events WHERE detail LIKE 'Intake %' GROUP BY job,detail ORDER BY max(rowid) DESC LIMIT 16",
+    ),
+    metrics: rows(
+      "SELECT (SELECT count(*) FROM integrations) AS reconciliations,(SELECT round(avg((j.started-h.at)/60000.0),1) FROM history h JOIN jobs j ON h.job=j.id WHERE phase='queued' AND started>=h.at AND h.at=(SELECT max(at) FROM history h2 WHERE h2.job=j.id AND h2.phase='queued' AND h2.at<=j.started)) AS avgQueueMinutes,count(*) AS reportedMerges,round(avg(json_extract(value,'$.minutes')),1) AS operatorMinutesPerMerge,sum(json_extract(value,'$.defects')) AS reportedDefects FROM controls WHERE name LIKE 'outcome:%'",
+    ),
+    waiting: rows(
+      "SELECT job,detail FROM events WHERE detail LIKE 'Waiting %' OR detail LIKE 'Reconciled %' ORDER BY rowid DESC LIMIT 10",
+    ),
+  };
+}
+export function dashboard(q: Queue, port = 43127) {
+  const activity = activityReader(q, join(data, "runs"));
+  const nonce = randomBytes(24).toString("hex"),
+    address = "127.0.0.1:" + port;
+  return createServer((req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader(
+      "Content-Security-Policy",
+      "default-src 'none'; script-src 'nonce-" +
+        nonce +
+        "'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'",
+    );
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    const reject = () => {
+      res.writeHead(403);
+      res.end();
+    };
+    if (
+      req.headers.host !== address ||
+      (req.headers.origin && req.headers.origin !== "http://" + address)
+    )
+      return reject();
+    try {
+      if (
+        req.method === "GET" &&
+        (req.url === "/" || req.url === "/activity")
+      ) {
+        res.setHeader("Content-Type", "text/html; charset=utf-8");
+        res.end(
+          readFileSync(
+            join(
+              root,
+              req.url === "/" ? "src/dashboard.html" : "src/activity.html",
+            ),
+            "utf8",
+          ).replaceAll("NONCE_VALUE", nonce),
+        );
+        return;
+      }
+      if (
+        req.method === "GET" &&
+        (req.url === "/state" || req.url === "/activity.json")
+      ) {
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify(req.url === "/state" ? snapshot(q) : activity()),
+        );
+        return;
+      }
+      if (req.method === "GET" && req.url === "/sessions.json") {
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify(sessionReport(undefined, Date.now(), readWorkspace())),
+        );
+        return;
+      }
+      const match = /^\/(pause|resume)\/([a-z-]+)$/.exec(req.url ?? "");
+      if (
+        req.method !== "POST" ||
+        req.headers.origin !== "http://" + address ||
+        req.headers["x-control"] !== nonce ||
+        !match ||
+        !Object.hasOwn(projects, match[2]!)
+      )
+        return reject();
+      const project = match[2]!;
+      if (match[1] === "pause")
+        q.db
+          .prepare("INSERT OR IGNORE INTO paused_projects VALUES(?)")
+          .run(project);
+      else
+        q.db
+          .prepare("DELETE FROM paused_projects WHERE project=?")
+          .run(project);
+      q.event(project, "Dashboard " + match[1]);
+      res.end("ok");
+    } catch {
+      res.writeHead(503);
+      res.end();
+    }
+  }).listen(port, "127.0.0.1");
+}

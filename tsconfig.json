@@ -11,5 +11,11 @@
     "types": ["node"],
     "skipLibCheck": true
   },
-  "include": ["src", "test"]
+  "include": [
+    "src",
+    "test",
+    "validation/routes.ts",
+    "validation/typescript/smoke.ts",
+    "validation/engine/smoke.ts"
+  ]
 }

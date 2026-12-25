@@ -1,0 +1,107 @@
+#Requires -Version 7.4
+param(
+  [Parameter(Mandatory)][ValidateSet('monday-to-azure','cantori-attendance','honest-onions','tactus')][string]$Project,
+  [Parameter(Mandatory)][ValidatePattern('^[a-z0-9-]+$')][string]$Worktree,
+  [ValidatePattern('\A[0-9a-f]{40}\z')][string]$Base,
+  [string]$Candidate,
+  [switch]$Manual,
+  [switch]$Tofu,
+  [switch]$Test
+)
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+. "$PSScriptRoot/source.ps1"
+$root = Split-Path $PSScriptRoot
+$manifest = Join-Path $root 'release.json'
+$storage = if(Test-Path -LiteralPath $manifest){(Get-Content -Raw -LiteralPath $manifest | ConvertFrom-Json).data}else{Join-Path $root 'data'}
+$typescript = $Project -in 'honest-onions','tactus'
+$config = Join-Path $PSScriptRoot $(if ($typescript) { 'typescript' } else { 'python' })
+$dir = Join-Path $storage "work/$Worktree"
+$repo = Join-Path $storage "repos/$Project.git"
+$common = git -C $dir rev-parse --path-format=absolute --git-common-dir
+if ([IO.Path]::GetFullPath($common) -ne [IO.Path]::GetFullPath($repo)) {
+  throw 'Worktree belongs to a different project'
+}
+$sha = git -C $dir rev-parse HEAD
+if ($Base -and $Base -ne $sha) { throw 'Unexpected worktree revision' }
+$image = "conductor-${Project}:$sha"
+docker image inspect --format '{{.Os}}' $image | Out-Null
+# Only tracked source edits may override the committed snapshot. No .git,
+# ignored local settings, secrets, untracked files or host dependency trees.
+$changed = @(git -C $dir diff --name-only --no-renames HEAD --)
+if ($Base -and (($changed -join ',') -cne $Candidate)) { throw 'Unexpected candidate files' }
+foreach ($file in $changed) {
+  Assert-SourceFile $dir $file $Project -Manual:$Manual
+  if (!$Manual -and $file.EndsWith('.test.ts') -and (git -C $dir ls-tree --name-only $sha -- $file)) {
+    throw 'Existing TypeScript tests are protected'
+  }
+}
+$label = 'conductor.session=' + [guid]::NewGuid().ToString('N')
+$previous = $env:CONDUCTOR_WORKER_IMAGE
+$id = $null
+$vm = $null
+$keep = $false
+try {
+  $env:CONDUCTOR_WORKER_IMAGE = $image
+  $result = devcontainer up --workspace-folder $config --config "$config/devcontainer.json" --id-label $label --mount-workspace-git-root false | ConvertFrom-Json
+  if ($result.outcome -ne 'success' -or $result.containerId -notmatch '^[a-f0-9]{64}$') {
+    throw 'Devcontainer launch failed'
+  }
+  $id = $result.containerId
+  $info = docker inspect $id | ConvertFrom-Json
+  if ($info.HostConfig.Privileged -or !$info.HostConfig.ReadonlyRootfs -or
+      $info.HostConfig.NetworkMode -ne 'none' -or $info.Config.User -ne 'nobody' -or
+      ($info.Mounts | Where-Object Type -ne 'tmpfs')) {
+    throw 'Unexpected container isolation settings'
+  }
+  # PowerShell 7.4+ preserves bytes between native commands.
+  git -C $dir archive --format=tar $sha | docker exec -i -w /source $id tar -xf - --no-same-owner
+  if ($typescript) {
+    # Provide a local diff base for pnpm verify without exposing host Git metadata.
+    docker exec -w /source $id sh -ec '
+      git config --global --add safe.directory /source
+      git init -q -b main
+      git ls-files --others -z | git update-index --add -z --stdin
+      git -c user.name=Conductor -c user.email=worker@localhost commit -qm baseline
+      git update-ref refs/remotes/origin/main HEAD
+      cp -a --no-preserve=ownership /deps/node_modules .
+      for d in /deps/*/*/node_modules; do cp -a --no-preserve=ownership "$d" "${d#/deps/}"; done
+      # The harness suite executes its temporary shell fixtures.
+      mkdir -p "$TMPDIR"
+      # The frozen install was verified at build time. Its path changes on copy.
+      pnpm config set --global verifyDepsBeforeRun false
+    '
+  }
+  if ($Tofu) {
+    if (!$Manual -or $Project -ne 'tactus') { throw 'OpenTofu is restricted to reviewed Tactus proposals' }
+    docker run --pull=never --rm --network=none --read-only --user nobody --cap-drop=ALL --entrypoint cat ghcr.io/opentofu/opentofu@sha256:d81dd6c4c57a513130c322e491ee88aa0524ff210e84a0b2f117f36f789bcf5a /usr/local/bin/tofu | docker exec -i -w /source $id sh -ec 'cat > node_modules/.bin/tofu; chmod 755 node_modules/.bin/tofu; test "$(node_modules/.bin/tofu version | head -1)" = "OpenTofu v1.13.13"'
+  }
+  if ($changed.Count) {
+    tar -cf - -C $dir -- @changed | docker exec -i -w /source $id tar -xf - --no-same-owner
+    foreach ($file in $changed) {
+      $digest = (Get-FileHash -LiteralPath (Join-Path $dir $file) -Algorithm SHA256).Hash
+      $copied = docker exec -w /source $id sha256sum -- $file
+      if ($digest -ne ($copied -split ' ')[0]) { throw 'Candidate copy mismatch' }
+    }
+  }
+  if ($Project -eq 'tactus') {
+    $vm = & "$PSScriptRoot/engine/start.ps1" -Worker $id
+  }
+  if ($Test) {
+    if ($typescript) {
+      $seconds = if ($Project -eq 'tactus') { 1800 } else { 540 }
+      docker exec -w /source $id timeout -k 5 $seconds pnpm verify --all
+    } else {
+      docker exec -w /source $id python -m unittest
+    }
+  } else {
+    $keep = $true
+    Write-Output $id
+  }
+} finally {
+  $env:CONDUCTOR_WORKER_IMAGE = $previous
+  if ($id -and !$keep) {
+    try { if ($vm) { docker stop --timeout 2 $vm | Out-Null } }
+    finally { docker stop --timeout 2 $id | Out-Null }
+  }
+}

@@ -7,6 +7,10 @@
       "enum": ["complete", "blocked", "approve", "changes"]
     },
     "report": { "type": "string" },
+    "disposition": {
+      "type": "string",
+      "enum": ["operator", "repair", "low-risk", "manual-pr"]
+    },
     "edits": {
       "type": "array",
       "items": {
@@ -21,5 +25,5 @@
       }
     }
   },
-  "required": ["verdict", "report", "edits"]
+  "required": ["verdict", "report", "edits", "disposition"]
 }

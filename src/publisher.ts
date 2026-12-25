@@ -1,0 +1,467 @@
+import { author, publisherEnvironment } from "./identity.ts";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { env, root } from "./host.ts";
+import { checks, githubReport, type ProtectedProject } from "./github.ts";
+import { checkTask, creates, type Task } from "./policy.ts";
+import { reports, work } from "./projects.ts";
+
+export const digest = (s: string) =>
+  createHash("sha256").update(s).digest("hex");
+export function sealedPatch(t: Task, hash: string) {
+  const patch = readFileSync(join(reports(t.id), "changes.patch"), "utf8");
+  if (!patch || patch.length > 80000 || digest(patch) !== hash)
+    throw Error("Verified patch changed");
+  return patch;
+}
+export type Candidate = {
+  tree: string;
+  additions: { path: string; contents: string }[];
+};
+// Reconstruct from the verified bytes in a private index. Never stage a worktree,
+// trust current file contents, or send Git credentials to product code.
+export function candidate(t: Task, patch: string, cwd = work(t.id)): Candidate {
+  checkTask(t);
+  if (t.kind !== "build" || !patch || patch.length > 80000)
+    throw Error("Invalid publication");
+  const variables = {
+    ...env(),
+    GIT_INDEX_FILE: join(
+      mkdtempSync(join(tmpdir(), "conductor-index-")),
+      "index",
+    ),
+  };
+  const git = (args: string[], input?: string) =>
+    execFileSync("git", args, {
+      cwd,
+      env: variables,
+      windowsHide: true,
+      stdio: "pipe",
+      input,
+      maxBuffer: 2000000,
+    });
+  git(["read-tree", t.base]);
+  git(["apply", "--cached", "--whitespace=error", "-"], patch);
+  if (t.project === "monday-to-azure" || t.project === "cantori-attendance") {
+    // Compare tracked files in the reconstructed index, independent of worker output.
+    const stats = git([
+      "diff-index",
+      "--cached",
+      "--no-renames",
+      "--numstat",
+      t.base,
+      "--",
+    ]).toString();
+    if (
+      t.fixture &&
+      stats
+        .split("\n")
+        .some((line) => /^[0-9]+\t[1-9][0-9]*\ttest_end_to_end\.py$/.test(line))
+    ) {
+      const diff = git([
+        "diff",
+        "--cached",
+        "--no-ext-diff",
+        "--no-color",
+        "--unified=0",
+        t.base,
+        "--",
+        "test_end_to_end.py",
+      ]).toString();
+      assertFixture(t.fixture, diff);
+    }
+    checkPythonChanges(stats, t.fixture);
+  }
+  const changes = git([
+    "diff-index",
+    "--cached",
+    "--no-renames",
+    "--raw",
+    "--no-abbrev",
+    t.base,
+    "--",
+  ])
+    .toString()
+    .trimEnd()
+    .split("\n");
+  const additions = changes.map((line) => {
+    const m =
+      /^:(100644|000000) 100644 [a-f0-9]{40} ([a-f0-9]{40}) ([AM])\t(.+)$/.exec(
+        line,
+      );
+    const path = m?.[4];
+    if (
+      !path ||
+      !m ||
+      !t.paths.includes(path) ||
+      (m[3] === "A") !== creates(t, path)
+    )
+      throw Error("Unapproved publication path or mode");
+    const bytes = git(["cat-file", "blob", m[2]!]);
+    if (
+      !bytes.length ||
+      bytes.includes(0) ||
+      !Buffer.from(bytes.toString()).equals(bytes)
+    )
+      throw Error("Expected UTF-8 source");
+    return { path, contents: bytes.toString("base64") };
+  });
+  return { tree: git(["write-tree"]).toString().trim(), additions };
+}
+export function assertFixture(fixture: "cursor" | "response", diff: string) {
+  const [before, after] =
+    fixture === "cursor"
+      ? [
+          '    return {"data": {"boards": [{"items_page": {"items": items}}]}}',
+          '    return {"data": {"boards": [{"items_page": {"items": items, "cursor": None}}]}}',
+        ]
+      : [
+          "    async def run_function(self, name: str, **kwargs) -> None:",
+          "    async def run_function(self, name: str, **kwargs) -> func.HttpResponse | None:",
+        ];
+  const lines = diff.split("\n");
+  const removed = lines.filter(
+    (l) => l.startsWith("-") && !l.startsWith("--- "),
+  );
+  if (
+    removed.length !== 1 ||
+    removed[0] !== "-" + before ||
+    lines[lines.indexOf(removed[0]) + 1] !== "+" + after
+  )
+    throw Error("Unapproved test helper replacement");
+}
+export function checkPythonChanges(stats: string, fixture?: Task["fixture"]) {
+  for (const entry of stats.trimEnd().split("\n")) {
+    const [, removed, path] = entry.split("\t");
+    if (!path || !/^\w+\.py$/.test(path)) throw Error("Invalid Python change");
+    if (path === "fake_cloud.py" || path === "setup_webhooks.py")
+      throw Error(
+        "Operator review required for Python service doubles and live setup tools",
+      );
+    if (
+      path.startsWith("test_") &&
+      removed !== "0" &&
+      !(fixture && path === "test_end_to_end.py" && removed === "1")
+    )
+      throw Error("Automatic delivery allows only additions to Python tests");
+  }
+}
+
+export type Check = {
+  name: string;
+  status: string;
+  conclusion: string | null;
+  app: { id: number };
+  head_sha: string;
+  id: number;
+};
+export type Pull = {
+  number: number;
+  user: { login: string };
+  title: string;
+  body: string;
+  state: string;
+  draft: boolean;
+  merged: boolean;
+  base: { repo: { full_name: string }; ref: string; sha: string };
+  head: { repo: { full_name: string }; ref: string; sha: string };
+  labels: unknown[];
+  assignees: unknown[];
+  comments: number;
+  review_comments: number;
+  mergeable: boolean | null;
+  mergeable_state: string;
+};
+export type Target = {
+  project: Task["project"];
+  base: string;
+  branch: string;
+  pr: number | null;
+  head: string | null;
+  tree: string | null;
+  root: string;
+  initialBase?: string;
+  issue?: number;
+};
+export function description(t: Target) {
+  return {
+    title: "Conductor: " + t.root,
+    body:
+      "Verified locally and independently reviewed by Conductor.\n\nBase: " +
+      (t.initialBase ?? t.base) +
+      (t.issue ? "\n\nCloses #" + t.issue : ""),
+  };
+}
+export function assertPull(t: Target, p: Pull) {
+  const repo = "richard-berg/" + t.project;
+  const { title, body } = description(t);
+  if (
+    !t.head ||
+    !t.pr ||
+    p.number !== t.pr ||
+    p.user.login !== author() ||
+    p.head.repo.full_name !== repo ||
+    p.base.repo.full_name !== repo ||
+    p.base.ref !== "main" ||
+    p.head.ref !== t.branch ||
+    p.head.sha !== t.head ||
+    p.base.sha !== t.base ||
+    p.title !== title ||
+    p.body.replaceAll("\r\n", "\n") !== body ||
+    p.state !== "open" ||
+    p.draft !== false ||
+    p.merged !== false ||
+    p.labels.length ||
+    p.assignees.length ||
+    p.comments !== 0 ||
+    p.review_comments !== 0
+  )
+    throw Error("PR ownership, scope or discussion changed");
+}
+
+export type Result = {
+  kind: "wait" | "merge" | "operator" | "repair";
+  reason: string;
+};
+export function assessCI(
+  project: ProtectedProject,
+  head: string,
+  p: Pull,
+  runs: Check[],
+): Result {
+  const stop = (reason: string): Result => ({ kind: "operator", reason });
+  const wait: Result = { kind: "wait", reason: "Waiting for green checks" };
+  if (!head || p.head.sha !== head || runs.some((r) => r.head_sha !== head))
+    return stop("Unexpected check revision");
+  if (p.mergeable === false || p.mergeable_state === "dirty")
+    return stop("Merge conflict");
+  for (const name of checks[project]) {
+    const matching = runs.filter((r) => r.name === name);
+    if (!matching.length) return wait;
+    if (matching.length !== 1 || matching[0]?.app.id !== 15368)
+      return stop("Ambiguous required check provider");
+  }
+  if (runs.some((r) => r.status !== "completed")) return wait;
+  const red = runs.filter(
+    (r) =>
+      r.conclusion !== "success" &&
+      !(
+        project === "tactus" &&
+        r.name === "semgrep" &&
+        r.conclusion === "skipped" &&
+        r.app.id === 15368
+      ),
+  );
+  if (red.length) {
+    if (
+      red.every(
+        (r) =>
+          r.app.id === 15368 &&
+          r.conclusion === "failure" &&
+          /^(test|typecheck|lint|format|test-shard \([a-z-]+\))$/.test(r.name),
+      )
+    )
+      return {
+        kind: "repair",
+        reason: "GitHub Actions failed: " + red.map((r) => r.name).join(", "),
+      };
+    return stop("CI failure, cancellation or skipped gate requires inspection");
+  }
+  if (p.mergeable !== true || p.mergeable_state !== "clean") return wait;
+  return { kind: "merge", reason: "All checks green" };
+}
+export function guards(project: ProtectedProject, beforeMerge = false) {
+  const report = githubReport(project)[0];
+  if (report?.failures.length !== 0) throw Error("GitHub protection drift");
+  if (beforeMerge && report.manual)
+    throw Error("Classic protection requires approval");
+}
+type Endpoint = <T>(path: string, method?: string, body?: unknown) => T;
+export function github(
+  project: Task["project"],
+  active: () => boolean,
+): Endpoint {
+  let writes: NodeJS.ProcessEnv | undefined;
+  return <T>(path: string, method = "GET", body?: unknown): T => {
+    if (!active()) throw Error("Delivery paused");
+    if (method !== "GET" && !writes) writes = publisherEnvironment(project);
+    if (!active()) throw Error("Delivery paused");
+    const url =
+      path === "graphql" || path === "user"
+        ? path
+        : "repos/richard-berg/" + project + "/" + path;
+    try {
+      return JSON.parse(
+        execFileSync(
+          "gh",
+          [
+            "api",
+            "--hostname",
+            "github.com",
+            "--method",
+            method,
+            url,
+            ...(body ? ["--input", "-"] : []),
+          ],
+          {
+            cwd: root,
+            env: method === "GET" ? env() : writes!,
+            encoding: "utf8",
+            input: body ? JSON.stringify(body) : undefined,
+            stdio: "pipe",
+            windowsHide: true,
+            timeout: 30000,
+            maxBuffer: 4000000,
+          },
+        ),
+      );
+    } catch {
+      throw Error(
+        "GitHub " + method + " failed; inspect remote state before retrying",
+      );
+    }
+  };
+}
+export function inspect(t: Target, api: Endpoint) {
+  const p = api<Pull>("pulls/" + t.pr);
+  assertPull(t, p);
+  const commit = api<{ tree: { sha: string } }>("git/commits/" + t.head);
+  if (
+    !t.tree ||
+    commit.tree.sha !== t.tree ||
+    api<unknown[]>("pulls/" + t.pr + "/reviews").length
+  )
+    throw Error("Changed tree or external review");
+  return p;
+}
+export function ci(t: Target, api: Endpoint): Result {
+  const p = inspect(t, api);
+  const page = api<{ total_count: number; check_runs: Check[] }>(
+    "commits/" + t.head + "/check-runs?per_page=100",
+  );
+  if (page.total_count !== page.check_runs.length)
+    throw Error("Incomplete CI results");
+  const result = assessCI(t.project, t.head!, p, page.check_runs);
+  if (result.kind === "repair") {
+    // Only structured, bounded annotations for the failed checks, never raw logs.
+    for (const run of page.check_runs
+      .filter((r) => r.conclusion === "failure")
+      .slice(0, 3)) {
+      const notes = api<
+        {
+          path: string;
+          start_line: number;
+          annotation_level: string;
+          message: string;
+        }[]
+      >("check-runs/" + run.id + "/annotations?per_page=10");
+      const failures = notes
+        .filter(
+          (n) =>
+            n.annotation_level === "failure" &&
+            /^[\w./-]+\.(ts|py)$/.test(n.path),
+        )
+        .slice(0, 3);
+      for (const n of failures)
+        result.reason +=
+          "\n" + n.path + ":" + n.start_line + " " + n.message.slice(0, 400);
+    }
+  }
+  return result;
+}
+export function publish(t: Target, change: Candidate, api: Endpoint) {
+  if (!/^conductor\/[a-f0-9]{24}$/.test(t.branch) || !!t.pr !== !!t.head)
+    throw Error("Invalid branch binding");
+  if (t.pr) {
+    inspect(t, api);
+    const files = api<{ filename: string }[]>(
+      "pulls/" + t.pr + "/files?per_page=100",
+    );
+    if (
+      !files.length ||
+      files.length >= 100 ||
+      files.some((f) => !change.additions.some((a) => a.path === f.filename))
+    )
+      throw Error("Repair drops a previously published path");
+  } else {
+    // Creation must succeed. Never adopt an existing ref or overwrite a third party.
+    api("git/refs", "POST", { ref: "refs/heads/" + t.branch, sha: t.base });
+  }
+  const { title, body } = description(t);
+  const result = api<{
+    data: {
+      createCommitOnBranch: { commit: { oid: string; tree: { oid: string } } };
+    };
+  }>("graphql", "POST", {
+    query:
+      "mutation($input:CreateCommitOnBranchInput!){createCommitOnBranch(input:$input){commit{oid tree{oid}}}}",
+    variables: {
+      input: {
+        branch: {
+          repositoryNameWithOwner: "richard-berg/" + t.project,
+          branchName: t.branch,
+        },
+        expectedHeadOid: t.head ?? t.base,
+        message: { headline: title },
+        fileChanges: { additions: change.additions },
+      },
+    },
+  });
+  const commit = result.data.createCommitOnBranch.commit;
+  if (!/^[a-f0-9]{40}$/.test(commit.oid) || commit.tree.oid !== change.tree)
+    throw Error("Published tree mismatch");
+  const pr =
+    t.pr ??
+    api<Pull>("pulls", "POST", { head: t.branch, base: "main", title, body })
+      .number;
+  if (!Number.isSafeInteger(pr) || pr <= 0) throw Error("Missing PR number");
+  return { pr, head: commit.oid, tree: change.tree };
+}
+export function merge(t: Target, api: Endpoint) {
+  const p = inspect(t, api);
+  if (
+    p.mergeable !== true ||
+    p.mergeable_state !== "clean" ||
+    api<{ sha: string }>("commits/main").sha !== t.base
+  )
+    throw Error("PR or main changed");
+  const result = api<{ merged: boolean; sha: string }>(
+    "pulls/" + t.pr + "/merge",
+    "PUT",
+    { merge_method: "squash", sha: t.head },
+  );
+  if (!result.merged || !result.sha) throw Error("Merge not confirmed");
+  const commit = api<{ tree: { sha: string }; parents: { sha: string }[] }>(
+    "git/commits/" + result.sha,
+  );
+  if (
+    commit.tree.sha !== t.tree ||
+    commit.parents.length !== 1 ||
+    commit.parents[0]?.sha !== t.base
+  )
+    throw Error("Merged revision needs immediate operator inspection");
+  return result.sha;
+}
+export function syncBranch(t: Target, api: Endpoint) {
+  inspect(t, api);
+  api("pulls/" + t.pr + "/update-branch", "PUT", { expected_head_sha: t.head });
+}
+export function confirmSync(t: Target, expectedTree: string, api: Endpoint) {
+  const p = api<Pull>("pulls/" + t.pr);
+  if (p.head.sha === t.head) return;
+  const commit = api<{ tree: { sha: string }; parents: { sha: string }[] }>(
+    "git/commits/" + p.head.sha,
+  );
+  if (
+    commit.tree.sha !== expectedTree ||
+    commit.parents.length !== 2 ||
+    commit.parents[0]?.sha !== t.head ||
+    commit.parents[1]?.sha !== t.base
+  )
+    throw Error("Updated branch does not match verified integration");
+  inspect({ ...t, head: p.head.sha, tree: expectedTree }, api);
+  return p.head.sha;
+}

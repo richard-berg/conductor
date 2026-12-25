@@ -1,0 +1,159 @@
+import { sample, writeReport } from "./report.ts";
+import { spawn } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { data, root, node, stopFile, env } from "./host.ts";
+import { cutoff } from "./policy.ts";
+import { Queue } from "./state.ts";
+import { dashboard } from "./dashboard.ts";
+import { notify } from "./notify.ts";
+const q = new Queue(join(data, "conductor.sqlite"));
+const server = dashboard(q);
+const children = new Map<string, ReturnType<typeof spawn>>();
+const clock = new Map<string, number>();
+let draining = false;
+let nextProbe = 0;
+const release = join(root, "release.json");
+const pointer = join(root, "../../current.txt");
+const switching = () =>
+  existsSync(release) &&
+  existsSync(pointer) &&
+  readFileSync(pointer, "utf8").trim() !==
+    JSON.parse(readFileSync(release, "utf8")).version;
+const pulse = q.db.prepare("INSERT OR REPLACE INTO pulses VALUES(?,?,?,?)");
+function launch(key: string, command: string, period: number, minutes: number) {
+  if (children.has(key) || (clock.get(key) ?? 0) > Date.now()) return;
+  const child = spawn(node, ["src/main.ts", command], {
+    env: env(),
+    cwd: root,
+    windowsHide: true,
+    stdio: "ignore",
+  });
+  children.set(key, child);
+  clock.set(key, Date.now() + period);
+  const watchdog = setTimeout(() => {
+    if (child.exitCode === null && child.pid) {
+      q.notice(
+        key,
+        "Worker exceeded its time limit. Inspect the job and Docker resources.",
+      );
+      child.kill();
+    }
+  }, minutes * 60000);
+  child.on("error", () => q.notice(key, "Cannot launch supervisor child"));
+  child.on("close", (code) => {
+    clearTimeout(watchdog);
+    children.delete(key);
+    if (command === "work") {
+      if (code === 0) {
+        clock.set(key, 0);
+        nextProbe = 0;
+      } else {
+        clock.set(key, Date.now() + (code === 3 ? 30000 : 60000));
+        if (code === 3) nextProbe = Date.now() + 30000;
+      }
+    }
+    if (code !== 0 && code !== 3) q.event(key, "Child exited " + code);
+  });
+}
+let nextAlert = 0;
+function step() {
+  const now = Date.now();
+  if (now >= cutoff || switching()) draining = true;
+  pulse.run(
+    "@supervisor",
+    now,
+    draining ? "draining" : existsSync(stopFile) ? "paused" : "online",
+    process.pid,
+  );
+  if (draining) {
+    if (!children.size) {
+      clearInterval(interval);
+      server.close(() => q.db.close());
+    }
+    return;
+  }
+  if (existsSync(stopFile)) return;
+  if (now >= nextAlert) {
+    nextAlert = now + 30000;
+    q.recover(now);
+    for (const row of q.db
+      .prepare(
+        "SELECT id FROM pulses WHERE id NOT LIKE '@%' AND at<? AND id IN (SELECT id FROM jobs WHERE status IN ('running','verifying'))",
+      )
+      .all(now - 180000)) {
+      const key = "stalled:" + row.id;
+      if (!clock.has(key)) {
+        q.notice(
+          String(row.id),
+          "Heartbeat is stale. Worker remains reserved until recovery.",
+        );
+        clock.set(key, now);
+      }
+    }
+    try {
+      sample(q, now);
+      if ((clock.get("report") ?? 0) <= now) {
+        writeReport(q);
+        clock.set("report", now + 300000);
+      }
+    } catch {
+      q.event("report", "Report update failed");
+    }
+    notify(q);
+  }
+  launch("meters", "meters", 60000, 1);
+  launch("sessions", "sessions", 300000, 3);
+  launch("openrouter", "openrouter", 300000, 3);
+  if (
+    q.db
+      .prepare(
+        "SELECT 1 FROM deliveries WHERE stage IN ('held','closed') AND pr IS NOT NULL LIMIT 1",
+      )
+      .get()
+  )
+    launch("handoffs", "handoffs", 60000, 2);
+  launch("integration", "integrate", 45000, 12);
+  launch("discovery", "discover", 180000, 12);
+  launch("planner", "strategize", 300000, 10);
+  launch("refresh", "refresh", 60000, 40);
+  const rows = q.db
+    .prepare(
+      `SELECT j.status,count(*) AS n FROM jobs j WHERE j.status IN ('running','verifying')
+       OR (j.status='queued' AND j.project NOT IN (SELECT project FROM paused_projects)
+       AND NOT EXISTS (SELECT 1 FROM jobs p WHERE p.status!='complete'
+           AND json_extract(p.task,'$.subject')=json_extract(j.task,'$.parent'))
+       AND (json_extract(j.task,'$.subject') IS NULL OR EXISTS (
+           SELECT 1 FROM jobs b WHERE b.id=json_extract(j.task,'$.subject') AND b.status='review')))
+       GROUP BY j.status`,
+    )
+    .all();
+  const count = (s: string) => Number(rows.find((r) => r.status === s)?.n ?? 0);
+  const workers = [...children.keys()].filter((k) =>
+    k.startsWith("worker-"),
+  ).length;
+  // Avoid a storm of simultaneous probes. Atomic claims remain in SQLite.
+  if (
+    now >= nextProbe &&
+    count("queued") &&
+    count("running") < 4 &&
+    workers <
+      Math.min(7, count("running") + count("verifying") + count("queued"))
+  ) {
+    const key = Array.from({ length: 7 }, (_, i) => "worker-" + i).find(
+      (k) => !children.has(k) && (clock.get(k) ?? 0) <= now,
+    );
+    if (key) launch(key, "work", 10000, 85);
+  }
+}
+const interval = setInterval(step, 3000);
+server.once("listening", step);
+server.on("error", (e) => {
+  q.event("supervisor", e.message);
+  clearInterval(interval);
+  process.exitCode = 1;
+});
+for (const signal of ["SIGINT", "SIGTERM"] as const)
+  process.on(signal, () => {
+    draining = true;
+  });

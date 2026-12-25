@@ -1,0 +1,163 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { checkBranchRules, requiresApproval } from "../src/github.ts";
+test("classic approval requirements are independent of main rulesets", () => {
+  const rule = {
+    requiresApprovingReviews: true,
+    requiredApprovingReviewCount: 1,
+    requiresCodeOwnerReviews: false,
+  };
+  assert.equal(requiresApproval(null), false);
+  assert.equal(requiresApproval(rule), true);
+  assert.equal(
+    requiresApproval({ ...rule, requiredApprovingReviewCount: 0 }),
+    false,
+  );
+});
+
+type Snapshot = Parameters<typeof checkBranchRules>[1];
+function fixture(): Snapshot {
+  const work = ["creation", "deletion", "update"].map((type) => ({
+    ruleset_id: 1,
+    type,
+  }));
+  const main = [
+    ...work,
+    ...["required_linear_history", "non_fast_forward", "deletion"].map(
+      (type) => ({ ruleset_id: 2, type }),
+    ),
+    {
+      type: "pull_request",
+      ruleset_id: 3,
+      parameters: {
+        allowed_merge_methods: ["squash"],
+        required_approving_review_count: 0,
+        require_code_owner_review: false,
+        require_last_push_approval: false,
+      },
+    },
+    {
+      type: "required_status_checks",
+      ruleset_id: 3,
+      parameters: {
+        required_status_checks: [
+          "typecheck",
+          "lint",
+          "test",
+          "format",
+          "action-pins",
+          "migrations",
+        ].map((context) => ({ context, integration_id: 15368 })),
+      },
+    },
+  ];
+  const regular = {
+    target: "branch",
+    enforcement: "active",
+    conditions: { ref_name: { include: ["~DEFAULT_BRANCH"], exclude: [] } },
+    current_user_can_bypass: "never",
+    bypass_actors: [],
+  };
+  const sets: Snapshot["sets"] = new Map();
+  sets.set(1, {
+    ...regular,
+    conditions: {
+      ref_name: { include: ["~ALL"], exclude: ["refs/heads/renovate/**"] },
+    },
+    current_user_can_bypass: "exempt",
+    bypass_actors: [
+      { actor_type: "RepositoryRole", actor_id: 5, bypass_mode: "exempt" },
+    ],
+  });
+  sets.set(2, regular);
+  sets.set(3, structuredClone(regular));
+  return { work, main, sets, renovate: [] };
+}
+test("Python requires the shared app lock, pinned actions and up-to-date protected checks", () => {
+  for (const project of ["cantori-attendance", "monday-to-azure"] as const) {
+    const s = fixture();
+    s.actions = {
+      enabled: true,
+      sha_pinning_required: true,
+      default_workflow_permissions: "read",
+      can_approve_pull_request_reviews: false,
+    };
+    const params = s.main.find(
+      (r) => r.type === "required_status_checks",
+    )!.parameters!;
+    params.required_status_checks = ["test", "lint", "typecheck"].map(
+      (context) => ({ context, integration_id: 15368 }),
+    );
+    params.strict_required_status_checks_policy = true;
+    assert.deepEqual(checkBranchRules(project, s), []);
+    assert.ok(
+      checkBranchRules(project, {
+        ...s,
+        actions: { ...s.actions, sha_pinning_required: false },
+      }).length,
+    );
+    assert.ok(
+      checkBranchRules(project, {
+        ...s,
+        actions: { ...s.actions, can_approve_pull_request_reviews: true },
+      }).length,
+    );
+    assert.ok(
+      checkBranchRules(project, {
+        ...s,
+        main: s.main.filter((r) => r.ruleset_id !== 1),
+      }).length,
+    );
+    params.strict_required_status_checks_policy = false;
+    assert.ok(checkBranchRules(project, s).length);
+    params.strict_required_status_checks_policy = true;
+    params.required_status_checks[0]!.integration_id = 9;
+    assert.ok(checkBranchRules(project, s).length);
+    params.required_status_checks[0]!.integration_id = 15368;
+    s.sets.get(3)!.bypass_actors = s.sets.get(1)!.bypass_actors!;
+    assert.ok(checkBranchRules(project, s).length);
+  }
+});
+test("ordinary admin exemption belongs only to the branch lock", () => {
+  const snapshot = fixture();
+  assert.deepEqual(checkBranchRules("tactus", snapshot), []);
+  assert.ok(
+    checkBranchRules("honest-onions", snapshot).some((s) =>
+      s.includes("fixtures"),
+    ),
+  );
+  for (const mutate of [
+    (s: Snapshot) => (s.sets.get(1)!.bypass_actors![0]!.bypass_mode = "always"),
+    (s: Snapshot) =>
+      s.sets.get(1)!.bypass_actors!.push({
+        actor_type: "Integration",
+        actor_id: 42,
+        bypass_mode: "exempt",
+      }),
+    (s: Snapshot) =>
+      s.sets
+        .get(1)!
+        .conditions.ref_name.exclude.push("refs/heads/conductor/**"),
+    (s: Snapshot) =>
+      (s.sets.get(3)!.bypass_actors = s.sets.get(1)!.bypass_actors!),
+    (s: Snapshot) => delete s.sets.get(2)!.bypass_actors,
+    (s: Snapshot) => (s.sets.get(3)!.current_user_can_bypass = "always"),
+    (s: Snapshot) => s.renovate.push(...s.work),
+    (s: Snapshot) => (s.main = s.main.filter((r) => r.ruleset_id !== 1)),
+    (s: Snapshot) => (s.main = s.main.filter((r) => r.type !== "pull_request")),
+    (s: Snapshot) =>
+      (s.main = s.main.filter((r) => r.type !== "non_fast_forward")),
+    (s: Snapshot) =>
+      (s.main.find(
+        (r) => r.type === "required_status_checks",
+      )!.parameters!.required_status_checks![0]!.integration_id = 42),
+    (s: Snapshot) =>
+      (s.main.find(
+        (r) => r.type === "pull_request",
+      )!.parameters!.required_approving_review_count = 1),
+  ]) {
+    const changed = fixture();
+    mutate(changed);
+    assert.ok(checkBranchRules("tactus", changed).length, String(mutate));
+  }
+});

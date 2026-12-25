@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width,initial-scale=1"
+  /><title>Conductor • Operations</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      background: #0d151e;
+      color: #e6edf2;
+      font: 15px system-ui;
+      margin: auto;
+      max-width: 1460px;
+      padding: 3vw;
+    }
+    header,
+    .row {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    header {
+      justify-content: space-between;
+    }
+    header a {
+      color: #85ead6;
+      font-size: 15px;
+      letter-spacing: normal;
+      font-weight: 500;
+      text-underline-offset: 4px;
+    }
+    h1 {
+      font-size: 28px;
+      letter-spacing: -1px;
+      margin: 0;
+    }
+    #status,
+    small {
+      color: #93b4c3;
+    }
+    h2 {
+      font-weight: 550;
+      font-size: 17px;
+    }
+    section,
+    .tile,
+    button {
+      background: #142230;
+      border: 1px solid #283c4a;
+      border-radius: 10px;
+      padding: 18px;
+    }
+    section {
+      margin: 14px 0;
+      overflow: auto;
+    }
+    section h2 {
+      margin: 0 0 12px;
+    }
+    .tile {
+      flex: 1;
+      min-width: 160px;
+    }
+    .tile strong {
+      display: block;
+      font-size: 27px;
+      margin-top: 8px;
+      color: #85ead6;
+    }
+    .row {
+      margin: 18px 0;
+    }
+    button {
+      padding: 9px 14px;
+      font: inherit;
+      color: #97e0db;
+      cursor: pointer;
+    }
+    button:hover {
+      border-color: #85ead6;
+    }
+    button.pause {
+      color: #ffd689;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      text-align: left;
+    }
+    td,
+    th {
+      padding: 9px;
+      overflow-wrap: anywhere;
+      min-width: 92px;
+      border-top: 1px solid #283c4a;
+    }
+    td {
+      font:
+        13px ui-monospace,
+        Consolas,
+        monospace;
+    }
+    th {
+      font-size: 12px;
+      text-transform: uppercase;
+      color: #94aebe;
+      letter-spacing: 0.07em;
+    }
+    .held {
+      color: #ffc589;
+    }
+    .running,
+    .merged,
+    .ready {
+      color: #75e3c3;
+    }
+    summary {
+      cursor: pointer;
+    }
+    #error {
+      color: #ffbba9;
+    }
+  </style>
+  <header>
+    <h1>
+      Conductor <small> / Operations</small>
+      <a href="/activity">Token activity →</a>
+    </h1>
+    <div id="status">Connecting…</div>
+  </header>
+  <div id="error" role="alert"></div>
+  <div id="stats" class="row"></div>
+  <div id="controls" class="row"></div>
+  <small
+    >Pausing a project lets active turns finish and suspends new dispatch and
+    delivery. Model · gpt-6.3-astra</small
+  >
+  <main></main>
+  <script nonce="NONCE_VALUE">
+    const $ = (id) => document.getElementById(id);
+    function el(tag, text, cls) {
+      let e = document.createElement(tag);
+      if (text != null) e.textContent = text;
+      if (cls) e.className = cls;
+      return e;
+    }
+    function table(name, rows) {
+      const box = el("section");
+      box.append(el("h2", name));
+      if (!rows.length) {
+        box.append(el("small", "Nothing here right now."));
+        return box;
+      }
+      const t = el("table"),
+        head = el("tr");
+      Object.keys(rows[0]).forEach((k) => head.append(el("th", k)));
+      t.append(head);
+      for (let row of rows) {
+        let tr = el("tr");
+        for (const [key, v] of Object.entries(row))
+          tr.append(
+            el(
+              "td",
+              key === "lastVerified" && v
+                ? new Date(v).toLocaleString()
+                : (v ?? "–"),
+              [
+                "stale",
+                "changed",
+                "unavailable",
+                "identity mismatch",
+                "sign-in required",
+                "provider limit",
+                "service unavailable",
+                "unverified",
+              ].includes(v)
+                ? "held"
+                : ["ready", "held", "running", "merged"].includes(v)
+                  ? v
+                  : "",
+            ),
+          );
+        t.append(tr);
+      }
+      box.append(t);
+      return box;
+    }
+    async function load() {
+      try {
+        const s = await (await fetch("/state")).json();
+        $("status").textContent = [
+          s.version,
+          s.paused ? "Paused" : s.service,
+          s.delivery ? "Delivery on" : "Delivery off",
+          new Date().toLocaleTimeString(),
+        ].join("   ·   ");
+        $("stats").replaceChildren(
+          ...Object.entries({
+            "Active workers": s.active,
+            "Build reserve": s.report.reserve + " / " + s.report.target,
+            "Idle minutes": s.report.idleMinutes,
+            "Active or queued · 24h":
+              s.report.availablePercent == null
+                ? "–"
+                : s.report.availablePercent + "%",
+            "Build starts / claims":
+              s.report.modelStarts + " / " + s.report.buildClaims,
+            "Green / resolved CI":
+              s.report.ciGreen + " / " + s.report.ciResolved,
+            Queued: s.queued,
+            Merged: s.merged,
+            "Median start to merge": s.median == null ? "–" : s.median + " min",
+            "First review approval": s.reviews
+              ? Math.round((100 * s.approved) / s.reviews) + "%"
+              : "–",
+            Unread: s.unread,
+          }).map(([k, v]) => {
+            let d = el("div", null, "tile");
+            d.append(el("small", k), el("strong", v));
+            return d;
+          }),
+        );
+        $("controls").replaceChildren(
+          ...s.projects.map((p) => {
+            let a = p.paused ? "resume" : "pause";
+            let b = el("button", p.name + " · " + a, p.paused ? "pause" : "");
+            b.onclick = async () => {
+              b.disabled = true;
+              let r = await fetch("/" + a + "/" + p.name, {
+                method: "POST",
+                headers: { "x-control": "NONCE_VALUE" },
+              });
+              if (r.ok) load();
+              else $("error").textContent = "Reload to renew controls";
+            };
+            return b;
+          }),
+        );
+        document
+          .querySelector("main")
+          .replaceChildren(
+            table("Decisions", s.report.decisions),
+            table("Delivery · last 24 hours", s.report.results),
+            table("Pull requests and integration", s.deliveryQueue),
+            table("Execution", s.jobs),
+            table("Subscription headroom", s.accounts),
+            table("Planned work", s.plans),
+            table("Board intake", s.intake),
+            table("Delivery outcomes", s.metrics),
+            table("Capacity and reconciliation", s.waiting),
+            table("Operator inbox", s.alerts),
+          );
+        $("error").textContent = "";
+      } catch {
+        $("error").textContent =
+          "Connection lost. Displaying the last snapshot.";
+      }
+    }
+    load();
+    setInterval(load, 5000);
+  </script>
+</html>

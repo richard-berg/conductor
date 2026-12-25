@@ -1,12 +1,51 @@
+import { summary } from "./report.ts";
+import { collectSessions } from "./sessions.ts";
+import { collectWorkspace } from "./openrouter.ts";
+import { replenish } from "./reserve.ts";
+import { finishExtension } from "./extension.ts";
+import {
+  resumeUnstarted,
+  deferInfrastructure,
+  wakeRetries,
+} from "./preflight.ts";
+import { prepareRecovery } from "./recovery.ts";
+import { reconcile, adopt } from "./reconcile.ts";
+import { planned, registerGoal, strategize } from "./planner.ts";
+import {
+  qualityContext,
+  challenge,
+  schedulePanel,
+  finishPanel,
+} from "./quality.ts";
+import { head, readBrief } from "./projects.ts";
+import { flow } from "./delivery.ts";
 import {
   writeFileSync,
   existsSync,
   readFileSync,
   mkdirSync,
   unlinkSync,
+  statSync,
 } from "node:fs";
 import { join } from "node:path";
-import { lanes, cutoff, type Lane, type Task, type Meter } from "./policy.ts";
+import {
+  lanes,
+  cutoff,
+  validReading,
+  type Project,
+  type Lane,
+  type Task,
+  type Meter,
+} from "./policy.ts";
+import { reconcileHandoffs } from "./handoffs.ts";
+import {
+  available,
+  connect,
+  enrollMissing,
+  routeReport,
+  pollMeters,
+} from "./router.ts";
+import { exportWorker, inWorker, prewarm } from "./linux.ts";
 import { data, stopFile, probe, runCodex } from "./host.ts";
 import {
   assertCurrent,
@@ -15,98 +54,476 @@ import {
   scan,
   work,
   verify,
+  saveDraft,
   reviewContext,
   reports,
 } from "./projects.ts";
 import { Queue } from "./state.ts";
 import { watch } from "./watch.ts";
-import { homedir } from "node:os";
-import { createHash } from "node:crypto";
+import { dispatch } from "./dispatch.ts";
+import {
+  approveImage,
+  dispatchImageReady,
+  intake,
+  intakeFlag,
+  refreshBrief,
+} from "./intake.ts";
+import {
+  advance,
+  buildContext,
+  checkEvidence,
+  current,
+  deliveryFlag,
+  enabled as deliveryEnabled,
+  onOutcome,
+  type Decision,
+} from "./delivery.ts";
+import { notify } from "./notify.ts";
+import { githubReport } from "./github.ts";
 mkdirSync(data, { recursive: true });
 const db = new Queue(join(data, "conductor.sqlite"));
 const [command = "status", arg] = process.argv.slice(2);
-const binding = join(
-  data,
-  "binding-" +
-    createHash("sha256").update(homedir()).digest("hex").slice(0, 16),
-);
-function bound(): Lane {
-  const lane = lanes.find((l) => l === readFileSync(binding, "utf8").trim());
-  if (!lane) throw Error("No local binding");
-  return lane;
-}
 function stopped() {
   return existsSync(stopFile) || Date.now() >= cutoff;
 }
-async function tick() {
-  if (stopped()) return "paused";
-  const lane = bound();
-  if (
-    !db.db
-      .prepare("SELECT id FROM jobs WHERE status IN ('queued','running')")
-      .get()
-  )
-    return "queue empty";
-  const before = await probe();
-  const t = db.claim(lane, before);
-  if (!t) return "no eligible task";
+function tick(limit = 1, start = Date.now()) {
+  return dispatch(db, {
+    stopped,
+    read: probe,
+    imageReady: (t) => dispatchImageReady(db, t),
+    execute,
+    limit,
+    deadline: start + 10 * 60000,
+    // Reviews have no separate database verification after the model turn.
+    reviewDeadline: start + 30 * 60000,
+  });
+}
+async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
   let tokens = 0,
     after: Meter | undefined;
+  let evidence = "",
+    patch = "",
+    decision: Decision | undefined;
+  let phase = "checkout",
+    launched = false;
+  let warm: ReturnType<typeof prewarm> | undefined;
+  const beat = () =>
+    db.db
+      .prepare("INSERT OR REPLACE INTO pulses VALUES(?,?,?,?)")
+      .run(t.id, Date.now(), phase, process.pid);
+  const heartbeat = setInterval(beat, 15000);
+  beat();
+  const evidenceFor = () =>
+    [
+      readBrief(t),
+      t.kind === "build"
+        ? buildContext(db, t)
+        : [reviewContext(t), qualityContext(db, t)].filter(Boolean).join("\n"),
+    ]
+      .filter(Boolean)
+      .join("\n");
   try {
-    assertCurrent(t);
+    refreshBrief(db, t);
+    if (!t.boardDigest) assertCurrent(t);
     checkout(t);
-    if (stopped()) throw Error("Stopped before dispatch");
-    tokens = await runCodex(t, work(t.id), reports(t.id), reviewContext(t));
-    after = await probe();
+    const executeModel = async (worker?: string) => {
+      if (t.boardDigest) current(db, t);
+      if (t.kind === "review") checkEvidence(db, t);
+      evidence = evidenceFor();
+      phase = t.specialist ?? (t.planning ? "planning" : t.kind);
+      beat();
+      if (
+        !validReading(before, lane, Date.now()) ||
+        !db.routes()?.includes(lane) ||
+        cancel() ||
+        db.paused(t.project)
+      )
+        throw Error("Stopped or reading expired before dispatch");
+      if (
+        worker &&
+        t.regression &&
+        (t.project === "tactus" || t.project === "honest-onions")
+      )
+        warm = prewarm(t);
+      launched = true;
+      db.record(t.id, "model");
+      try {
+        tokens = await runCodex(
+          t,
+          work(t.id),
+          reports(t.id),
+          evidence,
+          db.home(lane),
+          worker,
+        );
+      } catch (e) {
+        if (
+          worker &&
+          e instanceof Error &&
+          e.message === "Worker reported a blocker. See result.md"
+        ) {
+          try {
+            exportWorker(t, work(t.id), worker);
+            saveDraft(t);
+            db.event(t.id, "Saved unverified.patch for inspection only");
+          } catch {
+            db.event(t.id, "No complete scoped draft available");
+          }
+        }
+        throw e;
+      }
+      if (worker) exportWorker(t, work(t.id), worker);
+    };
+    if (t.kind === "build") await inWorker(t, executeModel);
+    else await executeModel();
+    after = await probe(db.home(lane));
+    if (!validReading(after, lane, Date.now()))
+      throw Error("Unexpected usage reading after job");
     db.refresh(lane, after);
+    if (t.kind === "build" || t.specialist === "challenge") {
+      db.release(t, lane);
+      phase = "verification";
+      beat();
+    }
+    if (t.specialist === "challenge") await challenge(db, t);
     let outcome: "complete" | "review" | "ready" | "held" = "complete";
     if (t.kind === "build") {
-      verify(t);
+      patch = await verify(t, undefined, warm);
       outcome = "review";
     } else {
       assertScope(t);
-      if (t.kind === "review")
-        outcome =
-          readFileSync(join(reports(t.id), "result.md"), "utf8")
-            .trim()
-            .split(/\r?\n/)[0] === "APPROVE"
-            ? "ready"
-            : "held";
+      if (t.kind === "review") {
+        checkEvidence(db, t);
+        if (evidenceFor() !== evidence)
+          throw Error("Review evidence changed during review");
+        decision = JSON.parse(
+          readFileSync(join(reports(t.id), "answer.json"), "utf8"),
+        ) as Decision;
+        outcome = decision.verdict === "approve" ? "ready" : "held";
+      }
     }
-    assertCurrent(t);
-    db.finish(t, lane, outcome, "See data/runs/" + t.id, tokens, before, after);
+    if (
+      t.specialist &&
+      t.specialist !== "challenge" &&
+      evidenceFor() !== evidence
+    )
+      throw Error("Specialist evidence changed");
+    current(db, t);
+    db.finish(
+      t,
+      lane,
+      outcome,
+      "See data/runs/" + t.id,
+      tokens,
+      before,
+      after,
+      Date.now(),
+      () => {
+        if (t.kind === "build") schedulePanel(db, t);
+        if (t.planning && t.id.startsWith("scope-"))
+          finishExtension(
+            db,
+            t,
+            readFileSync(join(reports(t.id), "result.md"), "utf8"),
+          );
+        else if (t.planning) planned(db, t);
+        finishPanel(db, t, true);
+        onOutcome(
+          db,
+          t,
+          outcome,
+          patch,
+          decision,
+          command !== "once" && deliveryEnabled(),
+        );
+      },
+    );
     return t.id + " " + outcome;
   } catch (e) {
     const message =
       e instanceof Error
         ? (e.message.split("\n")[0]?.slice(0, 230) ?? "failed")
         : "failed";
-    db.finish(t, lane, "held", message, tokens, before, after);
+    let stale = false;
+    if (
+      command !== "once" &&
+      deliveryEnabled() &&
+      (patch || (t.kind === "review" && flow(db, t)?.digest) || t.specialist)
+    ) {
+      try {
+        stale = head(t.project) !== t.base;
+      } catch {
+        /* ambiguous errors stay held */
+      }
+    }
+    db.finish(
+      t,
+      lane,
+      "held",
+      message,
+      tokens,
+      before,
+      after,
+      Date.now(),
+      () => {
+        if (t.planning && t.id.startsWith("scope-")) finishExtension(db, t, "");
+        if (
+          !launched &&
+          command !== "once" &&
+          deferInfrastructure(db, t, message)
+        )
+          return;
+        finishPanel(db, t, false);
+        if (stale) {
+          if (patch) onOutcome(db, t, "review", patch, undefined, true);
+          db.db
+            .prepare(
+              "UPDATE deliveries SET stage='refresh',updated=? WHERE job=? AND digest IS NOT NULL AND stage IN ('review','held')",
+            )
+            .run(Date.now(), t.subject ?? t.parent ?? t.id);
+        } else onOutcome(db, t, "held", "");
+      },
+    );
     throw Error(t.id + " held: " + message);
+  } finally {
+    clearInterval(heartbeat);
+    await warm?.dispose();
   }
 }
 async function main() {
+  if (command === "report") {
+    console.log(JSON.stringify(summary(db), null, 2));
+    return;
+  }
+  if (command === "approve-image" && arg) {
+    console.log(approveImage(db, arg as Project, process.argv[4] ?? ""));
+    return;
+  }
+  if (command === "resume-unstarted" && arg) {
+    resumeUnstarted(db, arg);
+    return;
+  }
+  if (command === "connect-all") {
+    if (!process.stdin.isTTY || !process.stdout.isTTY || Date.now() >= cutoff)
+      throw Error("Use an interactive PowerShell during the active campaign");
+    if (arg && arg !== "--resume") throw Error("Use connect-all [--resume]");
+    if (!existsSync(stopFile)) {
+      writeFileSync(stopFile, "Paused for native profile enrollment.", {
+        flag: "wx",
+      });
+      db.event("scheduler", "paused for enrollment");
+    }
+    const stamp = statSync(stopFile, { bigint: true }).mtimeNs;
+    const paused = () =>
+      existsSync(stopFile) &&
+      statSync(stopFile, { bigint: true }).mtimeNs === stamp &&
+      Date.now() < cutoff;
+    console.log(
+      "Scheduler paused. Verified profiles will be skipped. Rerun this command to continue interrupted setup.",
+    );
+    if (db.db.prepare("SELECT 1 FROM jobs WHERE status='running'").get())
+      throw Error("Wait for running jobs to finish and rerun enrollment.");
+    const report = await enrollMissing(db, (lane) =>
+      connect(db, lane, paused, true),
+    );
+    console.table(report);
+    if (!report.every((r) => r.verified) || !paused())
+      throw Error(
+        "Six live identities could not be confirmed or the pause changed. No resume.",
+      );
+    db.event("scheduler", "all six native profiles verified");
+    if (arg === "--resume" && report.some((r) => r.status === "ready")) {
+      unlinkSync(stopFile);
+      db.event("scheduler", "resumed after enrollment");
+      console.log("Six profiles verified. Recurring dispatch enabled.");
+    } else
+      console.log(
+        "Six profiles verified. Scheduler remains paused. Use resume when ready.",
+      );
+    return;
+  }
+  if (command === "once") {
+    const id = process.argv[4];
+    const lane = lanes.find((l) => l === arg);
+    if (!id || !lane || !db.routes()?.includes(lane) || !existsSync(stopFile))
+      throw Error(
+        "Once requires a connected profile, exact job ID and paused timer",
+      );
+    // An explicit single-job authorization never enables the recurring timer.
+    const stamp = statSync(stopFile, { bigint: true }).mtimeNs;
+    const cancel = () =>
+      Date.now() >= cutoff ||
+      !existsSync(stopFile) ||
+      statSync(stopFile, { bigint: true }).mtimeNs !== stamp;
+    const readings = await available(db, [lane]);
+    if (cancel()) throw Error("Pause changed");
+    const selected = db.route(readings, Date.now(), id);
+    if (!selected) throw Error("Requested job or profile is not eligible");
+    console.log(await execute(selected.task, lane, selected.before, cancel));
+    return;
+  }
   if (command === "stop") {
     writeFileSync(stopFile, "Pause new work until explicit resume.");
+    db.event("scheduler", "paused");
     return;
   }
   if (command === "resume") {
-    if (existsSync(stopFile)) unlinkSync(stopFile);
+    if (!existsSync(stopFile)) return;
+    const stamp = statSync(stopFile, { bigint: true }).mtimeNs;
+    const ready = await available(db, db.routes() ?? []);
+    if (!ready.length || Date.now() >= cutoff)
+      throw Error("No verified native profile above reserve. Still paused.");
+    if (statSync(stopFile, { bigint: true }).mtimeNs !== stamp)
+      throw Error("Pause changed during resume");
+    unlinkSync(stopFile);
+    db.event("scheduler", "resumed for native profiles");
+    console.log("Recurring dispatch enabled.");
     return;
   }
-  if (command === "enroll") {
+  if (command === "connect" || command === "disable") {
     const lane = lanes.find((l) => l === arg);
-    if (!lane || existsSync(binding))
-      throw Error("Unknown lane or a login is already bound");
-    const m = await probe();
-    db.enroll(lane, m);
-    writeFileSync(binding, lane, { flag: "wx" });
-    console.log(lane, m.windows);
+    if (!lane || !existsSync(stopFile))
+      throw Error("Specify a valid lane while stopped");
+    if (command === "connect") await connect(db, lane);
+    else db.disable(lane);
+    return;
+  }
+  if (command === "check-github") {
+    const report = githubReport();
+    console.table(
+      report.map(({ project, failures, manual }) => ({
+        project,
+        branchRules:
+          failures.join(". ") ||
+          (manual ? "Classic protection requires approval" : "OK"),
+      })),
+    );
+    if (report.some((r) => r.failures.length || r.manual)) process.exitCode = 1;
+    return;
+  }
+  if (command === "openrouter") {
+    if (!stopped()) console.log(collectWorkspace());
+    return;
+  }
+  if (command === "sessions") {
+    if (!stopped()) console.log(collectSessions());
+    return;
+  }
+  if (command === "meters") {
+    if (!stopped()) console.log(await pollMeters(db));
+    return;
+  }
+  if (command === "handoffs") {
+    if (!stopped()) console.log(reconcileHandoffs(db, () => !stopped()));
+    return;
+  }
+  if (command === "check-routes") {
+    if (arg && arg !== "--all") throw Error("Use check-routes [--all]");
+    const report = await routeReport(db);
+    console.log(
+      "Live remaining allowance and reset times (Eastern). Status uses the default job estimate.",
+    );
+    console.table(report);
+    const count = report.filter((r) => r.verified).length;
+    console.log(
+      count +
+        "/6 verified, " +
+        report.filter((r) => r.status === "ready").length +
+        " ready. Billing controls require separate confirmation.",
+    );
+    if (!count || (arg === "--all" && count !== lanes.length))
+      process.exitCode = 1;
+    return;
+  }
+  if (command === "reverify" && arg) {
+    await db.reverify(
+      arg,
+      async (t) => {
+        const patch = readFileSync(
+          join(reports(t.id), "changes.patch"),
+          "utf8",
+        );
+        if (!patch || !dispatchImageReady(db, t))
+          throw Error("Missing patch or verification image");
+        current(db, t);
+        await verify(t, patch);
+        current(db, t);
+      },
+      (t) => schedulePanel(db, t),
+    );
+    console.log("Verified saved patch and queued independent review.");
     return;
   }
   if (command === "add" && arg) {
     const tasks: Task[] = JSON.parse(readFileSync(arg, "utf8"));
-    db.tx(() => tasks.forEach((t) => db.add(t)));
+    const manifest = process.argv[4] === "--reviewed-manifest";
+    if (process.argv[4] && process.argv[4] !== "--deliver" && !manifest)
+      throw Error("Use add FILE [--deliver | --reviewed-manifest]");
+    db.tx(() =>
+      tasks.forEach((t) => {
+        if (
+          t.adjacent ||
+          t.specialist ||
+          t.subject ||
+          t.planning ||
+          t.lineage ||
+          t.generation ||
+          t.proposal ||
+          t.kind === "review"
+        )
+          throw Error("Reserved internal task");
+        if (manifest && (t.kind !== "build" || t.manual !== true))
+          throw Error("Expected mandatory review manifest");
+        if (!manifest && t.publish !== undefined)
+          throw Error("Use --deliver explicitly");
+        db.add(process.argv[4] === "--deliver" ? { ...t, publish: true } : t);
+      }),
+    );
+    return;
+  }
+  if (command === "delivery" && (arg === "on" || arg === "off")) {
+    if (arg === "on")
+      writeFileSync(
+        deliveryFlag,
+        "Allow automatic delivery of eligible board work and explicitly selected local builds.",
+      );
+    else if (deliveryEnabled()) unlinkSync(deliveryFlag);
+    db.notice(
+      "delivery",
+      arg === "on"
+        ? "Delivery enabled for eligible new work. No historical patches imported."
+        : "Delivery paused. Existing PRs left unchanged.",
+    );
+    notify(db);
+    return;
+  }
+  if (command === "inbox") {
+    if (arg === "ack" && /^\d+$/.test(process.argv[4] ?? ""))
+      db.db
+        .prepare("UPDATE notices SET seen=1 WHERE id<=?")
+        .run(Number(process.argv[4]));
+    else if (arg && arg !== "all") throw Error("Use inbox [all | ack ID]");
+    console.table(
+      db.db
+        .prepare(
+          "SELECT id,datetime(time/1000,'unixepoch','localtime') AS time,job,detail FROM notices WHERE id IN (SELECT id FROM pending_notices) OR ?=1 ORDER BY id DESC LIMIT 100",
+        )
+        .all(arg === "all" ? 1 : 0),
+    );
+    return;
+  }
+  if (command === "plan") {
+    console.log(JSON.stringify(intake(db), null, 2));
+    return;
+  }
+  if (command === "board-builds" && (arg === "on" || arg === "off")) {
+    if (arg === "on")
+      writeFileSync(
+        intakeFlag,
+        "Enable reviewed board scopes for local builds.",
+      );
+    else if (existsSync(intakeFlag)) unlinkSync(intakeFlag);
+    db.event("board-builds", arg);
     return;
   }
   if (command === "scan") {
@@ -117,25 +534,121 @@ async function main() {
     console.log(await tick());
     return;
   }
-  if (command === "cycle") {
-    if (stopped()) return;
-    const path = join(data, "backlog.json");
+  if (command === "outcome" && arg) {
+    const minutes = Number(process.argv[4]),
+      defects = Number(process.argv[5]);
     if (
-      !existsSync(path) ||
-      Date.now() - Date.parse(JSON.parse(readFileSync(path, "utf8")).at) >
-        30 * 60000
+      !Number.isSafeInteger(minutes) ||
+      minutes < 0 ||
+      !Number.isSafeInteger(defects) ||
+      defects < 0 ||
+      !db.db
+        .prepare("SELECT 1 FROM deliveries WHERE root=? AND stage='merged'")
+        .get(arg)
+    )
+      throw Error("Use outcome MERGED_ROOT TOTAL_MINUTES DEFECT_COUNT");
+    db.db
+      .prepare("INSERT OR REPLACE INTO controls VALUES(?,?)")
+      .run("outcome:" + arg, JSON.stringify({ minutes, defects }));
+    return;
+  }
+  if (command === "goal" && arg) {
+    registerGoal(db, JSON.parse(readFileSync(arg, "utf8")));
+    return;
+  }
+  if (command === "recover-patches" && arg) {
+    const apply = process.argv[4] === "--deliver";
+    if (process.argv[4] && !apply)
+      throw Error("Use recover-patches FILE [--deliver]");
+    console.log(
+      prepareRecovery(db, JSON.parse(readFileSync(arg, "utf8")), apply),
+    );
+    return;
+  }
+  if (command === "reconcile" && arg) {
+    adopt(db, arg);
+    return;
+  }
+  if (command === "work") {
+    if (stopped()) return;
+    const result = await tick(1);
+    if (!/ (?:review|complete|ready|held)$/.test(result)) process.exitCode = 3;
+    return;
+  }
+  if (command === "strategize") {
+    if (!stopped()) {
+      if (!arg) replenish(db);
+      strategize(db, arg);
+    }
+    return;
+  }
+  if (command === "refresh") {
+    await reconcile(db, () => !stopped() && deliveryEnabled());
+    return;
+  }
+  if (command === "integrate") {
+    advance(db, () => !stopped() && deliveryEnabled(), Date.now() + 45000);
+    return;
+  }
+  if (command === "cycle" || command === "discover") {
+    if (stopped()) return;
+    const start = Date.now();
+    wakeRetries(db, start);
+    db.event("cycle", "started");
+    const active = () => deliveryEnabled() && !stopped();
+    if (command === "cycle") advance(db, active, start + 3 * 60000);
+    const enabled = () =>
+      !stopped() && existsSync(intakeFlag) && Date.now() - start < 5 * 60000;
+    if (enabled()) {
+      for (const item of intake(db, enabled))
+        if (item.decision)
+          db.event(
+            item.project,
+            "Intake " +
+              (item.issue ? "#" + item.issue + " " : "") +
+              item.decision,
+          );
+    }
+    const path = join(data, "backlog.json");
+    let lastScan = NaN;
+    try {
+      if (existsSync(path))
+        lastScan = Date.parse(JSON.parse(readFileSync(path, "utf8")).at);
+    } catch {
+      db.event("scan", "Unreadable snapshot. Refreshing.");
+    }
+    if (
+      !Number.isFinite(lastScan) ||
+      lastScan > start ||
+      start - lastScan >= 30 * 60000
     ) {
-      scan();
+      const snapshot = scan();
+      for (const item of snapshot) {
+        if ("error" in item) db.event(item.project, item.error);
+      }
       watch(db);
     }
-    const value = await tick();
+    if (command === "discover") return;
+    const value = await tick(4, start);
     db.event("cycle", value);
+    // Publish a newly reviewed change promptly. Poll CI once per cycle.
+    advance(db, active, start + 65 * 60000, true);
     return;
   }
   if (command === "status") {
     console.log(
       "Mode:",
       stopped() ? "paused" : "active",
+      "Board builds:",
+      existsSync(intakeFlag) ? "on" : "off",
+      "Delivery:",
+      deliveryEnabled() ? "on" : "off",
+      "Unread:",
+      db.db.prepare("SELECT count(*) AS n FROM pending_notices").get()?.n,
+      "Service:",
+      db.db
+        .prepare("SELECT phase FROM pulses WHERE id='@supervisor' AND at>?")
+        .get(Date.now() - 90000)?.phase ?? "offline",
       "Cutoff:",
       new Date(cutoff).toISOString(),
     );
@@ -145,7 +658,8 @@ async function main() {
         const row = rows.find((r) => r.lane === lane);
         return {
           lane,
-          remaining: row
+          routing: db.routes()?.includes(lane) ? "native" : "inactive",
+          lastKnownRemaining: row
             ? JSON.parse(String(row.reading))
                 .map(
                   (w: Meter["windows"][number]) =>
@@ -163,6 +677,13 @@ async function main() {
     console.table(
       db.db
         .prepare(
+          "SELECT job,stage,attempt,pr,branch FROM deliveries ORDER BY updated DESC LIMIT 20",
+        )
+        .all(),
+    );
+    console.table(
+      db.db
+        .prepare(
           "SELECT datetime(time/1000,'unixepoch','localtime') AS time,job,detail FROM events ORDER BY rowid DESC LIMIT 6",
         )
         .all(),
@@ -170,7 +691,7 @@ async function main() {
     return;
   }
   throw Error(
-    "Use status, scan, enroll LANE, add FILE, tick, cycle, stop or resume",
+    "Use status, report, meters, handoffs, strategize [PROJECT], goal FILE, reconcile JOB, inbox [all | ack ID], delivery on|off, check-github, check-routes [--all], connect-all [--resume], connect LANE, disable LANE, once LANE JOB, scan, plan, board-builds on|off, add FILE [--deliver | --reviewed-manifest], recover-patches FILE [--deliver], reverify JOB, tick, cycle, stop or resume",
   );
 }
 try {
@@ -178,8 +699,16 @@ try {
 } catch (e) {
   const msg = e instanceof Error ? e.message.slice(0, 300) : "command failed";
   db.event("error", msg);
+  if (
+    ["cycle", "integrate", "strategize", "refresh", "discover"].includes(
+      command,
+    ) &&
+    !msg.startsWith("Worker failed.")
+  )
+    db.notice("cycle", "Scheduler failed. Check status.");
   console.error(msg);
   process.exitCode = 1;
 } finally {
+  if (command === "cycle" && !stopped()) notify(db);
   db.db.close();
 }

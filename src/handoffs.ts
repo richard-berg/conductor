@@ -1,0 +1,191 @@
+import { run } from "./host.ts";
+import { author } from "./identity.ts";
+import { projects, type Project } from "./policy.ts";
+import type { Queue } from "./state.ts";
+
+type Handoff = {
+  job: string;
+  project: Project;
+  pr: number;
+  branch: string;
+  head: string;
+  stage: "held" | "closed";
+  updated: number;
+  manual: number;
+};
+type Remote = {
+  number: number;
+  user: { login: string };
+  head: { ref: string; sha: string; repo: { full_name: string } };
+  base: { ref: string; repo: { full_name: string } };
+  state: string;
+  merged: boolean;
+  draft: boolean;
+  mergeable_state: string;
+  merged_at: string | null;
+  closed_at: string | null;
+  merge_commit_sha: string | null;
+};
+// Use the operator's read session. No publisher token and no GitHub writes.
+// Review comments, PR prose and movement on main are expected during handoff.
+function fetchPull(project: Project, pr: number): Remote {
+  return JSON.parse(
+    run(
+      "gh",
+      [
+        "api",
+        "--hostname",
+        "github.com",
+        "--method",
+        "GET",
+        "repos/richard-berg/" + project + "/pulls/" + pr,
+      ],
+      undefined,
+      15000,
+    ),
+  );
+}
+type Observation = { state: string; at?: number; sha?: string };
+function observe(
+  d: Handoff,
+  p: Remote,
+  expected: string,
+  now: number,
+): Observation {
+  const repo = "richard-berg/" + d.project;
+  if (
+    !/^[a-f0-9]{40}$/.test(d.head) ||
+    !/^conductor\/[a-f0-9]{24}$/.test(d.branch) ||
+    p.number !== d.pr ||
+    p.user?.login !== expected ||
+    p.head?.repo?.full_name !== repo ||
+    p.base?.repo?.full_name !== repo ||
+    p.base.ref !== "main" ||
+    p.head.ref !== d.branch ||
+    p.head.sha !== d.head
+  )
+    return { state: "changed" };
+  if (
+    p.state === "open" &&
+    p.merged === false &&
+    p.merged_at === null &&
+    p.closed_at === null
+  )
+    return {
+      state: p.draft
+        ? "draft"
+        : p.mergeable_state === "clean"
+          ? "open"
+          : "check PR",
+    };
+  if (p.state !== "closed" || typeof p.merged !== "boolean" || !p.closed_at)
+    throw Error("Inconsistent PR");
+  // Unmerged PRs can have a synthetic merge_commit_sha. Only merged=true
+  // and a matching reviewed head, merge timestamp and commit prove a merge.
+  if (
+    p.merged
+      ? !p.merged_at || !/^[0-9a-f]{40}$/.test(p.merge_commit_sha ?? "")
+      : p.merged_at !== null
+  )
+    throw Error("Incomplete PR result");
+  const at = Date.parse(p.merged ? p.merged_at! : p.closed_at);
+  if (!Number.isFinite(at) || at <= 0 || at > now + 60000)
+    throw Error("Invalid PR timestamp");
+  return p.merged
+    ? { state: "merged", at, sha: p.merge_commit_sha! }
+    : { state: "closed", at };
+}
+
+export function reconcileHandoffs(
+  q: Queue,
+  active: () => boolean,
+  read = fetchPull,
+  clock = Date.now,
+  expected = author(),
+) {
+  const start = clock();
+  const rows = q.db
+    .prepare(
+      `SELECT d.job,d.project,d.pr,d.branch,d.head,d.stage,d.updated,
+ EXISTS(SELECT 1 FROM events e WHERE e.job=d.job AND e.detail='Green PR requires operator approval and merge https://github.com/richard-berg/'||d.project||'/pull/'||d.pr) AS manual
+ FROM deliveries d LEFT JOIN pull_status s ON d.job=s.job
+ WHERE d.pr IS NOT NULL AND d.head IS NOT NULL
+ AND (d.stage='held' OR (d.stage='closed' AND d.updated>? AND coalesce(s.checked,0)<?))
+ AND d.project NOT IN (SELECT project FROM paused_projects)
+ ORDER BY coalesce(s.checked,0),d.updated`,
+    )
+    .all(start - 7 * 86400000, start - 15 * 60000) as Handoff[];
+  let checked = 0,
+    resolved = 0;
+  for (const d of rows) {
+    if (!active() || clock() - start >= 45000) break;
+    if (
+      !Object.hasOwn(projects, d.project) ||
+      !Number.isSafeInteger(d.pr) ||
+      d.pr < 1 ||
+      q.paused(d.project)
+    )
+      continue;
+    const begun = clock();
+    let result: Observation;
+    try {
+      result = observe(d, read(d.project, d.pr), expected, clock());
+    } catch {
+      result = { state: "unavailable" };
+    }
+    if (!active()) break;
+    q.tx(() => {
+      if (
+        q.paused(d.project) ||
+        !q.db
+          .prepare(
+            "SELECT 1 FROM deliveries WHERE job=? AND project=? AND pr=? AND head=? AND branch=? AND stage=? AND updated=?",
+          )
+          .get(d.job, d.project, d.pr, d.head, d.branch, d.stage, d.updated)
+      )
+        return;
+      const prior = q.db
+        .prepare("SELECT * FROM pull_status WHERE job=?")
+        .get(d.job);
+      if (prior && Number(prior.checked) > begun) return;
+      const now = clock(),
+        state = result.state;
+      const verified =
+        state === "unavailable" || state === "changed"
+          ? (prior?.verified ?? null)
+          : now;
+      q.db
+        .prepare("INSERT OR REPLACE INTO pull_status VALUES(?,?,?,?)")
+        .run(d.job, now, state, verified);
+      checked++;
+      if (state !== prior?.state) {
+        if (state === "changed")
+          q.notice(
+            d.job,
+            "PR identity or reviewed head changed. Inspect PR #" + d.pr,
+          );
+        else q.event(d.job, "GitHub PR #" + d.pr + " " + state);
+      }
+      // Other holds (including interrupted writes) retain their safety gate.
+      if (!d.manual || state === "unavailable" || state === "changed") return;
+      const next = state === "merged" || state === "closed" ? state : "held";
+      if (next === d.stage) return;
+      q.db
+        .prepare("UPDATE deliveries SET stage=?,updated=? WHERE job=?")
+        .run(next, result.at ?? now, d.job);
+      if (state === "merged")
+        q.event(d.job, "Confirmed external merge on GitHub " + result.sha);
+      else
+        q.notice(
+          d.job,
+          "PR #" +
+            d.pr +
+            (next === "closed"
+              ? " closed without merge"
+              : " reopened for manual review"),
+        );
+      resolved++;
+    });
+  }
+  return { checked, resolved };
+}

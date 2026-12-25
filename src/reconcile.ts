@@ -1,0 +1,274 @@
+import { restored } from "./recovery.ts";
+import { execFileSync } from "node:child_process";
+import { readFileSync, mkdirSync, existsSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { Queue } from "./state.ts";
+import { checkTask, type Task } from "./policy.ts";
+import { env } from "./host.ts";
+import { trustedTip, assertBoardCurrent, prepare } from "./intake.ts";
+import {
+  candidate,
+  sealedPatch,
+  digest,
+  inspect,
+  github,
+} from "./publisher.ts";
+import { assertCurrent, reports, work, verify, checkout } from "./projects.ts";
+import { flow, onOutcome, current, initialBase } from "./delivery.ts";
+import { schedulePanel } from "./quality.ts";
+
+export function refreshed(t: Task, base: string): Task {
+  const generation = (t.generation ?? 0) + 1;
+  const lineage = t.lineage ?? t.id;
+  if (t.kind !== "build" || generation > 3 || t.base === base)
+    throw Error("Reconciliation budget exhausted or invalid base");
+  const task = {
+    ...t,
+    base,
+    generation,
+    lineage,
+    id: "refresh-" + digest(t.id + ":" + base).slice(0, 28),
+    priority: 0,
+  };
+  checkTask(task);
+  return task;
+}
+// Explicit opt-in for a historical LOCAL artifact. No delivery authorization
+// is inferred, even if the original had a board issue.
+export function adopt(q: Queue, id: string) {
+  const r = q.db
+    .prepare(
+      "SELECT task,status,reason FROM jobs WHERE id=? AND status IN ('held','ready')",
+    )
+    .get(id);
+  if (
+    !r ||
+    (r.status === "held" && !String(r.reason).startsWith("Base changed"))
+  )
+    throw Error("Expected a stale verified build");
+  const t: Task = JSON.parse(String(r.task));
+  if (t.kind !== "build") throw Error("Expected build");
+  const existing = flow(q, t);
+  if (existing) {
+    if (
+      !existing.digest ||
+      existing.root !== id ||
+      existing.stage !== "held" ||
+      existing.pr ||
+      existing.head ||
+      !q.db.prepare("SELECT 1 FROM controls WHERE name=?").get("local:" + id)
+    )
+      throw Error("Only unpublished local rechecks are eligible");
+    const patch = sealedPatch(t, existing.digest);
+    candidate(t, patch);
+    if (trustedTip(t.project) === t.base) throw Error("Main unchanged");
+    if (
+      !q.db
+        .prepare(
+          "UPDATE deliveries SET stage='refresh',updated=? WHERE root=? AND job=? AND stage='held' AND pr IS NULL AND head IS NULL AND digest=?",
+        )
+        .run(Date.now(), id, id, existing.digest).changes
+    )
+      throw Error("Local recheck changed");
+    q.event(id, "Retry local reconciliation");
+    return;
+  }
+  const patch = readFileSync(join(reports(id), "changes.patch"), "utf8");
+  candidate(t, patch);
+  if (trustedTip(t.project) === t.base) throw Error("Main unchanged");
+  q.tx(() => {
+    onOutcome(q, t, "review", patch, undefined, true);
+    q.db.prepare("UPDATE deliveries SET stage='refresh' WHERE job=?").run(id);
+    q.db.prepare("INSERT INTO controls VALUES(?,?)").run("local:" + id, "true");
+  });
+}
+export async function reconcile(q: Queue, active: () => boolean) {
+  if (!active()) return;
+  // Only image preflight can enter this state, before replay creates a checkout.
+  q.db
+    .prepare(
+      "UPDATE deliveries SET stage='refresh',updated=? WHERE stage='image-wait' AND updated<? AND project NOT IN (SELECT project FROM paused_projects)",
+    )
+    .run(Date.now(), Date.now() - 300000);
+  const row = q.db
+    .prepare(
+      "SELECT d.job,j.task FROM deliveries d JOIN jobs j ON j.id=d.job WHERE stage='refresh' AND d.project NOT IN (SELECT project FROM paused_projects) AND d.project NOT IN (SELECT project FROM jobs WHERE status IN ('running','verifying')) ORDER BY updated LIMIT 1",
+    )
+    .get();
+  if (!row || !active()) return;
+  const previous: Task = JSON.parse(String(row.task));
+  const f = flow(q, previous)!;
+  let id = f.job;
+  if (
+    !q.db
+      .prepare(
+        `UPDATE deliveries SET stage='replaying',updated=? WHERE job=? AND stage='refresh'
+         AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.project=deliveries.project AND j.status IN ('running','verifying'))
+         AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.stage='replaying')
+         AND (SELECT count(*) FROM jobs WHERE status IN ('running','verifying')) < 7`,
+      )
+      .run(Date.now(), id).changes
+  )
+    return;
+  try {
+    const base = trustedTip(previous.project);
+    const grant = q.db
+      .prepare("SELECT value FROM controls WHERE name=?")
+      .get("restore:" + previous.id);
+    const recovery = grant ? JSON.parse(String(grant.value)) : undefined;
+    const correction = q.db
+      .prepare("SELECT value FROM controls WHERE name=?")
+      .get("correction:" + previous.id);
+    const feedback = correction
+      ? String(correction.value)
+      : recovery?.extension
+        ? "Update this verified historical patch to meet the new operator requirements, including additional regression tests. Keep the existing fixes."
+        : undefined;
+    if (
+      recovery &&
+      (recovery.hash !== f.digest || f.root !== previous.id || f.pr)
+    )
+      throw Error("Stale recovery grant");
+    const t = refreshed(
+      recovery ? restored(previous, recovery) : previous,
+      base,
+    );
+    const gate = () => {
+      if (t.boardDigest) assertBoardCurrent(t, f);
+      else assertCurrent(t);
+    };
+    gate();
+    if (f.pr)
+      inspect(
+        {
+          ...f,
+          base,
+          initialBase: initialBase(q, f.root) ?? previous.base,
+          ...(t.issue ? { issue: t.issue } : {}),
+        },
+        github(t.project, active),
+      );
+    const patch = sealedPatch(previous, f.digest!);
+    const ready = prepare(q, t, true);
+    if (ready === "needs reviewed validation image") {
+      q.db
+        .prepare(
+          "UPDATE deliveries SET stage='image-wait',updated=? WHERE job=? AND stage='replaying'",
+        )
+        .run(Date.now(), id);
+      if (
+        q.db
+          .prepare("INSERT OR IGNORE INTO controls VALUES(?,?)")
+          .run("waiting:" + id + ":" + base, "true").changes
+      )
+        q.notice(id, "Waiting for reviewed image on " + base);
+      return;
+    }
+    if (ready !== "eligible") throw Error(ready);
+    if (!active() || q.paused(t.project)) throw Error("Reconciliation paused");
+    if (q.db.prepare("SELECT id FROM jobs WHERE id=?").get(t.id))
+      throw Error("Reconciliation already exists");
+    let clean = true;
+    try {
+      candidate(t, patch, work(previous.id));
+    } catch {
+      clean = false;
+    }
+    if (clean) {
+      checkout(t);
+      mkdirSync(reports(t.id), { recursive: true });
+      const priorReport = join(reports(previous.id), "result.md");
+      if (existsSync(priorReport))
+        writeFileSync(
+          join(reports(t.id), "result.md"),
+          "Historical builder report for " +
+            previous.base +
+            ". Observations and timings predate the refreshed revision.\n" +
+            readFileSync(priorReport, "utf8").slice(0, 20000),
+        );
+    }
+    if (!clean && (f.attempt >= 2 || f.pr))
+      throw Error(
+        "Conflict requires review of published branch or exhausted repairs",
+      );
+    if (clean)
+      execFileSync("git", ["apply", "--whitespace=error", "-"], {
+        cwd: work(t.id),
+        env: env(),
+        input: patch,
+        stdio: "pipe",
+        windowsHide: true,
+      });
+    const register = () => {
+      q.add(t);
+      if (clean)
+        q.db.prepare("UPDATE jobs SET status='held' WHERE id=?").run(t.id);
+      q.db
+        .prepare("INSERT INTO integrations VALUES(?,?,?,?)")
+        .run(t.id, previous.id, f.digest!, clean ? "replay" : "conflict");
+      if (f.pr)
+        q.db
+          .prepare("INSERT OR IGNORE INTO controls VALUES(?,?)")
+          .run("base:" + f.root, previous.base);
+      const changed = q.db
+        .prepare(
+          "UPDATE deliveries SET job=?,stage='repairing',feedback=?,attempt=attempt+?,digest=NULL,updated=? WHERE job=? AND stage='replaying'",
+        )
+        .run(
+          t.id,
+          clean
+            ? null
+            : (feedback ??
+                "Reconcile a conflicting change with current main.") +
+                " Previous patch:\n" +
+                patch,
+          clean ? 0 : 1,
+          Date.now(),
+          id,
+        );
+      if (!changed.changes) throw Error("Lost integration ownership");
+    };
+    if (clean) {
+      let actual = "";
+      await q.reverify(
+        t.id,
+        async () => {
+          id = t.id;
+          current(q, t);
+          actual = await verify(t);
+          current(q, t);
+        },
+        () => {
+          onOutcome(q, t, "review", actual);
+          if (feedback) {
+            q.db
+              .prepare(
+                "UPDATE deliveries SET stage='repair',feedback=? WHERE job=? AND stage='review'",
+              )
+              .run(feedback, t.id);
+          } else schedulePanel(q, t);
+        },
+        register,
+      );
+    } else q.tx(register);
+    q.event(
+      t.id,
+      "Reconciled " +
+        previous.id +
+        " against " +
+        base.slice(0, 12) +
+        (clean ? " with fresh tests" : " via bounded correction"),
+    );
+  } catch (e) {
+    q.db
+      .prepare("UPDATE deliveries SET stage='held',updated=? WHERE job=?")
+      .run(Date.now(), id);
+    q.notice(
+      id,
+      "Reconciliation held. " +
+        (e instanceof Error
+          ? e.message.split("\n")[0]!.slice(0, 150)
+          : "Inspect artifacts"),
+    );
+  }
+}

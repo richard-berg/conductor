@@ -1,0 +1,22 @@
+{
+  "name": "Conductor TypeScript worker",
+  "image": "${localEnv:CONDUCTOR_WORKER_IMAGE}",
+  "workspaceMount": "type=tmpfs,target=/tmp,tmpfs-size=1073741824,tmpfs-mode=1777",
+  "workspaceFolder": "/source",
+  "containerUser": "nobody",
+  "updateRemoteUserUID": false,
+  "overrideCommand": true,
+  "containerEnv": { "HOME": "/tmp", "TMPDIR": "/source/node_modules/.tmp" },
+  "runArgs": [
+    "--rm",
+    "--pull=never",
+    "--network=none",
+    "--read-only",
+    "--tmpfs=/source:rw,nosuid,nodev,exec,size=2g,mode=1777",
+    "--cap-drop=ALL",
+    "--security-opt=no-new-privileges",
+    "--pids-limit=1024",
+    "--memory=10g",
+    "--cpus=8"
+  ]
+}

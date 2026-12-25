@@ -1,0 +1,480 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Queue } from "../src/state.ts";
+import { checks } from "../src/github.ts";
+import {
+  advance,
+  buildContext,
+  flow,
+  onOutcome,
+  repair,
+} from "../src/delivery.ts";
+import { notify } from "../src/notify.ts";
+import {
+  assessCI,
+  assertPull,
+  candidate,
+  checkPythonChanges,
+  ci,
+  description,
+  digest,
+  merge,
+  publish,
+  type Check,
+  type Pull,
+  type Target,
+} from "../src/publisher.ts";
+import type { Task } from "../src/policy.ts";
+import { testEvidence } from "../src/projects.ts";
+test("Python publication protects test contracts and operator tooling", () => {
+  checkPythonChanges("3\t1\tfunction_app.py\n8\t0\ttest_end_to_end.py\n");
+  for (const stats of [
+    "8\t1\ttest_end_to_end.py",
+    "-\t-\ttest_report.py",
+    "1\t0\tfake_cloud.py",
+    "2\t1\tsetup_webhooks.py",
+    "2\t1\t.github/workflows/ci.yml",
+  ])
+    assert.throws(() => checkPythonChanges(stats));
+});
+test("Python local verification enforces each CI test floor with no skips", () => {
+  for (const project of ["monday-to-azure", "cantori-attendance"] as const) {
+    const min = project === "monday-to-azure" ? 30 : 40;
+    const log = "Ran " + min + " tests in 1.3s\nOK\n";
+    assert.ok(testEvidence(project, log));
+    assert.equal(
+      testEvidence(project, log.replace(String(min), String(min - 1))),
+      undefined,
+    );
+    assert.equal(
+      testEvidence(project, log.replace("OK", "OK (skipped=1)")),
+      undefined,
+    );
+  }
+});
+
+const base = "a".repeat(40),
+  head = "b".repeat(40),
+  tree = "c".repeat(40);
+const path = "packages/synthetic/src/generate.ts";
+const t: Task = {
+  id: "test-scope",
+  project: "tactus",
+  kind: "build",
+  paths: [path],
+  base,
+  priority: 1,
+  objective: "Verify",
+  publish: true,
+};
+const target: Target = {
+  project: "tactus",
+  root: t.id,
+  branch: "conductor/" + "1".repeat(24),
+  pr: 73,
+  head,
+  tree,
+  base,
+  issue: 1,
+};
+const repo = { full_name: "richard-berg/tactus" };
+const pr: Pull = {
+  number: 73,
+  ...description(target),
+  state: "open",
+  user: { login: "richard-berg" },
+  draft: false,
+  merged: false,
+  base: { ref: "main", sha: base, repo },
+  head: { ref: target.branch, sha: head, repo },
+  labels: [],
+  assignees: [],
+  comments: 0,
+  review_comments: 0,
+  mergeable: true,
+  mergeable_state: "clean",
+};
+const runs: Check[] = checks.tactus.map((name, i) => ({
+  name,
+  id: i + 1,
+  head_sha: head,
+  status: "completed",
+  conclusion: "success",
+  app: { id: 15368 },
+}));
+function endpoint(
+  fn: (url: string, method?: string, body?: unknown) => unknown,
+) {
+  return <T>(url: string, method?: string, body?: unknown) =>
+    fn(url, method, body) as T;
+}
+function remote(url: string): unknown {
+  if (url === "pulls/73") return pr;
+  if (url === "pulls/73/reviews") return [];
+  if (url === "git/commits/" + head) return { tree: { sha: tree } };
+  if (url === "commits/main") return { sha: base };
+  throw Error("Unexpected endpoint " + url);
+}
+test("publication creates a fresh branch from the pin, compares the exact tree and opens one PR", () => {
+  let calls = 0;
+  const files = { tree, additions: [{ path, contents: "eA==" }] };
+  const api = endpoint((url, method, body) => {
+    assert.equal(method, "POST");
+    calls++;
+    if (url === "git/refs") {
+      assert.deepEqual(body, { ref: "refs/heads/" + target.branch, sha: base });
+      return {};
+    }
+    if (url === "graphql") {
+      const {
+        variables: { input },
+      } = body as {
+        variables: { input: { expectedHeadOid: string; fileChanges: unknown } };
+      };
+      assert.equal(input.expectedHeadOid, base);
+      assert.deepEqual(input.fileChanges, { additions: files.additions });
+      return {
+        data: {
+          createCommitOnBranch: { commit: { oid: head, tree: { oid: tree } } },
+        },
+      };
+    }
+    assert.equal(url, "pulls");
+    assert.deepEqual(body, {
+      head: target.branch,
+      base: "main",
+      ...description(target),
+    });
+    return pr;
+  });
+  const fresh = { ...target, pr: null, head: null, tree: null };
+  assert.deepEqual(publish(fresh, files, api), { head, tree, pr: 73 });
+  assert.equal(calls, 3);
+  assert.throws(
+    () => publish(fresh, { ...files, tree: base }, api),
+    /tree mismatch/,
+  );
+  assert.throws(
+    () => publish({ ...fresh, branch: "main" }, files, api),
+    /branch binding/,
+  );
+});
+test("CI fix appends to the owned PR with exact prior head and never silently drops paths", () => {
+  let writes = 0;
+  const api = endpoint((url, method, body) => {
+    if (url === "pulls/73/files?per_page=100") return [{ filename: path }];
+    if (url === "graphql") {
+      writes++;
+      assert.equal(method, "POST");
+      assert.match(
+        JSON.stringify(body),
+        new RegExp('"expectedHeadOid":"' + head + '"'),
+      );
+      return {
+        data: {
+          createCommitOnBranch: { commit: { oid: base, tree: { oid: head } } },
+        },
+      };
+    }
+    return remote(url);
+  });
+  assert.throws(
+    () => publish(target, { tree: head, additions: [] }, api),
+    /drops/,
+  );
+  assert.equal(
+    publish(
+      target,
+      { tree: head, additions: [{ path, contents: "eA==" }] },
+      api,
+    ).pr,
+    73,
+  );
+  assert.equal(writes, 1);
+});
+test("external changes, reviews, drafts, labels, comments and forks block writes", () => {
+  for (const p of [
+    { ...pr, body: "changed" },
+    { ...pr, draft: true },
+    { ...pr, labels: [{}] },
+    { ...pr, comments: 1 },
+    { ...pr, head: { ...pr.head, sha: base } },
+    { ...pr, head: { ...pr.head, repo: { full_name: "fork" } } },
+    { ...pr, base: { ...pr.base, sha: head } },
+    { ...pr, user: { login: "renovate" } },
+  ]) {
+    assert.throws(() => assertPull(target, p));
+  }
+  assert.throws(
+    () =>
+      merge(
+        target,
+        endpoint((url) => (url.endsWith("reviews") ? [{}] : remote(url))),
+      ),
+    /external review/,
+  );
+  assert.throws(
+    () =>
+      merge(
+        target,
+        endpoint((url) =>
+          url === "commits/main" ? { sha: head } : remote(url),
+        ),
+      ),
+    /changed/,
+  );
+});
+test("only complete, genuine and successful CI can merge", () => {
+  const check = (r: Check[]) => assessCI("tactus", head, pr, r).kind;
+  const changed = (delta: Partial<Check>) =>
+    check([{ ...runs[0]!, ...delta }, ...runs.slice(1)]);
+  assert.equal(check(runs), "merge");
+  assert.equal(check([]), "wait");
+  assert.equal(changed({ status: "queued", conclusion: null }), "wait");
+  assert.equal(changed({ conclusion: "failure" }), "repair");
+  for (const delta of [
+    { conclusion: "skipped" },
+    { conclusion: "cancelled" },
+    { app: { id: 9 } },
+    { head_sha: base },
+  ])
+    assert.equal(changed(delta), "operator");
+  assert.equal(check([...runs, runs[0]!]), "operator");
+  assert.equal(
+    check([...runs, { ...runs[0]!, name: "CodeQL", conclusion: "failure" }]),
+    "operator",
+  );
+  assert.equal(
+    assessCI("tactus", head, { ...pr, mergeable_state: "blocked" }, runs).kind,
+    "wait",
+  );
+});
+test("bounded check annotations are passed to repairs without full logs", () => {
+  const red = [{ ...runs[0]!, conclusion: "failure" }, ...runs.slice(1)];
+  const result = ci(
+    target,
+    endpoint((url) => {
+      if (url.includes("check-runs?"))
+        return { check_runs: red, total_count: red.length };
+      if (url.includes("annotations"))
+        return [
+          {
+            path,
+            start_line: 19,
+            annotation_level: "failure",
+            message: "diagnostic",
+          },
+          {
+            path: ".env",
+            start_line: 1,
+            message: "omit",
+            annotation_level: "failure",
+          },
+        ];
+      return remote(url);
+    }),
+  );
+  assert.equal(result.kind, "repair");
+  assert.match(result.reason, /diagnostic/);
+  assert.doesNotMatch(result.reason, /omit/);
+});
+test("normal squash is bound to the reviewed head and resulting tree and parent", () => {
+  let writes = 0;
+  const api = endpoint((url, method, body) => {
+    if (url === "pulls/73/merge") {
+      writes++;
+      assert.equal(method, "PUT");
+      assert.deepEqual(body, { sha: head, merge_method: "squash" });
+      return { merged: true, sha: "landed" };
+    }
+    if (url === "git/commits/landed")
+      return { tree: { sha: tree }, parents: [{ sha: base }] };
+    return remote(url);
+  });
+  assert.equal(merge(target, api), "landed");
+  assert.throws(() => merge({ ...target, project: "cantori-attendance" }, api));
+  assert.equal(writes, 1);
+});
+test("both Python projects can repair annotated failures and land approved green PRs", () => {
+  for (const project of ["cantori-attendance", "monday-to-azure"] as const) {
+    const dest = { ...target, project };
+    const repo = { full_name: "richard-berg/" + project };
+    const pull = {
+      ...pr,
+      base: { ...pr.base, repo },
+      head: { ...pr.head, repo },
+    };
+    const checksForRepo = ["test", "lint", "typecheck"].map((name) => ({
+      ...runs[0]!,
+      name,
+    }));
+    let red = true;
+    const api = endpoint((url, method, body) => {
+      if (url === "pulls/73") return pull;
+      if (url.endsWith("/check-runs?per_page=100"))
+        return {
+          total_count: 3,
+          check_runs: checksForRepo.map((r) =>
+            red && r.name === "lint" ? { ...r, conclusion: "failure" } : r,
+          ),
+        };
+      if (url.includes("/annotations?"))
+        return [
+          {
+            path: "function_app.py",
+            start_line: 12,
+            annotation_level: "failure",
+            message: "undefined name",
+          },
+        ];
+      if (url === "pulls/73/merge") {
+        assert.equal(method, "PUT");
+        assert.deepEqual(body, { sha: head, merge_method: "squash" });
+        return { merged: true, sha: "merged" };
+      }
+      if (url === "git/commits/merged")
+        return { tree: { sha: tree }, parents: [{ sha: base }] };
+      return remote(url);
+    });
+    const failure = ci(dest, api);
+    assert.equal(failure.kind, "repair");
+    assert.match(failure.reason, /function_app\.py:12/);
+    red = false;
+    assert.equal(ci(dest, api).kind, "merge");
+    assert.equal(merge(dest, api), "merged");
+  }
+});
+const reviewer = (build: Task): Task => ({
+  ...build,
+  id: build.id + "-review",
+  kind: "review",
+  parent: build.id,
+});
+test("repair retains the original scope, needs fresh verification and review and stops after two attempts", () => {
+  const q = new Queue(":memory:");
+  let task = t;
+  q.add(t);
+  for (let n = 0; n <= 2; n++) {
+    const patch = "verified " + n;
+    onOutcome(q, task, "review", patch, undefined, true);
+    onOutcome(q, reviewer(task), "held", "", {
+      verdict: "changes",
+      report: "fix regression",
+      disposition: "repair",
+    });
+    const f = flow(q, task)!;
+    assert.equal(f.stage, "repair");
+    assert.equal(f.attempt, n);
+    assert.throws(() => repair(q, task, f, f.feedback!, "other"));
+    repair(q, task, f, f.feedback!, patch);
+    if (n === 2) {
+      assert.equal(flow(q, task)?.stage, "held");
+      break;
+    }
+    task = JSON.parse(
+      String(
+        q.db.prepare("SELECT task FROM jobs ORDER BY rowid DESC LIMIT 1").get()!
+          .task,
+      ),
+    );
+    assert.deepEqual({ ...task, id: t.id, priority: t.priority }, t);
+    assert.match(buildContext(q, task), /fix regression/);
+    assert.equal(flow(q, task)?.digest, null);
+  }
+  assert.equal(q.db.prepare("SELECT count(*) AS n FROM notices").get()?.n, 1);
+  q.db.close();
+});
+test("no historical promotion, no publication for ordinary local approvals or operator decisions", () => {
+  for (const [active, local, disposition, expected] of [
+    [false, false, "low-risk", undefined],
+    [true, true, "low-risk", "local"],
+    [true, false, "operator", "held"],
+    [true, false, "low-risk", "publish"],
+  ] as const) {
+    const q = new Queue(":memory:");
+    const task = { ...t };
+    if (local) delete task.publish;
+    q.add(task);
+    onOutcome(q, task, "review", "patch", undefined, active);
+    onOutcome(q, reviewer(task), "ready", "", {
+      verdict: "approve",
+      report: "reviewed",
+      disposition,
+    });
+    assert.equal(flow(q, task)?.stage, expected);
+    if (active) assert.equal(flow(q, task)?.digest, digest("patch"));
+    q.db.close();
+  }
+});
+test("pause blocks delivery and interrupted remote writes are held, never replayed", () => {
+  const q = new Queue(":memory:");
+  q.add(t);
+  onOutcome(q, t, "review", "patch", undefined, true);
+  q.db.exec("UPDATE deliveries SET stage='publishing',updated=0");
+  advance(q, () => false);
+  assert.equal(flow(q, t)?.stage, "publishing");
+  advance(q, () => true);
+  assert.equal(flow(q, t)?.stage, "held");
+  advance(q, () => true);
+  let count = 0;
+  notify(q, (n) => {
+    count += n;
+    return false;
+  });
+  notify(q, (n) => {
+    count += n;
+    return true;
+  });
+  notify(q, (n) => {
+    count += n;
+    return true;
+  });
+  assert.equal(count, 2);
+  q.db.close();
+});
+test("reconstruct only reviewed files without staging unreviewed worktree bytes", () => {
+  const cwd = mkdtempSync(join(tmpdir(), "publication-"));
+  const git = (...args: string[]) =>
+    execFileSync("git", args, {
+      cwd,
+      stdio: "pipe",
+      windowsHide: true,
+      encoding: "utf8",
+    }).trim();
+  git("init", "-q");
+  git("config", "core.autocrlf", "false");
+  writeFileSync(join(cwd, "app.py"), "original\n");
+  git("add", "app.py");
+  git(
+    "-c",
+    "user.name=Fixture",
+    "-c",
+    "user.email=test@example.invalid",
+    "commit",
+    "-qm",
+    "base",
+  );
+  const task: Task = {
+    ...t,
+    project: "cantori-attendance",
+    base: git("rev-parse", "HEAD"),
+    paths: ["app.py"],
+  };
+  writeFileSync(join(cwd, "app.py"), "reviewed\n");
+  const patch = git("diff") + "\n";
+  writeFileSync(join(cwd, "app.py"), "different\n");
+  const c = candidate(task, patch, cwd);
+  assert.equal(
+    Buffer.from(c.additions[0]!.contents, "base64").toString(),
+    "reviewed\n",
+  );
+  assert.equal(git("diff", "--cached"), "");
+  assert.throws(
+    () => candidate({ ...task, paths: ["wrong.py"] }, patch, cwd),
+    /Unapproved/,
+  );
+});

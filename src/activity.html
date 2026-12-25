@@ -1,0 +1,1339 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Token activity · Conductor</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      :root {
+        color-scheme: dark;
+        --bg: #0c141e;
+        --panel: #131f2d;
+        --line: #263747;
+        --sub: #a0b5c7;
+        --mint: #64dfc0;
+        --ink: #edf5fc;
+      }
+      body {
+        margin: auto;
+        max-width: 1510px;
+        padding: 0 clamp(16px, 4vw, 62px) 40px;
+        background: var(--bg);
+        color: var(--ink);
+        font:
+          14px/1.45 system-ui,
+          sans-serif;
+        font-variant-numeric: tabular-nums;
+      }
+      header,
+      nav,
+      .row,
+      .filters,
+      .key,
+      .legend,
+      .range,
+      .group {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        flex-wrap: wrap;
+      }
+      header,
+      .row {
+        justify-content: space-between;
+      }
+      header {
+        border-bottom: 1px solid var(--line);
+        padding: 18px 0;
+        margin-bottom: 24px;
+      }
+      nav {
+        gap: 20px;
+      }
+      nav a {
+        color: var(--sub);
+        text-decoration: none;
+      }
+      nav b,
+      nav a:hover {
+        color: var(--mint);
+      }
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 9px;
+        font-size: 18px;
+        letter-spacing: -0.55px;
+        padding-right: 20px;
+        border-right: 1px solid var(--line);
+      }
+      .brand i {
+        width: 4px;
+        height: 21px;
+        border-radius: 2px;
+        margin: 0 7px;
+        background: var(--mint);
+        box-shadow:
+          -7px 4px 0 -0.5px #6f9afc,
+          7px -3px 0 -0.5px #ab91ff;
+      }
+      h1,
+      h2,
+      p {
+        margin: 0;
+      }
+      h1 {
+        font-size: 28px;
+        letter-spacing: -1px;
+        font-weight: 650;
+      }
+      h2 {
+        font-size: 16px;
+        font-weight: 600;
+        letter-spacing: -0.25px;
+      }
+      small,
+      .sub,
+      .key,
+      #stamp {
+        font-size: 13px;
+        color: var(--sub);
+      }
+      #stamp:before {
+        content: "";
+        display: inline-block;
+        height: 7px;
+        width: 7px;
+        border-radius: 50%;
+        background: var(--mint);
+        margin-right: 8px;
+      }
+      #stamp.error {
+        color: #ffb79e;
+      }
+      #stamp.error:before {
+        background: currentColor;
+      }
+      button,
+      select {
+        cursor: pointer;
+        color: inherit;
+        font: inherit;
+        border: 1px solid #354a60;
+        border-radius: 7px;
+        background: var(--panel);
+        padding: 7px 12px;
+      }
+      button:hover:not(:disabled),
+      select:hover {
+        border-color: var(--mint);
+      }
+      button:focus-visible,
+      select:focus-visible {
+        outline: 2px solid var(--mint);
+        outline-offset: 2px;
+      }
+      button:disabled {
+        cursor: default;
+        opacity: 0.45;
+      }
+      .range {
+        gap: 0;
+        border: 1px solid #354a60;
+        border-radius: 8px;
+        padding: 3px;
+        background: var(--panel);
+      }
+      .range button {
+        background: none;
+        border: 0;
+        color: var(--sub);
+        padding: 5px 15px;
+        font-weight: 550;
+      }
+      .range button:hover,
+      .range [aria-pressed="true"] {
+        color: var(--mint);
+        background: #204340;
+      }
+      .filters {
+        margin: 16px 0;
+        gap: 8px;
+        display: grid;
+        grid-template-columns: repeat(8, minmax(0, 1fr));
+      }
+      .filters select {
+        min-width: 0;
+        padding-inline: 8px;
+        text-overflow: ellipsis;
+      }
+      @media (max-width: 1200px) {
+        .filters {
+          grid-template-columns: repeat(4, minmax(0, 1fr));
+        }
+      }
+      #feeds {
+        margin: 16px 0 0;
+        color: var(--sub);
+        font-size: 13px;
+      }
+      #feeds summary {
+        cursor: pointer;
+      }
+      #feeds .row {
+        justify-content: flex-start;
+        gap: 8px 24px;
+        margin: 8px 0;
+      }
+      #feeds.stale {
+        color: #ffc589;
+      }
+      #workspace {
+        margin-top: 14px;
+        padding: 14px 18px;
+      }
+      #workspace strong {
+        color: var(--mint);
+      }
+      #workspace button {
+        font-size: 13px;
+        padding: 5px 10px;
+      }
+      #workspace button[aria-pressed="true"] {
+        background: #204340;
+        color: var(--mint);
+      }
+      #workspace small {
+        display: block;
+        margin-top: 6px;
+      }
+      #workspace .warn {
+        color: #ffc589;
+      }
+      #source {
+        color: var(--mint);
+      }
+      .rankings .row span {
+        overflow-wrap: anywhere;
+      }
+      select.active {
+        color: var(--mint);
+        border-color: #3d8e83;
+      }
+      #reset {
+        border-color: transparent;
+        background: none;
+        color: var(--mint);
+      }
+      .cards,
+      .rankings {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 14px;
+      }
+      .cards > div,
+      section {
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 12px;
+        padding: 18px 20px;
+      }
+      .cards strong {
+        display: block;
+        font-size: clamp(23px, 2.2vw, 32px);
+        font-weight: 610;
+        letter-spacing: -0.8px;
+        margin: 4px 0;
+      }
+      .cards > div:first-child strong {
+        color: var(--mint);
+      }
+      .timeline,
+      #runs,
+      .rankings {
+        margin-top: 14px;
+      }
+      .group {
+        gap: 8px;
+      }
+      #plot {
+        display: flex;
+        height: 218px;
+        position: relative;
+        margin: 18px 0 33px 55px;
+        isolation: isolate;
+      }
+      .grid {
+        position: absolute;
+        width: 100%;
+        border-top: 1px dashed #304255;
+        z-index: -1;
+      }
+      .grid span {
+        position: absolute;
+        right: calc(100% + 10px);
+        transform: translateY(-55%);
+        font-size: 12px;
+        color: var(--sub);
+      }
+      #plot button {
+        flex: 1;
+        min-width: 0;
+        position: relative;
+        background: transparent;
+        border: 0;
+        border-radius: 4px;
+        padding: 0 0.45%;
+        display: flex;
+        flex-direction: column-reverse;
+      }
+      #plot button:hover,
+      #plot button:focus-visible,
+      #plot button[aria-pressed="true"] {
+        background: #ffffff12;
+        outline: 1px solid #87e2dc;
+      }
+      .bar {
+        display: block;
+        width: 100%;
+      }
+      .bar:last-of-type {
+        border-radius: 4px 4px 0 0;
+      }
+      .tick {
+        position: absolute;
+        top: calc(100% + 7px);
+        left: 50%;
+        transform: translateX(-50%);
+        white-space: nowrap;
+        color: var(--sub);
+        font-size: 12px;
+      }
+      .legend {
+        gap: 8px 20px;
+        margin-top: 10px;
+      }
+      .key {
+        gap: 7px;
+      }
+      .dot {
+        display: inline-block;
+        width: 10px;
+        height: 10px;
+        border-radius: 3px;
+      }
+      #tip {
+        position: fixed;
+        pointer-events: none;
+        box-shadow: 0 10px 34px #0007;
+        border: 1px solid #466077;
+        z-index: 5;
+        background: #0b131cf7;
+        border-radius: 9px;
+        padding: 12px 15px;
+        max-width: 95vw;
+      }
+      #tip .row {
+        font-size: 13px;
+        margin-top: 5px;
+        gap: 18px;
+      }
+      #coverage {
+        margin-top: 14px;
+        border-top: 1px solid var(--line);
+        padding-top: 12px;
+      }
+      .rankings {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+      }
+      .rankings h2 {
+        margin-bottom: 12px;
+      }
+      .rankings button {
+        border: 1px solid transparent;
+        text-align: left;
+        display: block;
+        position: relative;
+        width: 100%;
+        font-size: 13px;
+        background: none;
+        padding: 7px 6px;
+        margin: 3px 0;
+        isolation: isolate;
+      }
+      .rankings .row {
+        gap: 4px;
+      }
+      .rankings i {
+        position: absolute;
+        inset: 0 auto 0 0;
+        border-left: 3px solid;
+        border-radius: 4px;
+        z-index: -1;
+      }
+      .rankings .sub {
+        display: inline-block;
+        text-align: right;
+        min-width: 43px;
+      }
+      #runs .row {
+        margin-bottom: 12px;
+      }
+      .scroll {
+        overflow: auto;
+      }
+      table {
+        border-collapse: collapse;
+        width: 100%;
+        text-align: right;
+        font-size: 13px;
+        white-space: nowrap;
+      }
+      td,
+      th {
+        padding: 11px 9px;
+        border-top: 1px solid var(--line);
+      }
+      th {
+        font-weight: 550;
+        color: var(--sub);
+      }
+      th:nth-child(-n + 5),
+      td:nth-child(-n + 5) {
+        text-align: left;
+      }
+      td:nth-child(2) {
+        max-width: 310px;
+        white-space: normal;
+        overflow-wrap: anywhere;
+        font:
+          12px/1.5 ui-monospace,
+          Consolas,
+          monospace;
+      }
+      td:nth-child(6) {
+        font-weight: 600;
+        color: var(--mint);
+      }
+      td.held {
+        color: #ffc589;
+      }
+      tbody tr:hover {
+        background: #1c2d40;
+      }
+      #runs footer {
+        margin-top: 14px;
+      }
+      #selection {
+        color: var(--mint);
+      }
+      footer {
+        color: var(--sub);
+        font-size: 13px;
+        margin-top: 18px;
+      }
+      @media (max-width: 1000px) {
+        .cards {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+        .rankings {
+          grid-template-columns: 1fr 1fr;
+        }
+        .rankings section:first-child {
+          grid-column: 1/-1;
+        }
+      }
+      @media (max-width: 650px) {
+        nav {
+          gap: 10px;
+        }
+        .brand {
+          padding-right: 10px;
+          font-size: 16px;
+        }
+        .cards,
+        .rankings {
+          gap: 8px;
+        }
+        .rankings {
+          grid-template-columns: 1fr;
+        }
+        .cards > div,
+        section {
+          padding: 13px;
+        }
+        .range button {
+          padding: 6px 13px;
+        }
+        .filters {
+          gap: 6px;
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+        #plot {
+          margin-left: 38px;
+          height: 175px;
+        }
+        .grid span {
+          right: calc(100% + 4px);
+        }
+        .legend {
+          gap: 5px 12px;
+        }
+        .group {
+          gap: 5px;
+        }
+        .tick,
+        .grid span {
+          font-size: 11px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <nav>
+        <strong class="brand"><i></i>Conductor</strong><a href="/">Operations</a
+        ><b>Activity</b>
+      </nav>
+      <span id="stamp" role="status">Connecting…</span>
+    </header>
+    <main>
+      <div class="row">
+        <div>
+          <h1>Token activity</h1>
+          <p class="sub" id="period"></p>
+        </div>
+        <div class="range" aria-label="Time range">
+          <button>1h</button><button>5h</button><button>24h</button
+          ><button>7d</button><button>30d</button>
+        </div>
+      </div>
+      <div class="filters">
+        <select id="source" aria-label="Filter by harness"></select>
+        <select id="provider" aria-label="Filter by provider"></select>
+        <select id="model" aria-label="Filter by model"></select>
+        <select id="environment" aria-label="Filter by environment"></select>
+        <select id="project" aria-label="Filter by project"></select>
+        <select id="account" aria-label="Filter by account"></select>
+        <select id="role" aria-label="Filter by role"></select>
+        <select id="status" aria-label="Filter by current status"></select>
+        <button id="reset">Reset filters</button>
+      </div>
+      <div class="cards" id="metrics"></div>
+      <section id="workspace" hidden>
+        <div class="row">
+          <div class="group">
+            <h2>OpenRouter workspace</h2>
+            <strong id="volume"></strong><span id="spend"></span>
+          </div>
+          <div class="group">
+            <button id="workspaceFilter">All workspace requests</button>
+            <button id="unmatchedFilter">Workspace only</button>
+          </div>
+        </div>
+        <small id="sync"></small>
+        <small id="comparison"></small>
+      </section>
+      <details id="feeds">
+        <summary>Checking local sessions…</summary>
+        <div class="row"></div>
+      </details>
+      <section class="timeline">
+        <div class="row">
+          <h2 id="title">Token volume</h2>
+          <div class="group">
+            <label class="sub" for="group">Group by</label
+            ><select id="group">
+              <option value="source">Harness</option>
+              <option value="provider">Provider</option>
+              <option value="model">Model</option>
+              <option value="environment">Environment</option>
+              <option value="project">Project</option>
+              <option value="account">Account</option>
+              <option value="role">Role</option>
+              <option value="type">Token type</option>
+            </select>
+          </div>
+        </div>
+        <div
+          id="plot"
+          role="group"
+          aria-label="Select an interval to view its activity"
+        ></div>
+        <div id="tip" hidden></div>
+        <div class="legend" id="legend"></div>
+        <p id="coverage" class="sub"></p>
+      </section>
+      <div class="rankings" id="ranks"></div>
+      <section id="runs">
+        <div class="row">
+          <div class="group">
+            <h2>Activity log</h2>
+            <button id="selection" hidden></button>
+          </div>
+          <select id="sort" aria-label="Sort runs">
+            <option value="at">Newest first</option>
+            <option value="tokens">Most tokens</option>
+          </select>
+        </div>
+        <div class="scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Latest</th>
+                <th>Job / session / request</th>
+                <th>Project</th>
+                <th>Account</th>
+                <th>Role</th>
+                <th>Tokens</th>
+                <th>Input</th>
+                <th>Cached</th>
+                <th>Output</th>
+                <th>Reasoning</th>
+                <th>Status</th>
+                <th>Environment</th>
+                <th>Model</th>
+                <th>Provider</th>
+                <th>OpenRouter USD</th>
+              </tr>
+            </thead>
+            <tbody id="log"></tbody>
+          </table>
+        </div>
+        <footer class="row">
+          <span id="count"></span>
+          <div class="group">
+            <button id="prev">Previous</button><button id="next">Next</button>
+          </div>
+        </footer>
+      </section>
+      <footer>
+        Local time · A run is a Conductor job, a session grouped by model or an
+        unmatched OpenRouter request. Workspace only means no matching Pi
+        response was found on this PC or in either local devcontainer. Conductor
+        records usage after Codex exits. Cached tokens count toward input and
+        reasoning tokens toward output. A dash means the counter was
+        unavailable.
+      </footer>
+    </main>
+    <script nonce="NONCE_VALUE">
+      "use strict";
+      const $ = (id) => document.getElementById(id);
+      function el(tag, text, cls) {
+        const node = document.createElement(tag);
+        if (text != null) node.textContent = text;
+        if (cls) node.className = cls;
+        return node;
+      }
+      const number = (n) => (n == null ? "–" : n.toLocaleString("en-US"));
+      const dollars = (n) =>
+        n.toLocaleString("en-US", {
+          style: "currency",
+          currency: "USD",
+          maximumFractionDigits: 6,
+        });
+      const short = (n) =>
+        new Intl.NumberFormat("en-US", {
+          notation: "compact",
+          maximumFractionDigits: 1,
+        }).format(n);
+      const percent = (n, t) => (t ? ((100 * n) / t).toFixed(1) + "%" : "–");
+      const date = (at) =>
+        new Date(at).toLocaleDateString("en-US", {
+          month: "short",
+          day: "numeric",
+        });
+      const time = (at) =>
+        new Date(at).toLocaleTimeString("en-GB", {
+          hour: "2-digit",
+          minute: "2-digit",
+        });
+      const stamp = (at) => date(at) + " · " + time(at);
+      const sum = (jobs, value = (j) => j.tokens) =>
+        jobs.reduce((s, j) => s + value(j), 0);
+      const dimensions = {
+        source: "harnesses",
+        provider: "providers",
+        model: "models",
+        environment: "environments",
+        project: "projects",
+        account: "accounts",
+        role: "roles",
+        status: "statuses",
+      };
+      const types = [
+        "Cached input",
+        "Uncached input",
+        "Input · cache unknown",
+        "Output",
+        "Total only",
+      ];
+      const palette = [
+        "#61d9c0",
+        "#779dff",
+        "#b294fb",
+        "#f6bb72",
+        "#e88fa8",
+        "#70c9f1",
+        "#bbd775",
+        "#e69469",
+        "#ccafff",
+        "#85d7ee",
+        "#eab6c1",
+        "#cdb36d",
+      ];
+      const windows = {
+        "1h": [60, 5],
+        "5h": [300, 15],
+        "24h": [1440, 60],
+        "7d": [10080, 360],
+        "30d": [43200, 1440],
+      };
+      let range = "24h",
+        data = { jobs: [], now: Date.now() },
+        page = 0,
+        selection = null,
+        visible = [],
+        since,
+        step;
+      const perPage = 15;
+      function filters() {
+        for (const [k, plural] of Object.entries(dimensions)) {
+          const select = $(k),
+            prior = select.value;
+          const values = [...new Set(data.jobs.map((j) => j[k]))].sort();
+          if (
+            select.length === values.length + 1 &&
+            values.every((v, i) => select.options[i + 1].value === v)
+          )
+            continue;
+          select.replaceChildren(
+            new Option("All " + plural, ""),
+            ...values.map((v) => new Option(v, v)),
+          );
+          if (values.includes(prior)) select.value = prior;
+        }
+      }
+      function change() {
+        page = 0;
+        selection = null;
+        render();
+      }
+      for (const b of document.querySelectorAll(".range button"))
+        b.onclick = () => {
+          range = b.textContent;
+          change();
+        };
+      for (const k in dimensions) $(k).onchange = change;
+      $("reset").onclick = () => {
+        for (const k in dimensions) $(k).value = "";
+        scope = "";
+        change();
+      };
+      let scope = "",
+        workspace = null;
+      for (const id of ["workspaceFilter", "unmatchedFilter"]) {
+        $(id).onclick = () => {
+          for (const k in dimensions) $(k).value = "";
+          scope = scope === id ? "" : id;
+          change();
+        };
+      }
+      function displayWorkspace() {
+        $("workspace").hidden = !workspace;
+        if (!workspace) {
+          scope = "";
+          return;
+        }
+        const rows = data.jobs.filter(
+          (j) => j.usd != null && j.at >= since && j.at <= data.now,
+        );
+        const only = rows.filter((j) => j.environment === "Workspace only");
+        $("volume").textContent = workspace.at
+          ? number(sum(rows)) + " tokens"
+          : "Awaiting first report";
+        $("spend").textContent = workspace.at
+          ? number(rows.length) +
+            " requests · " +
+            sum(rows, (j) => j.usd).toLocaleString("en-US", {
+              style: "currency",
+              currency: "USD",
+            })
+          : "";
+        $("workspaceFilter").setAttribute(
+          "aria-pressed",
+          scope === "workspaceFilter",
+        );
+        $("unmatchedFilter").setAttribute(
+          "aria-pressed",
+          scope === "unmatchedFilter",
+        );
+        $("unmatchedFilter").textContent =
+          "Workspace only · " + short(sum(only));
+        const stale =
+          workspace.failed || sessionError || data.now - workspace.at > 600000;
+        $("sync").classList.toggle("warn", stale);
+        $("sync").textContent =
+          (stale ? "Refresh unavailable · " : "") +
+          (workspace.at
+            ? "Entire " +
+              range +
+              " window · " +
+              number(rows.length - only.length) +
+              " matched to Pi · " +
+              number(only.length) +
+              " without a local match · Updated " +
+              stamp(workspace.at)
+            : "No verified readings");
+        const d = workspace.difference;
+        $("comparison").textContent =
+          !workspace.at || range !== "30d"
+            ? ""
+            : !d
+              ? "Summary comparison unavailable"
+              : d.tokens || d.requests
+                ? "30-day check at " +
+                  stamp(workspace.full) +
+                  " · OpenRouter summary differs from request records by " +
+                  number(Math.abs(d.requests)) +
+                  (Math.abs(d.requests) === 1 ? " request" : " requests") +
+                  " and " +
+                  number(Math.abs(d.tokens)) +
+                  " tokens. Charts use request records."
+                : "";
+      }
+      $("group").onchange = render;
+      $("sort").onchange = () => {
+        page = 0;
+        logs();
+      };
+      $("prev").onclick = () => {
+        page--;
+        logs();
+      };
+      $("next").onclick = () => {
+        page++;
+        logs();
+      };
+      $("selection").onclick = () => {
+        selection = null;
+        page = 0;
+        chart();
+        logs();
+      };
+      function card(label, value, detail, exact) {
+        const tile = el("div");
+        tile.append(
+          el("small", label),
+          el("strong", value),
+          el("small", detail),
+        );
+        if (exact != null) tile.title = number(exact);
+        return tile;
+      }
+      // Roll up response counters only after filtering by time. Timeline bars
+      // still use the individual response time, including during long sessions.
+      function runs(rows) {
+        const result = new Map();
+        for (const r of rows) {
+          const key = [
+            r.source,
+            r.job,
+            r.model,
+            r.project,
+            r.environment,
+            r.provider,
+          ].join("|");
+          const current = result.get(key);
+          if (!current) {
+            result.set(key, { ...r, split: r.split && { ...r.split } });
+            continue;
+          }
+          current.at = Math.max(current.at, r.at);
+          current.tokens += r.tokens;
+          current.usd =
+            current.usd == null || r.usd == null ? null : current.usd + r.usd;
+          for (const field of ["input", "output", "cached", "reasoning"]) {
+            current.split[field] =
+              current.split[field] == null || r.split[field] == null
+                ? null
+                : current.split[field] + r.split[field];
+          }
+        }
+        return [...result.values()];
+      }
+      function metrics() {
+        const records = runs(visible);
+        const total = sum(visible),
+          detailed = visible.filter((j) => j.split);
+        const cached = detailed.filter((j) => j.split.cached != null);
+        const cache = sum(cached, (j) => j.split.cached),
+          base = sum(cached, (j) => j.split.input);
+        const codex = records.filter((j) => j.source === "Codex").length;
+        const external = records.filter(
+          (j) => j.environment === "Workspace only",
+        ).length;
+        const avg = records.length ? Math.round(total / records.length) : null;
+        $("metrics").replaceChildren(
+          card(
+            "Total tokens",
+            short(total),
+            number(total) + " recorded",
+            total,
+          ),
+          card(
+            "Runs with usage",
+            number(records.length),
+            number(codex) +
+              " jobs · " +
+              number(records.length - codex - external) +
+              " sessions" +
+              (external ? " · " + number(external) + " requests" : ""),
+          ),
+          card(
+            "Tokens per run",
+            avg == null ? "–" : short(avg),
+            visible.length
+              ? short(Math.max(...records.map((j) => j.tokens))) +
+                  " largest run"
+              : "No matching runs",
+            avg,
+          ),
+          card(
+            "Input cache hit rate",
+            percent(cache, base),
+            base
+              ? short(cache) + " of " + short(base) + " reported input"
+              : "Awaiting cache counts",
+            cache,
+          ),
+        );
+        $("coverage").textContent = !total
+          ? "No recorded tokens match these filters."
+          : detailed.length
+            ? number(sum(detailed, (j) => j.split.input)) +
+              " input · " +
+              number(sum(detailed, (j) => j.split.output)) +
+              " output · " +
+              number(total - sum(detailed)) +
+              " total only · Cache counts cover " +
+              percent(
+                base,
+                sum(detailed, (j) => j.split.input),
+              ) +
+              " of reported input"
+            : "These jobs recorded totals only. New jobs include input and output counts when available.";
+      }
+      function totals(jobs, group) {
+        const counts = new Map();
+        const add = (k, n) => {
+          if (n) counts.set(k, (counts.get(k) || 0) + n);
+        };
+        for (const job of jobs) {
+          if (group !== "type") {
+            add(job[group], job.tokens);
+            continue;
+          }
+          const s = job.split;
+          if (!s) {
+            add(types[4], job.tokens);
+            continue;
+          }
+          if (s.cached == null) add(types[2], s.input);
+          else {
+            add(types[0], s.cached);
+            add(types[1], s.input - s.cached);
+          }
+          add(types[3], s.output);
+        }
+        return [...counts].sort((a, b) => b[1] - a[1]);
+      }
+      function color(group, name) {
+        const values =
+          group === "type"
+            ? types
+            : Array.from($(group).options)
+                .slice(1)
+                .map((o) => o.value);
+        return palette[values.indexOf(name) % palette.length];
+      }
+      function key(group, name) {
+        const label = el("span", null, "key"),
+          dot = el("i", null, "dot");
+        dot.style.background = color(group, name);
+        label.append(dot, document.createTextNode(name));
+        return label;
+      }
+      function rankings() {
+        const all = sum(visible);
+        $("ranks").replaceChildren(
+          ...["project", "account", "role"].map((group) => {
+            const box = el("section"),
+              counts = totals(visible, group);
+            const heading =
+              group === "account" ? "accounts & services" : dimensions[group];
+            box.append(el("h2", heading[0].toUpperCase() + heading.slice(1)));
+            if (!counts.length) box.append(el("small", "No matching runs"));
+            for (const [name, n] of counts) {
+              const b = el("button"),
+                bar = el("i"),
+                row = el("span", null, "row"),
+                v = el("span", short(n) + " ");
+              v.append(el("span", Math.round((100 * n) / all) + "%", "sub"));
+              const c = color(group, name);
+              bar.style.background = c + "20";
+              bar.style.borderColor = c;
+              bar.style.width = (100 * n) / counts[0][1] + "%";
+              row.append(el("span", name), v);
+              b.append(bar, row);
+              b.title =
+                number(n) +
+                " tokens · " +
+                ($(group).value ? "Clear" : "Filter by") +
+                " " +
+                group;
+              b.onclick = () => {
+                $(group).value = $(group).value === name ? "" : name;
+                change();
+              };
+              box.append(b);
+            }
+            return box;
+          }),
+        );
+      }
+      function showTip(b, group, bucket) {
+        const tip = $("tip"),
+          rect = b.getBoundingClientRect();
+        tip.replaceChildren(el("b", bucket.label));
+        for (const [name, n] of totals(bucket.jobs, group)) {
+          const line = el("div", null, "row");
+          line.append(key(group, name), el("span", number(n)));
+          tip.append(line);
+        }
+        const line = el("div", null, "row");
+        line.append(
+          el("span", runs(bucket.jobs).length + " runs"),
+          el("b", number(bucket.total) + " tokens"),
+        );
+        tip.append(line);
+        tip.hidden = false;
+        tip.style.left =
+          Math.max(
+            6,
+            Math.min(
+              innerWidth - tip.offsetWidth - 8,
+              rect.left + rect.width / 2 - tip.offsetWidth / 2,
+            ),
+          ) + "px";
+        tip.style.top = Math.max(6, rect.top - tip.offsetHeight - 6) + "px";
+      }
+      const hide = () => ($("tip").hidden = true);
+      window.addEventListener("scroll", hide, true);
+      function chart() {
+        hide();
+        const group = $("group").value,
+          plot = $("plot");
+        $("title").textContent =
+          "Token volume · " +
+          (step < 3600000
+            ? step / 60000 + " min"
+            : step === 86400000
+              ? "daily"
+              : step === 3600000
+                ? "hourly"
+                : "6 hours");
+        const offset =
+          step > 3600000 ? new Date(data.now).getTimezoneOffset() * 60000 : 0;
+        const start = Math.floor((since - offset) / step) * step + offset;
+        const buckets = [];
+        for (let t = start; t <= data.now; t += step) {
+          const from = Math.max(t, since),
+            to = Math.min(data.now, t + step);
+          const label =
+            stamp(from) +
+            " – " +
+            (date(from) === date(to) ? time(to) : stamp(to));
+          buckets.push({ t, label, jobs: [], total: 0 });
+        }
+        for (const j of visible) {
+          const b = buckets[Math.floor((j.at - start) / step)];
+          b.jobs.push(j);
+          b.total += j.tokens;
+        }
+        if (selection != null && !buckets.some((b) => b.t === selection))
+          selection = null;
+        const peak = Math.max(1, ...buckets.map((b) => b.total));
+        const scale = 10 ** Math.floor(Math.log10(peak / 4));
+        const max = 4 * Math.ceil(peak / 4 / scale) * scale;
+        const stride = Math.ceil(
+          buckets.length / Math.max(2, Math.floor(plot.clientWidth / 95)),
+        );
+        const counts = totals(visible, group);
+        plot.replaceChildren();
+        for (let i = 0; i <= 4; i++) {
+          const grid = el("div", null, "grid");
+          grid.style.bottom = i * 25 + "%";
+          grid.append(el("span", short((max * i) / 4)));
+          plot.append(grid);
+        }
+        buckets.forEach((bucket, i) => {
+          const b = el("button"),
+            stack = new Map(totals(bucket.jobs, group));
+          b.setAttribute(
+            "aria-label",
+            bucket.label +
+              " · " +
+              number(bucket.total) +
+              " tokens · " +
+              runs(bucket.jobs).length +
+              " runs",
+          );
+          b.setAttribute("aria-pressed", selection === bucket.t);
+          for (const [name] of counts) {
+            if (!stack.has(name)) continue;
+            const segment = el("span", null, "bar");
+            segment.style.height = (100 * stack.get(name)) / max + "%";
+            segment.style.background = color(group, name);
+            b.append(segment);
+          }
+          if (i % stride === 0 && i < buckets.length - 1) {
+            const t = Math.max(since, bucket.t);
+            b.append(
+              el(
+                "small",
+                step >= 86400000
+                  ? date(t)
+                  : step >= 21600000
+                    ? date(t) + " " + time(t)
+                    : time(t),
+                "tick",
+              ),
+            );
+          }
+          b.onmouseenter = b.onfocus = () => showTip(b, group, bucket);
+          b.onmouseleave = b.onblur = hide;
+          b.onclick = () => {
+            selection = selection === bucket.t ? null : bucket.t;
+            page = 0;
+            hide();
+            for (const other of plot.querySelectorAll("button"))
+              other.setAttribute(
+                "aria-pressed",
+                other === b && selection != null,
+              );
+            logs();
+            if (selection != null) $("runs").scrollIntoView({ block: "start" });
+          };
+          plot.append(b);
+        });
+        $("legend").replaceChildren(
+          ...counts.map(([name, n]) => {
+            const k = key(group, name);
+            k.append(el("b", short(n)));
+            k.title = number(n) + " tokens";
+            return k;
+          }),
+        );
+      }
+      function logs() {
+        const rows = runs(
+          visible.filter(
+            (j) =>
+              selection == null ||
+              (j.at >= selection && j.at < selection + step),
+          ),
+        );
+        const sort = $("sort").value;
+        rows.sort((a, b) => b[sort] - a[sort] || b.at - a.at);
+        page = Math.max(
+          0,
+          Math.min(page, Math.ceil(rows.length / perPage) - 1),
+        );
+        const start = page * perPage;
+        $("selection").hidden = selection == null;
+        if (selection != null)
+          $("selection").textContent =
+            stamp(Math.max(selection, since)) +
+            " – " +
+            time(Math.min(selection + step, data.now)) +
+            " ×";
+        $("prev").disabled = !page;
+        $("next").disabled = start + perPage >= rows.length;
+        $("count").textContent = rows.length
+          ? start +
+            1 +
+            "–" +
+            Math.min(start + perPage, rows.length) +
+            " of " +
+            rows.length +
+            " runs · " +
+            number(sum(rows)) +
+            " tokens"
+          : "No matching runs";
+        $("log").replaceChildren(
+          ...rows.slice(start, start + perPage).map((j) => {
+            const tr = el("tr");
+            for (const value of [
+              stamp(j.at),
+              j.source === "Codex" ? j.job : j.source + " · " + j.job,
+              j.project + (j.issue ? " #" + j.issue : ""),
+              j.account,
+              j.role,
+              number(j.tokens),
+              number(j.split?.input),
+              number(j.split?.cached),
+              number(j.split?.output),
+              number(j.split?.reasoning),
+              j.status,
+              j.environment,
+              j.model,
+              j.provider,
+              j.usd == null ? "–" : dollars(j.usd),
+            ])
+              tr.append(el("td", value, value === "held" ? "held" : ""));
+            return tr;
+          }),
+        );
+      }
+      function render() {
+        const [minutes, interval] = windows[range];
+        since = data.now - minutes * 60000;
+        step = interval * 60000;
+        $("period").textContent =
+          stamp(since) + " – " + stamp(data.now) + " · Local time";
+        for (const b of document.querySelectorAll(".range button"))
+          b.setAttribute("aria-pressed", b.textContent === range);
+        const keys = Object.keys(dimensions);
+        for (const k of keys) {
+          $(k).classList.toggle("active", !!$(k).value);
+          $(k).title = $(k).value || "All " + dimensions[k];
+        }
+        displayWorkspace();
+        $("reset").hidden = !scope && !keys.some((k) => $(k).value);
+        visible = data.jobs.filter(
+          (j) =>
+            j.at >= since &&
+            j.at <= data.now &&
+            (!scope ||
+              (j.usd != null &&
+                (scope === "workspaceFilter" ||
+                  j.environment === "Workspace only"))) &&
+            keys.every((k) => !$(k).value || j[k] === $(k).value),
+        );
+        metrics();
+        chart();
+        rankings();
+        logs();
+      }
+      window.addEventListener("resize", chart);
+      let previous,
+        lastSessions = 0,
+        sessions = [],
+        checks = [],
+        sessionError = false;
+      async function readSessions() {
+        if (Date.now() - lastSessions < 60000) return;
+        lastSessions = Date.now();
+        try {
+          const r = await fetch("/sessions.json");
+          if (!r.ok) throw Error();
+          const result = await r.json();
+          sessions = result.runs.flatMap(({ points, ...meta }) =>
+            points.map(([at, input, output, cached, reasoning, usd]) => ({
+              ...meta,
+              at,
+              usd,
+              tokens: input + output,
+              split: { input, output, cached, reasoning },
+              account:
+                meta.environment === "Workspace only"
+                  ? "OpenRouter"
+                  : meta.source === "Pi"
+                    ? "Pi · " + meta.provider
+                    : meta.source,
+              role:
+                meta.environment === "Workspace only" ? "Request" : "Session",
+              status: usd != null ? "Reported" : "Recorded",
+            })),
+          );
+          checks = result.checks;
+          workspace = result.workspace;
+          sessionError = false;
+        } catch {
+          sessionError = true;
+        }
+        const box = $("feeds"),
+          fresh = (c) => c.at && !c.failed && Date.now() - c.at < 600000;
+        const good = checks.filter(fresh);
+        box.classList.toggle(
+          "stale",
+          sessionError || !checks.length || good.length !== checks.length,
+        );
+        box.querySelector("summary").textContent = sessionError
+          ? "Session refresh failed · Showing last readings"
+          : "Claude Code and Pi · " +
+            good.length +
+            " of " +
+            checks.length +
+            " local sources current · Checked every 5 min";
+        box
+          .querySelector(".row")
+          .replaceChildren(
+            ...checks.map((c) =>
+              el(
+                "span",
+                c.name +
+                  " · " +
+                  (fresh(c) ? "" : "stale · ") +
+                  (c.at ? stamp(c.at) : "no reading"),
+              ),
+            ),
+          );
+      }
+      async function refresh() {
+        try {
+          const response = await fetch("/activity.json");
+          if (!response.ok) throw Error();
+          const next = await response.json();
+          await readSessions();
+          const signature =
+            Math.floor(next.now / 60000) +
+            JSON.stringify(next.jobs) +
+            JSON.stringify([checks, workspace, sessionError]);
+          if (previous !== signature) {
+            data = {
+              now: next.now,
+              jobs: next.jobs
+                .map((j) => ({
+                  ...j,
+                  source: "Codex",
+                  model: j.model || "Codex · historical",
+                  provider: "OpenAI",
+                  environment: "Conductor",
+                }))
+                .concat(sessions),
+            };
+            filters();
+            render();
+            previous = signature;
+          }
+          $("stamp").textContent =
+            "Updated " + new Date(next.now).toLocaleTimeString();
+          $("stamp").className = "";
+        } catch {
+          $("stamp").textContent = previous
+            ? "Offline · Showing last update"
+            : "Activity unavailable · Retrying";
+          $("stamp").className = "error";
+        } finally {
+          setTimeout(refresh, 5000);
+        }
+      }
+      refresh();
+    </script>
+  </body>
+</html>
