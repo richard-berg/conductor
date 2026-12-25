@@ -1,0 +1,492 @@
+# Conductor
+
+See [How Conductor drives product work](ARCHITECTURE.md) for the control flow,
+model choices, account routing, instruction scope and operator handoff.
+
+This private Windows supervisor schedules independent jobs for public repositories.
+Check `node src/main.ts status` for the current pause and queue. Leave `data/STOP`
+in place during enrollment. The scheduled task can run as soon as the pause is removed.
+
+## Where work belongs
+
+- **Product repositories** own feature requests, bugs, acceptance criteria
+  and decisions that can be shared with contributors. Use the project's
+  GitHub issues and link the PR. Only eligible projects support
+  [automatic board intake](#automatic-board-builds).
+- **Conductor Git history** holds the scheduler, tests, deployment scripts,
+  [project integrations](docs/projects.md) and reviewed host policy. This
+  includes pinned instructions and validation rules. Issue text supplies
+  requirements and cannot grant permissions.
+- **Private operator state** lives under ignored `data/`. Put new one-off
+  task lists and patch approvals in `data/manifests/`. Keep commit pins,
+  path grants, patch hashes and publication decisions there. Store historical
+  inputs and notes in `data/archive/`. Back up this state separately.
+  The queue and run records show what actually happened.
+
+The root JSON files configure dependencies and scripts (`package.json`),
+TypeScript (`tsconfig.json`) and the model response contract
+(`result.schema.json`).
+
+## Current execution decision
+
+Optimize for elapsed time to reviewed, maintainable changes. Use native Codex first.
+Conductor routes whole jobs to explicitly enrolled native Codex profiles. Each has
+its own login directory under `%LOCALAPPDATA%\Conductor\codex`. Only the trusted
+operator should have access to these directories. Codex stores its own credentials.
+Conductor stores a hash of email and workspace display name, which can change or
+collide. The router covers Conductor jobs only. It never redirects desktop or Pi
+sessions or moves a turn to another identity.
+
+Every model job requests `--service-tier fast` through December 31, 2026
+(Eastern time). Starting January 1, 2027, new jobs use the default tier.
+The job's `usage.json` records the requested tier. Business Fast consumes
+allowance at the [Standard rate during the promotion](https://help.openai.com/en/articles/12003714-chatgpt-business-models-and-limits).
+
+### Connect profiles
+
+From an interactive PowerShell in this directory, run
+`node src/main.ts connect-all --resume` for all six profiles. The command
+pauses dispatch, skips active verified profiles and opens one sign-in at a
+time. Check the email, workspace and usage windows displayed locally. Type
+the suggested slot name to confirm, `retry` for a different sign-in or Enter
+to stop. Repeat the command to continue an interrupted enrollment. Omit
+`--resume` to keep dispatch paused even when all six pass.
+
+The wizard can pair a first-time sign-in with an open slot of the matching
+tier. The logical slot can differ from its login directory. Conductor records
+that mapping in SQLite and leaves the login in place. Existing native bindings
+and disabled slots cannot be remapped. Back up the database securely.
+
+1. Confirm the workspace permits unattended project work under each identity.
+   Keep credentials with their authorized owner. Do not aggregate seats to evade
+   usage limits. Confirm that spending from workspace credits is blocked for each
+   member. A local reserve cannot enforce this for other clients or in-flight work.
+2. For just one slot, stop dispatch and use `node src/main.ts connect premium-1`
+   in an interactive PowerShell. Check
+   the selected workspace during Codex sign-in. Confirm the lane locally. The
+   enrollment accepts a weekly window for Premium or both weekly and five-hour
+   windows for Standard. Use additional authorized lanes as needed. Each identity
+   must be unique.
+   `standard-1` follows the workspace of `premium-1` and `premium-3`.
+   `standard-2` follows the workspace of `premium-2` and `premium-4`.
+3. Run `node src/main.ts check-routes --all` for live checks without a model
+   turn. It returns a failure if fewer than six logins verify. The ready
+   count reflects a default job, with job-specific estimates checked at
+   dispatch. The `home` column identifies the actual profile directory under
+   `%LOCALAPPDATA%\Conductor\codex`. Status displays cached readings.
+   Scheduling requires an enabled native
+   profile and never falls back to the desktop. Use
+   `node src/main.ts disable premium-1` while stopped to withdraw a profile
+   from dispatch. This leaves its Codex session intact.
+   To sign out, run `codex logout` in a separate terminal with `CODEX_HOME` set to
+   that profile's actual home directory, then close that terminal.
+4. With explicit operator approval, `node src/main.ts once LANE JOB` authorizes
+   only that queued job while keeping the timer paused. A new stop cancels
+   pending dispatch. Running turns finish. Use `resume` only for recurring work.
+
+### Validate the six routes
+
+After enrollment, run `node src/main.ts check-routes --all` for usage and
+identity checks. To exercise actual model access, run
+`node validation/routes.ts --live` with the scheduler active and the queue
+empty. This consumes included usage. An in-memory queue assigns six unique
+test markers in pairs, each profile at most once. The test checks the
+returned markers and rechecks identities and usage after each turn. It uses
+no product files, holds no product locks and stops if it sees pending work.
+The results are local under `data/route-check-*`. A deferred profile means
+the model check is incomplete. Wait for fresh capacity before testing again.
+
+### Continuous dispatch
+
+Open the [local console](http://127.0.0.1:43127) for the active version,
+per-project pause switches, cached meters, job phases, plans, delivery and
+alerts. Keep the loopback port private. Anyone using this Windows account
+can control dispatch. Read `node src/main.ts status` for the service pulse.
+Use `node src/main.ts stop` to stop new work and `node src/main.ts resume`
+to resume after a capacity check. A pause lets active jobs finish.
+
+The [token activity view](http://127.0.0.1:43127/activity) shows rolling
+windows from one hour through 30 days. Select a bar to inspect the runs
+in that interval. A run is a Conductor job, one model in a Claude Code
+or Pi session, or an unmatched OpenRouter request. Usage is raw token volume, including cached
+input. Subscription headroom remains on Operations.
+
+- Conductor reads each job's local usage report after Codex exits, falling
+  back to queue totals. Historical totals have no inferred breakdown.
+- Every five minutes the supervisor runs `node src/main.ts sessions` in a
+  separate process. It scans Windows Claude Code and Pi session directories
+  and their persistent Tactus and Honest Onions devcontainer volumes. The
+  Docker reader uses the locally pinned Node 24 image with networking off
+  and read-only mounts of the session subdirectories. Failed checks retain
+  the last readings and display a warning. The global stop pauses collection.
+- Only usage metadata and hashed identifiers are kept in
+  `data/session-usage.json`. Unknown Windows projects are grouped under
+  Other local. Pi's OpenRouter provider and DeepSeek model describe the same
+  response. Local collection requires no provider credentials.
+- With a read-only management key, the supervisor runs `node src/main.ts openrouter`
+  every five minutes. A separate PowerShell process queries the
+  [OpenRouter Analytics API](https://openrouter.ai/blog/announcements/activity-dashboard/).
+  The cache at `data/openrouter-usage.json` contains hashed generation IDs
+  and usage metadata. A matching Pi response keeps its local attribution
+  and uses the provider's counters. Workspace only means no local response
+  matched. This includes other clients and may include off-host requests.
+  Select **All workspace requests** to isolate those reported by OpenRouter.
+  The workspace panel covers the selected time window before other filters.
+  The 30-day view shows discrepancies from a daily summary check separately.
+  Failed refreshes retain the last verified report and display a warning.
+
+To enable workspace reporting with a read-only OpenRouter management key,
+run `pwsh -NoProfile -File .\Save-OpenRouterKey.ps1` as the Windows user
+running Conductor. Paste the key at the masked prompt. The script uses
+Windows DPAPI and writes `%LOCALAPPDATA%\Conductor\secrets\openrouter-readonly.dpapi`.
+Use `-Replace` for rotation. The next scheduled check picks up the key.
+Removing the encrypted key disables workspace queries and hides cached
+workspace data. The global stop pauses refreshes.
+
+Windows starts [the windowless launcher](launch.pyw) at login and retries
+each minute if it exits. Keep the computer awake and the operator logged in.
+The campaign ends at midnight Eastern on February 23, 2027. The supervisor
+checks dispatch every three seconds, CI every 45 seconds, reconciliation
+every minute, intake every three minutes and planning every five minutes.
+Identical board decisions increase each project's polling delay from three to
+six, twelve and finally fifteen minutes. A change or read error resets it.
+The dashboard displays the most recent decisions and the current delay.
+These are minimum intervals. Slow work can extend them.
+
+Use PowerShell 7.4+ and `fnm use` for Node 24.21.0. Run `./deploy.ps1` to
+typecheck, copy a release, run its tests, check SQLite and select the new
+version. The old supervisor drains before restarting. Check the console for
+activation. `./deploy.ps1 -StageOnly` validates without activation.
+`./deploy.ps1 -Rollback VERSION` checks and selects a previous compatible
+release. Rollback preserves SQLite, artifacts, jobs and remote changes.
+The launcher checks release file hashes under `%LOCALAPPDATA%\Conductor`.
+Keep the launcher, version pointer and state writable only by trusted users.
+The development checkout and each release share the original `data` directory
+so registered worktrees and queue state stay valid. Run operational commands
+from the selected release directory during development. On a fresh installation
+only, bootstrap the windowless legacy task with `./register.ps1` while paused
+and migrate it with `./deploy.ps1 -Install` once idle.
+
+### Onboarding a project
+
+Start in [the project registry](src/registry.ts). A project key names a
+repository under `richard-berg`. Set `mode` to `observe` and
+`automaticDelivery` to false initially. Set the local folder, board number
+(zero for no board), validation runner, test floor, required checks, watch
+paths and permitted reliability areas. The supervisor can include an
+observation project in board snapshots without admitting model jobs or
+publishing changes. The dashboard cannot override this setting.
+
+Run `node src/main.ts check-project PROJECT` to inspect verified main,
+board access, branch protections, the catalog and approved validation
+image. Omit the name for all registered projects. The diagnostic can
+fetch a missing revision into the local mirror. It never approves an
+image, enables a project, starts a model or writes to GitHub.
+
+Before activation, check the project's pinned instruction files,
+source and test conventions, risk classification and isolated runner.
+The Windows validation scripts and Linux worker independently restrict
+supported repositories. New repositories need those adapters reviewed
+even when they share a language. Recheck changed validation inputs and
+approve the exact image before work starts. Verify a local-only candidate
+with independent review before enabling delivery. Board scope and
+publication permissions come from the host, never issue text.
+
+### Planning and feedback
+
+Open the [local dashboard](http://127.0.0.1:43127) or read
+`data/morning.md` for decisions and results. The supervisor writes a rolling
+24-hour report every five minutes. `node src/main.ts report` prints current
+JSON. Active or queued time samples one minute at a time while the supervisor
+is enabled. The reserve counts queued builds excluding paused projects and
+known image waits. A queued item can still wait for a lane or a conflicting
+change. After 15 minutes without execution, the inbox gets one alert per idle
+period. Detailed history remains available with `node src/main.ts inbox all`.
+
+The browser reads local state every five seconds. Two windowless checks run
+once a minute while the supervisor is enabled, even with an empty queue.
+
+- `node src/main.ts meters` probes enabled native profiles using the account
+  and usage APIs. It skips successful readings less than 45 seconds old.
+  The dashboard labels readings older than two minutes as stale and keeps
+  the last verified timestamp on errors. Each dispatch still probes afresh.
+- `node src/main.ts handoffs` reads GitHub for held PRs outside paused
+  projects. A manual approval request resolves when GitHub confirms a merge
+  or closure of the reviewed head on the expected branch, repository and
+  author. The check accepts edits to the description and movement on main.
+  It never publishes or merges. Changed heads and other safety holds stay
+  with the operator. Closed requests are checked every 15 minutes for seven
+  days in case they reopen. An open PR returns to manual review.
+
+The global stop switch pauses both checks. The delivery switch controls
+publication separately from observation.
+
+Automatic board intake enables the [reliability planner](src/reserve.ts).
+Every five minutes the scheduler checks whether the queue is below 75%
+of its target of four builds per active project, up to 16. A planner can
+select up to six independent fixes or coverage gaps from the project's
+approved catalog per round. A merged area can be reconsidered after
+twelve hours. New rounds require evidence of a distinct uncovered case,
+the expected behavior and a source line. Each accepted case reserves the
+production file's Git blob and the example. Unrelated commits cannot
+renew an unchanged file. Historical work without a recorded blob can be
+reassessed once. A held area cannot renew. Existing tests are preserved.
+The host chooses files, publication policy and priority. An actual defect
+requires a failing baseline and a passing candidate. Unsettled policy,
+dependencies, unavailable paths and unsupported work remain proposals.
+The planner can return no work. It waits at least four hours between rounds
+per project. A stale base detected before a model starts can be replanned
+at the next check. Switching board builds off prevents new automatic reserve work.
+
+For unpublished ordinary regression work the reviewer may request one related
+file from [the host list](src/extension.ts). A separate read-only assessment
+must approve the counterexample and test design against the sealed patch.
+The resulting repair uses the existing budget and gets fresh verification
+and review. The operator can still restrict the project with pause controls.
+
+The original queue entry and reports survive a pre-launch infrastructure
+failure. Eligible builds retry twice with fresh checkout IDs and increasing
+delays. A blocked model may leave an `unverified.patch` draft for inspection.
+Publication and recovery accept only verified evidence. For a legacy hold
+before checkout, `node src/main.ts resume-unstarted JOB` requires an eligible
+reason, no worktree or run artifacts and unchanged scope and install inputs.
+
+
+Each project gets a read-only strategy report roughly daily. Reports stay local
+in `data/runs/<id>/result.md`. Use `node src/main.ts strategize PROJECT` for
+an early retry. An explicit `node src/main.ts goal FILE.json` authorizes a
+planner to queue up to eight independent builds. Specify a unique lowercase
+`id`, a registered `project`, a precise `objective`, supported `paths`, and
+an integer `limit` from 1 to 8. The optional boolean `publish` defaults to false.
+This example permits one local test task. Check that the new test path is unused.
+
+```json
+{
+  "id": "stage-order-coverage",
+  "project": "tactus",
+  "objective": "Cover deterministic synthetic stage ordering using public behavior and synthetic fixtures.",
+  "paths": ["packages/synthetic/src/stage-order-coverage.test.ts"],
+  "limit": 1
+}
+```
+
+The planner can suggest work beyond the supported routes in its daily report.
+Only explicitly authorized, in-scope R1 and R2 steps can start from a goal.
+Record total human minutes and escaped defects after a merge with
+`node src/main.ts outcome MERGED_ROOT MINUTES DEFECT_COUNT`. Repeating the
+command replaces that observation. The dashboard shows the sample count.
+
+### Operator-approved work
+
+Use a private JSON array of [tasks](src/policy.ts) for a reviewed batch.
+Keep recovery grants in a separate file. Treat archived files as records
+of prior decisions. Recheck the base, scope and authority for new work.
+
+To admit a reviewed batch run `node src/main.ts add FILE --reviewed-manifest`
+from the active release, with an absolute path to the file. Every entry must be
+a build with `manual: true`. Each is pinned to a project, base and paths.
+For a new TypeScript or infrastructure file include it in both `paths` and
+`create`. Changing an existing file requires that file to be present at the pin.
+Use `publish: true` only to request an eligible PR with mandatory human merge.
+Default output is local. Changes to CI, dependency manifests, deployment,
+infrastructure and existing TypeScript tests stay local. The ordinary board
+and goal routes have no access to these extra paths.
+
+Run `node src/main.ts recover-patches FILE` to validate historical approvals,
+consolidation and SHA-256 digests. Add `--deliver` to schedule fresh verification
+and independent approval before publication. This grants delivery only for the
+listed artifacts. A consolidated entry points to the replacement in the same
+batch. Repeating the identical batch skips previously registered grants.
+Resolving overlapping candidates requires reviewing their intent, even when
+each applies independently. The private `reconcile` command remains local.
+
+A specialist can request a concrete correction in the assigned scope. The host
+waits for all checks and combines findings into a repair. An operator veto,
+failed challenge, incomplete evidence or exhausted budget holds the work.
+A correction gets new checks, specialists and a fresh general review.
+
+### Automatic delivery
+
+Run `node src/main.ts status` to inspect the delivery switch, stages, PRs
+and unread count. The build status `ready` records local review. Only
+delivery stage `merged` records a confirmed squash merge. The watcher
+continues to generate read-only audits.
+
+- `node src/main.ts delivery on` enables the repair and publication loop for
+  newly verified work. It does not import earlier patches. Eligible TypeScript
+  board builds can publish and merge after low-risk approval and green CI.
+- `node src/main.ts add FILE.json` keeps local tasks private. Use
+  `node src/main.ts add FILE.json --deliver` to request publication for
+  a file of reviewed, pinned builds without issue bindings. Both Python
+  projects use this intake path and support automatic repair and squash
+  merge after low-risk approval and protected CI.
+- `node src/main.ts delivery off` stops delivery processing. It leaves
+  existing PRs and queued jobs in place. Re-enabling resumes pending stages.
+  Use `node src/main.ts stop` to pause both delivery and new model turns.
+  Neither command revokes an HTTP request already sent.
+- `node src/main.ts inbox` shows unread events. `inbox ack ID` acknowledges
+  through that number and `inbox all` includes recent acknowledged events.
+  The interactive Windows task also submits a silent Notification Center
+  summary. If notifications are disabled the inbox remains available.
+
+Specialist, final review and CI corrections share two attempts per original job. Each
+starts from the pinned base, repeats independent verification and gets a fresh
+review. The host alone can publish. It creates an isolated topic branch,
+checks the exact tree, opens a PR and polls CI independently. External
+edits, unresolved decisions and failed safety checks stop delivery. Inspect
+the inbox, run artifacts and remote branch before replacing a held task.
+An interrupted write is never automatically replayed. See the
+[delivery gates](ARCHITECTURE.md#delivery-and-repair) for details.
+
+Two held PRs in one repository with the same failing check names, providers
+and conclusions pause new PRs for that repository. Existing PRs still get
+checked. After fixing the cause, run `node src/main.ts recheck-ci PROJECT PR`
+for a dry run against the sealed patch, PR and live checks. To return eligible
+low-risk delivery holds to the queue, use
+`node src/main.ts recheck-ci PROJECT PR [PR ...] --resume`. The command
+does not override other holds. The supervisor processes one reviewed head
+at a time and requires fresh verification and review when main advances.
+
+Use `node src/main.ts reconcile BUILD_ID` to recheck a historical verified
+patch on newer main. This route stays local even for a former board build.
+Repeat the command after resolving an image hold on the original local
+patch. Reconciliation runs while delivery is enabled. Active deliveries refresh
+automatically when eligible. Inspect conflicts on published branches manually.
+
+### Dedicated publisher
+
+Until configured, publication uses the operator's GitHub CLI identity. To switch,
+pause and drain deliveries, then install a private GitHub App on the selected
+repositories with Contents and Pull requests write permissions. Allow that
+App on the separate Conductor branch lock only. Preserve all main protections.
+Place `private-key.pem` and `app.json` in the operator-only directory
+`%LOCALAPPDATA%\Conductor\publisher`. The JSON object needs numeric `appId`
+and `installationId` and the App's lowercase `slug`. Never put keys in this repo.
+Run `node src/main.ts check-github` before resuming. Review any existing
+operator-authored PRs separately before switching authors. Reads still use
+the operator identity. The [publisher](src/identity.ts) requests a
+[repository-scoped installation token](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app)
+for writes and fails closed on a configured App error.
+
+### GitHub branch rules
+
+Run `node src/main.ts check-github` as the operator. This read-only diagnostic
+checks effective rules for `main`, `conductor/health-check` and
+`renovate/all-minor-patch` in registered projects. It reads matching
+rulesets and classic approval requirements and exits nonzero on drift or
+insufficient visibility. It doesn't
+create branches, merge PRs or inspect deployment environments. Scheduled
+workers have no GitHub credentials.
+
+See [project branch rules](docs/projects.md#branch-rules) for required
+checks, exceptions and the treatment of Renovate branches.
+
+For an authorized publication, use an ordinary topic branch and a PR. After
+reviewing the final head and green checks, use a normal squash merge with
+[`--match-head-commit`](https://cli.github.com/manual/gh_pr_merge) set to the
+reviewed PR head SHA. The pinned base in Conductor is a different commit.
+Avoid the legacy merge helpers in both TypeScript repos that pass `--admin`. If a merge is
+blocked, inspect the PR checks, conversations and rule evaluations rather
+than forcing it. Verify the first green merge in ruleset insights. A passing
+diagnostic alone doesn't exercise a merge.
+
+### Automatic board builds
+
+Run `node src/main.ts plan` to preview current eligibility and proposed paths.
+It may refresh the private Git cache. It consumes no model turns and never
+queues work. `node src/main.ts board-builds on` enables recurring
+intake. The switch persists in `data/board-builds`. Use `board-builds off` to
+stop adding issues, or `stop` to pause all new dispatch including queued work.
+
+Conductor looks for open, unassigned, owner-authored issues marked Ready and
+Agent with a complete, closed blocker list. It checks the last editor, the
+acceptance checklist, linked PRs and open PR references. Only a task or bug
+with one supported area label qualifies. Additional labels, provided test
+contracts and briefed work need separate review. Board text supplies product
+requirements. File lists and checks come from [local rules](src/intake.ts).
+
+See [board build scope](docs/projects.md#board-build-scope) for eligible
+areas and projects using private task lists.
+
+An explicit coverage task such as `[Task] Add tests for synthetic stage isolation`
+can export only new tests. The independent reviewer also receives the relevant
+production sources. Automatic production changes require a new failing test on
+the original revision and a passing run on the candidate. Local maintenance
+tasks may instead require equivalence checks and performance measurements.
+
+Intake queues up to two independent issues per project per pass. It pins verified
+owner-authored main and rechecks the board, issue, PRs, scope and head before
+and after each build and review turn. A mismatch holds the job. A previously
+tracked issue, including a held one, needs manual reassessment before another
+attempt. Independent developers can still start work between these checks.
+Inspect `status`, `data/runs/<id>/before.log`, `tests.log` and the review
+before using a patch.
+
+If verification failed after export but before a review existed, inspect
+the failure and saved patch. After fixing the underlying problem, run
+`node src/main.ts reverify BUILD_ID`. This checks the pinned base, eligibility
+and exact saved diff, reruns the independent checks and queues a first
+review on success. It cannot override a rejected review. A changed patch
+requires a new task.
+
+### Verification and capacity
+
+Set `"regression": true` for Python bug fixes.
+The supervisor copies only the changed `test_*.py` files onto an export of the
+pinned base. A fresh offline run must reproduce a test failure, and another
+must pass on the candidate. The reviewer sees both results. Check `before.log`
+and `tests.log` to confirm that the observed failure is the intended one.
+
+Scheduled builds wait in the queue if Docker or the exact Linux image is
+unavailable. To prepare an image manually, review the dependencies in the
+cached commit first. Run `./validation/build.ps1 -Project <project> -Base <sha>`
+with its full commit ID. This installation step uses the network.
+After verifying the image, run
+`node src/main.ts approve-image <project> <sha>` from the reviewed workspace.
+This records the immutable local image ID and a fingerprint of the install
+inputs, build script, Dockerfile and applicable engine files. Tactus also
+pins the local database engine and its PostgreSQL digest. TypeScript uses
+the actual Git install archive at a fixed timestamp. Changes to unrelated
+fixture attributes leave the install fingerprint intact. An altered tag,
+recipe or dependency package requires investigation. Dispatch never builds
+or pulls images.
+
+Job priority and explicit profile pins come first. Among eligible profiles the
+router strongly prefers Standard at 75% or more five-hour headroom and gives
+it a smaller preference at 50–75%. Below 50% it favors Premium, with Standard
+last in line below 30%. These are scoring bands. An approaching reset or
+weekly capacity that would go unused can raise a Standard profile's priority.
+Unknown windows and stale readings exclude a profile.
+
+Standard can run ahead of its weekly pace by one estimated five-hour window,
+capped at a quarter of the usable weekly budget. It can spend up to 50 points
+early in a five-hour window. The weekly ceiling rises when the remaining
+short windows cannot absorb the usable weekly allowance. Premium keeps its
+weekly pacing. Estimated job costs must fit the 15% reserve in every window.
+
+`node src/main.ts check-routes` shows the estimated weekly points available
+per full Standard window (`weeklyPer5h`) and weekly points at risk if this
+window is skipped (`weeklyAtRisk`). Conductor learns each profile's ratio
+from paired readings over the last seven days. It starts with five five-hour
+points per weekly point and excludes missing or reset-crossing pairs.
+Partial future windows count proportionally. The estimate assumes work is
+available and cannot predict the exact cost of a future turn.
+To cover meter lag, a claim records an estimated usage floor for each window
+until ten minutes after completion. A new window resets its own floor. Each
+decision uses the greater of observed and estimated usage. The default job
+estimate is at least three weekly points and, for Standard, fifteen five-hour
+points. These estimates cannot cap the cost of an individual turn. Check
+[Business spend controls](https://help.openai.com/en/articles/20001155-managing-credits-and-spend-controls-in-chatgpt-business)
+and individual overrides separately.
+
+### Work environments
+
+- Prefer Linux devcontainers for product edits and tests. Windows owns scheduling,
+  Docker lifecycle, private Git caches and artifact review. Keep model authentication
+  and publication authority outside untrusted code. Native builds use a
+  job-specific MCP tool to edit and test inside Linux. The supervisor exports
+  allowlisted files and independently verifies the patch. Audits and reviews
+  receive read-only source bundles. Planners, specialists and final
+  reviewers can also request excerpts from the pinned revision.
+- See [validation environments](docs/projects.md#validation-environments)
+  for the isolated runners, protected paths and container requirements.
