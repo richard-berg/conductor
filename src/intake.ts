@@ -228,7 +228,7 @@ function trackedIssue(q: Queue, project: Project, n: number) {
     .prepare(
       "SELECT id,status FROM jobs WHERE project=? AND (coalesce(json_extract(task,'$.issue'),json_extract(task,'$.brief.issue'))=? OR (json_extract(task,'$.manual')=1 AND id LIKE project || '-' || ? || '-%')) AND json_extract(task,'$.kind')='build' ORDER BY rowid DESC LIMIT 1",
     )
-    .get(project, n, n);
+    .get(project, n, String(n));
 }
 export function enqueue(q: Queue, t: Task) {
   return q.tx(() => {
@@ -238,7 +238,7 @@ export function enqueue(q: Queue, t: Task) {
       trackedIssue(q, t.project, t.issue) ||
       q.db
         .prepare(
-          "SELECT task FROM jobs WHERE project=? AND (status IN ('running','verifying','review') OR (status='queued' AND json_extract(task,'$.work')='issue'))",
+          "SELECT task FROM jobs WHERE project=? AND (status IN ('queued','running','verifying','review') AND json_extract(task,'$.work')='issue')",
         )
         .all(t.project)
         .some((r) => conflicts(t, JSON.parse(String(r.task))))

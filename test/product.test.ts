@@ -279,3 +279,28 @@ test("directed allows decomposition only on assignment and never adopts proposed
     q.db.close();
   }
 });
+
+import { enqueue } from "../src/intake.ts";
+test("operator handoffs with a legacy project and issue prefix retain their local scope", () => {
+  const q = new Queue(":memory:");
+  try {
+    q.add({
+      id: "tactus-52-operator",
+      project: "tactus",
+      base: assignment.base,
+      kind: "build",
+      priority: 1,
+      objective: "Local prototype only",
+      manual: true,
+      paths: ["packages/domain/src/index.ts"],
+    });
+    q.db.exec("UPDATE jobs SET status='held'");
+    assert.equal(enqueue(q, assignment), false);
+    assert.equal(
+      enqueue(q, { ...assignment, issue: 5, id: "other-issue" }),
+      true,
+    );
+  } finally {
+    q.db.close();
+  }
+});

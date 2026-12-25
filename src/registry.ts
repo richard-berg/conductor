@@ -33,6 +33,8 @@ const focus = {
 const pyChecks = ["typecheck", "lint", "test"];
 function define(entry: Entry) {
   if (
+    (entry.autonomy !== undefined &&
+      !["directed", "managed", "autonomous"].includes(entry.autonomy)) ||
     (entry.autonomy === "autonomous" && !entry.productGoal?.trim()) ||
     !entry.checks.length ||
     new Set(entry.checks).size !== entry.checks.length ||

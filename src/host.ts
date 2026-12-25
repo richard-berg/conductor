@@ -230,17 +230,20 @@ export function jobPrompt(t: Task, cwd: string, context: string) {
           (t.kind === "review" && t.base !== "0".repeat(40) && !!t.parent)
         ? "You may use only the source tool for bounded read-only exploration of the pinned base. No shell or workflow instructions. Return empty edits. Support findings with file and line numbers."
         : "All required source is supplied inline. Use NO tools or shell commands. The supervisor handles tests. Return empty edits. Give concise findings backed by file and line references, prioritization, and testable next steps. No generic suggestions.",
-    t.kind === "review"
-      ? "Independently review the proposed diff and verification. Choose verdict approve or changes. Disposition defaults to operator. Choose low-risk ONLY for a complete, correct, narrow approval safe for automatic publication and merge. Choose repair ONLY for changes with a concrete fix within the existing files and requirements. Use manual-pr only if the change is correct and safe to submit for mandatory human review but is not appropriate for automatic merge. Always choose operator for ambiguous scope, unresolved architecture or contract decisions, unapproved security, privacy, credential, sensitive data, deployment, dependency or permission changes, suspicious code, test bypasses or uncertainty. Explicitly authorized controlled proposals may receive manual-pr only after verifying that the proposal is safe for human review. Explain the reason."
-      : t.specialist && t.specialist !== "challenge"
-        ? "Choose complete with disposition operator when clear. For a concrete reproducible defect fixable in the existing scope, choose changes and disposition repair. Name the file, counterexample, required behavior and test. For any unresolved decision, unsafe action, unclear cause, expanded scope or change of policy use blocked and operator."
-        : "Use verdict complete on success. Set disposition to operator.",
+    t.kind === "review" && t.work
+      ? "Independently review the entire exported patch and observed checks against the assignment. Reject incomplete scope, untested behavior, unrelated edits or weakened coverage. Choose approve / low-risk for safe routine work, approve / manual-pr for a sound proposal requiring human merge, changes / repair for concrete corrections, changes / operator for uncertainty or unsafe changes. An isolated local proposal affecting CI or installation requires separate host authorization to open a PR."
+      : t.kind === "review"
+        ? "Independently review the proposed diff and verification. Choose verdict approve or changes. Disposition defaults to operator. Choose low-risk ONLY for a complete, correct, narrow approval safe for automatic publication and merge. Choose repair ONLY for changes with a concrete fix within the existing files and requirements. Use manual-pr only if the change is correct and safe to submit for mandatory human review but is not appropriate for automatic merge. Always choose operator for ambiguous scope, unresolved architecture or contract decisions, unapproved security, privacy, credential, sensitive data, deployment, dependency or permission changes, suspicious code, test bypasses or uncertainty. Explicitly authorized controlled proposals may receive manual-pr only after verifying that the proposal is safe for human review. Explain the reason."
+        : t.specialist && t.specialist !== "challenge"
+          ? "Choose complete with disposition operator when clear. For a concrete reproducible defect fixable in the existing scope, choose changes and disposition repair. Name the file, counterexample, required behavior and test. For any unresolved decision, unsafe action, unclear cause, expanded scope or change of policy use blocked and operator."
+          : "Use verdict complete on success. Set disposition to operator.",
     ...(t.specialist
       ? [
           "This specialist review is read only. Report any required operator decision with verdict blocked. Use complete only after checking the assigned question.",
         ]
       : []),
-    ...((t.specialist === "architecture" || t.kind === "review") &&
+    ...(!t.work &&
+    (t.specialist === "architecture" || t.kind === "review") &&
     siblings({ ...t, regression: true }).length
       ? [
           "Exception for ordinary adjacent defects only. If a concrete counterexample requires exactly one of the following additional files, use changes / repair and include a standalone line ADJACENT followed by a space and the exact path, plus failing regression design for independent assessment. No other scope changes. " +

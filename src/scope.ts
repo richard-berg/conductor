@@ -1,5 +1,5 @@
 import type { Task } from "./policy.ts";
-import { autonomy, type Project } from "./registry.ts";
+import { autonomy, projects, type Project } from "./registry.ts";
 
 // A worker may name regular UTF-8 product files only. The host resolves their
 // type at the pinned revision. This grammar is also used at the guest boundary.
@@ -43,7 +43,7 @@ export function validateFiles(paths: string[]) {
 export function discoveryAllowed(project: Project, source: Task["work"]) {
   const level = autonomy(project);
   return source === "initiative"
-    ? level === "autonomous"
+    ? level === "autonomous" && !!projects[project].productGoal?.trim()
     : source === "issue" || source === "maintenance"
       ? level !== "directed"
       : true;

@@ -1,6 +1,6 @@
 import { discoveryAllowed } from "./scope.ts";
 import { conflicts } from "./risk.ts";
-import { observer } from "./registry.ts";
+import { autonomy, observer } from "./registry.ts";
 import { DatabaseSync } from "node:sqlite";
 import {
   checkTask,
@@ -384,6 +384,9 @@ export class Queue {
           continue;
         if (
           !discoveryAllowed(t.project, t.work) ||
+          (autonomy(t.project) === "directed" &&
+            ((t.planning && !t.proposal) ||
+              /^(?:watch|contract|board)-/.test(t.id))) ||
           this.paused(t.project) ||
           replaying.has(t.project) ||
           running.some((other) => conflicts(other, t))
