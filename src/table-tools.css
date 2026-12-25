@@ -1,0 +1,78 @@
+.table-heading,
+.table-tools {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.table-heading {
+  justify-content: space-between;
+  margin-bottom: 12px;
+}
+.table-heading h2 {
+  margin: 0;
+}
+.table-tools {
+  font: 13px system-ui;
+  color: #a9c1d2;
+}
+.table-tools input {
+  width: clamp(140px, 17vw, 240px);
+  padding: 7px 10px;
+  background: #0c1823;
+  border: 1px solid #385268;
+  border-radius: 7px;
+  color: #eef6ff;
+  font: inherit;
+  color-scheme: dark;
+}
+.table-tools input::placeholder {
+  color: #9eb8c9;
+}
+.table-tools input:focus-visible,
+button.sort-column:focus-visible {
+  outline: 2px solid #85ead6;
+  outline-offset: 2px;
+}
+.table-tools span {
+  font-variant-numeric: tabular-nums;
+}
+.table-tools button {
+  padding: 6px 10px;
+  font: inherit;
+}
+.table-tools button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+th button.sort-column {
+  border: 0;
+  padding: 2px 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+  text-align: inherit;
+  border-radius: 0;
+  cursor: pointer;
+}
+th button.sort-column::after {
+  content: " ↕";
+  color: #819dad;
+}
+th[aria-sort="ascending"] button.sort-column::after {
+  content: " ↑";
+  color: inherit;
+}
+th[aria-sort="descending"] button.sort-column::after {
+  content: " ↓";
+  color: inherit;
+}
+th[aria-sort] button.sort-column,
+th button.sort-column:hover {
+  color: #85ead6;
+}
+tbody tr:hover {
+  background: #1a2f40;
+}

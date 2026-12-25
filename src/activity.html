@@ -491,6 +491,7 @@
         }
       }
     </style>
+    <link rel="stylesheet" href="/table-tools.css" />
   </head>
   <body>
     <header>
@@ -574,9 +575,11 @@
             <h2>Activity log</h2>
             <button id="selection" hidden></button>
           </div>
+          <div id="log-tools"></div>
           <select id="sort" aria-label="Sort runs">
             <option value="at">Newest first</option>
             <option value="tokens">Most tokens</option>
+            <option value="custom" disabled>Column order</option>
           </select>
         </div>
         <div class="scroll">
@@ -619,6 +622,7 @@
         unavailable.
       </footer>
     </main>
+    <script nonce="NONCE_VALUE" src="/table-tools.js"></script>
     <script nonce="NONCE_VALUE" src="/github-links.js"></script>
     <script nonce="NONCE_VALUE">
       "use strict";
@@ -732,6 +736,7 @@
       $("reset").onclick = () => {
         for (const k in dimensions) $(k).value = "";
         scope = "";
+        logTools.clear();
         change();
       };
       let scope = "",
@@ -807,10 +812,24 @@
                 : "";
       }
       $("group").onchange = render;
-      $("sort").onchange = () => {
-        page = 0;
-        logs();
-      };
+      const logTools = tableTools.create(
+        "Activity log",
+        $("log-tools"),
+        (index, order) => {
+          $("sort").value =
+            order === -1 && index === 0
+              ? "at"
+              : order === -1 && index === 5
+                ? "tokens"
+                : "custom";
+          page = 0;
+          logs();
+        },
+        0,
+      );
+      logTools.headers(document.querySelectorAll("#runs th"));
+      $("sort").onchange = () =>
+        logTools.setSort($("sort").value === "at" ? 0 : 5, -1);
       $("prev").onclick = () => {
         page--;
         logs();
@@ -1141,15 +1160,44 @@
         );
       }
       function logs() {
-        const rows = runs(
+        const all = runs(
           visible.filter(
             (j) =>
               selection == null ||
               (j.at >= selection && j.at < selection + step),
           ),
         );
-        const sort = $("sort").value;
-        rows.sort((a, b) => b[sort] - a[sort] || b.at - a.at);
+        const rows = logTools.rows(
+          all.map((j) => {
+            const values = [
+              j.at,
+              j.source === "Codex" ? j.job : j.source + " · " + j.job,
+              j.project,
+              j.account,
+              j.role,
+              j.tokens,
+              j.split?.input,
+              j.split?.cached,
+              j.split?.output,
+              j.split?.reasoning,
+              j.status,
+              j.environment,
+              j.model,
+              j.provider,
+              j.usd,
+            ];
+            const labels = values.slice();
+            labels[0] = stamp(j.at);
+            labels[2] = [
+              j.project,
+              j.issue ? "#" + j.issue : "",
+              j.pr ? "PR #" + j.pr : "",
+            ].join(" ");
+            for (let i = 5; i <= 9; i++) labels[i] = number(values[i]);
+            labels[14] = j.usd == null ? "–" : dollars(j.usd);
+            return { item: j, values, labels, search: labels.join(" ") };
+          }),
+        );
         page = Math.max(
           0,
           Math.min(page, Math.ceil(rows.length / perPage) - 1),
@@ -1172,11 +1220,11 @@
             " of " +
             rows.length +
             " runs · " +
-            number(sum(rows)) +
+            number(sum(rows, (r) => r.item.tokens)) +
             " tokens"
           : "No matching runs";
         $("log").replaceChildren(
-          ...rows.slice(start, start + perPage).map((j) => {
+          ...rows.slice(start, start + perPage).map(({ item: j, labels }) => {
             const tr = el("tr");
             const projectCell = el("td");
             const repo = data.repositories[j.project];
@@ -1191,23 +1239,8 @@
                 " ",
                 github.link(repo, "PR #" + j.pr, "pull", j.pr),
               );
-            for (const value of [
-              stamp(j.at),
-              j.source === "Codex" ? j.job : j.source + " · " + j.job,
-              projectCell,
-              j.account,
-              j.role,
-              number(j.tokens),
-              number(j.split?.input),
-              number(j.split?.cached),
-              number(j.split?.output),
-              number(j.split?.reasoning),
-              j.status,
-              j.environment,
-              j.model,
-              j.provider,
-              j.usd == null ? "–" : dollars(j.usd),
-            ])
+            labels[2] = projectCell;
+            for (const value of labels)
               tr.append(
                 value === projectCell
                   ? projectCell

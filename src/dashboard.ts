@@ -275,7 +275,7 @@ export function dashboard(q: Queue, port = 43127) {
       "Content-Security-Policy",
       "default-src 'none'; script-src 'nonce-" +
         nonce +
-        "'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'",
+        "'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'",
     );
     res.setHeader("X-Content-Type-Options", "nosniff");
     const reject = () => {
@@ -288,9 +288,19 @@ export function dashboard(q: Queue, port = 43127) {
     )
       return reject();
     try {
-      if (req.method === "GET" && req.url === "/github-links.js") {
-        res.setHeader("Content-Type", "text/javascript; charset=utf-8");
-        res.end(readFileSync(join(root, "src/github-links.js")));
+      if (
+        req.method === "GET" &&
+        (req.url === "/github-links.js" ||
+          req.url === "/table-tools.js" ||
+          req.url === "/table-tools.css")
+      ) {
+        res.setHeader(
+          "Content-Type",
+          req.url.endsWith(".css")
+            ? "text/css; charset=utf-8"
+            : "text/javascript; charset=utf-8",
+        );
+        res.end(readFileSync(join(root, "src", req.url.slice(1))));
         return;
       }
       if (

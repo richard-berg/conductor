@@ -256,6 +256,17 @@ shows eligible jobs first, then waiting jobs with their current constraints.
 It uses dispatch order and cached readings. Every claim rechecks live
 capacity, conflicts and image availability. Repository names, boards,
 issue and PR references and commit hashes open GitHub in a new tab.
+Maintenance work can start without an issue. Its title links to the cited
+source line. Expand **Work details** to read the acceptance criteria and see
+the file list. The **Pull requests** table shows only numbered PRs.
+**Changes without a recorded PR** shows local work, review and publication
+status. **Execution** links each job to its issue, PR and base when known.
+
+Each table has its own filter and sortable headers. Search across displayed
+values with space-separated terms, click a heading again to reverse order,
+or use Reset to restore the original view. Filtering applies to the loaded
+rows. The activity log filters and sorts before pagination. Live refreshes
+preserve the current view.
 
 The browser reads local state every five seconds. Two windowless checks run
 once a minute while the supervisor is enabled, even with an empty queue.

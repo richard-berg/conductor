@@ -257,7 +257,18 @@ test("dashboard is loopback-only, requires same-origin controls and never leaks 
   const token = page.match(/nonce="(\w+)"/)![1]!;
   assert.match(page, /href="\/activity"/);
   const activity = await (await fetch(url + "/activity")).text();
-  assert.ok(activity.includes('nonce="' + token + '"'));
+  for (const html of [page, activity]) {
+    assert.ok(html.includes('nonce="' + token + '" src="/table-tools.js"'));
+    assert.ok(html.includes('href="/table-tools.css"'));
+  }
+  for (const [route, type] of [
+    ["/table-tools.js", "text/javascript"],
+    ["/table-tools.css", "text/css"],
+  ] as const) {
+    const asset = await fetch(url + route);
+    assert.equal(asset.status, 200);
+    assert.ok(asset.headers.get("content-type")?.startsWith(type));
+  }
   assert.deepEqual(
     (await (await fetch(url + "/activity.json")).json()).jobs,
     [],

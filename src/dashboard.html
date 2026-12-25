@@ -318,6 +318,15 @@
         monospace;
       margin: 10px 0 0;
     }
+    .table-wrap {
+      overflow: auto;
+    }
+    .table-wrap td:first-child {
+      min-width: 155px;
+    }
+    .table-wrap th {
+      white-space: nowrap;
+    }
     .empty {
       padding: 20px;
       line-height: 1.6;
@@ -433,6 +442,7 @@
       }
     }
   </style>
+  <link rel="stylesheet" href="/table-tools.css" />
   <header>
     <h1>
       Conductor <small> / Operations</small>
@@ -460,6 +470,7 @@
     delivery. Model · gpt-6.3-astra</small
   >
   <main></main>
+  <script nonce="NONCE_VALUE" src="/table-tools.js"></script>
   <script nonce="NONCE_VALUE" src="/github-links.js"></script>
   <script nonce="NONCE_VALUE">
     const $ = (id) => document.getElementById(id);
@@ -780,35 +791,86 @@
               };
         });
     }
+    // Keep inputs and column buttons mounted through polling, so focus,
+    // partially typed searches and scroll positions survive updates.
+    const panels = new Map();
+    function makeTable(name) {
+      const box = el("section"),
+        bar = el("div", null, "table-heading"),
+        toolbar = el("div"),
+        scroll = el("div", null, "table-wrap"),
+        t = el("table"),
+        head = el("thead"),
+        body = el("tbody"),
+        empty = el("small");
+      t.setAttribute("aria-label", name);
+      bar.append(el("h2", name), toolbar);
+      t.append(head, body);
+      scroll.append(t);
+      box.append(bar, scroll, empty);
+      let columns = [],
+        records = [];
+      const controls = tableTools.create(name, toolbar, draw);
+      function draw() {
+        const matches = controls.rows(records);
+        body.replaceChildren(...matches.map((r) => r.item));
+        empty.hidden = matches.length > 0;
+        empty.textContent = records.length
+          ? "No matching rows."
+          : "Nothing here right now.";
+        t.hidden = !records.length;
+      }
+      return {
+        box,
+        update(rows) {
+          if (rows.length && !columns.length) {
+            columns = Object.keys(rows[0]);
+            const row = el("tr");
+            for (const key of columns)
+              row.append(el("th", key.replace(/([a-z])([A-Z])/g, "$1 $2")));
+            head.append(row);
+            controls.headers(row.cells);
+          }
+          records = rows.map((row) => {
+            const item = el("tr"),
+              values = [],
+              labels = [];
+            for (const key of columns) {
+              const v = row[key],
+                td = cell(row, key, v);
+              item.append(td);
+              labels.push(td.textContent);
+              if (["job", "change", "evidence"].includes(key) && reference(v)) {
+                values.push(reference(v).title);
+                labels.push(v);
+              } else values.push(v);
+            }
+            return { item, values, search: labels.join(" ") };
+          });
+          draw();
+        },
+      };
+    }
     function table(name, rows) {
-      const box = el("section");
-      box.append(el("h2", name));
-      if (!rows.length) {
-        box.append(el("small", "Nothing here right now."));
-        return box;
-      }
-      const t = el("table"),
-        head = el("tr");
-      Object.keys(rows[0]).forEach((k) => head.append(el("th", k)));
-      t.append(head);
-      for (let row of rows) {
-        let tr = el("tr");
-        for (const [key, v] of Object.entries(row))
-          tr.append(cell(row, key, v));
-        t.append(tr);
-      }
-      box.append(t);
-      return box;
+      if (!panels.has(name)) panels.set(name, makeTable(name));
+      const panel = panels.get(name);
+      panel.update(rows);
+      return panel.box;
+    }
+    function showTables(...boxes) {
+      const main = document.querySelector("main");
+      for (const old of Array.from(main.children))
+        if (!boxes.includes(old)) old.remove();
+      boxes.forEach((box, i) => {
+        if (main.children[i] !== box)
+          main.insertBefore(box, main.children[i] || null);
+      });
     }
     async function load() {
       try {
         const s = await (await fetch("/state")).json();
         const focused = document.activeElement;
         const focusKey = focused?.href || focused?.getAttribute("aria-label");
-        const sections = Array.from(
-          document.querySelectorAll("main section"),
-          (node) => [node.querySelector("h2").textContent, node.scrollLeft],
-        );
         state = s;
         focusWork(s);
         $("status").textContent = [
@@ -869,32 +931,26 @@
             return group;
           }),
         );
-        document
-          .querySelector("main")
-          .replaceChildren(
-            table("Decisions", s.report.decisions),
-            table("Delivery by project · 24h", s.report.portfolio),
-            ...(s.ciBlocks.length
-              ? [table("New PRs paused by repeated CI failures", s.ciBlocks)]
-              : []),
-            table("Delivery · last 24 hours", s.report.results),
-            table("Pull requests", deliveryRows(s.deliveryQueue, true)),
-            table(
-              "Changes without a recorded PR",
-              deliveryRows(s.deliveryQueue, false),
-            ),
-            table("Execution", s.jobs),
-            table("Subscription headroom", s.accounts),
-            table("Planned work", s.plans),
-            table("Board intake", s.intake),
-            table("Delivery outcomes", s.metrics),
-            table("Capacity and reconciliation", s.waiting),
-            table("Operator inbox", s.alerts),
-          );
-        const positions = new Map(sections);
-        for (const node of document.querySelectorAll("main section"))
-          node.scrollLeft =
-            positions.get(node.querySelector("h2").textContent) || 0;
+        showTables(
+          table("Decisions", s.report.decisions),
+          table("Delivery by project · 24h", s.report.portfolio),
+          ...(s.ciBlocks.length
+            ? [table("New PRs paused by repeated CI failures", s.ciBlocks)]
+            : []),
+          table("Delivery · last 24 hours", s.report.results),
+          table("Pull requests", deliveryRows(s.deliveryQueue, true)),
+          table(
+            "Changes without a recorded PR",
+            deliveryRows(s.deliveryQueue, false),
+          ),
+          table("Execution", s.jobs),
+          table("Subscription headroom", s.accounts),
+          table("Planned work", s.plans),
+          table("Board intake", s.intake),
+          table("Delivery outcomes", s.metrics),
+          table("Capacity and reconciliation", s.waiting),
+          table("Operator inbox", s.alerts),
+        );
         if (focusKey && !focused.isConnected)
           Array.from(document.querySelectorAll("a,button,summary"))
             .find(
