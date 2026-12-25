@@ -187,7 +187,7 @@
     }
     #live,
     #next {
-      max-height: 435px;
+      max-height: min(64vh, 610px);
       overflow: auto;
       scrollbar-color: #406072 transparent;
     }
@@ -247,6 +247,76 @@
     }
     .caption strong {
       font-weight: 500;
+    }
+    article h3 a {
+      color: inherit;
+      text-decoration-color: #4a677a;
+      text-underline-offset: 4px;
+    }
+    article .meta a:not(:first-of-type) {
+      color: #a2efd9;
+    }
+    .origin {
+      display: flex;
+      align-items: baseline;
+      gap: 5px 11px;
+      flex-wrap: wrap;
+      font-size: 13px;
+      color: #a3becd;
+      margin: 5px 0 8px;
+    }
+    .origin a,
+    .files {
+      font:
+        12px/1.55 ui-monospace,
+        Consolas,
+        monospace;
+    }
+    .blurb {
+      font-size: 14px;
+      line-height: 1.45;
+      color: #bfd1de;
+      margin: 9px 0;
+    }
+    .excerpt {
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+    article:has(details[open]) .excerpt {
+      display: none;
+    }
+    article details {
+      margin: 9px 0 0;
+      font-size: 13px;
+    }
+    article summary {
+      color: #a9cffb;
+      width: fit-content;
+    }
+    article summary:hover {
+      text-decoration: underline;
+    }
+    .files {
+      list-style: none;
+      padding: 0;
+      margin: 8px 0;
+    }
+    .files li {
+      padding: 2px 0;
+    }
+    .files span {
+      color: #a3becd;
+    }
+    .job-id {
+      color: #96afc0;
+      user-select: all;
+      font:
+        12px/1.4 ui-monospace,
+        Consolas,
+        monospace;
+      margin: 10px 0 0;
     }
     .empty {
       padding: 20px;
@@ -347,7 +417,7 @@
       }
       #live,
       #next {
-        max-height: 335px;
+        max-height: min(60vh, 450px);
       }
       header h1 {
         font-size: 24px;
@@ -412,14 +482,69 @@
       if (ref?.issue)
         node.append(
           " ",
-          github.link(repo, "#" + ref.issue, "issues", ref.issue),
+          github.link(repo, "Issue #" + ref.issue, "issues", ref.issue),
         );
       if (ref?.pr)
         node.append(" ", github.link(repo, "PR #" + ref.pr, "pull", ref.pr));
     }
-    function card(item, active, index) {
+    function context(box, item, ref, repo, boardNumber, expanded) {
+      const info = ref?.details;
+      if (!info) return;
+      const origin = el("div", null, "origin");
+      if (!ref.issue)
+        origin.append(el("span", info.kind + " · No linked issue"));
+      if (ref.attempt) origin.append(el("span", "Repair " + ref.attempt));
+      if (info.source) {
+        const label = info.source + (info.line ? ":" + info.line : "");
+        origin.append(
+          github.source(repo, label, ref.base, info.source, info.line),
+        );
+      }
+      if (info.kind === "Planning")
+        origin.append(
+          boardNumber ? github.board(repo, boardNumber) : github.ready(repo),
+        );
+      if (origin.childNodes.length) box.append(origin);
+      if (info.summary) box.append(el("p", info.summary, "blurb excerpt"));
+      const details = el("details"),
+        count = info.files.length;
+      details.dataset.job = item.job;
+      details.open = expanded.has(item.job);
+      const toggle = el(
+        "summary",
+        "Work details" +
+          (count ? " · " + count + (count === 1 ? " file" : " files") : ""),
+      );
+      toggle.setAttribute("aria-label", "Work details for " + item.job);
+      details.append(toggle);
+      if (info.summary) {
+        const brief = el("p", null, "blurb");
+        brief.append(github.text(repo, info.summary));
+        details.append(brief);
+      }
+      if (count) {
+        const files = el("ul", null, "files");
+        for (const file of info.files) {
+          const line = el("li");
+          line.append(
+            file.created
+              ? el("span", file.path + " (new)")
+              : github.source(repo, file.path, ref.base, file.path),
+          );
+          files.append(line);
+        }
+        details.append(files);
+      }
+      if (ref.issue || ref.pr) badges(details, repo, ref);
+      details.append(el("p", item.job, "job-id"));
+      return details;
+    }
+    function card(item, active, index, expanded) {
       const ref = reference(item.job);
-      const repo = repoFor(item.project);
+      const repo = repoFor(item.project),
+        boardNumber = state.projects.find(
+          (p) => p.name === item.project,
+        )?.board;
       const box = el("article"),
         meta = el("div", null, "meta"),
         caption = el("div", null, "caption");
@@ -460,21 +585,30 @@
         );
       if (ref?.base && !/^0+$/.test(ref.base))
         caption.append(
-          github.link(repo, ref.base.slice(0, 8), "commit", ref.base),
+          github.link(repo, "Base " + ref.base.slice(0, 8), "commit", ref.base),
         );
       const title = el("h3");
-      title.append(github.text(repo, ref?.title || item.job));
-      box.append(meta, title, caption);
+      title.append(ref ? github.destination(repo, ref, boardNumber) : item.job);
+      box.append(meta, title);
+      const details=context(box, item, ref, repo, boardNumber, expanded);
+      box.append(caption);
+      if (details) box.append(details);
       return box;
     }
     function focusWork(s) {
+      const expanded = new Set(
+        Array.from(
+          document.querySelectorAll("#focus details[open]"),
+          (d) => d.dataset.job,
+        ),
+      );
       function fill(id, list, empty) {
         $(id + "Count").textContent = list.length;
         const node = $(id),
           top = node.scrollTop;
         node.replaceChildren(
           ...(list.length
-            ? list.map((item, i) => card(item, id === "live", i))
+            ? list.map((item, i) => card(item, id === "live", i, expanded))
             : [el("div", empty, "empty")]),
         );
         node.scrollTop = top;
@@ -701,7 +835,7 @@
           node.scrollLeft =
             positions.get(node.querySelector("h2").textContent) || 0;
         if (focusKey && !focused.isConnected)
-          Array.from(document.querySelectorAll("a,button"))
+          Array.from(document.querySelectorAll("a,button,summary"))
             .find(
               (node) =>
                 (node.href || node.getAttribute("aria-label")) === focusKey,

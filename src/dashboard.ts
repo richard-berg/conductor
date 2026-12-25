@@ -1,5 +1,5 @@
 import { spec, autonomy, projectNames } from "./registry.ts";
-import { workLabel } from "./work-label.ts";
+import { workLabel, workDetails } from "./work-label.ts";
 import { nextReserve } from "./reserve.ts";
 import { intakeFlag } from "./intake.ts";
 import type { Task } from "./policy.ts";
@@ -28,12 +28,13 @@ function timestamp(at: unknown) {
 const repositories = Object.fromEntries(
   projectNames.map((p) => [p, spec(p).repository]),
 );
-function references(q: Queue, keys: Set<string>) {
+function references(q: Queue, keys: Set<string>, cards: Set<string>) {
   const rows = q.db
     .prepare(
-      `SELECT j.id,j.project,coalesce(s.task,j.task) AS assignment,d.pr,c.value idea
+      `SELECT j.id,j.project,coalesce(s.task,j.task) AS assignment,d.pr,c.value idea,d.attempt,coalesce(json_extract(original.task,'$.issue'),json_extract(original.task,'$.brief.issue')) AS originalIssue
  FROM jobs j LEFT JOIN jobs s ON s.id=coalesce(json_extract(j.task,'$.subject'),json_extract(j.task,'$.parent')) AND s.project=j.project
  LEFT JOIN deliveries d ON d.project=j.project AND (d.job=coalesce(s.id,j.id) OR d.root=coalesce(s.id,j.id))
+ LEFT JOIN jobs original ON original.id=d.root AND original.project=j.project
  LEFT JOIN controls c ON c.name='idea:'||d.root
  WHERE j.id IN (SELECT value FROM json_each(?))`,
     )
@@ -46,9 +47,16 @@ function references(q: Queue, keys: Set<string>) {
         {
           project: String(row.project),
           title: workLabel(b),
-          issue: b.issue ?? b.brief?.issue ?? (Number(row.idea) || null),
+          issue:
+            b.issue ??
+            b.brief?.issue ??
+            row.originalIssue ??
+            (Number(row.idea) || null),
           pr: row.pr,
           base: b.base,
+          ...(cards.has(String(row.id))
+            ? { details: workDetails(b), attempt: Number(row.attempt) || 0 }
+            : {}),
         },
       ];
     }),
@@ -213,7 +221,14 @@ export function snapshot(q: Queue, now = Date.now()) {
         )
           keys.add(value);
   }
-  return { ...view, references: references(q, keys) };
+  return {
+    ...view,
+    references: references(
+      q,
+      keys,
+      new Set([...activeWork, ...upNext].map((item) => String(item.job))),
+    ),
+  };
 }
 export function dashboard(q: Queue, port = 43127) {
   const activity = activityReader(q, join(data, "runs"));

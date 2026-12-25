@@ -253,3 +253,17 @@ test("refilling leaves room for other projects", () => {
   assert.equal(backlog(q, "tactus"), 0);
   q.db.close();
 });
+
+test("a maintenance candidate shows its acceptance and actual citation without inventing an issue", () => {
+  const q = new Queue(":memory:");
+  acceptReserve(q, planner, JSON.stringify([choice]), tree);
+  const view = snapshot(q);
+  const ref = view.references[view.upNext[0]!.job]!;
+  assert.equal(ref.issue, null);
+  assert.equal(ref.pr, null);
+  assert.equal(ref.details?.summary, acceptance);
+  assert.equal(ref.details?.source, choice.source);
+  assert.equal(ref.details?.line, 1);
+  assert.equal(ref.title, choice.title);
+  q.db.close();
+});

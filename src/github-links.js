@@ -40,21 +40,51 @@ const github = (() => {
     fragment.append(value.slice(offset));
     return fragment;
   }
-  function board(repo, number) {
+  function board(repo, number, label = "Board") {
     if (!repoPattern.test(repo) || !/^[1-9]\d*$/.test(number))
       return link(repo, "Ready issues");
-    return anchor(
-      "Board",
-      "users/" + repo.split("/")[0] + "/projects/" + number,
-    );
+    return anchor(label, "users/" + repo.split("/")[0] + "/projects/" + number);
   }
-  function ready(repo) {
+  function ready(repo, label = "Ready issues") {
     return repoPattern.test(repo)
-      ? anchor(
-          "Ready issues",
-          repo + "/issues?q=is%3Aopen+is%3Aissue+label%3Aready",
-        )
+      ? anchor(label, repo + "/issues?q=is%3Aopen+is%3Aissue+label%3Aready")
       : "Ready issues";
   }
-  return { link, text, board, ready };
+  function source(repo, label, base, path, line) {
+    if (
+      !repoPattern.test(repo) ||
+      !/^[0-9a-f]{40}$/.test(base) ||
+      /^0+$/.test(base) ||
+      typeof path !== "string" ||
+      !path
+        .split("/")
+        .every(
+          (part) => /^[\w.@+-]+$/.test(part) && part !== "." && part !== "..",
+        )
+    )
+      return String(label);
+    const hash = Number.isSafeInteger(line) && line > 0 ? "#L" + line : "";
+    return anchor(
+      label,
+      repo +
+        "/blob/" +
+        base +
+        "/" +
+        path.split("/").map(encodeURIComponent).join("/") +
+        hash,
+    );
+  }
+  function destination(repo, ref, boardNumber) {
+    const { title, pr, issue, base, details } = ref;
+    if (issue) return link(repo, title, "issues", issue);
+    if (pr) return link(repo, title, "pull", pr);
+    if (details?.kind === "Planning")
+      return boardNumber ? board(repo, boardNumber, title) : ready(repo, title);
+    if (details?.source)
+      return source(repo, title, base, details.source, details.line);
+    const file = details?.files.find((f) => !f.created);
+    if (file) return source(repo, title, base, file.path);
+    return link(repo, title);
+  }
+  return { link, text, board, ready, source, destination };
 })();

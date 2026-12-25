@@ -68,3 +68,40 @@ test("unknown projects and untrusted content never create external destinations"
     ["https://github.com/org/repo/issues/18"],
   );
 });
+
+function target(details: object, assignment: object = {}, board?: number) {
+  const ref = {
+    base: "a".repeat(40),
+    title: "Check the job",
+    details,
+    ...assignment,
+  };
+  return runInNewContext(
+    script + '\ngithub.destination("org/tool",ref,board)',
+    { ref, board, document: { createElement: () => ({}) } },
+  );
+}
+test("card titles prefer an assigned issue or PR, then the cited revision and line", () => {
+  const details = { source: "apps/api/page.ts", line: 179, files: [] };
+  assert.equal(
+    target(details, { issue: 12, pr: 45 }).href,
+    "https://github.com/org/tool/issues/12",
+  );
+  assert.equal(
+    target(details, { pr: 45 }).href,
+    "https://github.com/org/tool/pull/45",
+  );
+  assert.equal(
+    target(details).href,
+    "https://github.com/org/tool/blob/" +
+      "a".repeat(40) +
+      "/apps/api/page.ts#L179",
+  );
+  assert.equal(target({ ...details, source: "../private" }), "Check the job");
+  assert.equal(target(details, { base: "0".repeat(40) }), "Check the job");
+  assert.equal(
+    target({ kind: "Planning" }, {}, 7).href,
+    "https://github.com/users/org/projects/7",
+  );
+  assert.match(target({ kind: "Planning" }).href, /\/issues\?q=/);
+});
