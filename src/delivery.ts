@@ -1,3 +1,4 @@
+import { spec } from "./registry.ts";
 import { discoveryAllowed } from "./scope.ts";
 import { kind } from "./report.ts";
 import { projects } from "./registry.ts";
@@ -67,8 +68,8 @@ export function openInitiative(
     t.work !== "initiative" ||
     !idea ||
     !discoveryAllowed(t.project, t.work) ||
-    !projects[t.project].automaticDelivery ||
-    idea.goal !== projects[t.project].productGoal
+    !spec(t.project).automaticDelivery ||
+    idea.goal !== spec(t.project).productGoal
   )
     throw Error("Product mandate changed");
   const prior = initiativeLink(q, root);
@@ -215,7 +216,7 @@ export function onOutcome(
         return;
       }
       if (
-        projects[t.project].automaticDelivery &&
+        spec(t.project).automaticDelivery &&
         (t.boardDigest || t.publish) &&
         !q.db
           .prepare("SELECT 1 FROM controls WHERE name=?")
@@ -284,7 +285,7 @@ export function approveProposal(q: Queue, id: string, hash: string) {
     !t.work ||
     !localOnly(t) ||
     !(t.boardDigest || t.publish) ||
-    !projects[t.project].automaticDelivery ||
+    !spec(t.project).automaticDelivery ||
     q.paused(t.project) ||
     q.db.prepare("SELECT 1 FROM controls WHERE name=?").get("local:" + f.root)
   )
@@ -412,7 +413,7 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
     return;
   }
   if (
-    !projects[t.project].automaticDelivery ||
+    !spec(t.project).automaticDelivery ||
     (localOnly(t) && (!t.work || !safeCI(q, t, f.digest!))) ||
     !(t.boardDigest || t.publish)
   )
@@ -423,7 +424,7 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
     throw Error("GitHub identity mismatch");
   const project = t.project;
   if (t.work === "initiative") {
-    if (t.idea?.goal !== projects[t.project].productGoal)
+    if (t.idea?.goal !== spec(t.project).productGoal)
       throw Error("Initiative goal changed");
     if (dest.issue) {
       const i = detail(t.project, dest.issue);

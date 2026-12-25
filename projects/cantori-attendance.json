@@ -1,0 +1,29 @@
+{
+  "repository": "richard-berg/cantori-attendance",
+  "branch": "main",
+  "adapter": "python",
+  "verification": "unittest",
+  "legacy": "python",
+  "folder": "cantori-attendance",
+  "board": 0,
+  "mode": "active",
+  "minimumTests": 40,
+  "automaticDelivery": true,
+  "checks": [
+    "typecheck",
+    "lint",
+    "test"
+  ],
+  "watch": [
+    ".py"
+  ],
+  "focus": "Review correctness of reports and duplicate notifications. Use synthetic examples only.",
+  "guidance": [
+    {
+      "path": "AGENTS.md",
+      "sha256": [
+        "4929dbd85d24c2ac584bfba6954dcbaaa3c1cbb666cfb9a73f8e4b5cd92f56cc"
+      ]
+    }
+  ]
+}

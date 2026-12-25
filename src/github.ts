@@ -1,10 +1,11 @@
+import { spec } from "./registry.ts";
 import { publisherApp } from "./identity.ts";
 import { run } from "./host.ts";
 import type { Project as Product } from "./policy.ts";
 
 import { projects, projectNames, pythonProject } from "./registry.ts";
 export const checks = Object.fromEntries(
-  projectNames.map((p) => [p, projects[p].checks]),
+  projectNames.map((p) => [p, spec(p).checks]),
 ) as Record<Product, string[]>;
 export type ProtectedProject = keyof typeof checks;
 type Project = ProtectedProject;
@@ -138,7 +139,7 @@ export function checkBranchRules(
         : []
       : [],
   );
-  for (const context of checks[project]) {
+  for (const context of checks[project]!) {
     if (
       !actions.some((c) => c.context === context && c.integration_id === 15368)
     )
@@ -175,7 +176,7 @@ export function githubReport(only?: Project) {
     const branch = (name: string) =>
       get<Rule[]>("rules/branches/" + encodeURIComponent(name));
     try {
-      const main = branch("main");
+      const main = branch(spec(project).branch);
       const work = branch("conductor/health-check");
       const renovate = branch("renovate/all-minor-patch");
       const ids = new Set([...main, ...work].map((r) => r.ruleset_id));
@@ -186,9 +187,11 @@ export function githubReport(only?: Project) {
           "api",
           "graphql",
           "-f",
-          'query=query($repo:String!){repository(owner:"richard-berg",name:$repo){ref(qualifiedName:"refs/heads/main"){branchProtectionRule{pattern requiresApprovingReviews requiredApprovingReviewCount requiresCodeOwnerReviews}}}}',
+          'query=query($repo:String!, $ref:String!){repository(owner:"richard-berg",name:$repo){ref(qualifiedName:$ref){branchProtectionRule{pattern requiresApprovingReviews requiredApprovingReviewCount requiresCodeOwnerReviews}}}}',
           "-f",
           "repo=" + project,
+          "-f",
+          "ref=refs/heads/" + spec(project).branch,
         ]),
       ).data.repository.ref;
       return {

@@ -1,3 +1,5 @@
+import { spec } from "./registry.ts";
+import { historicalSource } from "../adapters/legacy.ts";
 import { localProposal, validateFiles, productFile } from "./scope.ts";
 import { roles, risk, type Role } from "./risk.ts";
 import { createHash } from "node:crypto";
@@ -119,13 +121,13 @@ function allowedSource(project: Project, path: string) {
     /(^|\/)(con|prn|aux|nul|com\d|lpt\d)\./i.test(path)
   )
     return false;
-  const config = projects[project];
-  if (config.sources.some((pattern) => pattern.test(path))) return true;
+  const config = spec(project);
+  if (historicalSource(config.legacy, path)) return true;
   return (
     newTestFile(path) &&
-    (config.runner === "synthetic"
+    (config.legacy === "synthetic"
       ? path.startsWith("packages/synthetic/src/")
-      : config.runner === "engines" &&
+      : config.legacy === "engines" &&
         (path.startsWith("packages/engines/test/") ||
           path.startsWith("apps/api/test/")))
   );
@@ -255,7 +257,7 @@ export function checkTask(t: Task) {
   if (
     t.boardDigest !== undefined &&
     (!t.issue ||
-      (!t.work && !projects[t.project].board) ||
+      (!t.work && !spec(t.project).board) ||
       !/^[a-f0-9]{64}$/.test(t.boardDigest) ||
       (!t.work &&
         t.regression !== true &&

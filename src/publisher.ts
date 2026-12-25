@@ -1,5 +1,5 @@
 import { author, publisherEnvironment } from "./identity.ts";
-import { pythonProject } from "./registry.ts";
+import { branch, pythonProject } from "./registry.ts";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync } from "node:fs";
@@ -212,7 +212,7 @@ export function assertPull(t: Target, p: Pull) {
     p.user.login !== author() ||
     p.head.repo.full_name !== repo ||
     p.base.repo.full_name !== repo ||
-    p.base.ref !== "main" ||
+    p.base.ref !== branch(t.project) ||
     p.head.ref !== t.branch ||
     p.head.sha !== t.head ||
     p.base.sha !== t.base ||
@@ -273,7 +273,7 @@ export function assessCI(
     return stop("Unexpected check revision");
   if (p.mergeable === false || p.mergeable_state === "dirty")
     return stop("Merge conflict");
-  for (const name of checks[project]) {
+  for (const name of checks[project]!) {
     const matching = runs.filter((r) => r.name === name);
     if (!matching.length) return wait;
     if (matching.length !== 1 || matching[0]?.app.id !== 15368)
@@ -386,7 +386,10 @@ export function inspect(t: Target, api: Endpoint, previousBase?: string) {
     p.base.sha === previousBase &&
     t.initialBase
   ) {
-    if (api<{ sha: string }>("commits/main").sha !== t.base)
+    if (
+      api<{ sha: string }>("commits/" + encodeURIComponent(branch(t.project)))
+        .sha !== t.base
+    )
       throw Error("Main advanced during reconciliation");
     assertPull({ ...t, base: previousBase }, p);
   } else assertPull(t, p);
@@ -477,8 +480,12 @@ export function publish(t: Target, change: Candidate, api: Endpoint) {
     throw Error("Published tree mismatch");
   const pr =
     t.pr ??
-    api<Pull>("pulls", "POST", { head: t.branch, base: "main", title, body })
-      .number;
+    api<Pull>("pulls", "POST", {
+      head: t.branch,
+      base: branch(t.project),
+      title,
+      body,
+    }).number;
   if (!Number.isSafeInteger(pr) || pr <= 0) throw Error("Missing PR number");
   return { pr, head: commit.oid, tree: change.tree };
 }
@@ -487,7 +494,8 @@ export function merge(t: Target, api: Endpoint) {
   if (
     p.mergeable !== true ||
     p.mergeable_state !== "clean" ||
-    api<{ sha: string }>("commits/main").sha !== t.base
+    api<{ sha: string }>("commits/" + encodeURIComponent(branch(t.project)))
+      .sha !== t.base
   )
     throw Error("PR or main changed");
   const result = api<{ merged: boolean; sha: string }>(

@@ -1,3 +1,4 @@
+import { spec } from "./registry.ts";
 import {
   copyFileSync,
   existsSync,
@@ -37,7 +38,7 @@ export function head(project: Project) {
     "ls-remote",
     "--exit-code",
     "https://github.com/richard-berg/" + project + ".git",
-    "refs/heads/main",
+    "refs/heads/" + spec(project).branch,
   ]).split(/\s/)[0];
 }
 function github(project: Project, args: string[]) {
@@ -189,7 +190,7 @@ export function boardQueue(project: Project, board: number) {
   );
 }
 export function snapshot(project: Project) {
-  const board = projects[project].board;
+  const board = spec(project).board;
   const issues: {
     number: number;
     title: string;
@@ -309,14 +310,14 @@ export function checkout(t: Task) {
       "--depth=1",
       "--single-branch",
       "--branch",
-      "main",
+      spec(t.project).branch,
       url,
       dir,
     ]);
   if (existsSync(work(t.id)))
     throw Error("Checkout already exists. Inspect previous work.");
   if (git(dir, "rev-parse", "HEAD") !== t.base)
-    git(dir, "fetch", "--depth=1", url, "refs/heads/main");
+    git(dir, "fetch", "--depth=1", url, "refs/heads/" + spec(t.project).branch);
   git(dir, "worktree", "add", "--detach", work(t.id), t.base);
   if (git(work(t.id), "rev-parse", "HEAD") !== t.base)
     throw Error("Unexpected checkout");
@@ -561,7 +562,7 @@ export function testEvidence(project: Project, log: string) {
     );
   }
   const counts = [...log.matchAll(/^Ran ([1-9]\d*) tests? in [^\r\n]*/gm)];
-  const minimum = projects[project].minimumTests;
+  const minimum = spec(project).minimumTests;
   if (
     counts.length === 1 &&
     Number(counts[0]?.[1]) >= minimum &&

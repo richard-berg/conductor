@@ -1,0 +1,58 @@
+{
+  "repository": "richard-berg/honest-onions",
+  "branch": "main",
+  "adapter": "typescript",
+  "verification": "workspace-all",
+  "legacy": "engines",
+  "folder": "honest-onions",
+  "board": 2,
+  "mode": "active",
+  "minimumTests": 0,
+  "automaticDelivery": true,
+  "checks": [
+    "typecheck",
+    "lint",
+    "test",
+    "fixtures",
+    "format",
+    "action-pins",
+    "docker"
+  ],
+  "watch": [
+    "infra/deploy.sh",
+    "docs/runbook.md"
+  ],
+  "focus": "Review deployment script and runbook for inconsistencies and missing failure-handling guidance. Read the supplied domain skill first. No operational actions or code changes.",
+  "guidance": [
+    {
+      "path": "AGENTS.md",
+      "sha256": [
+        "91b4a0eff4df7baba585465c8cef1947ea0c95f4cd434ed9010dbf653ae2f618"
+      ],
+      "scoped": "honest-onions.md"
+    },
+    {
+      "path": ".agents/skills/honest-onions-domain/SKILL.md",
+      "sha256": [
+        "c8d0b79990affa367fd72e93d104918c935b2833a7c2726781c3ac477ca5f15c"
+      ],
+      "scoped": "honest-onions-domain.md"
+    },
+    {
+      "path": ".agents/skills/honest-onions-engine/SKILL.md",
+      "sha256": [
+        "b6ff8d1d3ae38af8102466ab85434630e9484ece73bf5f68742df38322eb0f28"
+      ],
+      "scoped": "honest-onions-engine.md",
+      "implementationOnly": true
+    },
+    {
+      "path": ".agents/skills/honest-onions-tests/SKILL.md",
+      "sha256": [
+        "d387a61a23116b14c42ad0d567294a4635c3c3b75ee1c074807b0ed87995f40c"
+      ],
+      "scoped": "honest-onions-tests.md",
+      "implementationOnly": true
+    }
+  ]
+}

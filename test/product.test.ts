@@ -163,7 +163,7 @@ test("a reviewer can escalate ordinary work and a later repair cannot clear that
   }
 });
 test("managed is the default and directed projects never initiate work", () => {
-  const p = projects.tactus;
+  const p = projects.tactus!;
   assert.equal(autonomy("tactus"), "managed");
   assert.ok(discoveryAllowed("tactus", "issue"));
   assert.ok(!discoveryAllowed("tactus", "initiative"));
@@ -203,7 +203,7 @@ const proposal = {
 const tree = "100644 blob " + plan.base + "\t" + proposal.source + "\0";
 test("product ownership is opt-in and publication rechecks the goal and reuses the issue", () => {
   const q = new Queue(":memory:"),
-    spec = projects.tactus;
+    spec = projects.tactus!;
   const submit = (change: object = {}) =>
     acceptReserve(q, plan, JSON.stringify([{ ...proposal, ...change }]), tree);
   let calls = 0;
@@ -244,7 +244,7 @@ test("product ownership is opt-in and publication rechecks the goal and reuses t
 });
 test("directed allows decomposition only on assignment and never adopts proposed permissions", () => {
   const q = new Queue(":memory:");
-  const spec = projects.tactus;
+  const spec = projects.tactus!;
   try {
     spec.autonomy = "directed";
     assert.equal(

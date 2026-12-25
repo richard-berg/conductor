@@ -1,5 +1,6 @@
 import { run } from "./host.ts";
 import { author } from "./identity.ts";
+import { branch } from "./registry.ts";
 import { projects, type Project } from "./policy.ts";
 import type { Queue } from "./state.ts";
 
@@ -60,7 +61,7 @@ function observe(
     p.user?.login !== expected ||
     p.head?.repo?.full_name !== repo ||
     p.base?.repo?.full_name !== repo ||
-    p.base.ref !== "main" ||
+    p.base.ref !== branch(d.project) ||
     p.head.ref !== d.branch ||
     p.head.sha !== d.head
   )

@@ -1,3 +1,4 @@
+import { spec } from "./registry.ts";
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { autonomy } from "./registry.ts";
@@ -6,7 +7,7 @@ import { projects, type Project, type Task } from "./policy.ts";
 import type { Queue } from "./state.ts";
 
 export function matches(project: Project, file: string) {
-  return projects[project].watch.some((s) =>
+  return spec(project).watch.some((s) =>
     s === ".py"
       ? /^\w+\.py$/.test(file)
       : s.endsWith("/")
@@ -32,7 +33,7 @@ export function watch(q: Queue) {
       const tip = JSON.parse(
         run("gh", [
           "api",
-          endpoint + "/commits/main",
+          endpoint + "/commits/" + encodeURIComponent(spec(project).branch),
           "--jq",
           "{sha,author:.author.login,verified:.commit.verification.verified}",
         ]),
@@ -79,7 +80,7 @@ export function watch(q: Queue) {
           priority: 10,
           paths: [],
           base: tip.sha,
-          objective: projects[project].focus,
+          objective: spec(project).focus,
         };
         q.add(task);
       }

@@ -1,3 +1,4 @@
+import { spec } from "./registry.ts";
 import { discoveryAllowed } from "./scope.ts";
 import { pythonProject } from "./registry.ts";
 import { execFileSync } from "node:child_process";
@@ -84,7 +85,12 @@ export function trustedTip(project: Project): string {
   const tip = JSON.parse(
     run("gh", [
       "api",
-      "repos/" + owner + "/" + project + "/commits/main",
+      "repos/" +
+        owner +
+        "/" +
+        project +
+        "/commits/" +
+        encodeURIComponent(spec(project).branch),
       "--jq",
       "{sha,author:.author.login,verified:.commit.verification.verified}",
     ]),
@@ -141,10 +147,7 @@ export function planIssue(
     )
   )
     return "reserved for operator or blocked";
-  if (
-    !projects[project].board &&
-    !labels.some((l) => l.toLowerCase() === "ready")
-  )
+  if (!spec(project).board && !labels.some((l) => l.toLowerCase() === "ready"))
     return "missing Ready label";
   if (!i.body?.trim() || i.body.length > 48000)
     return "missing or oversized requirements";
@@ -196,7 +199,7 @@ export function assertBoardCurrent(
 ) {
   const { project, issue } = task;
   if (!issue) throw Error("Missing board issue");
-  const row = boardQueue(project, projects[project].board).find(
+  const row = boardQueue(project, spec(project).board).find(
     (r) => r.Issue === issue,
   );
   if (!row) throw Error("No longer Ready for Agent");
@@ -301,7 +304,7 @@ export function treeAt(project: Project, base: string) {
       "fetch",
       "--depth=1",
       "https://github.com/" + owner + "/" + project + ".git",
-      "refs/heads/main",
+      "refs/heads/" + spec(project).branch,
     );
     if (git(project, "rev-parse", "FETCH_HEAD") !== base)
       throw Error("Main advanced during fetch");
@@ -558,7 +561,7 @@ export function intake(q: Queue, active?: () => boolean) {
     base?: string;
   }[] = [];
   for (const project of Object.keys(projects) as Project[]) {
-    const board = projects[project].board;
+    const board = spec(project).board;
     if (!discoveryAllowed(project, "issue")) continue;
     if (q.paused(project)) continue;
     if (

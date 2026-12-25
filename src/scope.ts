@@ -1,3 +1,4 @@
+import { spec } from "./registry.ts";
 import type { Task } from "./policy.ts";
 import { autonomy, projects, type Project } from "./registry.ts";
 
@@ -43,7 +44,7 @@ export function validateFiles(paths: string[]) {
 export function discoveryAllowed(project: Project, source: Task["work"]) {
   const level = autonomy(project);
   return source === "initiative"
-    ? level === "autonomous" && !!projects[project].productGoal?.trim()
+    ? level === "autonomous" && !!spec(project).productGoal?.trim()
     : source === "issue" || source === "maintenance"
       ? level !== "directed"
       : true;

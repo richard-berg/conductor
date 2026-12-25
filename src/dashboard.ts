@@ -1,3 +1,4 @@
+import { spec } from "./registry.ts";
 import { summary as morningSummary } from "./report.ts";
 import { autonomy } from "./registry.ts";
 import { ciBlocks } from "./delivery.ts";
@@ -72,7 +73,7 @@ export function snapshot(q: Queue, now = Date.now()) {
     approved: Number(summary.approved),
     projects: Object.keys(projects).map((name) => ({
       name,
-      mode: projects[name as keyof typeof projects].mode,
+      mode: spec(name as keyof typeof projects).mode,
       autonomy: autonomy(name as keyof typeof projects),
       paused: q.paused(name),
     })),

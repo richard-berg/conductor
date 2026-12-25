@@ -38,7 +38,7 @@ if($Rollback){
   Push-Location $PSScriptRoot
   try{
     & $node node_modules/typescript/bin/tsc --noEmit
-    foreach($f in @('src','validation','instructions','test','package.json','result.schema.json','AGENTS.md')){
+    foreach($f in @('src','projects','adapters','validation','instructions','test','package.json','result.schema.json','AGENTS.md')){
       $item=Get-Item -LiteralPath $f -Force
       if(($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or ($item.PSIsContainer -and (Get-ChildItem -LiteralPath $f -Recurse -Force -Attributes ReparsePoint))){throw 'Unexpected link in release'}
       Copy-Item -LiteralPath $f -Destination $folder -Recurse

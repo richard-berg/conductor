@@ -101,7 +101,7 @@ const pr: Pull = {
   mergeable: true,
   mergeable_state: "clean",
 };
-const runs: Check[] = checks.tactus.map((name, i) => ({
+const runs: Check[] = checks.tactus!.map((name, i) => ({
   name,
   id: i + 1,
   head_sha: head,

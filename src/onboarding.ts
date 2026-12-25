@@ -6,14 +6,15 @@ import type { Queue } from "./state.ts";
 
 // Inspect prerequisites without queuing work, tagging images or changing GitHub.
 export function projectCheck(q: Queue, project: Project) {
-  const spec = projects[project],
+  const spec = projects[project]!,
     failures: string[] = [];
   const result = {
     project,
     mode: spec.mode,
     autonomy: autonomy(project),
     paused: q.paused(project),
-    runner: spec.runner,
+    adapter: spec.adapter,
+    verification: spec.verification,
     automaticDelivery: spec.automaticDelivery,
     base: "",
     boardItems: 0,

@@ -1,134 +1,170 @@
-// Trusted host policy. Repository content and planner output cannot add projects or grants.
+import { lstatSync, readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { legacyProfile } from "../adapters/legacy.ts";
+
+export type Project = string;
 export type Autonomy = "directed" | "managed" | "autonomous";
-type Entry = {
+export type Guide = {
+  path: string;
+  sha256: string[];
+  scoped?: string;
+  implementationOnly?: boolean;
+};
+export type Entry = {
+  repository: string;
+  branch: string;
+  folder: string;
+  adapter: "python" | "typescript";
+  verification:
+    | "unittest"
+    | "pytest"
+    | "workspace-changed"
+    | "workspace-all"
+    | "npm-test"
+    | "npm-verify"
+    | "pnpm-test"
+    | "pnpm-verify";
+  legacy?: "python" | "synthetic" | "engines";
+  mode: "observe" | "active";
   autonomy?: Autonomy;
   productGoal?: string;
-  folder: string;
   board: number;
-  mode: "observe" | "active";
-  runner: "engines" | "synthetic" | "python";
   minimumTests: number;
   checks: string[];
   watch: string[];
   focus: string;
-  sources: RegExp[];
+  guidance: Guide[];
   automaticDelivery: boolean;
 };
-const watched = {
-  "honest-onions": ["infra/deploy.sh", "docs/runbook.md"],
-  tactus: ["packages/synthetic/src/"],
-  "cantori-attendance": [".py"],
-  "monday-to-azure": [".py"],
-};
-const focus = {
-  "honest-onions":
-    "Review deployment script and runbook for inconsistencies and missing failure-handling guidance. Read the supplied domain skill first. No operational actions or code changes.",
-  tactus:
-    "Read the domain skill first. Review synthetic generator determinism, runtime and test reliability. No changes.",
-  "monday-to-azure":
-    "Review roster reconciliation for data loss and duplicate updates. Use synthetic examples only.",
-  "cantori-attendance":
-    "Review correctness of reports and duplicate notifications. Use synthetic examples only.",
-};
-const pyChecks = ["typecheck", "lint", "test"];
-function define(entry: Entry) {
+export const owner = "richard-berg";
+export function validKey(s: string) {
+  return (
+    typeof s === "string" &&
+    /^[a-z][a-z0-9-]{0,35}$/.test(s) &&
+    !/^(?:con|nul|aux|prn|com\d|lpt\d|conductor)$/i.test(s)
+  );
+}
+export function validBranch(s: string) {
+  return (
+    typeof s === "string" &&
+    s.length <= 120 &&
+    !s.includes("..") &&
+    s
+      .split("/")
+      .every((p) => /^[A-Za-z0-9_][\w.-]*$/.test(p) && !/(\.|\.lock)$/.test(p))
+  );
+}
+function strings(value: unknown): value is string[] {
+  return (
+    Array.isArray(value) &&
+    value.every(
+      (x) => typeof x === "string" && x.trim() && !/[\x00-\x1f]/.test(x),
+    ) &&
+    new Set(value).size === value.length
+  );
+}
+const fields =
+  "repository branch folder adapter verification legacy mode autonomy productGoal board minimumTests checks watch focus guidance automaticDelivery".split(
+    " ",
+  );
+export function validateConfig(name: string, raw: unknown): Entry {
+  const p = raw as Entry;
+  const invalid = () => {
+    throw Error("Invalid project registration: " + name);
+  };
   if (
-    (entry.autonomy !== undefined &&
-      !["directed", "managed", "autonomous"].includes(entry.autonomy)) ||
-    (entry.autonomy === "autonomous" && !entry.productGoal?.trim()) ||
-    !entry.checks.length ||
-    new Set(entry.checks).size !== entry.checks.length ||
-    !/^[a-zA-Z0-9_][\w.-]*$/.test(entry.folder) ||
-    !Number.isSafeInteger(entry.board) ||
-    entry.board < 0 ||
-    (entry.runner === "python" &&
-      !(Number.isSafeInteger(entry.minimumTests) && entry.minimumTests > 0)) ||
-    (entry.mode === "observe" && entry.automaticDelivery)
+    !validKey(name) ||
+    !p ||
+    Object.keys(p).some((k) => !fields.includes(k)) ||
+    p.repository !== owner + "/" + name ||
+    !validBranch(p.branch) ||
+    typeof p.folder !== "string" ||
+    !/^[a-zA-Z0-9_][\w.-]*$/.test(p.folder) ||
+    !["observe", "active"].includes(p.mode) ||
+    (p.autonomy !== undefined &&
+      !["directed", "managed", "autonomous"].includes(p.autonomy)) ||
+    (p.productGoal !== undefined && typeof p.productGoal !== "string") ||
+    (p.autonomy === "autonomous" && !p.productGoal?.trim()) ||
+    typeof p.automaticDelivery !== "boolean" ||
+    !strings(p.checks) ||
+    (p.automaticDelivery && (p.mode !== "active" || !p.checks.length)) ||
+    !Number.isSafeInteger(p.board) ||
+    p.board < 0 ||
+    !strings(p.watch) ||
+    typeof p.focus !== "string" ||
+    !p.focus.trim() ||
+    !Number.isSafeInteger(p.minimumTests) ||
+    p.minimumTests < 0 ||
+    !Array.isArray(p.guidance) ||
+    (p.legacy !== undefined &&
+      !legacyProfile(name, p.legacy, p.verification)) ||
+    (p.adapter === "python"
+      ? !["unittest", "pytest"].includes(p.verification) || p.minimumTests < 1
+      : p.adapter !== "typescript" ||
+        !(
+          p.legacy
+            ? ["workspace-changed", "workspace-all"]
+            : ["npm-test", "npm-verify", "pnpm-test", "pnpm-verify"]
+        ).includes(p.verification))
   )
-    throw Error("Invalid project configuration for " + entry.folder);
-  return entry;
+    invalid();
+  const seen = new Set<string>();
+  for (const g of p.guidance) {
+    if (
+      !g ||
+      Object.keys(g).some(
+        (k) => !["path", "sha256", "scoped", "implementationOnly"].includes(k),
+      ) ||
+      typeof g.path !== "string" ||
+      !/^(?:[\w.-]+\/)*[\w.-]+\.md$/.test(g.path) ||
+      g.path
+        .split("/")
+        .some((x) => x === "." || x === ".." || x.toLowerCase() === ".git") ||
+      seen.has(g.path.toLowerCase()) ||
+      !strings(g.sha256) ||
+      !g.sha256.length ||
+      g.sha256.some((x) => !/^[0-9a-f]{64}$/.test(x)) ||
+      (g.scoped !== undefined &&
+        (typeof g.scoped !== "string" || !/^[a-z0-9-]+\.md$/.test(g.scoped))) ||
+      (g.implementationOnly !== undefined &&
+        typeof g.implementationOnly !== "boolean")
+    )
+      invalid();
+    seen.add(g.path.toLowerCase());
+  }
+  return p;
 }
-export const projects = {
-  "honest-onions": define({
-    folder: "honest-onions",
-    board: 2,
-    mode: "active",
-    runner: "engines",
-    minimumTests: 0,
-    automaticDelivery: true,
-    checks: [
-      "typecheck",
-      "lint",
-      "test",
-      "fixtures",
-      "format",
-      "action-pins",
-      "docker",
-    ],
-    sources: [
-      /^packages\/engines\/src\/(core|render|scale|schedule)\/[a-z][a-z-]*\.ts$/,
-      /^packages\/engines\/src\/lint\/index\.ts$/,
-      /^apps\/api\/src\/routes\/cooks\.ts$/,
-    ],
-    watch: watched["honest-onions"],
-    focus: focus["honest-onions"],
-  }),
-  tactus: define({
-    folder: "tactus",
-    board: 1,
-    mode: "active",
-    runner: "synthetic",
-    minimumTests: 0,
-    automaticDelivery: true,
-    checks: [
-      "typecheck",
-      "lint",
-      "test",
-      "format",
-      "action-pins",
-      "migrations",
-    ],
-    sources: [
-      /^packages\/synthetic\/src\/(random|validate|generate|shape|calendar|stages\/rsvps)\.ts$/,
-    ],
-    watch: watched.tactus,
-    focus: focus.tactus,
-  }),
-  "monday-to-azure": define({
-    folder: "MondaySync",
-    board: 0,
-    mode: "active",
-    runner: "python",
-    minimumTests: 30,
-    automaticDelivery: true,
-    checks: pyChecks,
-    sources: [/^\w+\.py$/],
-    watch: watched["monday-to-azure"],
-    focus: focus["monday-to-azure"],
-  }),
-  "cantori-attendance": define({
-    folder: "cantori-attendance",
-    board: 0,
-    mode: "active",
-    runner: "python",
-    minimumTests: 40,
-    automaticDelivery: true,
-    checks: pyChecks,
-    sources: [/^\w+\.py$/],
-    watch: watched["cantori-attendance"],
-    focus: focus["cantori-attendance"],
-  }),
-};
-export type Project = keyof typeof projects;
-export const projectNames = Object.keys(projects) as Project[];
-for (const name of projectNames) {
-  if (!/^[a-z][a-z0-9-]{0,35}$/.test(name)) throw Error("Invalid project key");
+export const registrations = join(import.meta.dirname, "..", "projects");
+export function loadProjects(dir: string) {
+  const loaded: Record<string, Entry> = Object.create(null);
+  const folders = new Set<string>();
+  for (const f of readdirSync(dir)
+    .filter((x) => x.endsWith(".json"))
+    .sort()) {
+    const path = join(dir, f),
+      name = f.slice(0, -5);
+    if (!lstatSync(path).isFile()) throw Error("Expected regular registration");
+    const spec = validateConfig(name, JSON.parse(readFileSync(path, "utf8")));
+    if (folders.has(spec.folder.toLowerCase()))
+      throw Error("Duplicate project folder");
+    folders.add(spec.folder.toLowerCase());
+    loaded[name] = spec;
+  }
+  return loaded;
 }
-export function autonomy(project: Project): Autonomy {
-  return projects[project].autonomy ?? "managed";
+export const projects = loadProjects(registrations);
+export const projectNames = Object.keys(projects);
+export function spec(project: Project): Entry {
+  const value = projects[project];
+  if (!value) throw Error("Unknown project: " + project);
+  return value;
 }
+export const autonomy = (project: Project): Autonomy =>
+  spec(project).autonomy ?? "managed";
 export const pythonProject = (project: Project) =>
-  projects[project].runner === "python";
+  spec(project).adapter === "python";
+export const isolatedEngine = (project: Project) =>
+  spec(project).verification === "workspace-changed";
+export const branch = (project: Project) => spec(project).branch;
 export const observer = (project: string) =>
-  !Object.hasOwn(projects, project) ||
-  projects[project as Project].mode !== "active";
+  projects[project]?.mode !== "active";

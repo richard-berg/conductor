@@ -1,0 +1,29 @@
+{
+  "repository": "richard-berg/monday-to-azure",
+  "branch": "main",
+  "adapter": "python",
+  "verification": "unittest",
+  "legacy": "python",
+  "folder": "MondaySync",
+  "board": 0,
+  "mode": "active",
+  "minimumTests": 30,
+  "automaticDelivery": true,
+  "checks": [
+    "typecheck",
+    "lint",
+    "test"
+  ],
+  "watch": [
+    ".py"
+  ],
+  "focus": "Review roster reconciliation for data loss and duplicate updates. Use synthetic examples only.",
+  "guidance": [
+    {
+      "path": "AGENTS.md",
+      "sha256": [
+        "40194590ae80ed354cfbcaa687cabd9e8328b2581df235ca75c143c65191fe77"
+      ]
+    }
+  ]
+}

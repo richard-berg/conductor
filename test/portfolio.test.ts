@@ -124,7 +124,7 @@ test("portfolio reporting counts merged roots and keeps missing evidence separat
 });
 test("observation excludes admission and dispatch, and the reserve follows project capacity", () => {
   const q = new Queue(":memory:");
-  const spec = projects[project];
+  const spec = projects[project]!;
   q.add(original);
   try {
     spec.mode = "observe";
