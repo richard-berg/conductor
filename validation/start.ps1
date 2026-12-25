@@ -61,17 +61,17 @@ try {
     # Provide a local diff base for pnpm verify without exposing host Git metadata.
     docker exec -w /source $id sh -ec '
       git config --global --add safe.directory /source
-      git init -q -b main
+      git init -q -b "$1"
       git ls-files --others -z | git update-index --add -z --stdin
       git -c user.name=Conductor -c user.email=worker@localhost commit -qm baseline
-      git update-ref refs/remotes/origin/main HEAD
+      git update-ref "refs/remotes/origin/$1" HEAD
       cp -a --no-preserve=ownership /deps/node_modules .
       for d in /deps/*/*/node_modules; do [ -d "$d" ] || continue; cp -a --no-preserve=ownership "$d" "${d#/deps/}"; done
       # The harness suite executes its temporary shell fixtures.
       mkdir -p "$TMPDIR"
       # The frozen install was verified at build time. Its path changes on copy.
       if command -v pnpm >/dev/null; then pnpm config set --global verifyDepsBeforeRun false; fi
-    '
+    ' baseline $workerProfile.branch
   }
   if ($Tofu) {
     if (!$Manual -or !$workerProfile.engine) { throw 'OpenTofu is restricted to reviewed engine proposals' }

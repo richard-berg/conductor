@@ -1,3 +1,4 @@
+import { historicalSiblings } from "../adapters/historical.ts";
 import { createHash } from "node:crypto";
 import { checkTask, type Task } from "./policy.ts";
 import type { Queue } from "./state.ts";
@@ -13,43 +14,7 @@ export function siblings(t: Task) {
     risk({ ...t, kind: "build" }) >= "R3"
   )
     return [];
-  const families =
-    t.project === "honest-onions"
-      ? [
-          [
-            "core/expand",
-            "core/amounts",
-            "scale/index",
-            "render/index",
-            "lint/index",
-          ],
-          ["core/order", "core/graph"],
-          ["core/diff", "core/interface-diff"],
-          [
-            "schedule/index",
-            "schedule/cooks",
-            "schedule/fmt",
-            "schedule/stations",
-            "schedule/text",
-          ],
-        ].map((xs) => xs.map((x) => "packages/engines/src/" + x + ".ts"))
-      : t.project === "tactus"
-        ? [
-            [
-              "generate",
-              "validate",
-              "shape",
-              "calendar",
-              "random",
-              "stages/rsvps",
-            ].map((x) => "packages/synthetic/src/" + x + ".ts"),
-          ]
-        : [];
-  return [
-    ...new Set(
-      families.filter((xs) => xs.some((x) => t.paths.includes(x))).flat(),
-    ),
-  ].filter((x) => !t.paths.includes(x));
+  return historicalSiblings(t);
 }
 export function expanded(t: Task, file: string): Task {
   if (!siblings(t).includes(file))

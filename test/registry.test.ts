@@ -36,6 +36,13 @@ test("project registrations reject unsafe names, mistaken capabilities and undec
   for (const changes of [
     { mode: "enabled" },
     { folder: "../repo" },
+    { folder: "CON" },
+    { folder: "conductor" },
+    {
+      guidance: [
+        { path: "AGENTS.md", sha256: ["1".repeat(64)], scoped: "other.md" },
+      ],
+    },
     { branch: "../main" },
     { branch: "--foo" },
     { adapter: "shell" },

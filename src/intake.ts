@@ -1,3 +1,5 @@
+import { pgSetup, dependencyInputs } from "../adapters/legacy-images.ts";
+export { dependencyInputs } from "../adapters/legacy-images.ts";
 import { isolatedEngine, spec, pythonProject } from "./registry.ts";
 import { imageKey } from "../adapters/images.ts";
 import { discoveryAllowed } from "./scope.ts";
@@ -258,43 +260,6 @@ function git(project: Project, ...args: string[]) {
     ...args,
   ]);
 }
-const pgSetup = "packages/test-db/src/global-setup.ts";
-export function dependencyInputs(
-  tree: string,
-  project: Project = "honest-onions",
-) {
-  if (pythonProject(project)) {
-    const entries = tree.split("\0");
-    return ["requirements.txt", "requirements-dev.txt"]
-      .map((name) => {
-        const entry = entries.find((line) => line.endsWith("\t" + name));
-        if (!entry || !/^100644 blob [0-9a-f]{40}\t/.test(entry))
-          throw Error("Missing regular Python dependency file");
-        return entry;
-      })
-      .join("\0");
-  }
-  const inputs = tree
-    .split("\0")
-    .filter(
-      (line) =>
-        (isolatedEngine(project) && line.endsWith("\t" + pgSetup)) ||
-        /\t(?:(?:apps|packages|tooling)\/[^/]+\/package\.json|package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|(?:(?:apps|packages|tooling)\/(?:[^/]+\/)?)?\.gitattributes)$/.test(
-          line,
-        ),
-    );
-  for (const name of [
-    "package.json",
-    "pnpm-lock.yaml",
-    "pnpm-workspace.yaml",
-    ...(isolatedEngine(project) ? [pgSetup] : []),
-  ])
-    if (!inputs.some((l) => l.endsWith("\t" + name)))
-      throw Error("Incomplete workspace");
-  if (inputs.some((l) => !/^100(644|755) blob [0-9a-f]{40}\t/.test(l)))
-    throw Error("Unexpected dependency entry");
-  return inputs.join("\0");
-}
 export function treeAt(project: Project, base: string) {
   try {
     return git(project, "ls-tree", "-rz", base);
@@ -368,7 +333,7 @@ export function refreshBrief(q: Queue, t: Task) {
   t.base = base;
 }
 // Only reuse a reviewed build's image for identical frozen install inputs.
-// Tactus also requires an unchanged Testcontainers setup and local database pin.
+// The isolated engine also requires an unchanged Testcontainers setup and local database pin.
 export function prepare(q: Queue, t: Task, live: boolean) {
   const { project, base } = t;
   const tree = treeAt(project, base);

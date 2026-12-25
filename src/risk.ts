@@ -1,3 +1,4 @@
+import { elevatedPaths } from "../adapters/review.ts";
 import { sensitiveFile } from "./scope.ts";
 import type { Task } from "./policy.ts";
 export type Risk = "R0" | "R1" | "R2" | "R3" | "R4";
@@ -26,11 +27,7 @@ export function risk(t: Task): Risk {
       /\b(?:sensitive[- ]data|security|auth|credentials?|secrets?|permissions?|authorization|authentication|privacy|PII|personal data|access control|tenant|billing|migration|infrastructure|deployment|dependency|dependencies|contract-change)\b/i.test(
         t.objective,
       )) ||
-    t.paths.some((p) =>
-      /^(?:infra\/|apps\/api\/src|packages\/audience\/|compose\.ya?ml|(?:msgraph_fns|function_app|monday_fns|fake_cloud|setup_webhooks)\.py$)/.test(
-        p,
-      ),
-    ) ||
+    elevatedPaths(t.paths) ||
     /\b(?:migration|sensitive-data|authorization|authentication|secret rotation|access control|schema change|personal data|tenant isolation|security boundary)\b/i.test(
       t.objective,
     )

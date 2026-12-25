@@ -80,6 +80,7 @@ export function validateConfig(name: string, raw: unknown): Entry {
     !validBranch(p.branch) ||
     typeof p.folder !== "string" ||
     !/^[a-zA-Z0-9_][\w.-]*$/.test(p.folder) ||
+    /\.$|^(?:conductor|con|nul|aux|prn|com\d|lpt\d)(?:\.|$)/i.test(p.folder) ||
     !["observe", "active"].includes(p.mode) ||
     (p.autonomy !== undefined &&
       !["directed", "managed", "autonomous"].includes(p.autonomy)) ||
@@ -152,6 +153,11 @@ export function loadProjects(dir: string) {
     folders.add(spec.folder.toLowerCase());
     loaded[name] = spec;
   }
+  for (const [name, p] of Object.entries(loaded)) {
+    const folder = p.folder.toLowerCase();
+    if (name !== folder && loaded[folder])
+      throw Error("Ambiguous project folder");
+  }
   return loaded;
 }
 export const projects = loadProjects(registrations);
@@ -170,3 +176,11 @@ export const isolatedEngine = (project: Project) =>
 export const branch = (project: Project) => spec(project).branch;
 export const observer = (project: string) =>
   projects[project]?.mode !== "active";
+
+export const sessionAliases: Record<string, string> = Object.fromEntries([
+  ["conductor", "conductor"],
+  ...projectNames.flatMap((p) => [
+    [p, p],
+    [spec(p).folder.toLowerCase(), p],
+  ]),
+]);

@@ -1,3 +1,7 @@
+import { ciExceptions } from "../adapters/review.ts";
+export { rescanWarning } from "../adapters/review.ts";
+import { assertFixture, checkPythonChanges } from "../adapters/historical.ts";
+export { assertFixture, checkPythonChanges } from "../adapters/historical.ts";
 import { author, publisherEnvironment } from "./identity.ts";
 import { branch, pythonProject } from "./registry.ts";
 import { execFileSync } from "node:child_process";
@@ -112,45 +116,6 @@ export function candidate(t: Task, patch: string, cwd = work(t.id)): Candidate {
   });
   return { tree: git(["write-tree"]).toString().trim(), additions };
 }
-export function assertFixture(fixture: "cursor" | "response", diff: string) {
-  const [before, after] =
-    fixture === "cursor"
-      ? [
-          '    return {"data": {"boards": [{"items_page": {"items": items}}]}}',
-          '    return {"data": {"boards": [{"items_page": {"items": items, "cursor": None}}]}}',
-        ]
-      : [
-          "    async def run_function(self, name: str, **kwargs) -> None:",
-          "    async def run_function(self, name: str, **kwargs) -> func.HttpResponse | None:",
-        ];
-  const lines = diff.split("\n");
-  const removed = lines.filter(
-    (l) => l.startsWith("-") && !l.startsWith("--- "),
-  );
-  if (
-    removed.length !== 1 ||
-    removed[0] !== "-" + before ||
-    lines[lines.indexOf(removed[0]) + 1] !== "+" + after
-  )
-    throw Error("Unapproved test helper replacement");
-}
-export function checkPythonChanges(stats: string, fixture?: Task["fixture"]) {
-  for (const entry of stats.trimEnd().split("\n")) {
-    const [, removed, path] = entry.split("\t");
-    if (!path || !/^\w+\.py$/.test(path)) throw Error("Invalid Python change");
-    if (path === "fake_cloud.py" || path === "setup_webhooks.py")
-      throw Error(
-        "Operator review required for Python service doubles and live setup tools",
-      );
-    if (
-      path.startsWith("test_") &&
-      removed !== "0" &&
-      !(fixture && path === "test_end_to_end.py" && removed === "1")
-    )
-      throw Error("Automatic delivery allows only additions to Python tests");
-  }
-}
-
 export type Check = {
   output?: {
     title: string;
@@ -235,32 +200,6 @@ export type Result = {
   signature?: string;
   advisory?: boolean;
 };
-// Tactus uploads the PR image under "image". The scheduled rescan has a
-// different category and never runs on PRs. Only accept that exact warning.
-export function rescanWarning(p: Pull, runs: Check[]) {
-  const scans = runs.filter((r) => r.name === "grype");
-  const images = runs.filter((r) => r.name === "image");
-  const scan = scans[0],
-    image = images[0],
-    out = scan?.output;
-  return (
-    scans.length === 1 &&
-    images.length === 1 &&
-    image?.app.id === 15368 &&
-    image.status === "completed" &&
-    image.conclusion === "success" &&
-    scan?.app.id === 57789 &&
-    scan.status === "completed" &&
-    scan.conclusion === "neutral" &&
-    out?.title === "1 configuration not found" &&
-    out.annotations_count === 0 &&
-    out.text === null &&
-    out.summary ===
-      "**Warning**: Code scanning cannot determine the alerts introduced by this pull request, because 1 configuration present on `refs/heads/main` was not found:\n\n### Actions workflow (`image-rescan.yml`)\n\n* :question:&nbsp;&nbsp;`image-rescan`\n\n\n[View all branch alerts](/richard-berg/tactus/security/code-scanning?query=pr%3A" +
-        p.number +
-        "+tool%3Agrype+is%3Aopen)."
-  );
-}
 export function assessCI(
   project: ProtectedProject,
   head: string,
@@ -280,18 +219,7 @@ export function assessCI(
       return stop("Ambiguous required check provider");
   }
   if (runs.some((r) => r.status !== "completed")) return wait;
-  const advisory = project === "tactus" && rescanWarning(p, runs);
-  const red = runs.filter(
-    (r) =>
-      r.conclusion !== "success" &&
-      !(advisory && r.name === "grype") &&
-      !(
-        project === "tactus" &&
-        r.name === "semgrep" &&
-        r.conclusion === "skipped" &&
-        r.app.id === 15368
-      ),
-  );
+  const { advisory, red } = ciExceptions(project, p, runs);
   if (red.length) {
     if (
       red.every(

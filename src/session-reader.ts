@@ -83,6 +83,7 @@ export function scan(
   project: string,
   prior: string,
   now = Date.now(),
+  aliases: Record<string, string> = {},
 ) {
   const files: { path: string; name: string; size: number; mtime: number }[] =
     [];
@@ -105,19 +106,15 @@ export function scan(
     }
   }
   walk(dir);
-  const fingerprint = hash(JSON.stringify(files));
+  const fingerprint = hash(JSON.stringify([files, aliases]));
   if (prior === fingerprint) return { fingerprint, entries: null };
   const entries = new Map<string, Entry>();
   for (const f of files) {
     const folder = f.name.split(/[\\/]/)[0]?.toLowerCase() ?? "";
-    const local =
-      /^(?:--)?c--code-(tactus|honest-onions|cantori-attendance|mondaysync|monday-to-azure|conductor)(?:--)?$/.exec(
-        folder,
-      )?.[1];
+    const local = /^(?:--)?c--code-([\w.-]+?)(?:--)?$/.exec(folder)?.[1] ?? "";
     const name =
       project ||
-      (local === "mondaysync" ? "monday-to-azure" : local) ||
-      "Other local";
+      (Object.hasOwn(aliases, local) ? aliases[local]! : "Other local");
     const session = hash(f.name).slice(0, 12);
     for (const line of readFileSync(f.path, "utf8").split("\n")) {
       const entry = response(line, source, name, session);

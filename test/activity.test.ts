@@ -1,3 +1,4 @@
+import { sessionAliases } from "../src/registry.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
@@ -129,13 +130,14 @@ test("Claude counts cache creation and reads once, drops duplicate fragments and
     join(dir, "C--Code-tactus", "PRIVATE.jsonl"),
     [row(4), row(20), row(3), "{bad"].join("\n"),
   );
-  const result = scan(dir, "Claude Code", "", "", now);
+  const result = scan(dir, "Claude Code", "", "", now, sessionAliases);
   assert.equal(result.entries?.length, 1);
   assert.deepEqual(result.entries![0]!.point, [now, 100, 20, 90, null]);
   assert.equal(result.entries![0]!.project, "tactus");
   assert(!JSON.stringify(result).includes("PRIVATE"));
   assert.equal(
-    scan(dir, "Claude Code", "", result.fingerprint, now).entries,
+    scan(dir, "Claude Code", "", result.fingerprint, now, sessionAliases)
+      .entries,
     null,
   );
 });

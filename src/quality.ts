@@ -1,4 +1,6 @@
-import { spec, isolatedEngine } from "./registry.ts";
+import { challengePath, workspaceChallenge } from "../adapters/workspaces.ts";
+export { challengePath } from "../adapters/workspaces.ts";
+import { spec } from "./registry.ts";
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -21,39 +23,6 @@ const questions: Record<Role, string> = {
   performance:
     "Verify complexity, scale assumptions and measurement quality. Request evidence for unsupported improvement claims.",
 };
-export function challengePath(t: Task) {
-  if (t.work && isolatedEngine(t.project)) {
-    const pkg = t.paths.find((p) =>
-      /^(apps|packages)\/[^/]+\/src\/.*\.tsx?$/.test(p),
-    );
-    if (pkg)
-      return (
-        pkg.split("/").slice(0, 2).join("/") +
-        "/src/conductor-challenge.test.ts"
-      );
-  }
-  if (isolatedEngine(t.project)) {
-    const folder = t.paths.some((p) => p.startsWith("packages/db/"))
-      ? "packages/db"
-      : t.paths.some((p) => p.startsWith("apps/api/"))
-        ? "apps/api"
-        : (t.paths
-            .find((p) => p.startsWith("packages/"))
-            ?.split("/")
-            .slice(0, 2)
-            .join("/") ?? "packages/synthetic");
-    return folder + "/src/conductor-challenge.test.ts";
-  }
-  if (spec(t.project).legacy === "engines")
-    return (
-      (t.paths.some((p) => p.startsWith("apps/api"))
-        ? "apps/api"
-        : "packages/engines") + "/test/conductor-challenge.test.ts"
-    );
-  return spec(t.project).adapter === "python"
-    ? "test_conductor_challenge.py"
-    : "conductor-challenge.test.ts";
-}
 export function schedulePanel(q: Queue, t: Task) {
   for (const role of panel(t)) {
     const id = "panel-" + digest(t.id).slice(0, 24) + "-" + role;
@@ -262,7 +231,6 @@ export async function challenge(q: Queue, t: Task) {
       docker(["sh", "-ec", 'set -C; cat > "$1"', "challenge", file], code);
       let log = "";
       const python = file.endsWith(".py");
-      const pkg = file.split("/")[1];
       try {
         if (!python && !spec(b.project).legacy)
           log = docker([
@@ -273,24 +241,7 @@ export async function challenge(q: Queue, t: Task) {
             "--test-reporter=tap",
             file,
           ]);
-        else if (!python)
-          log = docker([
-            "timeout",
-            "120",
-            "env",
-            "NO_COLOR=1",
-            "pnpm",
-            ...(isolatedEngine(b.project)
-              ? ["--filter", "@tactus/" + pkg]
-              : []),
-            "exec",
-            "vitest",
-            "run",
-            ...(pkg === "db" ? ["--config", "../../vitest.config.ts"] : []),
-            isolatedEngine(b.project)
-              ? file.split("/").slice(2).join("/")
-              : file,
-          ]);
+        else if (!python) log = docker(workspaceChallenge(b, file));
         if (python) {
           // unittest normally writes to stderr. Run with a checked combined stream.
           log = docker([

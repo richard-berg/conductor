@@ -1,3 +1,4 @@
+import { projectNames, spec, sessionAliases } from "./registry.ts";
 import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -9,9 +10,13 @@ import type { Workspace } from "./openrouter.ts";
 const image =
   "sha256:98f9bb5782a822b7a796239bc6f7d3d649566e92eaa07bdd0ba0abbd7539b634";
 const cache = join(data, "session-usage.json");
-const inputs = (["Windows", "tactus", "honest-onions"] as const).flatMap(
-  (location) =>
-    (["Claude Code", "Pi"] as const).map((source) => ({ location, source })),
+const inputs = [
+  "Windows",
+  ...projectNames.filter((p) =>
+    ["synthetic", "engines"].includes(spec(p).legacy ?? ""),
+  ),
+].flatMap((location) =>
+  (["Claude Code", "Pi"] as const).map((source) => ({ location, source })),
 );
 type Input = (typeof inputs)[number];
 type Snapshot = Record<
@@ -42,6 +47,8 @@ function collect(
       source,
       "",
       prior,
+      Date.now(),
+      sessionAliases,
     );
   const volume = location + (claude ? "-claude-home" : "-pi-home");
   const options = {

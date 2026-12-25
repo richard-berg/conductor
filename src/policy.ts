@@ -1,5 +1,16 @@
 import { spec } from "./registry.ts";
-import { historicalSource } from "../adapters/legacy.ts";
+import {
+  newTestFile,
+  manualSource,
+  allowedSource,
+  fixtureAllowed,
+} from "../adapters/historical.ts";
+export {
+  newTestFile,
+  manualSource,
+  allowedSource,
+  cookRoute,
+} from "../adapters/historical.ts";
 import { localProposal, validateFiles, productFile } from "./scope.ts";
 import { roles, risk, type Role } from "./risk.ts";
 import { createHash } from "node:crypto";
@@ -59,48 +70,8 @@ export type Task = {
   lineage?: string;
   generation?: number;
 };
-export const cookRoute = "apps/api/src/routes/cooks.ts";
-export function newTestFile(path: string) {
-  return /^(packages\/(engines\/test|synthetic\/src)|apps\/api\/test)\/[a-z][a-z0-9-]*\.test\.ts$/.test(
-    path,
-  );
-}
 export function creates(t: Task, path: string) {
   return t.work || t.manual ? !!t.create?.includes(path) : newTestFile(path);
-}
-// Exact paths are granted by local operator manifests only. Nothing in a
-// board description, worker response or planner output can opt into this.
-export function manualSource(project: Project, path: string) {
-  if (
-    typeof path !== "string" ||
-    path.length > 155 ||
-    path
-      .split("/")
-      .some(
-        (part) =>
-          !/^(?:[A-Za-z0-9_][A-Za-z0-9_.-]*|\.github|\.opentofu-version)$/.test(
-            part,
-          ) || /\.$|^(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$)/i.test(part),
-      )
-  )
-    return false;
-  if (allowedSource(project, path)) return true;
-  if (/^\.github\/workflows\/[a-z][a-z0-9_-]*\.ya?ml$/.test(path)) return true;
-  if (pythonProject(project)) return /^requirements(?:-dev)?\.txt$/.test(path);
-  if (
-    /^(?:(?:packages|apps)\/[\w-]+\/)?package\.json$|^pnpm-lock\.yaml$/.test(
-      path,
-    )
-  )
-    return true;
-  if (/^(?:packages|apps)\/[\w-]+\/(?:src|test)\/[\w./-]+\.tsx?$/.test(path))
-    return !/(?:^|\/)(?:migrations|node_modules|generated)(?:\/|$)/.test(path);
-  return (
-    project === "tactus" &&
-    /^(?:docs\/(?:domain-model|technical-design)\.md|(?:packages\/db|apps\/api)\/README\.md|scripts\/(?:infra|compose)[\w.-]*\.ts|deploy\/compose\/(?:README\.md|Caddyfile|garage\.toml|garage-init\.sh|web\/index\.html|compose(?:\.dev)?\.ya?ml)|infra\/(?:\.opentofu-version|README\.md|environments\.json|(?:modules|roots)\/[\w/-]+\/[\w.-]+\.(?:tf|tofu|tftest\.hcl)))$/.test(
-      path,
-    )
-  );
 }
 export function localOnly(t: Task) {
   if (t.work) return t.paths.some(localProposal);
@@ -113,23 +84,6 @@ export function localOnly(t: Task) {
         ) ||
         (p.endsWith(".test.ts") && !creates(t, p)),
     )
-  );
-}
-export function allowedSource(project: Project, path: string) {
-  if (
-    typeof path !== "string" ||
-    /(^|\/)(con|prn|aux|nul|com\d|lpt\d)\./i.test(path)
-  )
-    return false;
-  const config = spec(project);
-  if (historicalSource(config.legacy, path)) return true;
-  return (
-    newTestFile(path) &&
-    (config.legacy === "synthetic"
-      ? path.startsWith("packages/synthetic/src/")
-      : config.legacy === "engines" &&
-        (path.startsWith("packages/engines/test/") ||
-          path.startsWith("apps/api/test/")))
   );
 }
 export function checkTask(t: Task) {
@@ -190,11 +144,7 @@ export function checkTask(t: Task) {
           t.create.some((p) => !t.paths.includes(p)) ||
           pythonProject(t.project))) ||
       (t.fixture !== undefined &&
-        (!t.paths.includes("test_end_to_end.py") ||
-          !(
-            (t.fixture === "cursor" && t.project === "monday-to-azure") ||
-            (t.fixture === "response" && t.project === "cantori-attendance")
-          ))) ||
+        (!t.paths.includes("test_end_to_end.py") || !fixtureAllowed(t))) ||
       (t.brief !== undefined &&
         (!Number.isSafeInteger(t.brief.issue) ||
           t.brief.issue < 1 ||

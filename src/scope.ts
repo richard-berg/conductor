@@ -1,3 +1,4 @@
+import { productSensitive } from "../adapters/review.ts";
 import { spec } from "./registry.ts";
 import type { Task } from "./policy.ts";
 import { autonomy, projects, type Project } from "./registry.ts";
@@ -65,18 +66,7 @@ export function sensitiveFile(project: Project, p: string, created: boolean) {
     /(?:^|[\/_.-])(?:auth\w*|security|permission\w*|access[-_]?control|identity|sessions?|credentials?|secrets?|privacy|tenant\w*|migrations?|sensitive|billing|payments?|roles?|password\w*|oauth\w*|tokens?|webhooks?|schema)(?:[\/_.-]|$)/i.test(
       p,
     ) ||
-    /^(?:msgraph_fns|function_app|monday_fns|fake_cloud|setup_webhooks)\.py$/i.test(
-      p,
-    ) ||
-    (project === "tactus" &&
-      /^(?:packages\/(?:audience|db)\/|apps\/api\/src\/|packages\/commands\/src\/people\/go-live-gates\.ts|docs\/(?:technical-design\.md|product-requirements\.md|decisions\/))/i.test(
-        p,
-      )) ||
-    (project === "honest-onions" &&
-      (/^(?:fixtures\/|docs\/|packages\/reference-data\/|packages\/recipe-schema\/src\/(?:canonical|schema)\.ts|(?:.*\/)?(?:LICENSE|THIRD_PARTY\.md)$)/i.test(
-        p,
-      ) ||
-        (!created && /^(?:apps|packages)\/[^/]+\/test\//i.test(p))))
+    productSensitive(project, p, created)
   );
 }
 

@@ -5,6 +5,7 @@ const p = spec(project);
 console.log(
   JSON.stringify({
     adapter: p.adapter,
+    branch: p.branch,
     engine: isolatedEngine(project),
     command: suite(p),
   }),

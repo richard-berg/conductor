@@ -1,62 +1,11 @@
-import { lstatSync, readFileSync, writeFileSync, readdirSync } from "node:fs";
+import { lstatSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { newTestFile, type Task } from "./policy.ts";
+import { historicalContext } from "../adapters/historical.ts";
+import { type Task } from "./policy.ts";
 export function contextFiles(t: Task, cwd: string) {
   // Product reviewers have pinned read-only source access and the exact diff.
   if (t.work) return "";
-  const folder = "packages/synthetic/src/";
-  const sources = [
-    ...t.paths.filter((p) => !newTestFile(p)),
-    ...(t.reviewSources ?? []),
-  ];
-  const files =
-    t.manual && (t.project === "tactus" || t.project === "honest-onions")
-      ? sources.filter((p) => !t.create?.includes(p) && !p.startsWith("docs/"))
-      : t.project === "tactus"
-        ? [
-            ...(t.kind === "review"
-              ? [
-                  "packages/db/src/uuid.ts",
-                  "packages/synthetic/README.md",
-                  folder + "testing/helpers.ts",
-                  folder + "types.ts",
-                  ...sources,
-                  ...(sources.includes(folder + "validate.ts")
-                    ? [folder + "validate.test.ts"]
-                    : []),
-                  ...(sources.includes(folder + "stages/rsvps.ts")
-                    ? [folder + "participation.test.ts"]
-                    : []),
-                ]
-              : []),
-            ...[
-              "generate.ts",
-              "generate.test.ts",
-              "pipeline.ts",
-              "shape.ts",
-              "random.ts",
-              "validate.ts",
-              "stages/context.ts",
-              "stages/people.ts",
-              "stages/structure.ts",
-              "stages/schedule.ts",
-              "stages/history.ts",
-            ].map((f) => folder + f),
-          ]
-        : t.project === "honest-onions"
-          ? [
-              ...(t.kind === "review"
-                ? [
-                    ...new Set([
-                      "packages/engines/src/core/index.ts",
-                      ...sources,
-                    ]),
-                  ]
-                : ["infra/deploy.sh", "docs/runbook.md"]),
-            ]
-          : t.kind === "audit" && t.base === "0".repeat(40)
-            ? ["README.md"]
-            : readdirSync(cwd).filter((p) => /^\w+\.py$/.test(p));
+  const files = historicalContext(t, cwd);
   let size = 0;
   return [...new Set(files)]
     .map((p) => {

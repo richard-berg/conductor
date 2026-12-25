@@ -1,3 +1,12 @@
+import { workspaceEvidence, proposalChecks } from "../adapters/workspaces.ts";
+import {
+  baselineCommand,
+  checkHistoricalEdit,
+} from "../adapters/historical.ts";
+export {
+  assertBootstrapRoots,
+  assertCookEdit,
+} from "../adapters/historical.ts";
 import { isolatedEngine, spec, pythonProject } from "./registry.ts";
 import { suite, receipt, standardEvidence } from "../adapters/execution.ts";
 import {
@@ -13,7 +22,6 @@ import { join } from "node:path";
 import {
   checkTask,
   briefHash,
-  cookRoute,
   creates,
   newTestFile,
   projects,
@@ -325,38 +333,6 @@ export function checkout(t: Task) {
     for (const file of t.paths)
       sourceDestination(work(t.id), file, creates(t, file));
 }
-// Only the display helper and named engine imports may vary here. Reject
-// nested blocks and unfamiliar syntax rather than expanding the route scope.
-export function assertCookEdit(base: string, candidate: string) {
-  function protectedText(s: string) {
-    const file = s.replaceAll("\r\n", "\n").trim();
-    const body =
-      /(\nfunction edgeAmount\([^{}]*?\): string \| null \{)[^{}]*\n\}/;
-    if (!body.test(file)) throw Error("Unexpected edgeAmount shape");
-    return file
-      .replace(body, "$1\n}")
-      .replace(
-        /^import \{[a-zA-Z0-9_,\s]+\} from "(@honestonions\/engines\/(?:core|render))";$/gm,
-        "import $1",
-      );
-  }
-  if (protectedText(base) !== protectedText(candidate))
-    throw Error("Unexpected edit outside edgeAmount or its engine imports");
-}
-// Issue 49 adds a required CLI composition root. The local proposal can
-// change only that sorted list, with formatter wrapping inside the array.
-export function assertBootstrapRoots(before: string, after: string) {
-  const original = "['instrument.ts', 'main.ts', 'worker.ts']";
-  const array =
-    /\[\s*'bin\/db-bootstrap\.ts',\s*'instrument\.ts',\s*'main\.ts',\s*'worker\.ts',?\s*\]/g;
-  const norm = (s: string) => s.replaceAll("\r\n", "\n").trimEnd();
-  if (
-    before.split(original).length !== 2 ||
-    after.match(array)?.length !== 1 ||
-    norm(after.replace(array, original)) !== norm(before)
-  )
-    throw Error("Unexpected change to API structure tests");
-}
 // git add -N folds untracked tests into the same ordered diff as source files.
 // The launcher compares the entire list against Git, including its order.
 export function candidatePaths(modified: string, untracked: string) {
@@ -379,30 +355,7 @@ export function assertScope(t: Task) {
   )
     throw Error("Out-of-scope changes held");
   if (t.kind === "build" && !paths.length) throw Error("No edits to verify");
-  const structure = "apps/api/src/structure.test.ts";
-  if (
-    t.kind === "build" &&
-    isolatedEngine(t.project) &&
-    t.brief?.issue === 49 &&
-    t.paths.includes(structure)
-  ) {
-    if (
-      !t.manual ||
-      t.publish ||
-      !paths.includes(structure) ||
-      !paths.includes("apps/api/src/bin/db-bootstrap.ts")
-    )
-      throw Error("Expected local CLI root proposal");
-    assertBootstrapRoots(
-      git(cwd, "show", t.base + ":" + structure),
-      readFileSync(join(cwd, structure), "utf8"),
-    );
-  }
-  if (!t.work && paths.includes(cookRoute))
-    assertCookEdit(
-      git(cwd, "show", t.base + ":" + cookRoute),
-      readFileSync(join(cwd, cookRoute), "utf8"),
-    );
+  if (!t.work) checkHistoricalEdit(t, paths, cwd, git);
   return paths;
 }
 // Preserve a blocked builder's partial work separately. No verification or
@@ -528,41 +481,7 @@ export function testEvidence(project: Project, log: string) {
   if (!p.legacy && p.verification !== "unittest")
     return standardEvidence(p, log);
   if (!pythonProject(project)) {
-    const tactus = isolatedEngine(project);
-    const steps = tactus
-      ? ["landed migrations unchanged", "typecheck", "lint", "test", "format"]
-      : [
-          "typecheck",
-          "lint",
-          "test",
-          "fixtures (hon check)",
-          "build (apps)",
-          "format",
-          "action pins",
-        ];
-    const lines = log.trim().split(/\r?\n/);
-    const success = tactus
-      ? "verify: all checks passed (changed since origin/main)."
-      : "verify: all checks passed (CI's set, nothing written).";
-    if (
-      lines.at(-1) !== success ||
-      !steps.every(
-        (name, i) => lines.at(i - steps.length - 1) === "PASS  " + name,
-      ) ||
-      /^(?:FAIL |GOLDEN FILES CHANGED)/m.test(log)
-    )
-      return;
-    if (tactus)
-      return (
-        "Fresh offline pnpm verify passed for changed packages and dependents with a private Docker engine. Checks included " +
-        steps.join(", ") +
-        "."
-      );
-    return (
-      "Fresh offline pnpm verify --all passed. Checks included " +
-      steps.join(", ") +
-      "."
-    );
+    return workspaceEvidence(project, log);
   }
   const counts = [...log.matchAll(/^Ran ([1-9]\d*) tests? in [^\r\n]*/gm)];
   const minimum = spec(project).minimumTests;
@@ -672,23 +591,7 @@ async function verifyTypeScriptRegression(
       "--",
       ...paths.filter((p) => !newTestFile(p)),
     ]);
-    return workerCheck(
-      id,
-      [
-        "env",
-        "NO_COLOR=1",
-        "pnpm",
-        ...(isolatedEngine(t.project) ? ["--filter", "@tactus/synthetic"] : []),
-        "exec",
-        "vitest",
-        "run",
-        "--reporter=dot",
-        ...tests.map((p) =>
-          isolatedEngine(t.project) ? p.slice("packages/synthetic/".length) : p,
-        ),
-      ],
-      120,
-    );
+    return workerCheck(id, baselineCommand(t, tests), 120);
   };
   let output: Awaited<ReturnType<typeof execute>> | undefined;
   if (warm)
@@ -720,26 +623,7 @@ function runSuite(t: Task) {
               "Offline proposal validation failed. See proposal-checks.log",
             );
         };
-        if (
-          paths.some(
-            (p) => p.startsWith("infra/") && /\.(tf|tofu|hcl)$/.test(p),
-          )
-        )
-          await check([
-            "node_modules/.bin/tofu",
-            "fmt",
-            "-check",
-            "-recursive",
-            "infra",
-          ]);
-        const configs = paths.filter((p) => /\.(json|ya?ml)$/.test(p));
-        if (configs.length)
-          await check([
-            "node",
-            "-e",
-            `const fs=require("node:fs"),yaml=require("/deps/node_modules/.pnpm/yaml@2.9.1/node_modules/yaml");for(const file of process.argv.slice(1)){const raw=fs.readFileSync(file,"utf8");const value=file.endsWith(".json")?JSON.parse(raw):yaml.parse(raw);if(!value||typeof value!=="object"||file.endsWith(".yaml")&&file.startsWith("deploy/compose/")&&!value.services)throw Error("Invalid configuration");console.log(file+" parsed")}`,
-            ...configs,
-          ]);
+        for (const command of proposalChecks(paths)) await check(command);
       }
       const result = await workerCheck(
         id,
@@ -752,7 +636,7 @@ function runSuite(t: Task) {
         !pythonProject(t.project)
       )
         result.log += "\n" + receipt(spec(t.project)) + "\n";
-      // Tactus formats files before testing. Reject any difference from the patch.
+      // Reject suites that rewrite the candidate.
       if (!result.status)
         for (const file of paths) {
           const expected = createHash("sha256")
