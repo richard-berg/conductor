@@ -1,0 +1,30 @@
+{
+  "repository": "richard-berg/beancount-household",
+  "branch": "main",
+  "folder": "beancount-household",
+  "board": 0,
+  "checks": [
+    "lint",
+    "test",
+    "typecheck"
+  ],
+  "mode": "observe",
+  "autonomy": "managed",
+  "automaticDelivery": false,
+  "adapter": "python",
+  "minimumTests": 130,
+  "verification": "pytest",
+  "guidance": [
+    {
+      "path": "AGENTS.md",
+      "sha256": [
+        "bddfa0d945f617baa1089fb7ce7535edfeb3e94a19c705ff392fddde500667c6",
+        "58fc2bffbb10c374ecfe891b898803022e262fe8fd6fa3f0dd237fbf9e92a89c"
+      ]
+    }
+  ],
+  "watch": [
+    "src/beancount_household/"
+  ],
+  "focus": "Review correctness of money amounts, matching and dates, and unsafe writes to a user's files. Made-up examples only."
+}
