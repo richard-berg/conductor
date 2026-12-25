@@ -1,6 +1,6 @@
 import { buildImage } from "../adapters/images.ts";
 import { summary } from "./report.ts";
-import { projectCheck } from "./onboarding.ts";
+import { projectCheck, onboard } from "./onboarding.ts";
 import { pythonProject, projectNames } from "./registry.ts";
 import { collectSessions } from "./sessions.ts";
 import { collectWorkspace } from "./openrouter.ts";
@@ -315,6 +315,12 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
 async function main() {
   if (command === "approve-pr" && arg && process.argv[4]) {
     approveProposal(db, arg, process.argv[4]);
+    return;
+  }
+  if (command === "onboard") {
+    const report = await onboard(db, arg ?? "", process.argv.slice(4));
+    console.log(JSON.stringify(report, null, 2));
+    if ("check" in report && report.check.failures.length) process.exitCode = 1;
     return;
   }
   if (command === "prepare-image") {

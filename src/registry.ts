@@ -125,7 +125,9 @@ export function validateConfig(name: string, raw: unknown): Entry {
       !g.sha256.length ||
       g.sha256.some((x) => !/^[0-9a-f]{64}$/.test(x)) ||
       (g.scoped !== undefined &&
-        (typeof g.scoped !== "string" || !/^[a-z0-9-]+\.md$/.test(g.scoped))) ||
+        (!p.legacy ||
+          typeof g.scoped !== "string" ||
+          !/^[a-z0-9-]+\.md$/.test(g.scoped))) ||
       (g.implementationOnly !== undefined &&
         typeof g.implementationOnly !== "boolean")
     )
