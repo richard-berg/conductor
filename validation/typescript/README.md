@@ -1,6 +1,6 @@
 # Honest Onions offline builds
 
-For routine validation use the [onboarding trial](../../README.md#onboarding-a-project).
+For routine validation use the [onboarding trial](../../docs/operations.md#onboarding-a-project).
 The focused isolation test below uses an existing local audit worktree.
 
 Use PowerShell 7.4+, Docker Desktop in Linux mode, Git, tar and the Dev Container
@@ -27,7 +27,7 @@ for source, dependencies and test executables. The container has an 8 CPU
 quota and a 10 GiB memory limit. The launcher disables automatic dependency
 reinstallation in the temporary home after copying the prebuilt tree.
 
-[Product work](../../README.md#project-autonomy) selects related files inside
+[Product work](../../docs/operations.md#project-autonomy) selects related files inside
 the worker. Conductor exports named files and verifies the exact patch in
 a fresh worker with `pnpm verify --all`. All seven checks must pass. Missing
 steps, cached summaries, changed golden files or a nonzero exit hold the job.

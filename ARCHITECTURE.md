@@ -1,6 +1,6 @@
 # How Conductor drives product work
 
-The [operator guide](README.md) covers enrollment, starting and stopping, project autonomy, and diagnostics.
+The [operator guide](docs/operations.md) covers enrollment, starting and stopping, project autonomy, and diagnostics.
 
 **Eligible changes can move from the board through CI to a squash merge.** GitHub Project status `Ready` signals intake. SQLite job status `ready` records local approval. The separate delivery stage records publication, CI and merge. Required specialist reviews and deployment remain independent.
 
@@ -66,7 +66,7 @@ flowchart TD
 ## What enters the queue
 
 - **Issues.** [Intake](src/intake.ts) verifies the board or label approval, ownership, blockers, assignment and competing PRs. The host hashes the requirements and rechecks eligibility throughout delivery. GitHub receives no claim.
-- **Objectives and tasks.** Operators can set an objective and a maximum number of independent steps, or provide a fixed legacy work order. [Project autonomy](README.md#project-autonomy) controls the work Conductor may initiate.
+- **Objectives and tasks.** Operators can set an objective and a maximum number of independent steps, or provide a fixed legacy work order. [Project autonomy](docs/operations.md#project-autonomy) controls the work Conductor may initiate.
 - **Audits.** A scan refreshes roughly every 30 minutes. Verified owner-attributed main changes in selected paths can trigger at most one audit per project per day. Examples include the Honest Onions deployment runbook, Tactus synthetic generator, Monday roster reconciliation and Cantori notifications. Findings stay in the report.
 
 Each job starts with a fresh pinned checkout. Earlier ready patches do not accumulate into a private integration branch. A newer main may invalidate in-flight work or require reconciliation of previously approved patches.
@@ -76,7 +76,7 @@ Each job starts with a fresh pinned checkout. Earlier ready patches do not accum
 The [router](src/router.ts) selects a native `CODEX_HOME` for an entire turn. There is no subscription proxy, API-key fallback or need to assign projects to seats. Desktop sessions are outside this scheduler.
 
 1. Probe available native profiles in parallel via Codex app-server. Check Business login, enrolled identity fingerprint and fresh usage windows. Four Premium profiles have weekly meters. Both Standard profiles also have five-hour meters. A changed identity, unknown window or reading older than two minutes disqualifies a profile.
-2. Take the highest-priority eligible job, honoring explicit pins. Prioritize board work ahead of reserve planning. Promote an issue one priority level if it is the last open dependency of another same-repository board item. At equal positive priority, prefer the project served least recently at that priority, then use queue order. Urgent reviews and repairs retain FIFO ordering. Score profiles by usable weekly headroom. Give Standard a [five-hour preference](README.md#current-execution-decision) when that window is plentiful, plus weight for approaching resets and weekly capacity that could be lost by waiting. Estimate each Standard profile's exchange rate between windows from its last seven days of paired deltas. Recompute the ordering with current reservation floors inside the SQLite claim transaction.
+2. Take the highest-priority eligible job, honoring explicit pins. Prioritize board work ahead of reserve planning. Promote an issue one priority level if it is the last open dependency of another same-repository board item. At equal positive priority, prefer the project served least recently at that priority, then use queue order. Urgent reviews and repairs retain FIFO ordering. Score profiles by usable weekly headroom. Give Standard a [five-hour preference](docs/operations.md#current-execution-decision) when that window is plentiful, plus weight for approaching resets and weekly capacity that could be lost by waiting. Estimate each Standard profile's exchange rate between windows from its last seven days of paired deltas. Recompute the ordering with current reservation floors inside the SQLite claim transaction.
 3. Apply [pacing and reserve](src/policy.ts) in every window. Allow for the 75th percentile of up to 30 recent observations for this profile, project and job kind. Default estimates are three weekly percentage points and fifteen five-hour points. Keep a 15% reserve. Estimated usage remains a floor until ten minutes after completion to cover meter lag. Other clients and unusually expensive jobs can still exhaust capacity. Workspace spending controls are separate.
 4. SQLite atomically reserves a profile for each model turn and checks [overlapping work](src/risk.ts). Four model jobs can run together, with ceilings of three builds, two reviews and two audits including specialists. Product builds serialize per repository. Legacy tasks with disjoint fixed paths can overlap. Different base revisions, shared contracts and R3 work serialize. Tactus runs one heavy worker at a time. After export and a usage check, the profile can be reused during verification. The scheduler limits combined running and verifying jobs to seven. Reviews and specialists take priority.
 
@@ -94,7 +94,7 @@ The host classifies the objective and actual exported files. An independent revi
 
 Production changes get a blind challenge test in a disposable guest. The author sees the original requirements and base. The host keeps the test separate from the exported patch. Architecture review starts at R2, security at R3 and performance review is triggered by the objective. The final reviewer waits for each assigned specialist, gets their reports and can explore the same pin. Specialists can veto. A blocked challenge or failed test requires inspection. When every assigned specialist has returned and there are concrete corrections with no veto, the supervisor combines the findings and uses the same repair limit as CI and final review. The uncorrected version never reaches publication.
 
-Legacy [operator manifests](README.md#operator-approved-work) retain their original file and publication constraints. New work can span related files. [Publication decisions](README.md#publication-decisions) separate local implementation, permission to open a PR and authority to merge.
+Legacy [operator manifests](docs/operations.md#operator-approved-work) retain their original file and publication constraints. New work can span related files. [Publication decisions](docs/operations.md#publication-decisions) separate local implementation, permission to open a PR and authority to merge.
 
 ## Project adapters
 
@@ -119,7 +119,7 @@ The standalone driver retains its own Claude and Pi instructions. Conductor neve
 
 ## Execution and verification
 
-Windows owns scheduling, credentials, Git caches, Docker lifecycle and artifacts. The host publisher can use a [dedicated App](README.md#dedicated-publisher). Without configuration it uses the operator's GitHub CLI identity. Protect the host code and SQLite state. The worker receives no GitHub credentials or desktop checkout. The model service receives prompts, code and tool results. Only the execution guest is offline.
+Windows owns scheduling, credentials, Git caches, Docker lifecycle and artifacts. The host publisher can use a [dedicated App](docs/operations.md#dedicated-publisher). Without configuration it uses the operator's GitHub CLI identity. Protect the host code and SQLite state. The worker receives no GitHub credentials or desktop checkout. The model service receives prompts, code and tool results. Only the execution guest is offline.
 
 Each build uses a disposable non-root [Linux container](validation/start.ps1) with the pinned archive, local dependencies, no external network and no host Docker socket. Tactus uses a dedicated disposable [Linux VM](validation/engine/README.md) for Testcontainers. The builder lists changed paths in its result. The [host](src/scope.ts) resolves file types and creation flags against the Git tree and rejects traversal, ambiguous names and landed migration edits. Only named regular UTF-8 files cross back. The host reconstructs the patch and verifies it in a fresh environment.
 

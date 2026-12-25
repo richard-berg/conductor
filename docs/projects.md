@@ -2,7 +2,7 @@
 
 The [project registrations](../projects/) list the enrolled projects, review focus,
 autonomy, test floors and required checks. Review the
-[onboarding steps](../README.md#onboarding-a-project) before adding a project.
+[onboarding steps](operations.md#onboarding-a-project) before adding a project.
 
 ## Standard adapters
 
@@ -43,8 +43,8 @@ New projects cannot select another project's legacy profile.
 - MondaySync, Cantori and Beancount Household use an explicit `Ready` issue
   label. The absence of a board grants no approval by itself.
 
-All five default to Managed. See [project autonomy](../README.md#project-autonomy)
-and [publication decisions](../README.md#publication-decisions). Product
+All five default to Managed. See [project autonomy](operations.md#project-autonomy)
+and [publication decisions](operations.md#publication-decisions). Product
 ownership and temporary exclusions belong on the issue or board. Specific
 implementation files are selected in the isolated checkout.
 

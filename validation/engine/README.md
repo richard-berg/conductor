@@ -51,9 +51,9 @@ before stopping its launcher and worker.
 
 ## Job scope
 
-[Product work](../../README.md#project-autonomy) selects related files inside
+[Product work](../../docs/operations.md#project-autonomy) selects related files inside
 the worker. Fixed paths and baseline regression tests apply to legacy work
-orders. For routine onboarding use the [local trial](../../README.md#onboarding-a-project).
+orders. For routine onboarding use the [local trial](../../docs/operations.md#onboarding-a-project).
 
 For a newer verified main, automatic intake can reuse the local dependency
 image of a reviewed build only if all install inputs, archive attributes and
