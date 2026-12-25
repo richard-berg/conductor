@@ -113,7 +113,7 @@ The [prompt builder](src/host.ts) runs from Conductor. The [guide selector](src/
 
 Python verification requires at least 30 MondaySync or 40 Cantori tests with no skips. The historical test helper grants apply only to legacy fixed-scope work. Product reviewers assess changes to tests against the original contract.
 
-The [scoped copies](instructions/) support the pre-migration files on [Tactus main](https://github.com/richard-berg/tactus/tree/2a41ddfba5c54bc2a39d7eb2fcde6d59e5d906d5) and [Honest Onions main](https://github.com/richard-berg/honest-onions/tree/cce7e45e38fba7fe9722dcd66d33ae86ab53e589). The selector recognizes the old file by content hash or accepts the identical scoped replacement, normalizing line endings. Unknown selected guidance holds the job before model launch. Review the changed rules and update the registered guide hash when that happens. Once the product changes land, retire the corresponding compatibility copies in favor of reviewed upstream guides.
+The [legacy guide replacements](instructions/) stay local. The registration pins both the upstream text and the replacement with LF-normalized SHA-256 hashes. Missing or changed guidance holds the job before launch. Once the replacement lands upstream, retire its local copy and use the reviewed upstream pin directly.
 
 The standalone driver retains its own Claude and Pi instructions. Conductor never invokes it. The worker has a real shell and can see tracked files in its guest. The request to ignore other workflow prompts is behavioral. Isolation, tool selection, export checks and independent verification enforce the actual boundaries.
 

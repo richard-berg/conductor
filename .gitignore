@@ -2,3 +2,16 @@ node_modules/
 data/
 .env*
 *.log
+/instructions/*
+!/instructions/README.md
+/pilot.json
+/monday-repair.json
+/release.json
+/inventory.json
+*.sqlite
+*.sqlite-*
+*.dpapi
+*.pem
+*.key
+*.pfx
+*.p12

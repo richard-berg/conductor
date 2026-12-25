@@ -8,6 +8,7 @@ export type Guide = {
   path: string;
   sha256: string[];
   scoped?: string;
+  scopedSha256?: string;
   implementationOnly?: boolean;
 };
 export type Entry = {
@@ -114,7 +115,14 @@ export function validateConfig(name: string, raw: unknown): Entry {
     if (
       !g ||
       Object.keys(g).some(
-        (k) => !["path", "sha256", "scoped", "implementationOnly"].includes(k),
+        (k) =>
+          ![
+            "path",
+            "sha256",
+            "scoped",
+            "scopedSha256",
+            "implementationOnly",
+          ].includes(k),
       ) ||
       typeof g.path !== "string" ||
       !/^(?:[\w.-]+\/)*[\w.-]+\.md$/.test(g.path) ||
@@ -125,10 +133,13 @@ export function validateConfig(name: string, raw: unknown): Entry {
       !strings(g.sha256) ||
       !g.sha256.length ||
       g.sha256.some((x) => !/^[0-9a-f]{64}$/.test(x)) ||
-      (g.scoped !== undefined &&
-        (!p.legacy ||
+      (g.scoped === undefined
+        ? g.scopedSha256 !== undefined
+        : !p.legacy ||
           typeof g.scoped !== "string" ||
-          !/^[a-z0-9-]+\.md$/.test(g.scoped))) ||
+          !/^[a-z0-9-]+\.md$/.test(g.scoped) ||
+          typeof g.scopedSha256 !== "string" ||
+          !/^[0-9a-f]{64}$/.test(g.scopedSha256)) ||
       (g.implementationOnly !== undefined &&
         typeof g.implementationOnly !== "boolean")
     )

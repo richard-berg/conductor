@@ -7,17 +7,25 @@ import { spec, type Guide } from "./registry.ts";
 export const guideHash = (s: string) =>
   createHash("sha256").update(s.replaceAll("\r\n", "\n")).digest("hex");
 
-export function checkedGuide(g: Guide, text: string) {
+export function checkedGuide(
+  g: Guide,
+  text: string,
+  directory = join(import.meta.dirname, "../instructions"),
+) {
   const raw = text.replaceAll("\r\n", "\n");
-  const scoped = g.scoped
-    ? readFileSync(
-        join(import.meta.dirname, "../instructions", g.scoped),
-        "utf8",
-      ).replaceAll("\r\n", "\n")
-    : undefined;
-  if (!g.sha256.includes(guideHash(raw)) && raw !== scoped)
+  const hash = guideHash(raw);
+  if (g.scoped && hash === g.scopedSha256) return raw;
+  if (!g.sha256.includes(hash))
     throw Error("Review changed product guidance before dispatch: " + g.path);
-  return scoped ?? raw;
+  if (!g.scoped) return raw;
+  // Older upstream guides still need the reviewed local replacement.
+  const file = join(directory, g.scoped);
+  if (!lstatSync(file, { throwIfNoEntry: false })?.isFile())
+    throw Error("Missing local guide in instructions/: " + g.scoped);
+  const scoped = readFileSync(file, "utf8").replaceAll("\r\n", "\n");
+  if (guideHash(scoped) !== g.scopedSha256)
+    throw Error("Review changed local guide before dispatch: " + g.scoped);
+  return scoped;
 }
 export function productGuidance(
   { project, kind, base }: Pick<Task, "project" | "kind" | "base">,

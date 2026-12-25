@@ -63,6 +63,19 @@ test("project registrations reject unsafe names, mistaken capabilities and undec
     );
   }
 });
+test("local guide names and pins must be supplied together for legacy projects", () => {
+  const project = structuredClone(spec("tactus"));
+  const guide = project.guidance.find((g) => g.scoped)!;
+  const check = () => validateConfig("tactus", project);
+  check();
+  delete guide.scopedSha256;
+  assert.throws(check);
+  guide.scopedSha256 = "bad";
+  assert.throws(check);
+  guide.scopedSha256 = "b".repeat(64);
+  delete guide.scoped;
+  assert.throws(check);
+});
 test("reviewed guides are pinned regardless of checkout line endings", () => {
   const guide = { path: "docs/user.md", sha256: [guideHash("abc\n")] };
   assert.equal(checkedGuide(guide, "abc\r\n"), "abc\n");
