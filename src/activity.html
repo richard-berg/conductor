@@ -619,6 +619,7 @@
         unavailable.
       </footer>
     </main>
+    <script nonce="NONCE_VALUE" src="/github-links.js"></script>
     <script nonce="NONCE_VALUE">
       "use strict";
       const $ = (id) => document.getElementById(id);
@@ -1177,10 +1178,23 @@
         $("log").replaceChildren(
           ...rows.slice(start, start + perPage).map((j) => {
             const tr = el("tr");
+            const projectCell = el("td");
+            const repo = data.repositories[j.project];
+            projectCell.append(github.link(repo, j.project));
+            if (j.issue)
+              projectCell.append(
+                " ",
+                github.link(repo, "#" + j.issue, "issues", j.issue),
+              );
+            if (j.pr)
+              projectCell.append(
+                " ",
+                github.link(repo, "PR #" + j.pr, "pull", j.pr),
+              );
             for (const value of [
               stamp(j.at),
               j.source === "Codex" ? j.job : j.source + " · " + j.job,
-              j.project + (j.issue ? " #" + j.issue : ""),
+              projectCell,
               j.account,
               j.role,
               number(j.tokens),
@@ -1194,7 +1208,11 @@
               j.provider,
               j.usd == null ? "–" : dollars(j.usd),
             ])
-              tr.append(el("td", value, value === "held" ? "held" : ""));
+              tr.append(
+                value === projectCell
+                  ? projectCell
+                  : el("td", value, value === "held" ? "held" : ""),
+              );
             return tr;
           }),
         );
@@ -1307,6 +1325,7 @@
           if (previous !== signature) {
             data = {
               now: next.now,
+              repositories: next.repositories,
               jobs: next.jobs
                 .map((j) => ({
                   ...j,

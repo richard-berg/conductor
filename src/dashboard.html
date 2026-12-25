@@ -14,7 +14,7 @@
       font: 15px system-ui;
       margin: auto;
       max-width: 1460px;
-      padding: 3vw;
+      padding: clamp(16px, 2.3vw, 34px);
     }
     header,
     .row {
@@ -63,11 +63,12 @@
     }
     .tile {
       flex: 1;
-      min-width: 160px;
+      min-width: 145px;
+      padding: 12px;
     }
     .tile strong {
       display: block;
-      font-size: 27px;
+      font-size: 21px;
       margin-top: 8px;
       color: #85ead6;
     }
@@ -124,6 +125,243 @@
     #error {
       color: #ffbba9;
     }
+
+    a {
+      color: #90d7ff;
+      text-underline-offset: 3px;
+      text-decoration-color: #477990;
+    }
+    a:hover,
+    a:focus-visible {
+      color: #e2fffa;
+      text-decoration-color: currentColor;
+    }
+    #status {
+      font-size: 13px;
+    }
+    #focus {
+      display: grid;
+      grid-template-columns: 1.05fr 1fr;
+      gap: 16px;
+      margin: 22px 0 10px;
+    }
+    #focus section {
+      margin: 0;
+      min-width: 0;
+      padding: 0;
+      overflow: hidden;
+      background: #111f2c;
+    }
+    #focus h2 {
+      display: flex;
+      gap: 10px;
+      align-items: center;
+      letter-spacing: -0.5px;
+      font-size: 22px;
+      font-weight: 650;
+      margin: 0;
+      padding: 17px 20px;
+    }
+    #focus h2 b {
+      color: #a7cffb;
+      font: 600 15px system-ui;
+      background: #1f374d;
+      padding: 3px 10px;
+      border-radius: 30px;
+    }
+    #focus #liveCount {
+      color: #89f4d3;
+      background: #173e39;
+    }
+    #focus section:first-child {
+      border-color: #316056;
+    }
+    #focus section:first-child h2::before {
+      content: "";
+      width: 9px;
+      height: 9px;
+      background: #72e2c0;
+      border-radius: 50%;
+      box-shadow: 0 0 0 5px #1a3938;
+      margin: 0 4px;
+    }
+    #live,
+    #next {
+      max-height: 435px;
+      overflow: auto;
+      scrollbar-color: #406072 transparent;
+    }
+    article {
+      padding: 15px 20px;
+      border-top: 1px solid #283c4a;
+      overflow-wrap: anywhere;
+    }
+    #live article {
+      background: linear-gradient(105deg, #16312f66, transparent);
+    }
+    .meta,
+    .caption {
+      display: flex;
+      gap: 7px 11px;
+      align-items: center;
+      flex-wrap: wrap;
+      font-size: 13px;
+      color: #a3becd;
+    }
+    .meta a {
+      font-weight: 550;
+    }
+    .role {
+      text-transform: uppercase;
+      font-size: 11px;
+      font-weight: 750;
+      letter-spacing: 0.09em;
+      color: #a9cffb;
+    }
+    #live .role {
+      color: #79e6c5;
+    }
+    .duration {
+      margin-left: auto;
+      font-variant-numeric: tabular-nums;
+      color: #d7eaf2;
+    }
+    article h3 {
+      font-size: 17px;
+      line-height: 1.35;
+      letter-spacing: -0.2px;
+      margin: 6px 0 8px;
+      font-weight: 600;
+    }
+    #next article {
+      padding-block: 12px;
+    }
+    #next article h3 {
+      font-size: 16px;
+    }
+    .caption a {
+      color: #a3becd;
+      font:
+        12px ui-monospace,
+        monospace;
+    }
+    .caption strong {
+      font-weight: 500;
+    }
+    .empty {
+      padding: 20px;
+      line-height: 1.6;
+      color: #a3becd;
+      border-top: 1px solid #283c4a;
+    }
+    #capacity {
+      font-size: 14px;
+      color: #aac4d1;
+      margin: 12px 0 22px;
+    }
+    .project {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 9px;
+      background: #111f2c;
+      padding: 10px 14px;
+      border: 1px solid #283c4a;
+      border-radius: 9px;
+    }
+    .project button {
+      font-size: 13px;
+      padding: 5px 10px;
+    }
+    .project a + a {
+      font-size: 12px;
+    }
+    .muted {
+      font-size: 12px;
+      color: #95b0c2;
+      display: block;
+      margin-top: 5px;
+    }
+    #stats {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+      gap: 9px;
+    }
+    #stats .tile {
+      min-width: 0;
+    }
+    #focus section:first-child {
+      display: flex;
+      flex-direction: column;
+    }
+    #profiles {
+      border-top: 1px solid #283c4a;
+      margin-top: auto;
+      padding: 15px 20px 19px;
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 9px;
+    }
+    #profiles h3 {
+      grid-column: 1/-1;
+      margin: 0 0 3px;
+      color: #a3becd;
+      letter-spacing: 0.09em;
+      text-transform: uppercase;
+      font-size: 11px;
+    }
+    #profiles div {
+      background: #182b3b;
+      border-radius: 7px;
+      padding: 10px 12px;
+      font-size: 13px;
+      overflow-wrap: anywhere;
+    }
+    #profiles small {
+      display: block;
+      font-size: 12px;
+      margin-bottom: 3px;
+    }
+    #profiles strong {
+      font-weight: 550;
+    }
+    header a {
+      margin-left: 14px;
+    }
+    @media (max-width: 850px) {
+      #profiles {
+        display: none;
+      }
+      #focus {
+        grid-template-columns: minmax(0, 1fr);
+      }
+      #stats {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+      header a {
+        margin-left: 0;
+      }
+
+      #focus h2 {
+        font-size: 20px;
+      }
+      #live,
+      #next {
+        max-height: 335px;
+      }
+      header h1 {
+        font-size: 24px;
+      }
+      #controls {
+        align-items: stretch;
+      }
+      .project {
+        width: 100%;
+      }
+      .project button {
+        margin-left: auto;
+      }
+    }
   </style>
   <header>
     <h1>
@@ -133,6 +371,18 @@
     <div id="status">Connecting…</div>
   </header>
   <div id="error" role="alert"></div>
+  <div id="focus">
+    <section aria-labelledby="liveHeading">
+      <h2 id="liveHeading">Building now <b id="liveCount">–</b></h2>
+      <div id="live"></div>
+      <div id="profiles"></div>
+    </section>
+    <section aria-labelledby="nextHeading">
+      <h2 id="nextHeading">Up next <b id="nextCount">–</b></h2>
+      <div id="next"></div>
+    </section>
+  </div>
+  <div id="capacity"></div>
   <div id="stats" class="row"></div>
   <div id="controls" class="row"></div>
   <small
@@ -140,6 +390,7 @@
     delivery. Model · gpt-6.3-astra</small
   >
   <main></main>
+  <script nonce="NONCE_VALUE" src="/github-links.js"></script>
   <script nonce="NONCE_VALUE">
     const $ = (id) => document.getElementById(id);
     function el(tag, text, cls) {
@@ -147,6 +398,196 @@
       if (text != null) e.textContent = text;
       if (cls) e.className = cls;
       return e;
+    }
+    let state;
+    function reference(key) {
+      return Object.hasOwn(state.references, key)
+        ? state.references[key]
+        : null;
+    }
+    function repoFor(project) {
+      return state.repositories[project];
+    }
+    function badges(node, repo, ref) {
+      if (ref?.issue)
+        node.append(
+          " ",
+          github.link(repo, "#" + ref.issue, "issues", ref.issue),
+        );
+      if (ref?.pr)
+        node.append(" ", github.link(repo, "PR #" + ref.pr, "pull", ref.pr));
+    }
+    function card(item, active, index) {
+      const ref = reference(item.job);
+      const repo = repoFor(item.project);
+      const box = el("article"),
+        meta = el("div", null, "meta"),
+        caption = el("div", null, "caption");
+      box.title = item.job;
+      if (!active) meta.append(el("span", String(index + 1).padStart(2, "0")));
+      const role =
+        item.role === "build" && item.job.includes("-fix-")
+          ? "Repair"
+          : item.role;
+      meta.append(el("span", role, "role"), github.link(repo, item.project));
+      badges(meta, repo, ref);
+      if (active) {
+        const mins = Math.max(
+          0,
+          Math.floor((Date.now() - item.started) / 60000),
+        );
+        meta.append(el("span", mins ? mins + " min" : "<1 min", "duration"));
+        caption.append(
+          el(
+            "strong",
+            item.status === "verifying"
+              ? "Verifying"
+              : item.phase && item.phase !== item.role
+                ? item.phase
+                : "Running",
+            "running",
+          ),
+        );
+        if (item.status === "running" && item.account)
+          caption.append(el("span", item.account));
+      } else
+        caption.append(
+          el(
+            "strong",
+            item.wait || "Eligible now",
+            item.wait ? "held" : "ready",
+          ),
+        );
+      if (ref?.base && !/^0+$/.test(ref.base))
+        caption.append(
+          github.link(repo, ref.base.slice(0, 8), "commit", ref.base),
+        );
+      const title = el("h3");
+      title.append(github.text(repo, ref?.title || item.job));
+      box.append(meta, title, caption);
+      return box;
+    }
+    function focusWork(s) {
+      function fill(id, list, empty) {
+        $(id + "Count").textContent = list.length;
+        const node = $(id),
+          top = node.scrollTop;
+        node.replaceChildren(
+          ...(list.length
+            ? list.map((item, i) => card(item, id === "live", i))
+            : [el("div", empty, "empty")]),
+        );
+        node.scrollTop = top;
+      }
+      const timing = s.projects
+        .filter((p) => p.refill != null)
+        .sort((a, b) => a.refill - b.refill)[0];
+      const wake =
+        timing && !s.paused && s.report.reserve < s.report.target * 0.75
+          ? " Next planner eligibility · " +
+            timing.name +
+            " " +
+            (timing.refill <= Date.now()
+              ? "on the next scan"
+              : new Date(timing.refill).toLocaleTimeString([], {
+                  hour: "numeric",
+                  minute: "2-digit",
+                }))
+          : "";
+      fill(
+        "live",
+        s.activeWork,
+        s.paused
+          ? "Supervisor paused."
+          : s.upNext.length
+            ? "No workers running. Check the queue for wait reasons."
+            : "No workers running.",
+      );
+      fill("next", s.upNext, "No jobs queued." + wake);
+      const profileBox = $("profiles");
+      profileBox.hidden = s.activeWork.length > 2 || s.accounts.length === 0;
+      profileBox.style.display = profileBox.hidden ? "none" : "";
+      profileBox.replaceChildren(
+        el("h3", "Worker profiles"),
+        ...s.accounts.map((a) => {
+          const node = el("div");
+          node.title = a.lastKnown + " remaining";
+          node.append(
+            el("small", a.lane),
+            el(
+              "strong",
+              a.status,
+              a.status === "busy"
+                ? "running"
+                : a.status === "ready"
+                  ? "ready"
+                  : "held",
+            ),
+          );
+          return node;
+        }),
+      );
+      const available = s.accounts.filter((a) => a.status === "ready").length;
+      const paced = s.accounts.filter((a) =>
+        a.status.includes("pacing"),
+      ).length;
+      $("capacity").textContent =
+        available +
+        (available === 1 ? " profile ready · " : " profiles ready · ") +
+        paced +
+        " pacing · " +
+        s.upNext.filter((x) => !x.wait).length +
+        " eligible now · Build reserve " +
+        s.report.reserve +
+        " / " +
+        s.report.target +
+        " · Capacity and images rechecked at dispatch";
+    }
+    function cell(row, key, v) {
+      const td = el("td"),
+        ref = reference(row.job || row.change || row.evidence);
+      const project = row.project || ref?.project || row.job,
+        repo = repoFor(project);
+      if (v == null) {
+        td.textContent = "–";
+        return td;
+      }
+      if (key === "project") td.append(github.link(repo, v));
+      else if (key === "pr")
+        td.append(github.link(repo, "PR #" + v, "pull", v));
+      else if (key === "issue")
+        td.append(github.link(repo, "#" + v, "issues", v));
+      else if (key === "head") td.append(github.link(repo, v, "commit", v));
+      else if (["job", "change", "evidence"].includes(key) && reference(v)) {
+        const job = reference(v);
+        td.title = v;
+        if (key !== "evidence") {
+          td.append(github.text(repo, job.title));
+          badges(td, repo, { ...job, pr: row.pr ? null : job.pr });
+        } else if (job.base && !/^0+$/.test(job.base))
+          td.append(
+            github.link(repo, job.base.slice(0, 8), "commit", job.base),
+          );
+        td.append(el("span", v, "muted"));
+      } else if (key === "lastVerified")
+        td.textContent = new Date(v).toLocaleString();
+      else td.append(github.text(repo, v));
+      if (
+        [
+          "stale",
+          "changed",
+          "unavailable",
+          "identity mismatch",
+          "sign-in required",
+          "provider limit",
+          "service unavailable",
+          "unverified",
+          "held",
+        ].includes(v)
+      )
+        td.className = "held";
+      if (["ready", "running", "merged"].includes(v)) td.className = v;
+      return td;
     }
     function table(name, rows) {
       const box = el("section");
@@ -162,28 +603,7 @@
       for (let row of rows) {
         let tr = el("tr");
         for (const [key, v] of Object.entries(row))
-          tr.append(
-            el(
-              "td",
-              key === "lastVerified" && v
-                ? new Date(v).toLocaleString()
-                : (v ?? "–"),
-              [
-                "stale",
-                "changed",
-                "unavailable",
-                "identity mismatch",
-                "sign-in required",
-                "provider limit",
-                "service unavailable",
-                "unverified",
-              ].includes(v)
-                ? "held"
-                : ["ready", "held", "running", "merged"].includes(v)
-                  ? v
-                  : "",
-            ),
-          );
+          tr.append(cell(row, key, v));
         t.append(tr);
       }
       box.append(t);
@@ -192,6 +612,14 @@
     async function load() {
       try {
         const s = await (await fetch("/state")).json();
+        const focused = document.activeElement;
+        const focusKey = focused?.href || focused?.getAttribute("aria-label");
+        const sections = Array.from(
+          document.querySelectorAll("main section"),
+          (node) => [node.querySelector("h2").textContent, node.scrollLeft],
+        );
+        state = s;
+        focusWork(s);
         $("status").textContent = [
           s.version,
           s.paused ? "Paused" : s.service,
@@ -200,8 +628,6 @@
         ].join("   ·   ");
         $("stats").replaceChildren(
           ...Object.entries({
-            "Active workers": s.active,
-            "Build reserve": s.report.reserve + " / " + s.report.target,
             "Idle minutes": s.report.idleMinutes,
             "Active or queued · 24h":
               s.report.availablePercent == null
@@ -211,7 +637,6 @@
               s.report.modelStarts + " / " + s.report.buildClaims,
             "Green / resolved CI":
               s.report.ciGreen + " / " + s.report.ciResolved,
-            Queued: s.queued,
             Merged: s.merged,
             "Median start to merge": s.median == null ? "–" : s.median + " min",
             "First review approval": s.reviews
@@ -226,10 +651,19 @@
         );
         $("controls").replaceChildren(
           ...s.projects.map((p) => {
-            if (p.mode === "observe")
-              return el("small", p.name + " · observation only");
+            const group = el("div", null, "project"),
+              repo = repoFor(p.name);
+            group.append(
+              github.link(repo, p.name),
+              p.board ? github.board(repo, p.board) : github.ready(repo),
+              el(
+                "small",
+                p.mode === "observe" ? "Observation only" : p.autonomy,
+              ),
+            );
+            if (p.mode === "observe") return group;
             let a = p.paused ? "resume" : "pause";
-            let b = el("button", p.name + " · " + p.autonomy + " · " + a, p.paused ? "pause" : "");
+            let b = el("button", a, p.paused ? "pause" : "");
             b.onclick = async () => {
               b.disabled = true;
               let r = await fetch("/" + a + "/" + p.name, {
@@ -239,7 +673,9 @@
               if (r.ok) load();
               else $("error").textContent = "Reload to renew controls";
             };
-            return b;
+            b.setAttribute("aria-label", a + " " + p.name);
+            group.append(b);
+            return group;
           }),
         );
         document
@@ -260,6 +696,17 @@
             table("Capacity and reconciliation", s.waiting),
             table("Operator inbox", s.alerts),
           );
+        const positions = new Map(sections);
+        for (const node of document.querySelectorAll("main section"))
+          node.scrollLeft =
+            positions.get(node.querySelector("h2").textContent) || 0;
+        if (focusKey && !focused.isConnected)
+          Array.from(document.querySelectorAll("a,button"))
+            .find(
+              (node) =>
+                (node.href || node.getAttribute("aria-label")) === focusKey,
+            )
+            ?.focus({ preventScroll: true });
         $("error").textContent = "";
       } catch {
         $("error").textContent =

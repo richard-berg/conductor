@@ -250,6 +250,13 @@ known image waits. A queued item can still wait for a lane or a conflicting
 change. After 15 minutes without execution, the inbox gets one alert per idle
 period. Detailed history remains available with `node src/main.ts inbox all`.
 
+**Building now** shows the assignment, role, profile, elapsed time and
+pinned commit for active work, including offline verification. **Up next**
+shows eligible jobs first, then waiting jobs with their current constraints.
+It uses dispatch order and cached readings. Every claim rechecks live
+capacity, conflicts and image availability. Repository names, boards,
+issue and PR references and commit hashes open GitHub in a new tab.
+
 The browser reads local state every five seconds. Two windowless checks run
 once a minute while the supervisor is enabled, even with an empty queue.
 

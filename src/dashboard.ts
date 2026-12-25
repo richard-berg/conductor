@@ -238,6 +238,11 @@ export function dashboard(q: Queue, port = 43127) {
     )
       return reject();
     try {
+      if (req.method === "GET" && req.url === "/github-links.js") {
+        res.setHeader("Content-Type", "text/javascript; charset=utf-8");
+        res.end(readFileSync(join(root, "src/github-links.js")));
+        return;
+      }
       if (
         req.method === "GET" &&
         (req.url === "/" || req.url === "/activity")

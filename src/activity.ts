@@ -98,7 +98,9 @@ export function activityReader(q: Queue, runs: string) {
         `SELECT id,project,lane,status,started,ended,tokens,
       coalesce(json_extract(task,'$.specialist'),CASE WHEN json_extract(task,'$.planning')
       THEN 'planner' ELSE json_extract(task,'$.kind') END) role,
-      coalesce(json_extract(task,'$.brief.issue'),json_extract(task,'$.issue')) issue
+      coalesce(json_extract(task,'$.brief.issue'),json_extract(task,'$.issue'),
+       (SELECT coalesce(json_extract(b.task,'$.brief.issue'),json_extract(b.task,'$.issue')) FROM jobs b WHERE b.id=json_extract(jobs.task,'$.subject'))) issue,
+      (SELECT d.pr FROM deliveries d WHERE d.project=jobs.project AND d.job=coalesce(json_extract(jobs.task,'$.subject'),json_extract(jobs.task,'$.parent'),jobs.id)) pr
       FROM jobs WHERE lane IS NOT NULL AND started IS NOT NULL AND
       (ended>=? OR (ended IS NULL AND started>=?))`,
       )
@@ -125,6 +127,7 @@ export function activityReader(q: Queue, runs: string) {
         role: r.role,
         status: r.status,
         issue: count(r.issue) ? r.issue : null,
+        pr: count(r.pr) ? r.pr : null,
         tokens,
         model: usage?.model ?? null,
         split: usage?.split ?? null,
