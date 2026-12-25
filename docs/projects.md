@@ -40,18 +40,19 @@ New projects cannot select another project's legacy profile.
 
 - Honest Onions and Tactus use Ready status and Agent executor on their
   GitHub Project boards.
-- MondaySync and Cantori use an explicit `Ready` issue label. The absence of
-  a board grants no approval by itself.
+- MondaySync, Cantori and Beancount Household use an explicit `Ready` issue
+  label. The absence of a board grants no approval by itself.
 
-All four default to Managed. See [project autonomy](../README.md#project-autonomy)
+All five default to Managed. See [project autonomy](../README.md#project-autonomy)
 and [publication decisions](../README.md#publication-decisions). Product
 ownership and temporary exclusions belong on the issue or board. Specific
 implementation files are selected in the isolated checkout.
 
 ## Branch rules
 
-[MondaySync](https://github.com/richard-berg/monday-to-azure/rules/30410758)
-and [Cantori](https://github.com/richard-berg/cantori-attendance/rules/30410767)
+[MondaySync](https://github.com/richard-berg/monday-to-azure/rules/30410758),
+[Cantori](https://github.com/richard-berg/cantori-attendance/rules/30410767)
+and [Beancount Household](https://github.com/richard-berg/beancount-household/rules/30453054)
 require up-to-date PRs, linear history and GitHub Actions checks named
 `lint`, `typecheck` and `test` on main. GitHub enforces full commit pins
 for Actions. The diagnostic also checks that default workflow tokens have
@@ -61,8 +62,9 @@ Git entries. Changed dependency inputs require a new reviewed image.
 
 The app restrictions in [Honest Onions](https://github.com/richard-berg/honest-onions/rules/30337307),
 [Tactus](https://github.com/richard-berg/tactus/rules/30337313),
-[MondaySync](https://github.com/richard-berg/monday-to-azure/rules/30410760)
-and [Cantori](https://github.com/richard-berg/cantori-attendance/rules/30410768)
+[MondaySync](https://github.com/richard-berg/monday-to-azure/rules/30410760),
+[Cantori](https://github.com/richard-berg/cantori-attendance/rules/30410768)
+and [Beancount Household](https://github.com/richard-berg/beancount-household/rules/30513733)
 cover branch creation, updates and deletion outside the existing
 `refs/heads/renovate/**` exception. That naming exception applies to any
 writer. Treat Renovate branches as untrusted. Before optional App installation, the only exempt actor is the

@@ -8,17 +8,16 @@
     "test",
     "typecheck"
   ],
-  "mode": "observe",
+  "mode": "active",
   "autonomy": "managed",
-  "automaticDelivery": false,
+  "automaticDelivery": true,
   "adapter": "python",
-  "minimumTests": 130,
+  "minimumTests": 150,
   "verification": "pytest",
   "guidance": [
     {
       "path": "AGENTS.md",
       "sha256": [
-        "bddfa0d945f617baa1089fb7ce7535edfeb3e94a19c705ff392fddde500667c6",
         "58fc2bffbb10c374ecfe891b898803022e262fe8fd6fa3f0dd237fbf9e92a89c"
       ]
     }
