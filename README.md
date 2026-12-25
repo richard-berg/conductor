@@ -270,13 +270,15 @@ publication separately from observation.
 
 Automatic board intake enables [background discovery](src/reserve.ts).
 Approved issues have priority. When fewer than 75% of the target builds
-are queued, a planner can propose up to four independent tasks per idle
-project. The target is four builds per participating project, capped at 16.
+are queued, a planner can refill projects that have at most one queued build,
+even while a build runs. Each project can refill to four queued builds. The target is four builds per participating project, capped at 16.
 The planner reads the pinned repository, current board and recent outcomes.
 It must cite a tracked file and line and explain an observable result.
 The host rejects dependencies and unresolved decisions, deduplicates
 titles and source revisions, and sets the priority and delivery permissions.
-A project normally waits four hours between discovery rounds.
+After a round queues useful work, the next round can start an hour after
+the previous start. Empty or unsuccessful rounds keep the four-hour backoff.
+A planner sees recent and in-flight assignments to avoid duplicating them.
 
 For new product work the objective defines the scope. Builders may follow
 dependencies across files, update existing tests without weakening them,

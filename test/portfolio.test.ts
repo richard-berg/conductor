@@ -1,7 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { Queue } from "../src/state.ts";
-import { acceptReserve, queueTarget } from "../src/reserve.ts";
+import {
+  acceptReserve,
+  queueTarget,
+  nextReserve,
+  backlog,
+} from "../src/reserve.ts";
 import { recordIntake } from "../src/intake.ts";
 import { snapshot } from "../src/dashboard.ts";
 import { summary } from "../src/report.ts";
@@ -208,4 +213,37 @@ test("an exception must trace a named failing test to the changed production fil
     log.replace("TypeError", "SyntaxError"),
   ])
     assert.equal(check(invalid), false);
+});
+
+test("productive projects refill before going idle, empty passes retain backoff", () => {
+  const q = new Queue(":memory:");
+  const start = 100000;
+  q.add(planner);
+  assert.equal(nextReserve(q, project), undefined);
+  q.db.prepare("UPDATE jobs SET status='complete',started=?").run(start);
+  assert.equal(nextReserve(q, project), start + 4 * 3600000);
+  q.db
+    .prepare("INSERT INTO proposals VALUES(?,?,?,?,?,?)")
+    .run(planner.id, project, base, "[]", "no independent slices", start);
+  assert.equal(nextReserve(q, project), start + 4 * 3600000);
+  q.db.exec("UPDATE proposals SET state='queued'");
+  q.add(original);
+  q.db.exec("UPDATE jobs SET status='running' WHERE id='maintenance-a'");
+  q.add({ ...original, id: "one" });
+  assert.equal(nextReserve(q, project), start + 3600000);
+  q.add({ ...original, id: "two" });
+  assert.equal(nextReserve(q, project), undefined);
+  q.db.exec("INSERT INTO controls VALUES('blocked:two','image')");
+  assert.equal(nextReserve(q, project), start + 3600000);
+  q.db.prepare("INSERT INTO paused_projects VALUES(?)").run(project);
+  assert.equal(nextReserve(q, project), undefined);
+  q.db.close();
+});
+test("refilling leaves room for other projects", () => {
+  const q = new Queue(":memory:");
+  for (let i = 0; i < 4; i++) q.add({ ...original, id: "build-" + i });
+  assert.equal(acceptReserve(q, planner, JSON.stringify([choice]), tree), 0);
+  assert.equal(backlog(q, project), 4);
+  assert.equal(backlog(q, "tactus"), 0);
+  q.db.close();
 });

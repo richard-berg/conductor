@@ -1,12 +1,12 @@
-import { spec } from "./registry.ts";
+import { spec, projectNames, autonomy } from "./registry.ts";
+import { workLabel } from "./work-label.ts";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { projects, checkTask, type Project, type Task } from "./policy.ts";
+import { checkTask, type Project, type Task } from "./policy.ts";
 import { data } from "./host.ts";
 import type { Queue } from "./state.ts";
 import { productFile } from "./scope.ts";
 import { intakeFlag, trustedTip, prepare, treeAt } from "./intake.ts";
-import { projectNames, autonomy } from "./registry.ts";
 import { createHash } from "node:crypto";
 
 export const target = 16;
@@ -16,13 +16,13 @@ export function queueTarget(q: Queue) {
   ).length;
   return Math.min(target, 4 * enabled);
 }
-export function backlog(q: Queue) {
+export function backlog(q: Queue, project?: Project) {
   return Number(
     q.db
       .prepare(
-        "SELECT count(*) n FROM jobs j WHERE status='queued' AND json_extract(task,'$.kind')='build' AND project NOT IN (SELECT project FROM paused_projects) AND NOT EXISTS(SELECT 1 FROM controls WHERE name='blocked:'||j.id)",
+        "SELECT count(*) n FROM jobs j WHERE status='queued' AND (? IS NULL OR j.project=?) AND json_extract(task,'$.kind')='build' AND project NOT IN (SELECT project FROM paused_projects) AND NOT EXISTS(SELECT 1 FROM controls WHERE name='blocked:'||j.id)",
       )
-      .get()!.n,
+      .get(project ?? null, project ?? null)!.n,
   );
 }
 
@@ -51,10 +51,11 @@ export function acceptReserve(
     const m = /^100644 blob ([a-f0-9]{40})\t(.+)$/.exec(line);
     if (m) blobs.set(m[2]!, m[1]!);
   }
+  const room = 4 - backlog(q, project);
   let count = 0;
   const used = new Set<string>();
   for (const item of choices) {
-    if (backlog(q) >= queueTarget(q)) break;
+    if (count >= room || backlog(q) >= queueTarget(q)) break;
     if (
       !item ||
       item.decision !== null ||
@@ -136,24 +137,42 @@ export function acceptReserve(
   }
   return count;
 }
+// Look ahead while the last build is in flight. Retain the longer
+// backoff after an empty, invalid or failed pass.
+export function nextReserve(q: Queue, project: Project) {
+  if (
+    q.paused(project) ||
+    autonomy(project) === "directed" ||
+    backlog(q, project) > 1
+  )
+    return;
+  if (
+    q.db
+      .prepare(
+        "SELECT 1 FROM jobs WHERE project=? AND json_extract(task,'$.planning')=1 AND status IN ('queued','running','verifying')",
+      )
+      .get(project)
+  )
+    return;
+  const last = q.db
+    .prepare(
+      `SELECT j.started,p.state FROM jobs j LEFT JOIN proposals p ON p.id=j.id
+ WHERE j.project=? AND j.id LIKE 'reserve-%' AND json_extract(j.task,'$.planning')=1 AND j.started IS NOT NULL
+ AND NOT (j.status='held' AND coalesce(j.reason,'') LIKE 'Base changed%' AND coalesce(j.tokens,0)=0)
+ ORDER BY j.started DESC LIMIT 1`,
+    )
+    .get(project);
+  return last
+    ? Number(last.started) + (last.state === "queued" ? 1 : 4) * 3600000
+    : 0;
+}
 export function replenish(q: Queue, now = Date.now()) {
   if (!existsSync(intakeFlag) || backlog(q) >= queueTarget(q) * 0.75) return;
-  for (const project of projectNames) {
-    if (
-      q.paused(project) ||
-      autonomy(project) === "directed" ||
-      q.db
-        .prepare(
-          "SELECT 1 FROM jobs WHERE project=? AND status IN ('queued','running','verifying','review') AND json_extract(task,'$.kind')='build'",
-        )
-        .get(project) ||
-      q.db
-        .prepare(
-          "SELECT 1 FROM jobs WHERE project=? AND json_extract(task,'$.planning')=1 AND (status IN ('queued','running') OR (id LIKE 'reserve-%' AND started>? AND NOT (status='held' AND reason LIKE 'Base changed%' AND coalesce(tokens,0)=0)))",
-        )
-        .get(project, now - 4 * 3600000)
-    )
-      continue;
+  const due = projectNames
+    .map((project) => ({ project, at: nextReserve(q, project) }))
+    .filter(({ at }) => at !== undefined && at <= now)
+    .sort((a, b) => a.at! - b.at!);
+  for (const { project } of due) {
     try {
       const base = trustedTip(project);
       const probe: Task = {
@@ -176,6 +195,12 @@ export function replenish(q: Queue, now = Date.now()) {
             (x: { project: string }) => x.project === project,
           )
         : {};
+      const pending = q.db
+        .prepare(
+          `SELECT task FROM jobs WHERE project=? AND json_extract(task,'$.kind')='build' AND status IN ('running','verifying','review','queued','held','ready') ORDER BY rowid DESC LIMIT 20`,
+        )
+        .all(project)
+        .map((x) => workLabel(JSON.parse(String(x.task))));
       const history = q.db
         .prepare(
           "SELECT d.root,d.stage,substr(p.report,1,550) AS finding FROM deliveries d LEFT JOIN panel_results p ON p.subject=d.job AND p.decision='repair' WHERE d.project=? ORDER BY d.updated DESC LIMIT 12",
@@ -204,12 +229,20 @@ export function replenish(q: Queue, now = Date.now()) {
           "Return report as a plain JSON array, at most four independent slices, [] if none. Each item contains only mode (fix, maintenance, test or permitted initiative), title (10 to 120 plain characters), acceptance (40 to 1200 characters describing specific evidence, expected outcome and tests), source (one existing tracked path as evidence), line (positive integer), dependsOn and decision (both null for executable work)." +
           "\nBoard " +
           JSON.stringify(board ?? {}).slice(0, 4000) +
+          "\nAvoid repeating active and recent assignments " +
+          JSON.stringify(pending) +
           "\nRecent work and findings " +
           JSON.stringify(history) +
           "\nPlanning context " +
           JSON.stringify(recent ?? {}),
       };
-      q.add(task);
+      q.tx(() => {
+        if (
+          (nextReserve(q, project) ?? Infinity) <= now &&
+          backlog(q) < queueTarget(q) * 0.75
+        )
+          q.add(task);
+      });
     } catch {
       q.event(project, "Cannot confirm reserve inputs");
     }
