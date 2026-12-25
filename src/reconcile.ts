@@ -147,6 +147,7 @@ export async function reconcile(q: Queue, active: () => boolean) {
           ...(t.issue ? { issue: t.issue } : {}),
         },
         github(t.project, active),
+        previous.base,
       );
     const patch = sealedPatch(previous, f.digest!);
     const ready = prepare(q, t, true);

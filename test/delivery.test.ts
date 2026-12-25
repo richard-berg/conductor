@@ -8,6 +8,8 @@ import { Queue } from "../src/state.ts";
 import { checks } from "../src/github.ts";
 import {
   advance,
+  ciBlocks,
+  recheckCI,
   buildContext,
   flow,
   onOutcome,
@@ -23,6 +25,7 @@ import {
   description,
   digest,
   merge,
+  inspect,
   publish,
   type Check,
   type Pull,
@@ -252,6 +255,82 @@ test("only complete, genuine and successful CI can merge", () => {
     assessCI("tactus", head, { ...pr, mergeable_state: "blocked" }, runs).kind,
     "wait",
   );
+});
+test("only Tactus's exact scheduled rescan gap with a successful Actions image is advisory", () => {
+  const image = { ...runs[0]!, name: "image" };
+  const output = {
+    title: "1 configuration not found",
+    annotations_count: 0,
+    text: null,
+    summary:
+      "**Warning**: Code scanning cannot determine the alerts introduced by this pull request, because 1 configuration present on `refs/heads/main` was not found:\n\n### Actions workflow (`image-rescan.yml`)\n\n* :question:&nbsp;&nbsp;`image-rescan`\n\n\n[View all branch alerts](/richard-berg/tactus/security/code-scanning?query=pr%3A73+tool%3Agrype+is%3Aopen).",
+  };
+  const scan = {
+    ...image,
+    name: "grype",
+    conclusion: "neutral",
+    app: { id: 57789 },
+    output,
+  };
+  const check = (extra: Check[]) =>
+    assessCI("tactus", head, pr, [...runs, ...extra]);
+  assert.equal(check([image, scan]).advisory, true);
+  for (const r of [
+    [scan],
+    [scan, image, image],
+    [scan, scan, image],
+    [scan, { ...image, conclusion: "failure" }],
+    [scan, { ...image, app: { id: 1 } }],
+    [image, { ...scan, conclusion: "failure" }],
+    [image, { ...scan, app: { id: 15368 } }],
+    [image, { ...scan, output: { ...output, annotations_count: 1 } }],
+    [
+      image,
+      {
+        ...scan,
+        output: { ...output, summary: output.summary + "unexpected" },
+      },
+    ],
+    [image, scan, { ...scan, name: "other" }],
+  ])
+    assert.equal(check(r).kind, "operator");
+});
+test("two matching CI holds stop new publication until a hold clears", () => {
+  const q = new Queue(":memory:");
+  for (const n of [1, 2]) {
+    const task = { ...t, id: "ci-" + n };
+    q.add(task);
+    onOutcome(q, task, "review", "bytes", undefined, true);
+    q.db
+      .prepare("UPDATE deliveries SET pr=?,stage='held',head=? WHERE job=?")
+      .run(n, head, task.id);
+    q.db
+      .prepare("INSERT INTO controls VALUES(?,?)")
+      .run(
+        "ci-stop:" + task.id,
+        JSON.stringify({ head, signature: "same", reason: "checks" }),
+      );
+    assert.equal(ciBlocks(q).length, n - 1);
+    assert.throws(
+      () => recheckCI(q, "tactus", n, () => true),
+      /reviewed CI hold/,
+    );
+  }
+  q.db.exec("UPDATE deliveries SET stage='closed' WHERE pr=1");
+  assert.equal(ciBlocks(q).length, 0);
+  q.db.close();
+});
+test("only pre-sync inspection may use the previous recorded PR pin, with an independent current main check", () => {
+  const next = { ...target, initialBase: base, base: "d".repeat(40) };
+  const api = endpoint((url) =>
+    url === "commits/main" ? { sha: next.base } : remote(url),
+  );
+  assert.equal(inspect(next, api, base).head.sha, head);
+  assert.throws(() => inspect(next, api));
+  assert.throws(() => inspect(next, api, head));
+  assert.throws(() => inspect(next, endpoint(remote), base));
+  assert.throws(() => inspect({ ...next, head: base }, api, base));
+  assert.throws(() => merge(next, api));
 });
 test("bounded check annotations are passed to repairs without full logs", () => {
   const red = [{ ...runs[0]!, conclusion: "failure" }, ...runs.slice(1)];

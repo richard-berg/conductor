@@ -1,4 +1,5 @@
 import { conflicts } from "./risk.ts";
+import { observer } from "./registry.ts";
 import { DatabaseSync } from "node:sqlite";
 import {
   checkTask,
@@ -36,6 +37,7 @@ export class Queue {
  CREATE TABLE IF NOT EXISTS history(job TEXT,phase TEXT,at INTEGER);
  CREATE TABLE IF NOT EXISTS controls(name TEXT PRIMARY KEY,value TEXT);
  CREATE INDEX IF NOT EXISTS job_status ON jobs(status,priority);
+ CREATE INDEX IF NOT EXISTS project_turn ON jobs(project,priority,started);
  CREATE TABLE IF NOT EXISTS deliveries(root TEXT PRIMARY KEY,project TEXT NOT NULL,job TEXT UNIQUE NOT NULL,stage TEXT NOT NULL,attempt INTEGER DEFAULT 0,branch TEXT UNIQUE NOT NULL,pr INTEGER,head TEXT,tree TEXT,digest TEXT,feedback TEXT,updated INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS notices(id INTEGER PRIMARY KEY,job TEXT,detail TEXT,time INTEGER,seen INTEGER DEFAULT 0,notified INTEGER DEFAULT 0);
  CREATE TABLE IF NOT EXISTS events(time INTEGER,job TEXT,detail TEXT);
@@ -49,9 +51,12 @@ export class Queue {
       .run(job, phase, Date.now());
   }
   paused(project: string) {
-    return !!this.db
-      .prepare("SELECT 1 FROM paused_projects WHERE project=?")
-      .get(project);
+    return (
+      observer(project) ||
+      !!this.db
+        .prepare("SELECT 1 FROM paused_projects WHERE project=?")
+        .get(project)
+    );
   }
   release(t: Task, lane: Lane, now = Date.now()) {
     this.tx(() => {
@@ -74,6 +79,7 @@ export class Queue {
   }
   add(task: Task) {
     checkTask(task);
+    if (observer(task.project)) throw Error("Project is observation only");
     const prior = this.db
       .prepare("SELECT task FROM jobs WHERE id=?")
       .get(task.id);
@@ -364,7 +370,9 @@ export class Queue {
       const running = busy.map((b) => JSON.parse(String(b.task)) as Task);
       const queued = this.db
         .prepare(
-          "SELECT task FROM jobs WHERE status='queued' ORDER BY priority,rowid",
+          `SELECT task FROM jobs j WHERE status='queued' ORDER BY priority,
+            CASE WHEN j.priority>0 THEN coalesce((SELECT max(k.started) FROM jobs k WHERE k.project=j.project AND k.priority=j.priority),0) ELSE 0 END,
+            j.rowid`,
         )
         .all();
       for (const row of queued) {

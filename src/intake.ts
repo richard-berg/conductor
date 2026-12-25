@@ -1,4 +1,5 @@
 import { expanded } from "./extension.ts";
+import { pythonProject } from "./registry.ts";
 import { execFileSync } from "node:child_process";
 import { author } from "./identity.ts";
 import { conflicts } from "./risk.ts";
@@ -6,7 +7,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { data, root, run, env } from "./host.ts";
-import { boardQueue } from "./projects.ts";
+import { boardQueue, boardPriority } from "./projects.ts";
 import {
   checkTask,
   cookRoute,
@@ -21,7 +22,9 @@ import { imageReady } from "./linux.ts";
 
 export const intakeFlag = join(data, "board-builds");
 const owner = "richard-berg";
-type Row = ReturnType<typeof boardQueue>[number];
+type Row = Omit<ReturnType<typeof boardQueue>[number], "Unlocks"> & {
+  Unlocks?: number;
+};
 export type Issue = {
   number: number;
   title: string;
@@ -262,9 +265,7 @@ export function planIssue(
     base,
     kind: "build",
     boardDigest: createHash("sha256").update(requirement).digest("hex"),
-    priority: /^P[0-3]$/.test(row.Priority)
-      ? Number(row.Priority.slice(1)) + 1
-      : 5,
+    priority: boardPriority(row),
     paths,
     objective,
     regression: !testOnly,
@@ -361,7 +362,7 @@ export function dependencyInputs(
   tree: string,
   project: Project = "honest-onions",
 ) {
-  if (project === "cantori-attendance" || project === "monday-to-azure") {
+  if (pythonProject(project)) {
     const entries = tree.split("\0");
     return ["requirements.txt", "requirements-dev.txt"]
       .map((name) => {
@@ -393,7 +394,7 @@ export function dependencyInputs(
     throw Error("Unexpected dependency entry");
   return inputs.join("\0");
 }
-function treeAt(project: Project, base: string) {
+export function treeAt(project: Project, base: string) {
   try {
     return git(project, "ls-tree", "-rz", base);
   } catch {
@@ -469,6 +470,11 @@ export function refreshBrief(q: Queue, t: Task) {
 export function prepare(q: Queue, t: Task, live: boolean) {
   const { project, base } = t;
   const tree = treeAt(project, base);
+  const invalid = scopeError(t, tree);
+  if (invalid) return invalid;
+  return prepareImage(q, t, tree, live);
+}
+export function scopeError(t: Task, tree: string) {
   if (tree.includes("\tspecs/" + t.issue + "/"))
     return "provided contract needs manual scope";
   const files = tree.split("\0");
@@ -477,20 +483,19 @@ export function prepare(q: Queue, t: Task, live: boolean) {
     if (creates(t, path) ? !!entry : !entry?.startsWith("100644 blob "))
       return "scope does not match pinned files";
   }
-  if (project === "tactus") {
+  if (t.project === "tactus") {
     const pg = readFileSync(
       join(root, "validation/engine/postgres.sha256"),
       "utf8",
     ).trim();
     if (
       !/^[a-f0-9]{64}$/.test(pg) ||
-      !git(project, "show", base + ":" + pgSetup).includes(
+      !git(t.project, "show", t.base + ":" + pgSetup).includes(
         "postgres:17-alpine@sha256:" + pg,
       )
     )
       return "needs PostgreSQL pin review";
   }
-  return prepareImage(q, t, tree, live);
 }
 // Local Python jobs have no board intake. After a completed merge, reuse
 // the reviewed Linux image only if both install inputs are byte-identical.
@@ -520,7 +525,7 @@ export function fingerprint(project: Project, base: string, tree: string) {
     .update(dependencyInputs(tree, project));
   const files = [
     "build.ps1",
-    projects[project].board ? "typescript/Dockerfile" : "Dockerfile",
+    pythonProject(project) ? "Dockerfile" : "typescript/Dockerfile",
   ];
   if (project === "tactus")
     files.push(
@@ -535,7 +540,7 @@ export function fingerprint(project: Project, base: string, tree: string) {
         .update(readFileSync(join(root, "validation", file)))
         .digest(),
     );
-  if (projects[project].board) {
+  if (!pythonProject(project)) {
     const bytes = execFileSync(
       "git",
       [
@@ -616,6 +621,35 @@ function prepareImage(q: Queue, t: Task, tree: string, live: boolean) {
     ? "eligible"
     : "image tag differs from approved image";
 }
+export function recordIntake(
+  q: Queue,
+  project: Project,
+  rows: { issue?: number; decision: string }[],
+  now = Date.now(),
+) {
+  const name = "intake:" + project;
+  const old = q.db.prepare("SELECT value FROM controls WHERE name=?").get(name);
+  const prev = old ? JSON.parse(String(old.value)) : undefined;
+  const details = rows.map(
+    (r) => "Intake " + (r.issue ? "#" + r.issue + " " : "") + r.decision,
+  );
+  const changed = JSON.stringify(details) !== JSON.stringify(prev?.details);
+  const delay =
+    changed ||
+    rows.some((r) => /^(queued|unable|already tracked)/.test(r.decision))
+      ? 3
+      : Math.min(15, prev.delay * 2);
+  q.tx(() => {
+    for (const detail of details)
+      if (!prev?.details.includes(detail)) q.event(project, detail);
+    q.db
+      .prepare("INSERT OR REPLACE INTO controls VALUES(?,?)")
+      .run(
+        name,
+        JSON.stringify({ details, delay, at: now, next: now + delay * 60000 }),
+      );
+  });
+}
 export function intake(q: Queue, active?: () => boolean) {
   const result: {
     project: Project;
@@ -629,6 +663,15 @@ export function intake(q: Queue, active?: () => boolean) {
     if (!board) continue;
     if (q.paused(project)) continue;
     if (
+      active &&
+      q.db
+        .prepare(
+          "SELECT 1 FROM controls WHERE name=? AND json_extract(value,'$.next')>?",
+        )
+        .get("intake:" + project, Date.now())
+    )
+      continue;
+    if (
       (q.db
         .prepare(
           "SELECT count(*) AS n FROM jobs WHERE project=? AND json_extract(task,'$.kind')='build' AND status IN ('running','queued','review','verifying')",
@@ -639,7 +682,10 @@ export function intake(q: Queue, active?: () => boolean) {
     let stage = "board";
     try {
       const rows = boardQueue(project, board).filter((r) => !r.BlockedBy);
-      if (!rows.length) continue;
+      if (!rows.length) {
+        if (active && active()) recordIntake(q, project, []);
+        continue;
+      }
       stage = "verified owner-authored main";
       const base = trustedTip(project);
       stage = "open PRs";
@@ -682,6 +728,12 @@ export function intake(q: Queue, active?: () => boolean) {
         decision: "unable to confirm " + stage,
       });
     }
+    if (active && active())
+      recordIntake(
+        q,
+        project,
+        result.filter((r) => r.project === project),
+      );
   }
   return result;
 }

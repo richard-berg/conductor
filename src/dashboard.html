@@ -226,6 +226,8 @@
         );
         $("controls").replaceChildren(
           ...s.projects.map((p) => {
+            if (p.mode === "observe")
+              return el("small", p.name + " · observation only");
             let a = p.paused ? "resume" : "pause";
             let b = el("button", p.name + " · " + a, p.paused ? "pause" : "");
             b.onclick = async () => {
@@ -244,6 +246,10 @@
           .querySelector("main")
           .replaceChildren(
             table("Decisions", s.report.decisions),
+            table("Delivery by project · 24h", s.report.portfolio),
+            ...(s.ciBlocks.length
+              ? [table("New PRs paused by repeated CI failures", s.ciBlocks)]
+              : []),
             table("Delivery · last 24 hours", s.report.results),
             table("Pull requests and integration", s.deliveryQueue),
             table("Execution", s.jobs),

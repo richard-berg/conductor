@@ -1,4 +1,6 @@
 import { summary } from "./report.ts";
+import { projectCheck } from "./onboarding.ts";
+import { projectNames } from "./registry.ts";
 import { collectSessions } from "./sessions.ts";
 import { collectWorkspace } from "./openrouter.ts";
 import { replenish } from "./reserve.ts";
@@ -70,6 +72,7 @@ import {
 } from "./intake.ts";
 import {
   advance,
+  recheckCI,
   buildContext,
   checkEvidence,
   current,
@@ -291,6 +294,34 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
   }
 }
 async function main() {
+  if (command === "check-project") {
+    if (arg && !projectNames.includes(arg as Project))
+      throw Error("Unknown project");
+    for (const p of projectNames.filter((p) => !arg || p === arg)) {
+      const result = projectCheck(db, p);
+      console.log(JSON.stringify(result, null, 2));
+      if (result.failures.length) process.exitCode = 1;
+    }
+    return;
+  }
+  if (command === "recheck-ci" && arg) {
+    const args = process.argv.slice(4),
+      apply = args.at(-1) === "--resume";
+    if (apply) args.pop();
+    if (!args.length || args.some((n) => !/^[1-9]\d*$/.test(n)))
+      throw Error("Use recheck-ci PROJECT PR... [--resume]");
+    for (const n of args)
+      console.log(
+        recheckCI(
+          db,
+          arg as Project,
+          Number(n),
+          () => !stopped() && deliveryEnabled(),
+          apply,
+        ),
+      );
+    return;
+  }
   if (command === "report") {
     console.log(JSON.stringify(summary(db), null, 2));
     return;
@@ -599,16 +630,7 @@ async function main() {
     if (command === "cycle") advance(db, active, start + 3 * 60000);
     const enabled = () =>
       !stopped() && existsSync(intakeFlag) && Date.now() - start < 5 * 60000;
-    if (enabled()) {
-      for (const item of intake(db, enabled))
-        if (item.decision)
-          db.event(
-            item.project,
-            "Intake " +
-              (item.issue ? "#" + item.issue + " " : "") +
-              item.decision,
-          );
-    }
+    if (enabled()) intake(db, enabled);
     const path = join(data, "backlog.json");
     let lastScan = NaN;
     try {
@@ -691,7 +713,7 @@ async function main() {
     return;
   }
   throw Error(
-    "Use status, report, meters, handoffs, strategize [PROJECT], goal FILE, reconcile JOB, inbox [all | ack ID], delivery on|off, check-github, check-routes [--all], connect-all [--resume], connect LANE, disable LANE, once LANE JOB, scan, plan, board-builds on|off, add FILE [--deliver | --reviewed-manifest], recover-patches FILE [--deliver], reverify JOB, tick, cycle, stop or resume",
+    "Use status, report, meters, handoffs, strategize [PROJECT], goal FILE, reconcile JOB, inbox [all | ack ID], delivery on|off, check-project [PROJECT], recheck-ci PROJECT PR... [--resume], check-github, check-routes [--all], connect-all [--resume], connect LANE, disable LANE, once LANE JOB, scan, plan, board-builds on|off, add FILE [--deliver | --reviewed-manifest], recover-patches FILE [--deliver], reverify JOB, tick, cycle, stop or resume",
   );
 }
 try {

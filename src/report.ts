@@ -2,7 +2,7 @@ import { join } from "node:path";
 import { writeFileSync, renameSync } from "node:fs";
 import { data } from "./host.ts";
 import type { Queue } from "./state.ts";
-import { backlog, target } from "./reserve.ts";
+import { backlog, queueTarget } from "./reserve.ts";
 import { projects } from "./policy.ts";
 
 const minute = 60000;
@@ -153,9 +153,34 @@ export function summary(q: Queue, now = Date.now()) {
       "SELECT project,id AS change,'Review plan' action,id evidence FROM proposals WHERE state='operator' AND created>=?",
     )
     .all(since);
+  const portfolio = Object.keys(projects).map((project) => {
+    const merged = results.filter(
+      (r) => r.project === project && r.status === "merged",
+    );
+    const feedback = q.db
+      .prepare(
+        `SELECT count(*) samples, sum(json_extract(c.value,'$.minutes')) minutes,
+      sum(json_extract(c.value,'$.defects')) defects FROM deliveries d JOIN controls c ON c.name='outcome:'||d.root
+      WHERE d.project=? AND d.stage='merged' AND d.updated>=?`,
+      )
+      .get(project, since)!;
+    return {
+      project,
+      merged: merged.length,
+      product: merged.filter((r) => r.kind === "product").length,
+      tests: merged.filter((r) => r.kind === "tests").length,
+      local: results.filter(
+        (r) => r.project === project && r.status === "local",
+      ).length,
+      samples: Number(feedback.samples),
+      humanMinutes: feedback.minutes,
+      reportedDefects: feedback.defects,
+    };
+  });
   return {
+    portfolio,
     reserve: backlog(q),
-    target,
+    target: queueTarget(q),
     idleMinutes: sinceIdle
       ? Math.floor((now - Number(sinceIdle.value)) / minute)
       : 0,
@@ -179,7 +204,7 @@ export function writeReport(q: Queue) {
     "",
     s.reserve +
       " queued builds of " +
-      target +
+      s.target +
       " targeted · " +
       s.idleMinutes +
       " minutes idle",
@@ -199,6 +224,21 @@ export function writeReport(q: Queue) {
         " observed minutes"
       : "Sampling starts with the supervisor",
     s.retries + " infrastructure retries",
+    "",
+    "## Delivery by project",
+    "",
+    "| Project | Merged | Product | Tests | Local | Outcomes recorded | Human minutes | Reported defects |",
+    "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ...s.portfolio.map(
+      (p) =>
+        "| " +
+        Object.values(p)
+          .map((v) => v ?? "—")
+          .join(" | ") +
+        " |",
+    ),
+    "",
+    "Product and test changes are subsets of merges. Human time and defects cover recorded outcomes only.",
     "",
     "## Decisions",
     "",

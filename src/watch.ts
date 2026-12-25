@@ -4,14 +4,8 @@ import { data, run } from "./host.ts";
 import { projects, type Project, type Task } from "./policy.ts";
 import type { Queue } from "./state.ts";
 
-const scope: Record<Project, string[]> = {
-  "honest-onions": ["infra/deploy.sh", "docs/runbook.md"],
-  tactus: ["packages/synthetic/src/"],
-  "cantori-attendance": [".py"],
-  "monday-to-azure": [".py"],
-};
 export function matches(project: Project, file: string) {
-  return scope[project].some((s) =>
+  return projects[project].watch.some((s) =>
     s === ".py"
       ? /^\w+\.py$/.test(file)
       : s.endsWith("/")
@@ -19,19 +13,10 @@ export function matches(project: Project, file: string) {
         : file === s,
   );
 }
-const focus: Record<Project, string> = {
-  "honest-onions":
-    "Review deployment script and runbook for inconsistencies and missing failure-handling guidance. Read the supplied domain skill first. No operational actions or code changes.",
-  tactus:
-    "Read the domain skill first. Review synthetic generator determinism, runtime and test reliability. No changes.",
-  "monday-to-azure":
-    "Review roster reconciliation for data loss and duplicate updates. Use synthetic examples only.",
-  "cantori-attendance":
-    "Review correctness of reports and duplicate notifications. Use synthetic examples only.",
-};
 // Every new audit is bounded to trusted main and a fixed source bundle. No issue text becomes a command.
 export function watch(q: Queue) {
   for (const project of Object.keys(projects) as Project[]) {
+    if (q.paused(project)) continue;
     const cursor = join(data, project + ".last");
     try {
       const base = existsSync(cursor)
@@ -93,7 +78,7 @@ export function watch(q: Queue) {
           priority: 10,
           paths: [],
           base: tip.sha,
-          objective: focus[project],
+          objective: projects[project].focus,
         };
         q.add(task);
       }

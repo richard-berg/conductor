@@ -246,6 +246,11 @@ export function jobPrompt(t: Task, cwd: string, context: string) {
         ]
       : []),
     guidance,
+    ...(t.kind === "review" || t.specialist === "architecture"
+      ? [
+          "For tests that impose an undocumented implementation detail, request an in-scope repair if the established observable contract can be tested without that assertion. For example, check that an unsuccessful read causes no writes without pinning read retry counts. Never infer an unresolved requirement or weaken existing tests.",
+        ]
+      : []),
     ...(t.manual
       ? [
           "Operator approval covers proposed edits to these exact files even when protected. This answers the guide requirement to ask before touching the listed paths. No permission to weaken tests or run privileged operations. For final review use manual-pr on approval, repair on a concrete defect, operator for unresolved issues. Any infrastructure, dependencies or CI proposals remain local.",

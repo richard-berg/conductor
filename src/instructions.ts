@@ -44,13 +44,26 @@ function readGuide(cwd: string, name: Guide) {
   const raw = readFileSync(path, "utf8").replaceAll("\r\n", "\n");
   const hash = createHash("sha256").update(raw).digest("hex");
   if (unchangedGuide(name)) {
-    if (hash === unchanged[name] || (name === "tactus-tests" && hash === "ba8df83372f32f1ccb3e53b1da7e0c4d67bb53e7ca35588789a39eec201ee79c")) return raw;
+    if (
+      hash === unchanged[name] ||
+      (name === "tactus-tests" &&
+        hash ===
+          "ba8df83372f32f1ccb3e53b1da7e0c4d67bb53e7ca35588789a39eec201ee79c")
+    )
+      return raw;
   } else {
     const scoped = readFileSync(
       join(import.meta.dirname, "..", "instructions", name + ".md"),
       "utf8",
     ).replaceAll("\r\n", "\n");
-    if (hash === legacy[name] || raw === scoped || (name==="tactus" && hash==="571df1cef8b2adce6c99496050fd83a847d1cfa2b0c41220cea0096281b7a7a0")) return scoped;
+    if (
+      hash === legacy[name] ||
+      raw === scoped ||
+      (name === "tactus" &&
+        hash ===
+          "571df1cef8b2adce6c99496050fd83a847d1cfa2b0c41220cea0096281b7a7a0")
+    )
+      return scoped;
   }
   throw Error("Review changed product guidance before dispatch: " + file);
 }
@@ -64,6 +77,8 @@ export function productGuidance(
     if (kind === "audit" && base === "0".repeat(40)) return "";
     return "PRODUCT GUIDE " + project + "\n" + readGuide(cwd, project);
   }
+  if (project !== "honest-onions" && project !== "tactus")
+    throw Error("Review and pin product guidance before activation");
   const names: Guide[] = [project, `${project}-domain`];
   if (kind !== "audit") {
     if (project === "honest-onions") names.push("honest-onions-engine");

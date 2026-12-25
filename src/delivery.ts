@@ -1,4 +1,5 @@
 import { kind } from "./report.ts";
+import { projects } from "./registry.ts";
 import { requestExtension, expanded } from "./extension.ts";
 import { risk } from "./risk.ts";
 import { syncBranch, confirmSync } from "./publisher.ts";
@@ -67,6 +68,14 @@ function stage(q: Queue, f: Flow, next: string, reason?: string) {
           : ""),
     );
 }
+function priorPin(q: Queue, f: Flow) {
+  const row = q.db
+    .prepare(
+      "SELECT json_extract(task,'$.base') pin FROM integrations i JOIN jobs j ON i.previous=j.id WHERE i.job=? AND i.mode='replay'",
+    )
+    .get(f.job);
+  return row ? String(row.pin) : undefined;
+}
 export function current(q: Queue, t: Task) {
   const f = flow(q, t);
   if (t.boardDigest) assertBoardCurrent(t, f);
@@ -75,6 +84,7 @@ export function current(q: Queue, t: Task) {
     inspect(
       target(q, t, f),
       github(t.project, () => true),
+      priorPin(q, f),
     );
 }
 export function buildContext(q: Queue, t: Task) {
@@ -151,6 +161,7 @@ export function onOutcome(
         (decision.disposition === "manual-pr" && risk(t) === "R3"))
     ) {
       if (
+        projects[t.project].automaticDelivery &&
         (t.boardDigest || t.publish) &&
         !q.db
           .prepare("SELECT 1 FROM controls WHERE name=?")
@@ -293,7 +304,11 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
     repair(q, t, f, f.feedback ?? "", patch);
     return;
   }
-  if (localOnly(t) || !(t.boardDigest || t.publish))
+  if (
+    !projects[t.project].automaticDelivery ||
+    localOnly(t) ||
+    !(t.boardDigest || t.publish)
+  )
     throw Error("Local-only job");
   const api = github(t.project, active);
   const dest = target(q, t, f);
@@ -325,7 +340,7 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
     ) {
       if (!active()) return;
       stage(q, f, "publishing");
-      syncBranch(dest, api);
+      syncBranch(dest, api, priorPin(q, f));
       stage(q, { ...f, stage: "publishing" }, "sync");
       return;
     }
@@ -355,9 +370,21 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
   }
   q.event(t.id, "CI " + (result.kind === "merge" ? "green" : result.kind));
   if (result.kind === "operator") {
-    stage(q, f, "held", result.reason);
+    q.tx(() => {
+      if (result.signature)
+        q.db.prepare("INSERT OR REPLACE INTO controls VALUES(?,?)").run(
+          "ci-stop:" + f.job,
+          JSON.stringify({
+            signature: result.signature,
+            reason: result.reason,
+            head: f.head,
+          }),
+        );
+      stage(q, f, "held", result.reason);
+    });
     return;
   }
+  if (result.advisory) q.event(t.id, result.reason);
   if (result.kind === "repair") {
     repair(q, t, f, result.reason, patch);
     return;
@@ -377,6 +404,86 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
     "merged",
     "Merged reviewed patch " + sha.slice(0, 12),
   );
+}
+// Only an explicit operator command can return a reviewed, read-only CI
+// hold to polling. Never adopt an interrupted write or changed PR.
+export function recheckCI(
+  q: Queue,
+  project: Task["project"],
+  pr: number,
+  active: () => boolean,
+  apply = false,
+) {
+  const row = q.db
+    .prepare(
+      `SELECT d.*,j.task FROM deliveries d JOIN jobs j ON j.id=d.job
+    JOIN jobs r ON r.id=j.id||'-review'
+    WHERE d.project=? AND d.pr=? AND d.stage='held' AND j.status='ready' AND r.status='ready'
+    AND EXISTS(SELECT 1 FROM events WHERE job=d.job AND detail='CI operator')
+    AND EXISTS(SELECT 1 FROM events WHERE job=d.job AND time>=d.updated AND
+    (detail LIKE 'CI failure, cancellation or skipped gate requires inspection %' OR detail LIKE 'Inspect CI checks %'
+    OR (detail='Reconciliation held. PR ownership, scope or discussion changed' AND EXISTS(
+        SELECT 1 FROM events WHERE job=d.job AND detail='Operator requested fresh CI evaluation for PR #'||d.pr))))`,
+    )
+    .get(project, pr);
+  if (!row || !active() || q.paused(project))
+    throw Error("Expected active project and reviewed CI hold");
+  const f = row as Flow,
+    t: Task = JSON.parse(String(row.task));
+  if (
+    t.manual ||
+    !t.publish ||
+    risk(t) >= "R3" ||
+    !f.head ||
+    !f.tree ||
+    !f.digest ||
+    t.id !== f.job ||
+    t.project !== project ||
+    t.kind !== "build"
+  )
+    throw Error("Ineligible CI recovery");
+  const patch = sealedPatch(t, f.digest);
+  if (candidate(t, patch).tree !== f.tree) throw Error("Reviewed tree changed");
+  const dest = target(q, t, f);
+  const base = trustedTip(project);
+  const result = ci({ ...dest, base }, github(project, active), t.base);
+  if (result.kind !== "merge") throw Error(result.reason);
+  if (apply)
+    q.tx(() => {
+      if (
+        !active() ||
+        q.paused(project) ||
+        !q.db
+          .prepare(
+            "UPDATE deliveries SET stage='ci',updated=? WHERE job=? AND head=? AND stage='held' AND updated=? AND digest=? AND pr=?",
+          )
+          .run(Date.now(), t.id, f.head, f.updated, f.digest, pr).changes
+      )
+        throw Error("CI reservation changed");
+      q.db.prepare("DELETE FROM controls WHERE name=?").run("ci-stop:" + t.id);
+      q.event(t.id, "Operator requested fresh CI evaluation for PR #" + pr);
+    });
+  return { project, pr, head: f.head, reason: result.reason, queued: apply };
+}
+export function ciBlocks(q: Queue) {
+  return q.db
+    .prepare(
+      `SELECT d.project,json_extract(c.value,'$.reason') reason,group_concat(d.pr) prs
+    FROM deliveries d JOIN controls c ON c.name='ci-stop:'||d.job LEFT JOIN pull_status s ON s.job=d.job
+    WHERE d.stage='held' AND d.head=json_extract(c.value,'$.head') AND coalesce(s.state,'') NOT IN ('closed','merged')
+    GROUP BY d.project,json_extract(c.value,'$.signature') HAVING count(distinct d.pr)>=2`,
+    )
+    .all();
+}
+export function nextPublished(q: Queue, project: string) {
+  return q.db
+    .prepare(
+      `SELECT d.job FROM deliveries d LEFT JOIN integrations i ON i.job=d.job
+    WHERE d.project=? AND d.pr IS NOT NULL AND d.stage IN
+    ('refresh','replaying','review','publish','publishing','sync','merging','repair','repairing','ci')
+    ORDER BY d.stage='ci', i.job IS NULL, d.pr LIMIT 1`,
+    )
+    .get(project)?.job;
 }
 export function advance(
   q: Queue,
@@ -410,6 +517,16 @@ export function advance(
         stage(q, f, "held", "Recovery needed for interrupted integration");
       continue;
     }
+    if (
+      f.stage === "publish" &&
+      !f.pr &&
+      ciBlocks(q).some((b) => b.project === f.project)
+    )
+      continue;
+    // Drain a batch of rechecked PRs one at a time. Main can advance
+    // between them, so each following PR must go through reconciliation.
+    if (f.stage === "ci" && f.pr && nextPublished(q, f.project) !== f.job)
+      continue;
     if (
       f.stage === "publish" &&
       !f.pr &&

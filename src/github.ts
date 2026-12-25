@@ -2,20 +2,10 @@ import { publisherApp } from "./identity.ts";
 import { run } from "./host.ts";
 import type { Project as Product } from "./policy.ts";
 
-export const checks = {
-  "honest-onions": [
-    "typecheck",
-    "lint",
-    "test",
-    "fixtures",
-    "format",
-    "action-pins",
-    "docker",
-  ],
-  tactus: ["typecheck", "lint", "test", "format", "action-pins", "migrations"],
-  "monday-to-azure": ["typecheck", "lint", "test"],
-  "cantori-attendance": ["typecheck", "lint", "test"],
-} satisfies Record<Product, string[]>;
+import { projects, projectNames, pythonProject } from "./registry.ts";
+export const checks = Object.fromEntries(
+  projectNames.map((p) => [p, projects[p].checks]),
+) as Record<Product, string[]>;
 export type ProtectedProject = keyof typeof checks;
 type Project = ProtectedProject;
 type Rule = {
@@ -59,8 +49,7 @@ export function checkBranchRules(
   { main, work, renovate, sets, actions: permissions }: Snapshot,
 ) {
   const failures: string[] = [];
-  const python =
-    project === "monday-to-azure" || project === "cantori-attendance";
+  const python = pythonProject(project);
   if (
     python &&
     (!permissions?.enabled ||
@@ -210,7 +199,7 @@ export function githubReport(only?: Project) {
           work,
           renovate,
           sets,
-          ...(project === "cantori-attendance" || project === "monday-to-azure"
+          ...(pythonProject(project)
             ? {
                 actions: {
                   ...get<{ enabled: boolean; sha_pinning_required: boolean }>(

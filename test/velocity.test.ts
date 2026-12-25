@@ -99,6 +99,26 @@ test("non-overlapping leaves can run concurrently and shared contracts serialize
   assert.equal(q.claim("premium-2", meter("other"), now)?.id, "b");
   q.db.close();
 });
+test("equal positive priorities rotate projects without jumping urgent work or breaking project FIFO", () => {
+  const q = db();
+  q.add({ ...task, id: "served" });
+  q.db
+    .prepare("UPDATE jobs SET status='held',started=? WHERE id='served'")
+    .run(now - 1000);
+  q.add(task);
+  const python = {
+    ...task,
+    project: "monday-to-azure" as const,
+    paths: ["test_example.py"],
+    regression: false,
+  };
+  q.add({ ...python, id: "first" });
+  q.add({ ...python, id: "second" });
+  q.add({ ...other, id: "urgent", priority: 0 });
+  assert.equal(q.claim("premium-1", meter(), now)?.id, "urgent");
+  assert.equal(q.claim("premium-2", meter("other"), now)?.id, "first");
+  q.db.close();
+});
 test("verification releases only the account, preserving the file reservation and meter floor", () => {
   const q = db();
   q.add(task);
@@ -223,9 +243,11 @@ test("a branch refresh requires the previous PR head, new parent and approved tr
 });
 test("dashboard is loopback-only, requires same-origin controls and never leaks profile identity", async (t) => {
   const q = db();
-  const port = 45000 + Math.floor(Math.random() * 9500);
-  const server = dashboard(q, port);
+  const server = dashboard(q, 0);
   await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const port = address.port;
   t.after(() => {
     server.close();
     q.db.close();

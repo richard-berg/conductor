@@ -1,4 +1,5 @@
 import { summary as morningSummary } from "./report.ts";
+import { ciBlocks } from "./delivery.ts";
 import { activityReader } from "./activity.ts";
 import { sessionReport } from "./sessions.ts";
 import { readWorkspace } from "./openrouter.ts";
@@ -38,6 +39,7 @@ export function snapshot(q: Queue, now = Date.now()) {
       : "development",
     paused: existsSync(stopFile),
     delivery: existsSync(join(data, "delivery")),
+    ciBlocks: ciBlocks(q),
     active: Number(
       q.db
         .prepare(
@@ -69,6 +71,7 @@ export function snapshot(q: Queue, now = Date.now()) {
     approved: Number(summary.approved),
     projects: Object.keys(projects).map((name) => ({
       name,
+      mode: projects[name as keyof typeof projects].mode,
       paused: q.paused(name),
     })),
     accounts:
@@ -136,7 +139,7 @@ export function snapshot(q: Queue, now = Date.now()) {
       "SELECT id,project,state,substr(plan,1,300) AS proposal FROM proposals ORDER BY created DESC LIMIT 16",
     ),
     intake: rows(
-      "SELECT job AS project,detail FROM events WHERE detail LIKE 'Intake %' GROUP BY job,detail ORDER BY max(rowid) DESC LIMIT 16",
+      "SELECT substr(name,8) project, j.value detail, json_extract(c.value,'$.delay') pollMinutes FROM controls c, json_each(CASE WHEN name LIKE 'intake:%' THEN c.value END,'$.details') j ORDER BY name,j.key LIMIT 30",
     ),
     metrics: rows(
       "SELECT (SELECT count(*) FROM integrations) AS reconciliations,(SELECT round(avg((j.started-h.at)/60000.0),1) FROM history h JOIN jobs j ON h.job=j.id WHERE phase='queued' AND started>=h.at AND h.at=(SELECT max(at) FROM history h2 WHERE h2.job=j.id AND h2.phase='queued' AND h2.at<=j.started)) AS avgQueueMinutes,count(*) AS reportedMerges,round(avg(json_extract(value,'$.minutes')),1) AS operatorMinutesPerMerge,sum(json_extract(value,'$.defects')) AS reportedDefects FROM controls WHERE name LIKE 'outcome:%'",
@@ -148,9 +151,9 @@ export function snapshot(q: Queue, now = Date.now()) {
 }
 export function dashboard(q: Queue, port = 43127) {
   const activity = activityReader(q, join(data, "runs"));
-  const nonce = randomBytes(24).toString("hex"),
-    address = "127.0.0.1:" + port;
+  const nonce = randomBytes(24).toString("hex");
   return createServer((req, res) => {
+    const address = "127.0.0.1:" + (port || req.socket.localPort);
     res.setHeader("Cache-Control", "no-store");
     res.setHeader(
       "Content-Security-Policy",

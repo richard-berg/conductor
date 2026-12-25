@@ -19,6 +19,7 @@ import {
   type Project,
 } from "./policy.ts";
 import { createHash } from "node:crypto";
+import { pythonProject } from "./registry.ts";
 import {
   inWorker,
   sourceDestination,
@@ -54,7 +55,7 @@ const boardQuery = `query($number:Int!, $endCursor:String) {
         priority: fieldValueByName(name:"Priority") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
         content { ... on Issue {
           number title state repository { nameWithOwner }
-          blockedBy(first:50) { totalCount nodes { number state } }
+          blockedBy(first:50) { totalCount nodes { number state repository { nameWithOwner } } }
         } }
       }
     }
@@ -72,11 +73,31 @@ type BoardItem = {
     repository: { nameWithOwner: string };
     blockedBy: {
       totalCount: number;
-      nodes: { number: number; state: string }[];
+      nodes: {
+        number: number;
+        state: string;
+        repository?: { nameWithOwner: string };
+      }[];
     };
   };
 };
 export function boardRows(project: Project, items: BoardItem[]) {
+  const unlocks = new Map<number, number>();
+  for (const { content: c, isArchived } of items) {
+    if (
+      isArchived ||
+      c?.state !== "OPEN" ||
+      c.repository.nameWithOwner !== "richard-berg/" + project ||
+      c.blockedBy.nodes.length !== c.blockedBy.totalCount
+    )
+      continue;
+    const open = c.blockedBy.nodes.filter((b) => b.state !== "CLOSED");
+    if (
+      open.length === 1 &&
+      open[0]!.repository?.nameWithOwner === c.repository.nameWithOwner
+    )
+      unlocks.set(open[0]!.number, (unlocks.get(open[0]!.number) ?? 0) + 1);
+  }
   return items
     .flatMap(({ isArchived, status, executor, priority, content }) => {
       if (
@@ -93,6 +114,7 @@ export function boardRows(project: Project, items: BoardItem[]) {
           Issue: content.number,
           Title: content.title,
           Priority: priority?.name ?? "",
+          Unlocks: unlocks.get(content.number) ?? 0,
           BlockedBy:
             nodes.length !== totalCount
               ? "incomplete"
@@ -103,7 +125,18 @@ export function boardRows(project: Project, items: BoardItem[]) {
         },
       ];
     })
-    .sort((a, b) => a.Priority.localeCompare(b.Priority) || a.Issue - b.Issue);
+    .sort(
+      (a, b) =>
+        boardPriority(a) - boardPriority(b) ||
+        b.Unlocks - a.Unlocks ||
+        a.Issue - b.Issue,
+    );
+}
+export function boardPriority(row: { Priority: string; Unlocks?: number }) {
+  const rank = /^P[0-3]$/.test(row.Priority)
+    ? Number(row.Priority.slice(1)) + 1
+    : 5;
+  return (row.Unlocks ?? 0) > 0 ? Math.max(1, rank - 1) : rank;
 }
 export function boardQueue(project: Project, board: number) {
   const pages = JSON.parse(
@@ -368,7 +401,7 @@ export async function verify(
   if (expectedPatch !== undefined) {
     if (diff !== expectedPatch) throw Error("Candidate changed since export");
   } else writeFileSync(join(reports(t.id), "changes.patch"), diff);
-  if (t.regression && projects[t.project].board) {
+  if (t.regression && !pythonProject(t.project)) {
     // Separate one-use guests let the baseline and candidate run concurrently.
     // Always wait for teardown of both, even on the first failure.
     const checks = await Promise.allSettled([
@@ -430,7 +463,7 @@ export function observedFailure(log: string) {
   );
 }
 function runTests(t: Task, source: string) {
-  if (projects[t.project].board) throw Error("No runner for this project");
+  if (!pythonProject(t.project)) throw Error("No runner for this project");
   const result = spawnSync(
     "docker",
     [
@@ -462,7 +495,7 @@ function runTests(t: Task, source: string) {
   return { status: result.status, log };
 }
 export function testEvidence(project: Project, log: string) {
-  if (project === "honest-onions" || project === "tactus") {
+  if (!pythonProject(project)) {
     const tactus = project === "tactus";
     const steps = tactus
       ? ["landed migrations unchanged", "typecheck", "lint", "test", "format"]
@@ -500,7 +533,7 @@ export function testEvidence(project: Project, log: string) {
     );
   }
   const counts = [...log.matchAll(/^Ran ([1-9]\d*) tests? in [^\r\n]*/gm)];
-  const minimum = project === "monday-to-azure" ? 30 : 40;
+  const minimum = projects[project].minimumTests;
   if (
     counts.length === 1 &&
     Number(counts[0]?.[1]) >= minimum &&
@@ -546,12 +579,43 @@ function workerCheck(id: string, command: string[], seconds: number) {
     );
   });
 }
-export function regressionEvidence(project: Project, log: string) {
-  if (!projects[project].board) return observedFailure(log);
+export function regressionEvidence(
+  project: Project,
+  log: string,
+  paths: string[] = [],
+) {
+  if (pythonProject(project)) return observedFailure(log);
+  const count = /^\s*Tests\s+([1-9]\d*) failed\b/m.exec(log);
+  if (
+    !count ||
+    /Unhandled Error|No test files found|Failed Suites|Cannot find module|Failed to load/.test(
+      log,
+    )
+  )
+    return false;
+  if (/AssertionError:/.test(log)) return true;
+  // A regression may throw before reaching expect(). Require a complete
+  // failing test and a stack from the named production file into that test.
+  const failures = log.split(/^\s*FAIL\s+/m).slice(1);
+  const relative = (p: string) =>
+    project === "tactus" ? p.replace(/^packages\/synthetic\//, "") : p;
   return (
-    /^\s*Tests\s+[1-9]\d* failed\b/m.test(log) &&
-    /AssertionError:/.test(log) &&
-    !/Unhandled Error|No test files found/.test(log)
+    failures.length === Number(count[1]) &&
+    failures.every((f) => {
+      const test = f.split(/\s/)[0]!;
+      if (
+        !paths.some((p) => newTestFile(p) && relative(p) === test) ||
+        !/^[^\n]+ > [^\n]+\r?\nTypeError: .+/m.test(f)
+      )
+        return false;
+      const frames = [
+        ...f.matchAll(/^\s*❯ (?:\S+ )?([\w./-]+\.ts):\d+:\d+/gm),
+      ].map((m) => m[1]);
+      return (
+        paths.some((p) => !newTestFile(p) && relative(p) === frames[0]) &&
+        frames.slice(1).includes(test)
+      );
+    })
   );
 }
 async function verifyTypeScriptRegression(
@@ -602,7 +666,7 @@ async function verifyTypeScriptRegression(
   else output = await inWorker(t, execute, paths);
   const { status, log } = output!;
   writeFileSync(join(reports(t.id), "before.log"), log);
-  if (status !== 1 || !regressionEvidence(t.project, log))
+  if (status !== 1 || !regressionEvidence(t.project, log, paths))
     throw Error("Missing regression. See before.log");
 }
 function runTypeScript(t: Task) {
@@ -676,10 +740,9 @@ function runTypeScript(t: Task) {
   );
 }
 export async function validate(t: Task) {
-  const { status, log } =
-    t.project === "honest-onions" || t.project === "tactus"
-      ? await runTypeScript(t)
-      : runTests(t, work(t.id));
+  const { status, log } = !pythonProject(t.project)
+    ? await runTypeScript(t)
+    : runTests(t, work(t.id));
   writeFileSync(join(reports(t.id), "tests.log"), log);
   if (status !== 0 || !testEvidence(t.project, log))
     throw Error("Offline verification failed or skipped. See tests.log");
@@ -701,6 +764,7 @@ export function reviewContext(t: Task) {
     !regressionEvidence(
       t.project,
       readFileSync(join(reports(t.parent), "before.log"), "utf8"),
+      paths,
     )
   )
     throw Error("Missing baseline failure");

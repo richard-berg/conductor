@@ -1,4 +1,5 @@
 import { author, publisherEnvironment } from "./identity.ts";
+import { pythonProject } from "./registry.ts";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync } from "node:fs";
@@ -45,7 +46,7 @@ export function candidate(t: Task, patch: string, cwd = work(t.id)): Candidate {
     });
   git(["read-tree", t.base]);
   git(["apply", "--cached", "--whitespace=error", "-"], patch);
-  if (t.project === "monday-to-azure" || t.project === "cantori-attendance") {
+  if (pythonProject(t.project)) {
     // Compare tracked files in the reconstructed index, independent of worker output.
     const stats = git([
       "diff-index",
@@ -151,6 +152,12 @@ export function checkPythonChanges(stats: string, fixture?: Task["fixture"]) {
 }
 
 export type Check = {
+  output?: {
+    title: string;
+    summary: string;
+    annotations_count: number;
+    text: string | null;
+  };
   name: string;
   status: string;
   conclusion: string | null;
@@ -225,7 +232,35 @@ export function assertPull(t: Target, p: Pull) {
 export type Result = {
   kind: "wait" | "merge" | "operator" | "repair";
   reason: string;
+  signature?: string;
+  advisory?: boolean;
 };
+// Tactus uploads the PR image under "image". The scheduled rescan has a
+// different category and never runs on PRs. Only accept that exact warning.
+export function rescanWarning(p: Pull, runs: Check[]) {
+  const scans = runs.filter((r) => r.name === "grype");
+  const images = runs.filter((r) => r.name === "image");
+  const scan = scans[0],
+    image = images[0],
+    out = scan?.output;
+  return (
+    scans.length === 1 &&
+    images.length === 1 &&
+    image?.app.id === 15368 &&
+    image.status === "completed" &&
+    image.conclusion === "success" &&
+    scan?.app.id === 57789 &&
+    scan.status === "completed" &&
+    scan.conclusion === "neutral" &&
+    out?.title === "1 configuration not found" &&
+    out.annotations_count === 0 &&
+    out.text === null &&
+    out.summary ===
+      "**Warning**: Code scanning cannot determine the alerts introduced by this pull request, because 1 configuration present on `refs/heads/main` was not found:\n\n### Actions workflow (`image-rescan.yml`)\n\n* :question:&nbsp;&nbsp;`image-rescan`\n\n\n[View all branch alerts](/richard-berg/tactus/security/code-scanning?query=pr%3A" +
+        p.number +
+        "+tool%3Agrype+is%3Aopen)."
+  );
+}
 export function assessCI(
   project: ProtectedProject,
   head: string,
@@ -245,9 +280,11 @@ export function assessCI(
       return stop("Ambiguous required check provider");
   }
   if (runs.some((r) => r.status !== "completed")) return wait;
+  const advisory = project === "tactus" && rescanWarning(p, runs);
   const red = runs.filter(
     (r) =>
       r.conclusion !== "success" &&
+      !(advisory && r.name === "grype") &&
       !(
         project === "tactus" &&
         r.name === "semgrep" &&
@@ -268,10 +305,23 @@ export function assessCI(
         kind: "repair",
         reason: "GitHub Actions failed: " + red.map((r) => r.name).join(", "),
       };
-    return stop("CI failure, cancellation or skipped gate requires inspection");
+    const signature = red
+      .map((r) => JSON.stringify([r.name, r.app.id, r.conclusion]))
+      .sort()
+      .join(",");
+    return {
+      ...stop("Inspect CI checks " + signature.slice(0, 220)),
+      signature: digest(signature),
+    };
   }
   if (p.mergeable !== true || p.mergeable_state !== "clean") return wait;
-  return { kind: "merge", reason: "All checks green" };
+  return advisory
+    ? {
+        kind: "merge",
+        reason: "Image passed. Scheduled rescan absent on PR.",
+        advisory: true,
+      }
+    : { kind: "merge", reason: "All checks green" };
 }
 export function guards(project: ProtectedProject, beforeMerge = false) {
   const report = githubReport(project)[0];
@@ -325,9 +375,21 @@ export function github(
     }
   };
 }
-export function inspect(t: Target, api: Endpoint) {
+export function inspect(t: Target, api: Endpoint, previousBase?: string) {
   const p = api<Pull>("pulls/" + t.pr);
-  assertPull(t, p);
+  // While preparing an update, GitHub can report the previous base SHA
+  // on a main-targeting PR. Require an independent current main read.
+  // Never accept this for a synchronized head or a merge.
+  if (
+    previousBase &&
+    previousBase !== t.base &&
+    p.base.sha === previousBase &&
+    t.initialBase
+  ) {
+    if (api<{ sha: string }>("commits/main").sha !== t.base)
+      throw Error("Main advanced during reconciliation");
+    assertPull({ ...t, base: previousBase }, p);
+  } else assertPull(t, p);
   const commit = api<{ tree: { sha: string } }>("git/commits/" + t.head);
   if (
     !t.tree ||
@@ -337,8 +399,8 @@ export function inspect(t: Target, api: Endpoint) {
     throw Error("Changed tree or external review");
   return p;
 }
-export function ci(t: Target, api: Endpoint): Result {
-  const p = inspect(t, api);
+export function ci(t: Target, api: Endpoint, previousBase?: string): Result {
+  const p = inspect(t, api, previousBase);
   const page = api<{ total_count: number; check_runs: Check[] }>(
     "commits/" + t.head + "/check-runs?per_page=100",
   );
@@ -445,8 +507,8 @@ export function merge(t: Target, api: Endpoint) {
     throw Error("Merged revision needs immediate operator inspection");
   return result.sha;
 }
-export function syncBranch(t: Target, api: Endpoint) {
-  inspect(t, api);
+export function syncBranch(t: Target, api: Endpoint, previousBase?: string) {
+  inspect(t, api, previousBase);
   api("pulls/" + t.pr + "/update-branch", "PUT", { expected_head_sha: t.head });
 }
 export function confirmSync(t: Target, expectedTree: string, api: Endpoint) {

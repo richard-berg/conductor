@@ -2,13 +2,8 @@ import { roles, risk, type Role } from "./risk.ts";
 import { createHash } from "node:crypto";
 export const briefHash = (body: string) =>
   createHash("sha256").update(body.replaceAll("\r", "").trim()).digest("hex");
-export const projects = {
-  "honest-onions": { folder: "honest-onions", board: 2 },
-  tactus: { folder: "tactus", board: 1 },
-  "monday-to-azure": { folder: "MondaySync", board: 0 },
-  "cantori-attendance": { folder: "cantori-attendance", board: 0 },
-} as const;
-export type Project = keyof typeof projects;
+import { projects, pythonProject, type Project } from "./registry.ts";
+export { projects, type Project };
 export const lanes = [
   "premium-1",
   "premium-2",
@@ -85,8 +80,7 @@ export function manualSource(project: Project, path: string) {
     return false;
   if (allowedSource(project, path)) return true;
   if (/^\.github\/workflows\/[a-z][a-z0-9_-]*\.ya?ml$/.test(path)) return true;
-  if (!projects[project].board)
-    return /^requirements(?:-dev)?\.txt$/.test(path);
+  if (pythonProject(project)) return /^requirements(?:-dev)?\.txt$/.test(path);
   if (
     /^(?:(?:packages|apps)\/[\w-]+\/)?package\.json$|^pnpm-lock\.yaml$/.test(
       path,
@@ -120,25 +114,16 @@ function allowedSource(project: Project, path: string) {
     /(^|\/)(con|prn|aux|nul|com\d|lpt\d)\./i.test(path)
   )
     return false;
-  if (project === "tactus")
-    return (
-      /^packages\/synthetic\/src\/(random|validate|generate|shape|calendar|stages\/rsvps)\.ts$/.test(
-        path,
-      ) ||
-      (path.startsWith("packages/synthetic/src/") && newTestFile(path))
-    );
-  if (project === "honest-onions")
-    return (
-      path === cookRoute ||
-      path === "packages/engines/src/lint/index.ts" ||
-      ((path.startsWith("packages/engines/test/") ||
-        path.startsWith("apps/api/test/")) &&
-        newTestFile(path)) ||
-      /^packages\/engines\/src\/(core|render|scale|schedule)\/[a-z][a-z-]*\.ts$/.test(
-        path,
-      )
-    );
-  return !projects[project].board && /^\w+\.py$/.test(path);
+  const config = projects[project];
+  if (config.sources.some((pattern) => pattern.test(path))) return true;
+  return (
+    newTestFile(path) &&
+    (config.runner === "synthetic"
+      ? path.startsWith("packages/synthetic/src/")
+      : config.runner === "engines" &&
+        (path.startsWith("packages/engines/test/") ||
+          path.startsWith("apps/api/test/")))
+  );
 }
 export function checkTask(t: Task) {
   if (
@@ -172,7 +157,7 @@ export function checkTask(t: Task) {
         (!Array.isArray(t.create) ||
           new Set(t.create).size !== t.create.length ||
           t.create.some((p) => !t.paths.includes(p)) ||
-          !projects[t.project].board)) ||
+          pythonProject(t.project))) ||
       (t.fixture !== undefined &&
         (!t.paths.includes("test_end_to_end.py") ||
           !(
@@ -248,7 +233,7 @@ export function checkTask(t: Task) {
     throw Error("Invalid board task");
   if (
     t.reviewSources !== undefined &&
-    (!projects[t.project].board ||
+    (pythonProject(t.project) ||
       (t.kind === "audit" && !t.specialist) ||
       !Array.isArray(t.reviewSources) ||
       t.reviewSources.some(
@@ -261,7 +246,7 @@ export function checkTask(t: Task) {
     (typeof t.regression !== "boolean" ||
       (t.regression &&
         (t.kind === "audit" ||
-          !(projects[t.project].board
+          !(!pythonProject(t.project)
             ? t.paths.some(newTestFile) && t.paths.some((p) => !newTestFile(p))
             : t.paths.some((p) => /^test_\w+\.py$/.test(p))))))
   )
