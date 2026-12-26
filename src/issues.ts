@@ -223,8 +223,9 @@ export function issueStatus(
       `SELECT j.id,j.project,j.status,j.started,j.ended,j.reason,json_extract(j.task,'$.base') base,
  coalesce(json_extract(j.task,'$.issue'),json_extract(j.task,'$.brief.issue'),json_extract(s.task,'$.issue'),json_extract(s.task,'$.brief.issue')) issue,
  coalesce(json_extract(j.task,'$.specialist'),json_extract(j.task,'$.kind')) role,
- d.stage,d.root,d.pr,d.updated,d.attempt,b.due,b.turns,c.files
+ d.stage,d.root,d.pr,d.updated,d.attempt,b.due,b.turns,c.files,e.value AS effort
  FROM jobs j LEFT JOIN jobs s ON s.id=json_extract(j.task,'$.subject')
+ LEFT JOIN controls e ON e.name='effort:'||j.id
  LEFT JOIN deliveries d ON d.job=j.id LEFT JOIN refresh_budget b ON b.root=d.root LEFT JOIN refresh_conflicts c ON c.job=j.id
  WHERE issue IS NOT NULL ORDER BY j.rowid DESC`,
     )
@@ -408,7 +409,8 @@ export function issueStatus(
         files: j?.files ? JSON.parse(String(j.files)) : [],
         runs: runs.slice(0, 30).map((r) => ({
           id: r.id,
-          role: r.role,
+          role: r.files ? "conflict resolution" : r.role,
+          effort: r.effort,
           status: r.status,
           started: r.started,
           ended: r.ended,

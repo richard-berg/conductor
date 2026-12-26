@@ -1,12 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { Queue } from "../src/state.ts";
+import { authorizeRepair, extraRepair } from "../src/extra-repair.ts";
 import {
-  authorizeRepair,
-  extraRepair,
-  repairEffort,
-} from "../src/extra-repair.ts";
-import { repair, flow, buildContext, onOutcome } from "../src/delivery.ts";
+  modelEffort,
+  repair,
+  flow,
+  buildContext,
+  onOutcome,
+} from "../src/delivery.ts";
 import { digest } from "../src/publisher.ts";
 import { codexArgs } from "../src/host.ts";
 import type { Task } from "../src/policy.ts";
@@ -24,33 +26,31 @@ const task: Task = {
   objective: "Improve example",
   priority: 1,
 };
-test("explicit Max follows the one delivery through reconciliation and review without changing defaults", () => {
+test("explicit Max follows the authorized builder through reconciliation while reviews stay high", () => {
   const q = new Queue(":memory:");
   const feedback = "architecture review: fix the demonstrated failure";
   q.add(task);
   onOutcome(q, task, "review", "old", undefined, true);
   q.db.exec("UPDATE deliveries SET stage='repair',attempt=2");
-  assert.equal(repairEffort(q, task), undefined);
+  assert.equal(modelEffort(q, task), "max");
   assert.throws(() => authorizeRepair(q, task.id, digest("old"), () => true));
-  q.db
-    .prepare("INSERT INTO controls VALUES(?,?)")
-    .run(
-      "extra-repair:" + task.id,
-      JSON.stringify({
-        job: task.id,
-        hash: digest("old"),
-        board: task.boardDigest,
-        feedback: digest(feedback),
-        effort: "max",
-      }),
-    );
+  q.db.prepare("INSERT INTO controls VALUES(?,?)").run(
+    "extra-repair:" + task.id,
+    JSON.stringify({
+      job: task.id,
+      hash: digest("old"),
+      board: task.boardDigest,
+      feedback: digest(feedback),
+      effort: "max",
+    }),
+  );
   const refreshed = { ...task, id: "refresh-example", base: "c".repeat(40) };
   q.add(refreshed);
   q.db
     .prepare("UPDATE deliveries SET job=?,feedback=?,digest=?")
     .run(refreshed.id, feedback, digest("fresh"));
-  assert.equal(repairEffort(q, task), undefined);
-  assert.equal(repairEffort(q, refreshed), "max");
+  assert.equal(modelEffort(q, task), "medium");
+  assert.equal(modelEffort(q, refreshed), "max");
   assert.equal(extraRepair(q, refreshed, task.id, "different findings"), false);
   assert.equal(
     extraRepair(
@@ -72,16 +72,27 @@ test("explicit Max follows the one delivery through reconciliation and review wi
   assert.equal(flow(q, next)!.attempt, 3);
   assert.match(buildContext(q, next), /demonstrated failure/);
   assert.equal(extraRepair(q, refreshed, task.id, feedback), false);
-  assert.equal(repairEffort(q, next), "max");
+  assert.equal(modelEffort(q, next), "max");
   assert.equal(
-    repairEffort(q, { ...next, id: "specialist", subject: next.id }),
-    "max",
+    modelEffort(q, {
+      ...next,
+      kind: "audit",
+      specialist: "architecture",
+      id: "specialist",
+      subject: next.id,
+    }),
+    "high",
   );
   assert.equal(
-    repairEffort(q, { ...next, id: next.id + "-review", parent: next.id }),
-    "max",
+    modelEffort(q, {
+      ...next,
+      kind: "review",
+      id: next.id + "-review",
+      parent: next.id,
+    }),
+    "high",
   );
-  assert.equal(repairEffort(q, { ...next, id: "unrelated" }), undefined);
+  assert.equal(modelEffort(q, { ...next, id: "unrelated" }), "medium");
   q.db
     .prepare("UPDATE deliveries SET stage='repair',digest=?")
     .run(digest("again"));
@@ -89,13 +100,73 @@ test("explicit Max follows the one delivery through reconciliation and review wi
   assert.equal(flow(q, next)?.stage, "held");
   q.db.close();
 });
-test("Astra Max uses the requested effort alongside Fast for an authorized repair", () => {
-  for (const kind of ["build", "review", "audit"] as const) {
-    const worker = kind === "build" ? "a".repeat(64) : undefined;
-    const args = codexArgs(kind, "out", worker, Date.UTC(2026, 11, 26), "max");
+test("issue builds escalate on substantive corrections only, with Fast independent of effort", () => {
+  const q = new Queue(":memory:");
+  const launch = (t: Task, expected: string) => {
+    const worker = t.kind === "build" ? "a".repeat(64) : undefined;
+    const args = codexArgs(
+      t.kind,
+      "out",
+      worker,
+      Date.UTC(2026, 11, 26),
+      modelEffort(q, t),
+    );
     assert.equal(args[args.indexOf("--model") + 1], "gpt-6.3-astra");
-    assert.equal(args[args.indexOf("--effort") + 1], "max");
+    assert.equal(args[args.indexOf("--effort") + 1], expected);
     assert.equal(args[args.indexOf("--service-tier") + 1], "fast");
-    assert.ok(!codexArgs(kind, "out", worker, Date.now()).includes("max"));
+  };
+  const build = { ...task };
+  q.add(build);
+  launch(build, "medium");
+  onOutcome(q, build, "review", "patch", undefined, true);
+  launch(build, "medium");
+  for (const expected of ["xhigh", "max"]) {
+    const f = flow(q, build)!;
+    repair(q, build, f, "fix", "patch");
+    const next = JSON.parse(
+      String(
+        q.db.prepare("SELECT task FROM jobs ORDER BY rowid DESC LIMIT 1").get()!
+          .task,
+      ),
+    );
+    Object.assign(build, next);
+    launch(build, expected);
+    launch(
+      { ...build, kind: "review", parent: build.id, id: build.id + "-review" },
+      "high",
+    );
+    launch(
+      {
+        ...build,
+        kind: "audit",
+        specialist: "challenge",
+        subject: build.id,
+        id: "specialist",
+      },
+      "high",
+    );
+    onOutcome(q, build, "review", "patch", undefined, true);
   }
+  const f = flow(q, build)!;
+  repair(q, build, f, "fix", "patch");
+  assert.equal(flow(q, build)?.stage, "held");
+  q.db
+    .prepare("INSERT INTO refresh_conflicts VALUES(?,?,?,?)")
+    .run(build.id, task.id, build.base, "[]");
+  launch(build, "xhigh");
+  q.db.prepare("DELETE FROM refresh_conflicts").run();
+  launch(build, "max");
+  const other: Task = {
+    id: "other",
+    project: task.project,
+    base: task.base,
+    priority: 1,
+    objective: "Maintenance",
+    kind: "build",
+    paths: [],
+    work: "maintenance",
+  };
+  launch(other, "xhigh");
+  launch({ ...other, kind: "audit", planning: true }, "xhigh");
+  q.db.close();
 });

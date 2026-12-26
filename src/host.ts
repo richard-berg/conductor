@@ -264,6 +264,7 @@ export function jobPrompt(t: Task, cwd: string, context: string) {
     context,
   ].join("\n");
 }
+type Effort = "medium" | "high" | "xhigh" | "max";
 export function runCodex(
   t: Task,
   cwd: string,
@@ -271,7 +272,7 @@ export function runCodex(
   context: string,
   profile: Lane,
   worker?: string,
-  effort?: "max",
+  effort?: Effort,
 ): Promise<number> {
   if (!lanes.includes(profile) || (t.kind === "build" && !worker))
     throw Error(
@@ -299,8 +300,6 @@ export function runCodex(
       "-c",
       `mcp_servers.reader={command=${JSON.stringify(node)},args=${sourceArgs},required=true,enabled_tools=["source"],tools={source={approval_mode="approve"}}}`,
     );
-    const at = args.indexOf("--effort");
-    args[at + 1] = effort ?? "xhigh";
   }
   return new Promise((ok, fail) => {
     const child = spawn(codex, args, {
@@ -371,7 +370,7 @@ export function codexArgs(
   output: string,
   worker: string | undefined,
   now: number,
-  effort?: "max",
+  effort?: Effort,
 ) {
   if (worker !== undefined && (kind !== "build" || !worker))
     throw Error("Only a build can use a Linux worker");
@@ -403,7 +402,7 @@ export function codexArgs(
     "--model",
     "gpt-6.3-astra",
     "--effort",
-    effort ?? (kind === "audit" ? "high" : "xhigh"),
+    effort ?? (kind === "build" ? "xhigh" : "high"),
     ...(now < fastEnd ? ["--service-tier", "fast"] : []),
     "-o",
     output,

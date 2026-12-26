@@ -372,7 +372,8 @@ with `node src/main.ts authorize-repair BUILD_ID PATCH_SHA256 --effort max`.
 Use the current held build and its full verified patch digest. Conductor
 rechecks eligibility, reconciles any base change, and loads the verified
 files into the isolated worker. GPT-6.3-Astra uses Max effort for that
-delivery's remaining conflict resolution, correction and reviews. This
+delivery's remaining conflict resolution and extra correction. Specialist
+and final reviews continue at high effort. This
 one-time grant cannot reopen a veto, failed challenge or published PR.
 The normal verification, review and delivery checks still apply.
 
@@ -417,9 +418,15 @@ continues to generate read-only audits.
   The interactive Windows task also submits a silent Notification Center
   summary. If notifications are disabled the inbox remains available.
 
-Specialist, final review and CI corrections share two attempts per original job. Each
-starts from the pinned base, repeats independent verification and gets a fresh
-review. The host alone can publish. It creates an isolated topic branch,
+An issue builder gets up to three automatic attempts. The initial build
+uses `medium` reasoning, the first correction `xhigh` and the second
+`max`. Specialist reviews, final reviews and CI share the two correction
+slots. Each correction starts from the pinned base, repeats independent
+verification and gets fresh reviews at `high`. A conflict worker normally
+uses `xhigh` and spends a separate budget. Retrying infrastructure before
+the model starts preserves the current effort. Other builds and planning
+continue at `xhigh`. Expand **Recent runs** under Issue status to see the
+requested effort for new launches. The host alone can publish. It creates an isolated topic branch,
 checks the exact tree, opens a PR and polls CI independently. External
 edits, unresolved decisions and failed safety checks stop delivery. Inspect
 the inbox, run artifacts and remote branch before replacing a held task.

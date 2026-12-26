@@ -14,11 +14,7 @@ import {
   deferInfrastructure,
   wakeRetries,
 } from "./preflight.ts";
-import {
-  authorizeRepair,
-  repairEffort,
-  seedExtraRepair,
-} from "./extra-repair.ts";
+import { authorizeRepair, seedExtraRepair } from "./extra-repair.ts";
 import { prepareRecovery } from "./recovery.ts";
 import {
   conflictFiles,
@@ -90,6 +86,7 @@ import {
   advance,
   recheckCI,
   buildContext,
+  modelEffort,
   checkEvidence,
   current,
   approveProposal,
@@ -150,8 +147,9 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
     const executeModel = async (worker?: string) => {
       if (t.boardDigest) current(db, t);
       if (t.kind === "review") checkEvidence(db, t);
-      const effort = repairEffort(db, t);
-      if (worker && effort) seedExtraRepair(db, t, worker);
+      const effort = modelEffort(db, t);
+      if (worker && effort === "max" && !conflicts)
+        seedExtraRepair(db, t, worker);
       evidence = evidenceFor();
       phase = t.specialist ?? (t.planning ? "planning" : t.kind);
       beat();
@@ -166,6 +164,9 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
         warm = prewarm(t);
       launched = true;
       db.record(t.id, "model");
+      db.db
+        .prepare("INSERT OR REPLACE INTO controls VALUES(?,?)")
+        .run("effort:" + t.id, effort);
       try {
         tokens = await runCodex(
           t,

@@ -132,6 +132,24 @@ export function current(q: Queue, t: Task) {
       priorPin(q, f),
     );
 }
+// Count only substantive attempts. Infrastructure retries keep the same
+// delivery counter, and conflict resolution has its own budget.
+export function modelEffort(q: Queue, t: Task) {
+  if (t.kind !== "build") return t.planning ? "xhigh" : "high";
+  if (!(t.work === "issue" || t.issue || t.brief?.issue)) return "xhigh";
+  const delivery = q.db
+    .prepare(
+      `SELECT d.attempt,c.name AS extra,r.job AS conflict
+    FROM deliveries d LEFT JOIN controls c ON c.name='extra-repair:'||d.root
+    LEFT JOIN refresh_conflicts r ON r.job=d.job
+    WHERE d.job=? AND d.project=?`,
+    )
+    .get(t.id, t.project);
+  if (delivery?.extra) return "max";
+  if (delivery?.conflict) return "xhigh";
+  const repairs = Number(delivery?.attempt ?? 0);
+  return repairs === 0 ? "medium" : repairs === 1 ? "xhigh" : "max";
+}
 export function buildContext(q: Queue, t: Task) {
   const f = flow(q, t);
   if (!f?.feedback) return "";

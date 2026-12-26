@@ -153,6 +153,7 @@ function projectIssues(nonce, repaint, reload) {
         const li = el(
           "li",
           run.role +
+            (run.effort ? " (" + run.effort + ")" : "") +
             " · " +
             run.status +
             " · " +

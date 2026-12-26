@@ -91,6 +91,10 @@ test("blocked Ready issues stay visible, track a closed dependency and expose a 
   const rows = view(q),
     first = rows[0]!;
   assert.equal(first.issue, 36);
+  q.db
+    .prepare("INSERT INTO controls VALUES(?,?)")
+    .run("effort:" + job.id, "medium");
+  assert.equal(view(q).find((r) => r.issue === 36)?.runs[0]?.effort, "medium");
   assert.equal(first.impact, 1);
   assert.equal(first.retry, job.id);
   assert.match(first.reason, /conflict after 2/i);

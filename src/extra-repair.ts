@@ -87,34 +87,22 @@ export function authorizeRepair(
         .run(feedback, Date.now(), job, row.root!, row.updated!, hash).changes
     )
       throw Error("Repair hold changed");
-    q.db
-      .prepare("INSERT INTO controls VALUES(?,?)")
-      .run(
-        "extra-repair:" + row.root,
-        JSON.stringify({
-          job,
-          hash,
-          board: t.boardDigest,
-          feedback: digest(feedback),
-          effort: "max",
-        }),
-      );
+    q.db.prepare("INSERT INTO controls VALUES(?,?)").run(
+      "extra-repair:" + row.root,
+      JSON.stringify({
+        job,
+        hash,
+        board: t.boardDigest,
+        feedback: digest(feedback),
+        effort: "max",
+      }),
+    );
     q.event(
       job,
       "Operator authorized one extra specialist correction with Astra 6.3 max on " +
         hash,
     );
   });
-}
-
-export function repairEffort(q: Queue, t: Task) {
-  const grant = q.db
-    .prepare(
-      `SELECT c.value FROM deliveries d JOIN controls c ON c.name='extra-repair:'||d.root
- WHERE d.job=? AND d.project=?`,
-    )
-    .get(t.subject ?? t.parent ?? t.id, t.project);
-  return grant ? ("max" as const) : undefined;
 }
 
 // Only the original correction may follow a verified refresh. Once consumed,
