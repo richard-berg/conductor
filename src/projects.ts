@@ -1,5 +1,9 @@
 import { snapshots } from "./candidates.ts";
-import { workspaceEvidence, proposalChecks } from "../adapters/workspaces.ts";
+import {
+  workspaceEvidence,
+  proposalChecks,
+  type CandidateScope,
+} from "../adapters/workspaces.ts";
 import {
   baselineCommand,
   checkHistoricalEdit,
@@ -471,13 +475,13 @@ export async function verify(
     // Always wait for teardown of both, even on the first failure.
     const checks = await Promise.allSettled([
       verifyTypeScriptRegression(t, paths, warm),
-      validate(t),
+      validate(t, paths),
     ]);
     for (const check of checks)
       if (check.status === "rejected") throw check.reason;
   } else {
     if (t.regression) verifyRegression(t);
-    await validate(t);
+    await validate(t, paths);
   }
   assertScope(t);
   if (patch(cwd, paths) !== diff) throw Error("Tests changed the patch");
@@ -559,12 +563,16 @@ function runTests(t: Task, source: string) {
   const log = String(result.stdout ?? "") + String(result.stderr ?? "");
   return { status: result.status, log };
 }
-export function testEvidence(project: Project, log: string) {
+export function testEvidence(
+  project: Project,
+  log: string,
+  scope?: CandidateScope,
+) {
   const p = spec(project);
   if (!p.legacy && p.verification !== "unittest")
     return standardEvidence(p, log);
   if (!pythonProject(project)) {
-    return workspaceEvidence(project, log);
+    return workspaceEvidence(project, log, scope);
   }
   const counts = [...log.matchAll(/^Ran ([1-9]\d*) tests? in [^\r\n]*/gm)];
   const minimum = spec(project).minimumTests;
@@ -742,13 +750,13 @@ function runSuite(t: Task) {
     paths,
   );
 }
-export async function validate(t: Task) {
+async function validate(t: Task, paths: string[]) {
   const { status, log } =
     spec(t.project).legacy !== "python"
       ? await runSuite(t)
       : runTests(t, work(t.id));
   writeFileSync(join(reports(t.id), "tests.log"), log);
-  if (status !== 0 || !testEvidence(t.project, log))
+  if (status !== 0 || !testEvidence(t.project, log, { task: t, paths }))
     throw Error("Offline verification failed or skipped. See tests.log");
 }
 export function reviewContext(t: Task) {
@@ -761,7 +769,7 @@ export function reviewContext(t: Task) {
   if (patch(work(t.parent), paths) !== diff)
     throw Error("Candidate changed after verification");
   const log = readFileSync(join(reports(t.parent), "tests.log"), "utf8");
-  const evidence = testEvidence(t.project, log);
+  const evidence = testEvidence(t.project, log, { task: build, paths });
   if (!evidence) throw Error("Missing successful test evidence");
   if (
     t.regression &&

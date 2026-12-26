@@ -15,6 +15,7 @@ import {
   candidatePaths,
   boardRows,
   regressionEvidence,
+  testEvidence,
 } from "../src/projects.ts";
 import { checkTask, cookRoute, type Task } from "../src/policy.ts";
 import { Queue } from "../src/state.ts";
@@ -82,6 +83,76 @@ function task(): Task {
   if (typeof t === "string") throw Error(t);
   return t;
 }
+test("only named existing board tests can explain an Honest Onions golden notice", () => {
+  const file = "apps/api/test/draft-concurrent.test.ts";
+  const second = "apps/web/test/editor.test.tsx";
+  const build = (body: string): Task => {
+    const t = plan({ body });
+    if (typeof t === "string") throw Error(t);
+    return { ...t, paths: [file], create: [] };
+  };
+  const t = build("Limit edits to " + file + ". Preserve all assertions.");
+  const log = [
+    "$ node scripts/verify.ts --all",
+    "GOLDEN FILES CHANGED (vs origin/main). The brief's Files list must name each one; if it doesn't, undo the change and stop:",
+    "  M " + file,
+    "",
+    "PASS  typecheck",
+    "PASS  lint",
+    "PASS  test",
+    "PASS  fixtures (hon check)",
+    "PASS  build (apps)",
+    "PASS  format",
+    "PASS  action pins",
+    "verify: all checks passed (CI's set, nothing written).",
+  ].join("\n");
+  const evidence = (task: Task, output = log, paths = task.paths) =>
+    testEvidence(project, output, { task, paths });
+  assert.match(evidence(t)!, /draft-concurrent\.test\.ts/);
+  assert.ok(evidence(t, log.replaceAll("\n", "\r\n")));
+  const clean = log.slice(log.indexOf("PASS  typecheck"));
+  assert.ok(evidence({ ...t, create: [file] }, clean));
+  assert.equal(evidence(t, clean), undefined);
+  const both = {
+    ...build(file + " and `" + second + "`"),
+    paths: [file, second],
+  };
+  assert.ok(evidence(both, log.replace(file, file + "\n  M " + second)));
+  assert.equal(evidence(both), undefined);
+  assert.equal(evidence(t, log, []), undefined);
+  assert.equal(testEvidence(project, log), undefined);
+  for (const bad of [
+    build("Fix tests"),
+    build(file + ".bak"),
+    build("other/" + file),
+    { ...t, create: [file] },
+    { ...t, boardDigest: "a".repeat(64) },
+    { ...t, issue: 12 },
+    { ...t, work: "maintenance" as const },
+  ])
+    assert.equal(evidence(bad), undefined);
+  for (const path of [
+    "fixtures/soup.json",
+    "packages/reference-data/test/a.test.ts",
+    "apps/api/test/helper.ts",
+  ]) {
+    assert.equal(
+      evidence({ ...build(path), paths: [path] }, log.replace(file, path)),
+      undefined,
+    );
+  }
+  for (const bad of [
+    log.replace("  M ", "  D "),
+    log.replace(file, file + "\n  M " + file),
+    log.replace(file, file + "\n  M fixtures/soup.json"),
+    log.replace("origin/main", "HEAD"),
+    log.replace("PASS  lint", "FAIL  lint"),
+    log.replace("PASS  test\n", ""),
+    "GOLDEN FILES CHANGED\n" + log,
+    "FAIL  test\n" + log,
+  ])
+    assert.equal(evidence(t, bad), undefined);
+});
 test("an approved issue binds the objective, never commands or filenames", () => {
   const t = task();
   assert.equal(t.priority, 2);

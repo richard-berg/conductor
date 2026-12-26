@@ -317,6 +317,13 @@ and prepare isolated proposals for protected changes. Each repair gets
 fresh verification and independent review. Open-ended builds serialize
 while another build for that project is running or verifying.
 
+For Honest Onions board work, name each existing test file to change by its
+full repository path in the issue body. The host checks the golden-file notice
+against the pinned requirements and actual changes during verification and
+review. Only modifications to named `.test.ts` or `.test.tsx` files qualify.
+Fixture data, reference data and unexpected golden changes still stop the job.
+All seven checks and independent review remain required.
+
 The original queue entry and reports survive a pre-launch infrastructure
 failure. Eligible builds retry twice with fresh checkout IDs and increasing
 delays. A blocked model can leave a commit under `refs/conductor/partial/JOB` for inspection. Candidate commits live under `refs/conductor/builds/JOB` in each bare project repository. SQLite binds verification and review to the exact diff from the pinned parent. No local diff files are required.
