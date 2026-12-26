@@ -752,6 +752,19 @@ fixture attributes leave the install fingerprint intact. An altered tag,
 recipe or dependency package requires investigation. Dispatch never builds
 or pulls images.
 
+The four concurrent model slots can run any combination of builds, audits
+and reviews. The seven combined execution and verification slots, project
+build limits, dependency checks, file conflicts and profile pins still apply.
+Approved requests take the first compatible slot. Blocked requests leave
+capacity available for independent work.
+
+For proactive scans and fixes, set optional `maintenanceWeight` in the
+project registration to a number strictly between zero and one. The default
+is 0.25. Among maintenance projects, the lowest projected weekly quota
+usage divided by weight goes first. This counts measured usage over five
+hours plus live reservations and one estimated turn. The score orders
+contenders only. A lone eligible job can use all spare capacity.
+
 Job priority and explicit profile pins come first. A profile is `exhausted`
 when any live window reaches 100% usage or the provider reports a limit.
 It becomes available again on a fresh reading with quota in every window.
