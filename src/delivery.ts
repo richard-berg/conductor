@@ -752,6 +752,118 @@ export function checkPrivateMaterial(t: Task, patch: string) {
   )
     throw Error("Potential private material in patch");
 }
+// Keep the request on the job while the draft is being synchronized. Its
+// authority is one repair of these exact edits, never readiness or merge.
+export function carryRepair(
+  q: Queue,
+  before: Flow,
+  next: Task,
+  actual: string,
+) {
+  const pending = control(q, "repair-sync:" + before.job);
+  const request = pending
+    ? JSON.parse(pending)
+    : control(q, "requested-repair:" + before.job) === before.head
+      ? {
+          head: before.head,
+          tree: before.tree,
+          pr: before.pr,
+          root: before.root,
+          digest: before.digest,
+          attempt: before.attempt,
+          feedback: before.feedback,
+          extra:
+            control(q, "grant:" + before.job) ===
+            before.head + ":" + before.digest,
+        }
+      : undefined;
+  if (!request) return;
+  if (
+    !eligible(q, next, before) ||
+    !before.pr ||
+    !before.head ||
+    !before.tree ||
+    !request.feedback ||
+    request.head !== before.head ||
+    request.tree !== before.tree ||
+    request.root !== before.root ||
+    request.pr !== before.pr ||
+    request.attempt !== before.attempt ||
+    request.digest !== before.digest ||
+    digest(actual) !== request.digest ||
+    (request.attempt >= 2 && !request.extra) ||
+    request.attempt >= ceiling ||
+    control(q, "freeze:" + before.root) ||
+    control(q, "ambiguous:" + before.job) ||
+    q.paused(next.project)
+  )
+    throw Error(
+      "Repair inputs changed. Inspect the draft and request a fresh repair.",
+    );
+  save(q, "repair-sync:" + next.id, JSON.stringify(request));
+}
+
+// Called only after confirmSync matched both parents, the tree, PR and discussion.
+// The subsequent writer goes through ordinary draft verification and review.
+export function finishSync(
+  q: Queue,
+  t: Task,
+  f: Flow,
+  sha: string,
+  tree: string,
+) {
+  q.tx(() => {
+    const request = control(q, "repair-sync:" + t.id);
+    const changed = q.db
+      .prepare(
+        `UPDATE deliveries SET tree=?,head=? WHERE job=? AND stage='sync'
+    AND head=? AND tree=? AND digest=? AND attempt=? AND pr=? AND root=?`,
+      )
+      .run(
+        tree,
+        sha,
+        t.id,
+        f.head!,
+        f.tree!,
+        f.digest!,
+        f.attempt,
+        f.pr!,
+        f.root,
+      );
+    if (!changed.changes) throw Error("Sync ownership changed");
+    revision(q, t, { ...f, tree, head: sha });
+    if (!request) return stage(q, f, "review", "Reconciled PR head verified");
+    const r = JSON.parse(request);
+    if (
+      r.head !== f.head ||
+      r.tree !== f.tree ||
+      r.digest !== f.digest ||
+      r.attempt !== f.attempt ||
+      r.pr !== f.pr ||
+      r.root !== f.root ||
+      control(q, "freeze:" + f.root) ||
+      control(q, "ambiguous:" + f.job) ||
+      q.paused(t.project)
+    )
+      throw Error("Repair request changed during sync");
+    q.db
+      .prepare("UPDATE deliveries SET feedback=? WHERE job=?")
+      .run(r.feedback, t.id);
+    q.db
+      .prepare(
+        `UPDATE jobs SET status='held',ended=?,reason='Awaiting requested repair'
+      WHERE (id=? AND status='review') OR (status='queued' AND (json_extract(task,'$.parent')=? OR json_extract(task,'$.subject')=?))`,
+      )
+      .run(Date.now(), t.id, t.id, t.id);
+    if (r.extra) save(q, "grant:" + t.id, sha + ":" + f.digest);
+    save(q, "requested-repair:" + t.id, sha);
+    q.db
+      .prepare("DELETE FROM controls WHERE name=?")
+      .run("repair-sync:" + t.id);
+    stage(q, f, "repair", "Draft synchronized for requested repair");
+  });
+}
+
 function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
   if (f.stage === "redraft-review" || f.stage === "redraft-repair") {
     const dest = target(q, t, f),
@@ -772,7 +884,7 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
     stage(
       q,
       { ...f, stage: "publishing" },
-      f.stage === "redraft-review" ? "refresh" : "repair",
+      f.stage === "redraft-review" || tip !== t.base ? "refresh" : "repair",
     );
     return;
   }
@@ -795,9 +907,18 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
       throw Error("Pilot base moved. Request operator reassessment.");
     sealedPatch(t, f.digest!);
     q.tx(() => {
-      q.db
-        .prepare("INSERT OR REPLACE INTO controls VALUES(?,?)")
-        .run("correction:" + t.id, f.feedback ?? "");
+      if (f.pr) {
+        if (
+          !f.head ||
+          (f.attempt >= 2 &&
+            control(q, "grant:" + f.job) !== f.head + ":" + f.digest)
+        )
+          throw Error("Repair allowance needs reassessment after base change");
+        save(q, "requested-repair:" + t.id, f.head);
+      } else
+        q.db
+          .prepare("INSERT OR REPLACE INTO controls VALUES(?,?)")
+          .run("correction:" + t.id, f.feedback ?? "");
       stage(q, f, "refresh");
     });
     return;
@@ -874,13 +995,7 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
     const change = candidate(t, patch);
     const sha = confirmSync(dest, change.tree, api);
     if (sha) {
-      q.tx(() => {
-        q.db
-          .prepare("UPDATE deliveries SET tree=?,head=? WHERE job=?")
-          .run(change.tree, sha, t.id);
-        revision(q, t, { ...f, tree: change.tree, head: sha });
-        stage(q, f, "review", "Reconciled PR head verified");
-      });
+      finishSync(q, t, f, sha, change.tree);
     } else if (Date.now() - f.updated > 600000)
       stage(q, f, "held", "Branch update timed out");
     return;
@@ -1213,6 +1328,11 @@ export function ingestFeedback(
     if (
       !owner ||
       owner.head !== f.head ||
+      owner.tree !== f.tree ||
+      owner.pr !== f.pr ||
+      owner.digest !== f.digest ||
+      owner.attempt !== f.attempt ||
+      q.paused(t.project) ||
       owner.stage !== f.stage ||
       owner.updated !== f.updated ||
       !active()
@@ -1280,11 +1400,22 @@ export function ingestFeedback(
             !control(q, "ambiguous:" + f.job)
           ) {
             if (cmd === "review" || cmd === "retry") {
+              q.db
+                .prepare("DELETE FROM controls WHERE name IN (?,?,?)")
+                .run(
+                  "requested-repair:" + t.id,
+                  "grant:" + t.id,
+                  "repair-sync:" + t.id,
+                );
               save(q, "rereview:" + t.id, f.head!);
               stage(q, f, dest.draft ? "refresh" : "redraft-review");
               outcome = "verification and review queued";
             } else if (
-              tip === t.base &&
+              f.pr &&
+              f.head &&
+              f.tree &&
+              f.digest &&
+              !control(q, "partial:" + f.job) &&
               ((cmd === "repair" && f.attempt < 2) ||
                 (cmd === "repair +1" && f.attempt >= 2 && f.attempt < ceiling))
             ) {
@@ -1307,9 +1438,22 @@ export function ingestFeedback(
                     "Address specific outstanding review feedback only. Block if unclear.",
                   t.id,
                 );
+              q.db
+                .prepare("DELETE FROM controls WHERE name=?")
+                .run("repair-sync:" + t.id);
+              q.db
+                .prepare("DELETE FROM controls WHERE name=?")
+                .run("rereview:" + t.id);
               save(q, "requested-repair:" + t.id, f.head!);
-              stage(q, f, dest.draft ? "repair" : "redraft-repair");
-              outcome = "repair queued";
+              const stale = tip !== t.base;
+              stage(
+                q,
+                f,
+                dest.draft ? (stale ? "refresh" : "repair") : "redraft-repair",
+              );
+              outcome = stale
+                ? "verification and repair queued"
+                : "repair queued";
             }
           } else if (
             cmd === "retry" &&
@@ -1454,8 +1598,7 @@ export function poll(
   if (fresh.length) {
     const tip = trustedTip(t.project);
     // GitHub keeps the recorded base on a stale or conflicting PR. Pauses
-    // and review requests remain valid, but approvals and repairs still
-    // require the independently verified current main in ingestFeedback.
+    // and repair requests remain valid. Only a current revision may be approved.
     if (
       tip !== currentBase &&
       currentBase !== t.base &&
@@ -1652,9 +1795,12 @@ export function advance(
               row.status === "ready"
               ? "ready"
               : "held"
-            : f.stage === "draft" || f.stage === "sync"
-              ? "review"
-              : "ready")
+            : (f.stage === "redraft-repair" || f.stage === "redraft-review") &&
+                row.status === "held"
+              ? "held"
+              : f.stage === "draft" || f.stage === "sync"
+                ? "review"
+                : "ready")
       )
         throw Error("Unexpected delivery state");
       processFlow(

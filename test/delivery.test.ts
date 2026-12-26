@@ -17,6 +17,8 @@ import { join } from "node:path";
 import { Queue } from "../src/state.ts";
 import { checks } from "../src/github.ts";
 import {
+  carryRepair,
+  finishSync,
   poll,
   nextPublished,
   save,
@@ -1087,4 +1089,85 @@ test("reconstruct only reviewed files without staging unreviewed worktree bytes"
     () => candidate({ ...task, paths: ["wrong.py"] }, patch, cwd),
     /Unapproved/,
   );
+});
+
+test("stale draft repair waits for a verified sync and spends one attempt on the same edits", () => {
+  const q = new Queue(":memory:");
+  const patch = "original edits",
+    tip = "d".repeat(40),
+    now = Date.now();
+  q.add(t);
+  onOutcome(q, t, "review", patch, undefined, true);
+  q.db
+    .prepare(
+      "UPDATE deliveries SET stage='held',pr=73,head=?,tree=?,attempt=2,feedback='fix the failing assertion'",
+    )
+    .run(head, tree);
+  q.db.exec("UPDATE jobs SET status='held'");
+  save(q, "draft:" + t.id, "yes");
+  const at = new Date(now + 1000).toISOString();
+  const request = {
+    kind: "issue",
+    c: {
+      id: 1,
+      user: { id: 23229242, type: "User", login: "richard-berg" },
+      body: "/conductor repair +1",
+      created_at: at,
+      updated_at: at,
+    },
+  };
+  const send = (dirty = false) =>
+    ingestFeedback(
+      q,
+      t,
+      flow(q, t)!,
+      { ...target, draft: true },
+      tip,
+      now,
+      [request],
+      () => true,
+      dirty,
+    );
+  send(true);
+  assert.equal(flow(q, t)?.stage, "held");
+  request.c.id++;
+  send();
+  const prior = flow(q, t)!;
+  assert.equal(prior.stage, "refresh");
+  assert.equal(prior.attempt, 2);
+  assert.throws(() => send());
+  assert.equal(q.db.prepare("SELECT count(*) n FROM jobs").get()?.n, 1);
+  const next = { ...t, id: "refreshed", base: tip };
+  assert.throws(
+    () => carryRepair(q, prior, next, "different edits"),
+    /inputs changed/,
+  );
+  save(q, "freeze:" + t.id, head);
+  assert.throws(() => carryRepair(q, prior, next, patch), /inputs changed/);
+  q.db.prepare("DELETE FROM controls WHERE name=?").run("freeze:" + t.id);
+  carryRepair(q, prior, next, patch);
+  q.add(next);
+  q.db.prepare("UPDATE jobs SET status='review' WHERE id=?").run(next.id);
+  q.db
+    .prepare("UPDATE deliveries SET job=?,stage='sync',feedback=NULL")
+    .run(next.id);
+  const syncing = flow(q, next)!;
+  const synced = "e".repeat(40);
+  finishSync(q, next, syncing, synced, "f".repeat(40));
+  assert.throws(() => finishSync(q, next, syncing, synced, "f".repeat(40)));
+  const waiting = flow(q, next)!;
+  assert.equal(waiting.head, synced);
+  assert.equal(waiting.stage, "repair");
+  assert.equal(waiting.feedback, "fix the failing assertion");
+  assert.equal(control(q, "approved:" + t.id), undefined);
+  repair(q, next, waiting, waiting.feedback!, patch);
+  assert.equal(
+    q.db.prepare("SELECT attempt FROM deliveries").get()?.attempt,
+    3,
+  );
+  assert.equal(
+    q.db.prepare("SELECT count(*) n FROM jobs WHERE status='queued'").get()?.n,
+    1,
+  );
+  q.db.close();
 });
