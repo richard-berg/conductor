@@ -1197,6 +1197,11 @@ export function advance(
       if (flow(q, JSON.parse(String(row.task)))?.stage !== f.stage) continue;
     }
     if (f.stage === "held" || control(q, "freeze:" + f.root)) continue;
+    if (
+      f.stage === "draft" &&
+      Number(control(q, "guard-wait:" + f.job) ?? 0) > Date.now()
+    )
+      continue;
     if (f.stage === "scope") {
       if (Date.now() - f.updated > 90 * 60000)
         stage(q, f, "held", "Scope review timed out");
@@ -1286,6 +1291,22 @@ export function advance(
         e instanceof Error
           ? e.message.split("\n")[0]!.slice(0, 140)
           : "Unknown failure";
+      // A failed read-only preflight has made no external write. Keep the
+      // sealed candidate and review gate intact while the operator fixes rules.
+      if (
+        !writing &&
+        live.stage === "draft" &&
+        detail === "GitHub protection drift"
+      ) {
+        const key = "guard-wait:" + f.job;
+        if (!control(q, key))
+          q.notice(
+            f.job,
+            "Draft waiting for verified GitHub branch protections",
+          );
+        save(q, key, String(Date.now() + 300000));
+        continue;
+      }
       if (
         !writing &&
         (live.stage === "draft" ||

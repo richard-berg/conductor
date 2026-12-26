@@ -443,6 +443,10 @@ refresh. A change on GitHub stops automatic delivery. For new initiatives
 the planner writes the public issue title and acceptance criteria, which
 the host checks before publication.
 
+A draft waiting for branch protections repeats its read-only preflight
+every five minutes. No specialist can start until the host verifies the
+published draft. Interrupted GitHub writes remain held for inspection.
+
 Use a standalone, unedited PR conversation comment from richard-berg (GitHub
 user 23229242) to steer a tracked App draft. SQLite records comment IDs,
 authors, revision and outcomes. Commands must post after the recorded head.

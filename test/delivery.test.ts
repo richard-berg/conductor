@@ -1,5 +1,7 @@
 import {
   command,
+  postReview,
+  tracked,
   publicFindings,
   record,
   untracked,
@@ -266,6 +268,56 @@ test("operator grants exactly one additional checked repair and stale commands c
   assert.equal(next?.attempt, 4);
   assert.equal(next?.stage, "repairing");
   assert.equal(q.db.prepare("SELECT count(*) n FROM discussion").get()?.n, 6);
+});
+test("a submitted review and its inline findings are tracked by exact GitHub IDs", () => {
+  const q = new Queue(":memory:");
+  const draft = { ...target, draft: true };
+  const user = { login: author(), type: "Bot", id: 1234 };
+  const review = {
+    user,
+    id: 100,
+    commit_id: head,
+    state: "COMMENTED",
+    body: "A change is required.",
+  };
+  const note = {
+    user,
+    id: 101,
+    commit_id: head,
+    original_commit_id: head,
+    pull_request_review_id: 100,
+    path: "x",
+    line: 8,
+    body: "A missing check allows duplicate attendance.",
+  };
+  let posted = false;
+  const api = endpoint((url, method, body) => {
+    if (url === "pulls/73")
+      return { ...pr, draft: true, review_comments: Number(posted) };
+    if (url === "pulls/73/reviews" && method === "POST") {
+      assert.deepEqual(body, {
+        event: "COMMENT",
+        commit_id: head,
+        body: review.body,
+        comments: [{ path: "x", line: 8, side: "RIGHT", body: note.body }],
+      });
+      posted = true;
+      return review;
+    }
+    if (url === "pulls/73/reviews?per_page=100") return posted ? [review] : [];
+    if (url === "pulls/73/comments?per_page=100") return [note];
+    return remote(url);
+  });
+  const dest = { ...draft, discussion: tracked(q, draft) };
+  postReview(q, dest, api, review.body, [
+    { body: note.body, line: 8, path: "x", side: "RIGHT" },
+  ]);
+  inspect(dest, api);
+  assert.equal(q.db.prepare("SELECT count(*) n FROM discussion").get()?.n, 2);
+  note.commit_id = base;
+  inspect(dest, api);
+  note.body = "Edited comment";
+  assert.throws(() => inspect(dest, api), /edited/);
 });
 function remote(url: string): unknown {
   if (url === "pulls/73") return pr;

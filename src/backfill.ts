@@ -36,7 +36,7 @@ import {
 export async function recheckHeld(q: Queue, id: string, active: () => boolean) {
   const row = q.db
     .prepare(
-      "SELECT j.task FROM jobs j JOIN deliveries d ON d.job=j.id WHERE j.id=? AND j.status='held' AND d.stage='held' AND d.digest IS NOT NULL AND d.pr IS NULL AND d.head IS NULL AND d.tree IS NULL AND j.reason IN ('Specialist requested correction','Specialist review needs attention')",
+      "SELECT j.task FROM jobs j JOIN deliveries d ON d.job=j.id WHERE j.id=? AND j.status='held' AND d.stage='held' AND d.digest IS NOT NULL AND d.pr IS NULL AND d.head IS NULL AND d.tree IS NULL AND j.reason IN ('Specialist requested correction','Specialist review needs attention','Reverified specialist hold')",
     )
     .get(id);
   if (!row) throw Error("Expected a held specialist review");
@@ -95,7 +95,11 @@ export async function recheckHeld(q: Queue, id: string, active: () => boolean) {
       q.db
         .prepare("INSERT INTO integrations VALUES(?,?,?,?)")
         .run(t.id, old.id, f.digest, "replay");
-      save(q, "historical:" + t.id, old.id);
+      save(
+        q,
+        "historical:" + t.id,
+        control(q, "historical:" + old.id) ?? old.id,
+      );
       q.db
         .prepare(
           "UPDATE jobs SET status='held',reason='Reverified specialist hold' WHERE id=?",
