@@ -86,6 +86,7 @@ export function replayPatch(
       "--no-color",
       next.base,
     );
+    if (!merged) throw Error("No remaining change on current main");
     candidate(next, merged, cwd);
     return { patch: merged, files: [] as string[] };
   } finally {

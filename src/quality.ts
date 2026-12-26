@@ -1,3 +1,4 @@
+import { assess } from "./repair-budget.ts";
 import { challengePath, workspaceChallenge } from "../adapters/workspaces.ts";
 export { challengePath } from "../adapters/workspaces.ts";
 import {
@@ -164,6 +165,7 @@ export function resolvePanel(q: Queue, id: string) {
         String(r.report).slice(0, Math.floor(5700 / fixes.length)),
     )
     .join("\n");
+  const extension = assess(q, id, feedback, false);
   q.db
     .prepare(
       "UPDATE jobs SET status='held',ended=?,reason='Specialist requested correction' WHERE (id=? AND status='review') OR (id=? AND status='queued')",
@@ -171,9 +173,9 @@ export function resolvePanel(q: Queue, id: string) {
     .run(Date.now(), id, id + "-review");
   const changed = q.db
     .prepare(
-      "UPDATE deliveries SET stage='repair',feedback=?,updated=? WHERE job=? AND stage='review' AND digest IS NOT NULL AND attempt<2",
+      "UPDATE deliveries SET stage='repair',feedback=?,updated=? WHERE job=? AND stage='review' AND digest IS NOT NULL AND (attempt<2 OR ?=1)",
     )
-    .run(feedback, Date.now(), id);
+    .run(feedback, Date.now(), id, Number(extension));
   if (changed.changes)
     q.event(
       id,

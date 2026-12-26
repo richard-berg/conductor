@@ -17,6 +17,7 @@ import { join } from "node:path";
 import { Queue } from "../src/state.ts";
 import { checks } from "../src/github.ts";
 import {
+  checkPrivateMaterial,
   ingestFeedback,
   queueDraft,
   advance,
@@ -268,6 +269,13 @@ test("operator grants exactly one additional checked repair and stale commands c
   assert.equal(next?.attempt, 4);
   assert.equal(next?.stage, "repairing");
   assert.equal(q.db.prepare("SELECT count(*) n FROM discussion").get()?.n, 6);
+  q.db
+    .prepare("UPDATE deliveries SET job=?,stage='held',digest=?")
+    .run(t.id, f.digest!);
+  send(comment(7, "/conductor repair +1"));
+  assert.equal(flow(q, t)?.stage, "held");
+  send(comment(8, "/conductor review"));
+  assert.equal(flow(q, t)?.stage, "refresh");
 });
 test("a submitted review and its inline findings are tracked by exact GitHub IDs", () => {
   const q = new Queue(":memory:");
@@ -459,6 +467,19 @@ test("CI fix appends to the owned PR with exact prior head and never silently dr
     73,
   );
   assert.equal(writes, 1);
+});
+test("Graph fixture routes do not hide other private material", () => {
+  const task = { ...t, project: "monday-to-azure" as const };
+  const patch =
+    'diff --git a/test_end_to_end.py b/test_end_to_end.py\n+  self.route("POST", f"{GRAPH}/v1.0/users/id-new/extensions", None)';
+  checkPrivateMaterial(task, patch);
+  for (const bad of [
+    patch + " /Users/name/file",
+    patch + " github_pat_",
+    patch.replace("id-new", "person"),
+    patch.replaceAll("test_end_to_end.py", "api.py"),
+  ])
+    assert.throws(() => checkPrivateMaterial(task, bad));
 });
 test("only an explicitly imported PR can retain the original operator as author", () => {
   const legacy = {

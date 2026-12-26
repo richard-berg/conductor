@@ -20,7 +20,14 @@ import {
   github,
 } from "./publisher.ts";
 import { assertCurrent, reports, work, verify, checkout } from "./projects.ts";
-import { flow, onOutcome, current, target, queueDraft } from "./delivery.ts";
+import {
+  queueNotice,
+  flow,
+  onOutcome,
+  current,
+  target,
+  queueDraft,
+} from "./delivery.ts";
 import { schedulePanel } from "./quality.ts";
 
 export function refreshed(t: Task, base: string, repeat = false): Task {
@@ -312,6 +319,14 @@ export async function reconcile(q: Queue, active: () => boolean) {
     q.db
       .prepare("UPDATE deliveries SET stage='held',updated=? WHERE job=?")
       .run(Date.now(), id);
+    if (f.pr)
+      queueNotice(
+        q,
+        f.root,
+        e instanceof Error && e.message.startsWith("Published branch conflict")
+          ? "Fresh verification stopped because this branch conflicts with main. The branch was left unchanged."
+          : "Fresh verification stopped before a checked update could be published. Inspect the reconciliation hold in Project Status before retrying.",
+      );
     q.notice(
       id,
       "Reconciliation held. " +

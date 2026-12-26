@@ -208,6 +208,11 @@ export function snapshot(q: Queue, now = Date.now(), minutes = 1440) {
     ),
     deliveryQueue: rows(
       `SELECT d.root AS change,d.project,d.stage,d.attempt AS repairs,d.pr,d.head,
+       CASE WHEN d.stage='held' AND d.pr IS NULL THEN
+          CASE WHEN d.digest IS NULL THEN 'No verified patch'
+          WHEN coalesce(json_extract(j.task,'$.publish'),0)=0 AND json_extract(j.task,'$.boardDigest') IS NULL THEN 'Publication not authorized'
+          ELSE (SELECT value FROM controls WHERE name='held-audit:'||d.job||':'||d.digest) END
+        END AS blocker,
        s.state github,s.verified,s.checked,json_extract(j.task,'$.base') base
        FROM deliveries d LEFT JOIN pull_status s ON s.job=d.job LEFT JOIN jobs j ON j.id=d.job
       WHERE d.stage NOT IN ('merged','closed','superseded','local') OR d.updated BETWEEN ? AND ? ORDER BY d.updated DESC`,
@@ -217,7 +222,7 @@ export function snapshot(q: Queue, now = Date.now(), minutes = 1440) {
       ...row,
       change: row.change,
       github:
-        row.stage === "held" && checked && Number(checked) < now - 120000
+        row.stage === "held" && checked && Number(checked) < now - 600000
           ? "stale"
           : github,
       lastVerified: timestamp(verified),

@@ -42,7 +42,7 @@ flowchart TD
     CI -->|R3| Held
     CI -->|protected and green| Merge["Normal squash merge"]
     CI -->|operator needed| Held
-    Review -->|actionable changes| Repair["Two shared repair attempts"]
+    Review -->|actionable changes| Repair["Two ordinary repairs, four total at most"]
     CI -->|repairable failure| Repair
     Repair -->|fresh build| Queue
     Repair -->|exhausted| Held
@@ -143,7 +143,7 @@ Required checks must be unique successes from GitHub Actions. Tactus permits the
 
 Unresolved CI times out after six hours. The controller rechecks protections, eligibility, PR and main before a [head-bound squash merge](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request). It verifies the resulting parent and tree. GitHub does not accept an expected base in this call, so a simultaneous main update can be detected after the merge. Inspect an alert before taking further action. No automatic rollback or deployment command runs. Existing repository workflows can deploy a merged change.
 
-A concrete review objection or a failed test, typecheck, lint or format check can enqueue a new build. Both share two automatic corrections after the initial build. [Effort selection](src/delivery.ts) uses the delivery's correction count for issue work. Replaying a patch or resolving a merge conflict leaves that count unchanged. CI feedback includes bounded source annotations where available. The original objective stays fixed. New product builds can adjust their file set during repair. Legacy grants retain their original bounds. The new build receives the prior patch and feedback as untrusted data, reruns verification, and must earn a fresh approval. CI repairs append to the same PR with a head check. Other failures, exhausted attempts and ambiguous writes stop for inspection. The SQLite inbox records the handoff even when Windows suppresses notifications.
+A concrete review objection or a failed test, typecheck, lint or format check can enqueue a new build. Both share two ordinary corrections after the initial build. [Independent review progress](src/repair-budget.ts) can authorize one more at a time on verified low-risk drafts. The ceiling of four includes operator grants. CI cannot extend the budget. [Effort selection](src/delivery.ts) uses the delivery's correction count for issue work. Replaying a patch or resolving a merge conflict leaves that count unchanged. CI feedback includes bounded source annotations where available. The original objective stays fixed. New product builds can adjust their file set during repair. Legacy grants retain their original bounds. The new build receives the prior patch and feedback as untrusted data, reruns verification, and must earn a fresh approval. CI repairs append to the same PR with a head check. Other failures, exhausted attempts and ambiguous writes stop for inspection. The SQLite inbox records the handoff even when Windows suppresses notifications.
 
 ## Waiting, failures and handoff
 

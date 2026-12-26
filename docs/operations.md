@@ -448,20 +448,35 @@ every five minutes. No specialist can start until the host verifies the
 published draft. Interrupted GitHub writes remain held for inspection.
 
 Use a standalone, unedited PR conversation comment from richard-berg (GitHub
-user 23229242) to steer a tracked App draft. SQLite records comment IDs,
+user 23229242) to steer a tracked PR. To import an existing reviewed owner PR, run
+`node src/main.ts migrate-pr PROJECT PR`. This verifies the stored patch,
+head, tree, operator identity and protection settings. The original PR
+stays in place with a manual merge gate. Existing comments are history.
+The App acknowledges new commands. SQLite records comment IDs,
 authors, revision and outcomes. Commands must post after the recorded head.
 Prose goes to the next review or repair as untrusted evidence.
 
 - `/conductor hold` pauses dispatch and further progression. Use
   `/conductor resume` to lift that pause.
-- `/conductor repair` requests a correction on a held draft within the
+- `/conductor repair` requests a correction on a held PR within the
   two-repair budget. After exhaustion, `/conductor repair +1` grants a
-  single additional attempt on this exact head and patch.
-- `/conductor review` rechecks a held draft with fresh verification and
+  single additional attempt on this exact head and patch, up to four total.
+- `/conductor review` rechecks a held PR with fresh verification and
   review. `/conductor retry` requests the same on a draft or resumes CI
   inspection for a reviewed ready PR. Inspect uncertain writes manually.
 - `/conductor approve` records approval for this base, head and patch. The
   independent review, CI checks and mandatory human merges still apply.
+
+A ready PR returns to draft before another repair or fresh review.
+Two ordinary repairs cover CI and review combined. Only independent
+review can earn a third or fourth automatic repair. Consecutive verified
+drafts on the same base must have actionable inline findings from the
+same reviewers, fewer distinct blockers and changes in a previously
+flagged file. Reused trees, recurring closed findings, missing evidence,
+vetoes and elevated risk stop automatic extensions. Each grant binds one
+revision and its feedback. Issue builds escalate from medium to xhigh to
+max. Maintenance starts at xhigh and reaches max on the second repair.
+Existing holds do not restart automatically.
 
 For an individually selected specialist hold, run
 `node src/main.ts recheck-held BUILD_ID`. A clean replay on newer main
