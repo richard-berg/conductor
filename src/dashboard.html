@@ -1063,7 +1063,14 @@
         }),
       );
       showTables(
-        table("Decisions", s.report.decisions),
+        table(
+          "Operator decisions",
+          s.report.decisions.filter((d) => d.category === "Decision"),
+        ),
+        table(
+          "Engineering follow-up",
+          s.report.decisions.filter((d) => d.category === "Engineering"),
+        ),
         table("Delivery by project", s.report.portfolio),
         ...(s.ciBlocks.length
           ? [table("New PRs paused by repeated CI failures", s.ciBlocks)]

@@ -109,31 +109,41 @@ export function summary(
   const decisions = q.db
     .prepare(
       `SELECT d.project,d.root AS change,d.pr,d.job,d.stage,j.reason,s.state AS github,s.checked,
- (SELECT detail FROM events e WHERE e.job=d.job AND detail LIKE 'Green PR requires operator%' LIMIT 1) green
+ EXISTS(SELECT 1 FROM events e WHERE e.job=d.job AND e.time>=d.updated AND e.detail LIKE 'Green PR requires operator%') green,
+ EXISTS(SELECT 1 FROM events e WHERE e.job=d.job AND e.time>=d.updated AND e.detail LIKE 'Review passed. Waiting for operator approval%') approval,
+ EXISTS(SELECT 1 FROM controls WHERE name IN ('freeze:'||d.root,'feedback:'||d.root)) veto,
+ EXISTS(SELECT 1 FROM events e WHERE e.job=d.job AND e.time>=d.updated AND (e.detail LIKE 'Restricted work requires operator%' OR e.detail LIKE 'Operator review required.%' OR e.detail LIKE 'Driver instructions require operator%')) escalation
  FROM deliveries d JOIN jobs j ON j.id=d.job LEFT JOIN pull_status s ON s.job=d.job WHERE d.stage IN ('held','image-wait') AND (d.updated BETWEEN ? AND ? OR d.pr IS NOT NULL) ORDER BY d.pr IS NULL,d.updated DESC`,
     )
     .all(since, now)
     .map((r) => ({
       project: r.project,
       change: r.change,
-      action:
-        r.pr &&
-        r.github &&
-        (r.github !== "open" || Number(r.checked) < now - 2 * minute)
-          ? "Inspect PR #" +
-            r.pr +
-            " (" +
-            (Number(r.checked) < now - 2 * minute ? "stale" : r.github) +
-            ")"
-          : r.green
-            ? "Review and merge PR #" + r.pr
-            : r.stage === "image-wait"
-              ? "Check validation inputs"
-              : r.pr
-                ? "Inspect PR #" + r.pr
-                : /Specialist/.test(String(r.reason))
-                  ? "Resolve review findings"
-                  : "Inspect hold",
+      category:
+        r.green || r.approval || r.veto || r.escalation
+          ? "Decision"
+          : "Engineering",
+      action: r.veto
+        ? "Check explicit hold and feedback"
+        : r.approval && r.github === "draft"
+          ? "Review draft PR #" + r.pr
+          : r.pr &&
+              r.github &&
+              (r.github !== "open" || Number(r.checked) < now - 2 * minute)
+            ? "Inspect PR #" +
+              r.pr +
+              " (" +
+              (Number(r.checked) < now - 2 * minute ? "stale" : r.github) +
+              ")"
+            : r.green
+              ? "Review and merge PR #" + r.pr
+              : r.stage === "image-wait"
+                ? "Check validation inputs"
+                : r.pr
+                  ? "Inspect PR #" + r.pr
+                  : /Specialist/.test(String(r.reason))
+                    ? "Resolve review findings"
+                    : "Inspect hold",
       evidence: r.job,
     }));
   const holds = q.db
@@ -204,7 +214,11 @@ export function summary(
     ciGreen: ci.green ?? 0,
     results,
     retries: infrastructure.n,
-    decisions: [...decisions, ...activeHolds, ...plans],
+    decisions: [
+      ...decisions,
+      ...activeHolds.map((r) => Object.assign(r, { category: "Engineering" })),
+      ...plans.map((r) => Object.assign(r, { category: "Decision" })),
+    ],
   };
 }
 export function writeReport(q: Queue) {
@@ -252,12 +266,14 @@ export function writeReport(q: Queue) {
     "",
     "Board issues count distinct issue numbers with merged board assignments per project. Maintenance counts merged maintenance changes. Product and test changes are subsets of merges. Human time and defects cover recorded outcomes only.",
     "",
-    "## Decisions",
+    "## Decisions and engineering follow-up",
     "",
     ...(s.decisions.length ? [] : ["No pending decisions in this window."]),
     ...s.decisions.map(
       (r) =>
         "- " +
+        r.category +
+        " · " +
         r.project +
         " / " +
         r.change +

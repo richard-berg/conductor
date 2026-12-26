@@ -77,6 +77,7 @@ test("manual merge uses GitHub time, tolerates metadata edits and clears just th
   q.notice(task.id, "Keep another decision visible");
   assert.equal(poll(q, () => open).resolved, 0);
   assert.equal(summary(q, now).decisions[0]?.action, "Review and merge PR #99");
+  assert.equal(summary(q, now).decisions[0]?.category, "Decision");
   assert.equal(poll(q, () => merged).resolved, 1);
   assert.equal(stage(q), "merged");
   assert.equal(
@@ -166,6 +167,7 @@ test("a recorded draft can be externally merged without authorizing any writes",
 });
 test("unrecorded non-approval holds remain isolated even if a remote PR merged", () => {
   const q = setup(false);
+  assert.equal(summary(q, now).decisions[0]?.category, "Engineering");
   poll(q, () => merged);
   assert.equal(stage(q), "held");
   assert.equal(snapshot(q, now).deliveryQueue[0]!.github, "merged");
