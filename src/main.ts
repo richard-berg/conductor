@@ -8,6 +8,7 @@ import { bindFiles } from "./scope.ts";
 import { treeAt } from "./intake.ts";
 import { checkTask } from "./policy.ts";
 import { replenish } from "./reserve.ts";
+import { recoverBoardPreflight, resumeBoard } from "./board-recovery.ts";
 import { finishExtension } from "./extension.ts";
 import {
   resumeUnstarted,
@@ -524,6 +525,22 @@ async function main() {
     resumeUnstarted(db, arg);
     return;
   }
+  if (
+    command === "resume-board" &&
+    arg &&
+    process.argv[4] &&
+    process.argv.length === 5
+  ) {
+    console.log(
+      resumeBoard(
+        db,
+        arg,
+        process.argv[4],
+        () => !stopped() && deliveryEnabled() && existsSync(intakeFlag),
+      ),
+    );
+    return;
+  }
   if (command === "connect-all") {
     if (!process.stdin.isTTY || !process.stdout.isTTY || Date.now() >= cutoff)
       throw Error("Use an interactive PowerShell during the active campaign");
@@ -819,6 +836,7 @@ async function main() {
     if (command === "cycle") advance(db, active, start + 3 * 60000);
     const enabled = () =>
       !stopped() && existsSync(intakeFlag) && Date.now() - start < 5 * 60000;
+    recoverBoardPreflight(db, () => enabled() && active());
     if (enabled()) intake(db, enabled);
     const path = join(data, "backlog.json");
     let lastScan = NaN;
@@ -902,7 +920,7 @@ async function main() {
     return;
   }
   throw Error(
-    "Use authorize-repair BUILD_ID PATCH_SHA256 --effort max, approve-pr BUILD_ID PATCH_SHA256, status, report, meters, handoffs, strategize [PROJECT], goal FILE, reconcile JOB, inbox [all | ack ID], delivery on|off, check-project [PROJECT], recheck-ci PROJECT PR... [--resume], check-github, check-routes [--all], connect-all [--resume], connect LANE, disable LANE, once LANE JOB, scan, plan, board-builds on|off, add FILE [--deliver | --reviewed-manifest], recover-patches FILE [--deliver], reverify JOB, tick, cycle, stop or resume",
+    "Use resume-board BUILD_ID REVIEWED_MAIN_SHA, authorize-repair BUILD_ID PATCH_SHA256 --effort max, approve-pr BUILD_ID PATCH_SHA256, status, report, meters, handoffs, strategize [PROJECT], goal FILE, reconcile JOB, inbox [all | ack ID], delivery on|off, check-project [PROJECT], recheck-ci PROJECT PR... [--resume], check-github, check-routes [--all], connect-all [--resume], connect LANE, disable LANE, once LANE JOB, scan, plan, board-builds on|off, add FILE [--deliver | --reviewed-manifest], recover-patches FILE [--deliver], reverify JOB, tick, cycle, stop or resume",
   );
 }
 try {
