@@ -38,16 +38,24 @@ export function concreteFinding(
     answer.edits.length === 0
   );
 }
+export class WorkerBlocker extends Error {
+  readonly edits: unknown;
+  constructor(edits: unknown) {
+    super("Worker reported a blocker. See result.md");
+    this.edits = edits;
+  }
+}
 export function accept(t: Task, cwd: string, dir: string, linux = false) {
   const answer = JSON.parse(readFileSync(join(dir, "answer.json"), "utf8"));
   const { verdict, edits, report } = answer;
   if (
     typeof report !== "string" ||
-    (report.trim().length < 40 && !(t.planning && report.trim() === "[]")) ||
-    !Array.isArray(edits)
+    (report.trim().length < 40 && !(t.planning && report.trim() === "[]"))
   )
     throw Error("Incomplete worker result");
   writeFileSync(join(dir, "result.md"), report);
+  if (verdict === "blocked") throw new WorkerBlocker(edits);
+  if (!Array.isArray(edits)) throw Error("Incomplete worker result");
   if (
     t.kind === "review"
       ? !["approve", "changes"].includes(verdict)

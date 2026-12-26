@@ -227,7 +227,7 @@ export function jobPrompt(t: Task, cwd: string, context: string) {
       ? t.work
         ? "Use only worker linux_shell in offline Linux /source. You may edit or add regular product files required for this objective, including related implementation, tests, docs, configuration and isolated proposals for protected paths. This standing permission covers local development only. Preserve settled contracts, verification strength, privacy, licensing and landed migrations. Never change oversight or permissions to enable publication. No installations, real data or live operations. Decompose into testable steps. For defects reproduce a meaningful failure on the original and a passing fix. Run targeted tests and the repository suite with " +
           suite(spec(t.project)).join(" ") +
-          ". Report evidence and gaps. Return edits as a complete list of changed paths, with before and after both empty strings. File contents are exported independently. No deletion, rename, binary, secret or symlink exports."
+          ". Report evidence and gaps. Even when blocked, return edits as a complete list of changed paths, with before and after both empty strings. File contents are exported independently. No deletion, rename, binary, secret or symlink exports."
         : t.project === "conductor"
           ? "Use only worker linux_shell in offline Linux /source. Edit only " +
             t.paths.join(", ") +

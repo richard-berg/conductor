@@ -432,8 +432,7 @@ export function checkout(t: Task) {
 export function candidatePaths(modified: string, untracked: string) {
   return [modified, untracked].join("\n").split(/\r?\n/).filter(Boolean).sort();
 }
-export function assertScope(t: Task) {
-  const cwd = work(t.id);
+export function assertScope(t: Task, cwd = work(t.id)) {
   if (
     git(cwd, "rev-parse", "HEAD") !== t.base ||
     git(cwd, "diff", "--cached", "--name-only")
@@ -453,13 +452,16 @@ export function assertScope(t: Task) {
   return paths;
 }
 // Incomplete work has a separate ref namespace and cannot satisfy verification.
-export function saveDraft(t: Task) {
-  const paths = assertScope(t);
+export function saveDraft(t: Task, cwd = work(t.id)) {
+  const paths = assertScope(t, cwd);
   if (t.kind !== "build" || !paths.length) throw Error("No draft");
-  git(work(t.id), "add", "-N", "--", ...paths);
-  const diff = patch(work(t.id), paths);
+  if (t.work && t.create?.some((p) => !paths.includes(p)))
+    throw Error("Missing new draft file");
+  git(cwd, "add", "-N", "--", ...paths);
+  const diff = patch(cwd, paths);
   if (diff.length > 80000) throw Error("Draft exceeds review limit");
-  snapshots(t, true).save(diff);
+  snapshots(t, true, cwd).save(diff);
+  return { paths, patch: diff };
 }
 export async function verify(
   t: Task,

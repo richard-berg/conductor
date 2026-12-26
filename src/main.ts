@@ -5,6 +5,7 @@ import { projectCheck, onboard } from "./onboarding.ts";
 import { pythonProject, projectNames } from "./registry.ts";
 import { collectSessions } from "./sessions.ts";
 import { collectWorkspace } from "./openrouter.ts";
+import { captureBlocked } from "./partial.ts";
 import { bindFiles } from "./scope.ts";
 import { treeAt } from "./intake.ts";
 import { checkTask } from "./policy.ts";
@@ -65,7 +66,6 @@ import {
   scan,
   work,
   verify,
-  saveDraft,
   reviewContext,
   reports,
 } from "./projects.ts";
@@ -181,23 +181,7 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
           effort,
         );
       } catch (e) {
-        if (
-          worker &&
-          !t.work &&
-          e instanceof Error &&
-          e.message === "Worker reported a blocker. See result.md"
-        ) {
-          try {
-            exportWorker(t, work(t.id), worker);
-            saveDraft(t);
-            db.event(
-              t.id,
-              "Preserved incomplete work in an isolated Git commit",
-            );
-          } catch {
-            db.event(t.id, "No complete scoped draft available");
-          }
-        }
+        if (worker) captureBlocked(db, t, worker, e, conflicts);
         throw e;
       }
       if (worker) {
