@@ -15,11 +15,7 @@ export function sample(q: Queue, now = Date.now()) {
       )
       .get();
   const key = "idle-since";
-  if (
-    active ||
-    q.db.prepare("SELECT count(*) n FROM paused_projects").get()?.n ===
-      Object.keys(projects).length
-  ) {
+  if (active || Object.keys(projects).every((project) => q.paused(project))) {
     q.db
       .prepare(
         "DELETE FROM controls WHERE name IN ('idle-since','idle-notice')",

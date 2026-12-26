@@ -20,6 +20,8 @@ test(
     t.after(() => rmSync(root, { recursive: true, force: true }));
     const src = join(root, "src");
     mkdirSync(src);
+    // A private temp directory may inherit the checkout's module type.
+    writeFileSync(join(root, "package.json"), '{"type":"commonjs"}');
     const launcher = join(src, "cycle.pyw");
     copyFileSync(join(import.meta.dirname, "../src/cycle.pyw"), launcher);
     writeFileSync(

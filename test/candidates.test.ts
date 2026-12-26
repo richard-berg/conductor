@@ -57,11 +57,12 @@ test("a quota interruption preserves evidence and frees the pinned checkout for 
       encoding: "utf8",
       stdio: "pipe",
     }).trim();
-  git("init", "--bare", repo);
-  git("-C", repo, "worktree", "add", "--orphan", "-b", "fixture", work);
+  // The pinned Debian worker predates git worktree add --orphan.
+  const seed = join(base, "seed");
+  git("init", seed);
   git(
     "-C",
-    work,
+    seed,
     "-c",
     "user.name=Example",
     "-c",
@@ -71,8 +72,9 @@ test("a quota interruption preserves evidence and frees the pinned checkout for 
     "-m",
     "fixture",
   );
-  const pin = git("-C", work, "rev-parse", "HEAD");
-  git("-C", work, "switch", "--detach", pin);
+  const pin = git("-C", seed, "rev-parse", "HEAD");
+  git("clone", "--bare", seed, repo);
+  git("-C", repo, "worktree", "add", "--detach", work, pin);
   writeFileSync(join(run, "failure.txt"), "limit");
   writeFileSync(join(work, "partial"), "incomplete");
   const archived = archiveInterrupted(

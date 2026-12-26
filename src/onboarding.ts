@@ -1,6 +1,7 @@
 import { treeAt, prepare, trustedTip } from "./intake.ts";
 import {
   checkout,
+  ensureMirror,
   work,
   reports,
   verify,
@@ -63,6 +64,8 @@ export function projectCheck(q: Queue, project: Project) {
   try {
     const base = trustedTip(project);
     result.base = base;
+    // A checked-in registration can predate discovery on this host.
+    ensureMirror(project);
     const tree = treeAt(project, base);
     for (const guide of spec.guidance) {
       const sha = regular(tree, guide.path);
@@ -163,7 +166,10 @@ export async function trial(q: Queue, project: string, base: string) {
   }
 }
 export async function onboard(q: Queue, repository: string, flags: string[]) {
-  const project = repositoryKey(repository);
+  const project =
+    repository === projects.conductor?.repository
+      ? "conductor"
+      : repositoryKey(repository);
   if (
     flags.length > 1 ||
     flags.some((f) => !["--preview", "--trial"].includes(f))

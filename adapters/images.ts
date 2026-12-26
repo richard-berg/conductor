@@ -80,7 +80,10 @@ export function installPlan(
     const pkg = JSON.parse(add("package.json")!.toString("utf8"));
     if (pkg.workspaces || regular(tree, "pnpm-workspace.yaml"))
       throw Error("Workspace layout needs a reviewed installation adapter");
-    const pnpm = p.verification.startsWith("pnpm-");
+    const self = p.verification === "conductor-check";
+    if (self && add(".node-version")!.toString().trim() !== "24.21.0")
+      throw Error("Review the Conductor Node version before changing the image");
+    const pnpm = self || p.verification.startsWith("pnpm-");
     const lock = pnpm ? "pnpm-lock.yaml" : "package-lock.json";
     add(lock);
     const version = /^pnpm@(\d+\.\d+\.\d+)(?:\+sha\d+\.[0-9a-f]+)?$/.exec(
@@ -88,7 +91,9 @@ export function installPlan(
     )?.[1];
     if (pnpm && !version) throw Error("Pin pnpm in packageManager");
     recipe =
-      "FROM node:26-bookworm@sha256:46b1474ea201f33d5e7e48161021d9951de265d886ec0e638ebfb430ac3e84be\n" +
+      (self
+        ? "FROM node:24.21.0-bookworm@sha256:3d27e5c11e5786e309ec3e03f93ae536eb36e6e5eb3714d5eb3300a36157add0\n"
+        : "FROM node:26-bookworm@sha256:46b1474ea201f33d5e7e48161021d9951de265d886ec0e638ebfb430ac3e84be\n") +
       (pnpm
         ? "RUN npm install --global --ignore-scripts --no-audit --no-fund pnpm@" +
           version +

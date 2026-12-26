@@ -43,10 +43,47 @@ New projects cannot select another project's legacy profile.
 - MondaySync, Cantori and Beancount Household use an explicit `Ready` issue
   label. The absence of a board grants no approval by itself.
 
-All five default to Managed. See [project autonomy](operations.md#project-autonomy)
+All five active projects default to Managed. See [project autonomy](operations.md#project-autonomy)
 and [publication decisions](operations.md#publication-decisions). Product
 ownership and temporary exclusions belong on the issue or board. Specific
 implementation files are selected in the isolated checkout.
+
+## Conductor observer
+
+The [Conductor registration](../projects/conductor.json) is restricted to
+`richard-berg/conductor` on `main`, with directed autonomy and observation
+only. It cannot accept work or deliver changes. The generic discovery
+command still reserves this name. The [operator publishing procedure](operations.md)
+remains in effect until protected PR cutover.
+
+The [CI workflow](../.github/workflows/check.yml) runs `pnpm check` on
+Windows and Linux with read-only contents access. The observer needs read
+access to repository metadata, contents and branch rules for diagnostics.
+Do not grant the publisher write access for this trial. Branch protections
+and publisher permissions are separate cutover requirements.
+
+Use a private source worktree with its own empty `data/` and a verified,
+owner-authored GitHub main commit. Run the following with Node 24.21.0,
+Docker Desktop, the Dev Container CLI and GitHub CLI available. Inspect the
+guidance pin and install inputs before approving the image in this private
+queue. Stop if the tip changes.
+
+```powershell
+$sha = git rev-parse HEAD
+node src/main.ts check-project conductor
+node src/main.ts prepare-image conductor $sha
+node src/main.ts approve-image conductor $sha
+node src/main.ts onboard richard-berg/conductor --trial
+```
+
+The first diagnostic initializes the private Git mirror and reports the
+missing image. The image uses a digest-pinned Node 24.21.0 base, the
+reviewed package manager and frozen lockfile. The offline trial exports
+one temporary Markdown file, runs the compiler and Node tests in a fresh
+worker, and reconstructs the candidate for review. Only Windows runs the
+windowless launcher test. Check `trial.result` and the run's `tests.log`.
+Unmet branch rules still produce a nonzero diagnostic exit even when
+the trial passes. A passing trial grants no dispatch or release authority.
 
 ## Branch rules
 

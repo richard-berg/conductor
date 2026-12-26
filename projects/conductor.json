@@ -1,0 +1,23 @@
+{
+  "repository": "richard-berg/conductor",
+  "branch": "main",
+  "folder": "conductor",
+  "board": 0,
+  "checks": ["check (ubuntu-24.04)", "check (windows-2025)"],
+  "mode": "observe",
+  "autonomy": "directed",
+  "automaticDelivery": false,
+  "adapter": "typescript",
+  "minimumTests": 0,
+  "verification": "conductor-check",
+  "guidance": [
+    {
+      "path": "AGENTS.md",
+      "sha256": [
+        "115bedffe5c8214cb92ea2f859495891a47347c600529c365a76161524878fc5"
+      ]
+    }
+  ],
+  "watch": [],
+  "focus": "Observation and disposable verification only. Preserve operator control of the supervisor, permissions, validation, integration and releases."
+}

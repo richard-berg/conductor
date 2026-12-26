@@ -366,10 +366,9 @@ export function archiveInterrupted(t: Task, base = data) {
   return archive;
 }
 
-export function checkout(t: Task) {
-  checkTask(t);
-  const dir = repo(t.project);
-  const url = "https://github.com/richard-berg/" + t.project + ".git";
+export function ensureMirror(project: Project) {
+  const dir = repo(project);
+  const url = "https://github.com/richard-berg/" + project + ".git";
   mkdirSync(join(data, "repos"), { recursive: true });
   if (!existsSync(dir))
     run("git", [
@@ -378,10 +377,15 @@ export function checkout(t: Task) {
       "--depth=1",
       "--single-branch",
       "--branch",
-      spec(t.project).branch,
+      spec(project).branch,
       url,
       dir,
     ]);
+  return { dir, url };
+}
+export function checkout(t: Task) {
+  checkTask(t);
+  const { dir, url } = ensureMirror(t.project);
   if (existsSync(work(t.id)))
     throw Error("Checkout already exists. Inspect previous work.");
   if (git(dir, "rev-parse", "HEAD") !== t.base)
