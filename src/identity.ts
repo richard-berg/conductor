@@ -7,6 +7,7 @@ import { execFileSync } from "node:child_process";
 import { autonomy, type Project } from "./registry.ts";
 import { env, root } from "./host.ts";
 
+export const operator = 23229242;
 const folder = join(process.env.LOCALAPPDATA ?? "", "Conductor", "publisher");
 const file = join(folder, "app.json");
 type Installation = { appId: number; installationId: number; slug: string };

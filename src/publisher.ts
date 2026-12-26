@@ -2,7 +2,7 @@ import { ciExceptions } from "../adapters/review.ts";
 export { rescanWarning } from "../adapters/review.ts";
 import { assertFixture, checkPythonChanges } from "../adapters/historical.ts";
 export { assertFixture, checkPythonChanges } from "../adapters/historical.ts";
-import { author, publisherEnvironment } from "./identity.ts";
+import { author, operator, publisherEnvironment } from "./identity.ts";
 import { branch, pythonProject } from "./registry.ts";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -134,7 +134,8 @@ export type Check = {
 export type Pull = {
   number: number;
   node_id?: string;
-  user: { login: string };
+  updated_at?: string;
+  user: { login: string; id?: number; type?: string };
   title: string;
   body: string;
   state: string;
@@ -160,6 +161,7 @@ export type Target = {
   initialBase?: string;
   issue?: number;
   copy?: Publication;
+  legacyOwner?: true;
   draft?: boolean;
   discussion?: (p: Pull, api: Endpoint) => void;
   headline?: string;
@@ -182,7 +184,11 @@ export function assertPull(t: Target, p: Pull) {
     !t.head ||
     !t.pr ||
     p.number !== t.pr ||
-    p.user.login !== author() ||
+    (t.legacyOwner
+      ? p.user.login !== "richard-berg" ||
+        p.user.id !== operator ||
+        p.user.type !== "User"
+      : p.user.login !== author()) ||
     p.head.repo.full_name !== repo ||
     p.base.repo.full_name !== repo ||
     p.base.ref !== branch(t.project) ||

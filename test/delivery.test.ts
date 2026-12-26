@@ -460,6 +460,20 @@ test("CI fix appends to the owned PR with exact prior head and never silently dr
   );
   assert.equal(writes, 1);
 });
+test("only an explicitly imported PR can retain the original operator as author", () => {
+  const legacy = {
+    ...pr,
+    user: { login: "richard-berg", type: "User", id: 23229242 },
+  };
+  const imported = { ...target, legacyOwner: true as const };
+  assertPull(imported, legacy);
+  for (const user of [
+    { ...legacy.user, id: 1 },
+    { ...legacy.user, type: "Bot" },
+    { ...legacy.user, login: "someone" },
+  ])
+    assert.throws(() => assertPull(imported, { ...legacy, user }));
+});
 test("external changes, reviews, drafts, labels, comments and forks block writes", () => {
   for (const p of [
     { ...pr, body: "changed" },

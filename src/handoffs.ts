@@ -1,5 +1,5 @@
 import { run } from "./host.ts";
-import { author } from "./identity.ts";
+import { author, operator } from "./identity.ts";
 import { branch } from "./registry.ts";
 import { projects, type Project } from "./policy.ts";
 import type { Queue } from "./state.ts";
@@ -13,10 +13,11 @@ type Handoff = {
   stage: "held" | "closed";
   updated: number;
   manual: number;
+  legacy: string | null;
 };
 type Remote = {
   number: number;
-  user: { login: string };
+  user: { login: string; id?: number; type?: string };
   head: { ref: string; sha: string; repo: { full_name: string } };
   base: { ref: string; repo: { full_name: string } };
   state: string;
@@ -58,7 +59,11 @@ function observe(
     !/^[a-f0-9]{40}$/.test(d.head) ||
     !/^conductor\/[a-f0-9]{24}$/.test(d.branch) ||
     p.number !== d.pr ||
-    p.user?.login !== expected ||
+    (d.legacy === JSON.stringify([d.project, d.pr, d.branch, operator])
+      ? p.user?.login !== "richard-berg" ||
+        p.user.id !== operator ||
+        p.user.type !== "User"
+      : p.user?.login !== expected) ||
     p.head?.repo?.full_name !== repo ||
     p.base?.repo?.full_name !== repo ||
     p.base.ref !== branch(d.project) ||
@@ -107,15 +112,16 @@ export function reconcileHandoffs(
   const start = clock();
   const rows = q.db
     .prepare(
-      `SELECT d.job,d.project,d.pr,d.branch,d.head,d.stage,d.updated,
+      `SELECT d.job,d.project,d.pr,d.branch,d.head,d.stage,d.updated,(SELECT value FROM controls WHERE name='legacy-owner:'||d.root) legacy,
  EXISTS(SELECT 1 FROM events e WHERE e.job=d.job AND e.detail='Green PR requires operator approval and merge https://github.com/richard-berg/'||d.project||'/pull/'||d.pr) AS manual
  FROM deliveries d LEFT JOIN pull_status s ON d.job=s.job
  WHERE d.pr IS NOT NULL AND d.head IS NOT NULL
+ AND (coalesce(s.checked,0)<? OR NOT EXISTS(SELECT 1 FROM revisions v WHERE v.root=d.root))
  AND (d.stage='held' OR (d.stage='closed' AND d.updated>? AND coalesce(s.checked,0)<?))
  AND d.project NOT IN (SELECT project FROM paused_projects)
  ORDER BY coalesce(s.checked,0),d.updated`,
     )
-    .all(start - 7 * 86400000, start - 15 * 60000) as Handoff[];
+    .all(start - 300000, start - 7 * 86400000, start - 15 * 60000) as Handoff[];
   let checked = 0,
     resolved = 0;
   for (const d of rows) {

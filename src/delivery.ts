@@ -51,7 +51,13 @@ export const deliveryFlag = join(data, "delivery");
 export const enabled = () => existsSync(deliveryFlag);
 type Flow = Omit<
   Target,
-  "base" | "issue" | "copy" | "discussion" | "draft" | "headline"
+  | "base"
+  | "issue"
+  | "copy"
+  | "discussion"
+  | "draft"
+  | "headline"
+  | "legacyOwner"
 > & {
   job: string;
   attempt: number;
@@ -128,6 +134,12 @@ export function target(q: Queue, t: Task, f: Flow): Target {
       ? { issue: t.issue }
       : initiativeLink(q, f.root)),
   };
+  if (
+    f.pr &&
+    control(q, "legacy-owner:" + f.root) ===
+      JSON.stringify([f.project, f.pr, f.branch, operator])
+  )
+    result.legacyOwner = true;
   if (f.pr && control(q, "draft:" + f.root)) {
     result.draft = control(q, "draft:" + f.root) === "yes";
     result.discussion = tracked(q, result);
@@ -587,6 +599,29 @@ export function validatePatch(t: Task, patch: string) {
   return candidate(t, patch);
 }
 function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
+  if (f.stage === "redraft-review" || f.stage === "redraft-repair") {
+    const dest = target(q, t, f),
+      api = github(t.project, active);
+    const tip = trustedTip(t.project);
+    if (
+      !f.pr ||
+      dest.draft !== false ||
+      !eligible(q, t, f) ||
+      candidate(t, sealedPatch(t, f.digest!)).tree !== f.tree
+    )
+      throw Error("Invalid review request");
+    guards(t.project);
+    inspect({ ...dest, base: tip }, api, t.base);
+    stage(q, f, "publishing");
+    toggle({ ...dest, base: tip }, api, true, t.base);
+    save(q, "draft:" + f.root, "yes");
+    stage(
+      q,
+      { ...f, stage: "publishing" },
+      f.stage === "redraft-review" ? "refresh" : "repair",
+    );
+    return;
+  }
   if (
     (f.stage === "draft" || f.stage === "publish" || f.stage === "ci") &&
     trustedTip(t.project) !== t.base
@@ -595,7 +630,7 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
       const api = github(t.project, active);
       const dest = { ...target(q, t, f), base: trustedTip(t.project) };
       stage(q, f, "publishing");
-      toggle(dest, api, true);
+      toggle(dest, api, true, t.base);
       save(q, "draft:" + f.root, "yes");
       stage(q, { ...f, stage: "publishing" }, "refresh");
     } else stage(q, f, "refresh");
@@ -971,6 +1006,40 @@ export function feedbackContext(q: Queue, t: Task) {
           .join("\n")
     : "";
 }
+// Only host-authored status text goes here. Never reflect comment bodies,
+// job IDs, private review reports, or error strings into a public receipt.
+export function queueNotice(q: Queue, root: string, message: string) {
+  const key = "pr-notice:" + root;
+  save(
+    q,
+    key,
+    [control(q, key), message].filter(Boolean).join("\n\n").slice(-4000),
+  );
+}
+function sendNotice(q: Queue, dest: Target, api: Endpoint) {
+  const key = "pr-notice:" + dest.root,
+    message = control(q, key);
+  if (!message || control(q, "ambiguous-notice:" + dest.root)) return;
+  inspect(dest, api);
+  // Reserve before submitting. Interrupted writes require reconciliation.
+  const reserved = q.tx(() => {
+    if (
+      !q.db
+        .prepare("DELETE FROM controls WHERE name=? AND value=?")
+        .run(key, message).changes
+    )
+      return false;
+    q.db
+      .prepare("INSERT INTO controls VALUES(?,?)")
+      .run("ambiguous-notice:" + dest.root, message);
+    return true;
+  });
+  if (!reserved) return;
+  postReview(q, dest, api, message, []);
+  q.db
+    .prepare("DELETE FROM controls WHERE name=?")
+    .run("ambiguous-notice:" + dest.root);
+}
 export function ingestFeedback(
   q: Queue,
   t: Task,
@@ -1029,13 +1098,13 @@ export function ingestFeedback(
               stage(q, f, "publish");
           } else if (
             f.stage === "held" &&
-            dest.draft &&
+            (dest.draft || cmd !== "retry" || tip !== t.base) &&
             eligible(q, t, f) &&
             !control(q, "ambiguous:" + f.job)
           ) {
             if (cmd === "review" || cmd === "retry") {
               save(q, "rereview:" + t.id, f.head!);
-              stage(q, f, "refresh");
+              stage(q, f, dest.draft ? "refresh" : "redraft-review");
               outcome = "verification and review queued";
             } else if (
               tip === t.base &&
@@ -1061,7 +1130,8 @@ export function ingestFeedback(
                     "Address specific outstanding review feedback only. Block if unclear.",
                   t.id,
                 );
-              stage(q, f, "repair");
+              save(q, "requested-repair:" + t.id, f.head!);
+              stage(q, f, dest.draft ? "repair" : "redraft-repair");
               outcome = "repair queued";
             }
           } else if (
@@ -1079,6 +1149,23 @@ export function ingestFeedback(
           }
         }
         changed ||= outcome !== "rejected";
+        queueNotice(
+          q,
+          f.root,
+          "Command /conductor " +
+            cmd +
+            " — " +
+            outcome +
+            "." +
+            (outcome === "resumed" && f.stage === "held"
+              ? " The operator pause is lifted. The existing review hold and repair budget are unchanged."
+              : "") +
+            (outcome === "rejected"
+              ? tip !== t.base
+                ? " Main has moved. Request /conductor review for fresh verification."
+                : " Check the current hold, review status and repair budget."
+              : ""),
+        );
         q.event(
           t.id,
           "GitHub @richard-berg " + cmd + " on " + f.head + " — " + outcome,
@@ -1096,19 +1183,70 @@ export function ingestFeedback(
     }
   });
 }
-function poll(q: Queue, t: Task, f: Flow, active: () => boolean) {
+export function poll(q: Queue, t: Task, f: Flow, active: () => boolean) {
   const api = github(t.project, active),
     dest = target(q, t, f);
   const p = api<import("./publisher.ts").Pull>("pulls/" + f.pr);
   const currentBase = p.base.sha;
-  const items = activity(p, api),
-    fresh = untracked(q, dest, items);
   const report =
     f.stage === "held" &&
     dest.draft &&
     !control(q, "reported:" + t.id) &&
     !!q.db.prepare("SELECT 1 FROM jobs WHERE id=? AND status='held'").get(t.id);
-  if (!fresh.length && !report) return;
+  if (
+    f.stage === "held" &&
+    (p.mergeable === false || p.mergeable_state === "dirty") &&
+    control(q, "dirty:" + f.root) !== f.head
+  ) {
+    queueNotice(
+      q,
+      f.root,
+      "GitHub reports a conflict with main. This PR stays on hold. A new review requires reconciliation and fresh verification. No repair has been authorized by this notice.",
+    );
+    save(q, "dirty:" + f.root, f.head!);
+  }
+  if (
+    f.stage === "held" &&
+    dest.draft &&
+    control(q, "waiting:" + f.root) !== f.head &&
+    q.db
+      .prepare(
+        "SELECT 1 FROM events WHERE job=? AND time>=? AND detail LIKE 'Review passed. Waiting for operator approval%'",
+      )
+      .get(t.id, f.updated)
+  ) {
+    queueNotice(
+      q,
+      f.root,
+      "Independent review passed. Use /conductor approve to authorize readiness on this verified revision. If main has moved, request /conductor review first. CI and merge protections still apply.",
+    );
+    save(q, "waiting:" + f.root, f.head!);
+  }
+  const cache = "seen:" + f.root;
+  const marker = JSON.stringify([
+    p.updated_at,
+    p.head.sha,
+    p.base.sha,
+    p.comments,
+    p.review_comments,
+    p.state,
+    p.draft,
+    Math.floor(Date.now() / 600000),
+  ]);
+  const notice = control(q, "pr-notice:" + f.root);
+  if (
+    f.stage === "held" &&
+    p.updated_at &&
+    !report &&
+    !notice &&
+    control(q, cache) === marker
+  )
+    return;
+  const fresh = untracked(q, dest, activity(p, api));
+  if (!fresh.length && !report && !notice) {
+    if (f.stage === "held") save(q, cache, marker);
+    return;
+  }
   const live = { ...dest, base: currentBase, discussion: () => {} };
   inspect(live, api);
   const rev = q.db
@@ -1120,10 +1258,19 @@ function poll(q: Queue, t: Task, f: Flow, active: () => boolean) {
     throw Error("Unexpected published tree");
   if (fresh.length) {
     const tip = trustedTip(t.project);
-    if (tip !== currentBase) throw Error("Main advanced");
+    // GitHub keeps the recorded base on a stale or conflicting PR. Pauses
+    // and review requests remain valid, but approvals and repairs still
+    // require the independently verified current main in ingestFeedback.
+    if (tip !== currentBase && currentBase !== t.base)
+      throw Error("Unexpected PR base");
     ingestFeedback(q, t, f, dest, tip, Number(rev.created), fresh, active);
-    return;
   }
+  if (control(q, "pr-notice:" + f.root)) {
+    if (currentBase !== t.base && currentBase !== trustedTip(t.project))
+      throw Error("Unexpected PR base");
+    sendNotice(q, { ...dest, base: currentBase }, api);
+  }
+  if (fresh.length) return;
   if (
     report &&
     !control(q, "freeze:" + f.root) &&
@@ -1264,10 +1411,21 @@ export function advance(
     }
     try {
       if (
-        !["draft", "publish", "repair", "ci", "sync"].includes(f.stage) ||
+        ![
+          "draft",
+          "publish",
+          "repair",
+          "ci",
+          "sync",
+          "redraft-review",
+          "redraft-repair",
+        ].includes(f.stage) ||
         row.status !==
           (f.stage === "repair"
-            ? "held"
+            ? control(q, "requested-repair:" + f.job) === f.head &&
+              row.status === "ready"
+              ? "ready"
+              : "held"
             : f.stage === "draft" || f.stage === "sync"
               ? "review"
               : "ready")

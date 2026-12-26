@@ -97,6 +97,7 @@ import {
   onOutcome,
   type Decision,
 } from "./delivery.ts";
+import { migratePull } from "./migrate.ts";
 import { recheckHeld, openHeld } from "./backfill.ts";
 import { notify } from "./notify.ts";
 import { githubReport } from "./github.ts";
@@ -385,6 +386,17 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
   }
 }
 async function main() {
+  if (command === "migrate-pr" && arg && process.argv.length === 5) {
+    console.log(
+      migratePull(
+        db,
+        arg,
+        Number(process.argv[4]),
+        () => !stopped() && deliveryEnabled(),
+      ),
+    );
+    return;
+  }
   if (
     (command === "recheck-held" || command === "draft-held") &&
     arg &&

@@ -1,4 +1,4 @@
-import { author } from "./identity.ts";
+import { author, operator } from "./identity.ts";
 import {
   digest,
   inspect,
@@ -8,7 +8,7 @@ import {
 } from "./publisher.ts";
 import type { Queue } from "./state.ts";
 import { prose } from "./publication.ts";
-export const operator = 23229242;
+export { operator };
 type Comment = {
   id: number;
   user: { id: number; login: string; type: string };
@@ -109,8 +109,13 @@ export function tracked(q: Queue, t: Target) {
       throw Error("Unprocessed GitHub feedback");
   };
 }
-export function toggle(t: Target, api: Endpoint, draft: boolean) {
-  const p = inspect(t, api);
+export function toggle(
+  t: Target,
+  api: Endpoint,
+  draft: boolean,
+  previousBase?: string,
+) {
+  const p = inspect(t, api, previousBase);
   if (!p.node_id) throw Error("Missing PR node");
   const action = draft
     ? "convertPullRequestToDraft"
