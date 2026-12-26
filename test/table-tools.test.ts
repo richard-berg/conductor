@@ -37,3 +37,42 @@ test("filter across displayed GitHub links and raw values before sorting", () =>
   assert.deepEqual(select(records, "ready #9", null, 1), []);
   assert.deepEqual(select(records, "  ", null, 1), records);
 });
+
+test("tables page ten filtered rows at a time and clamp after a refresh", () => {
+  const paginate = runInNewContext(script + "\ntableTools.paginate") as (
+    rows: typeof records,
+    page: number,
+  ) => { items: typeof records; index: number; start: number };
+  const many = Array.from({ length: 31 }, (_, i) => ({
+    values: [i],
+    search: i % 3 ? "match" : "other",
+  }));
+  const filtered = select(many, "match", 0, -1);
+  assert.equal(filtered.length, 20);
+  assert.deepEqual(paginate(filtered, 0).items, filtered.slice(0, 10));
+  assert.deepEqual(paginate(filtered, 1).items, filtered.slice(10));
+  assert.equal(paginate(filtered, 2).index, 1);
+  assert.equal(paginate(many, 3).items.length, 1);
+  assert.equal(paginate([], 1).index, 0);
+});
+
+test("activity column help covers the visible headers and explains token subsets", () => {
+  const help = runInNewContext(
+    readFileSync(new URL("../src/dashboard-help.js", import.meta.url), "utf8") +
+      "\ndashboardHelp",
+  ) as {
+    column: (name: string, key: string) => string;
+  };
+  const page = readFileSync(
+    new URL("../src/activity.html", import.meta.url),
+    "utf8",
+  );
+  const headers = Array.from(page.matchAll(/<th>([^<]+)<\/th>/g), (m) =>
+    m[1]!.toLowerCase(),
+  );
+  assert.ok(headers.length > 0);
+  for (const name of headers)
+    assert.ok(help.column("Activity log", name), name);
+  assert.match(help.column("Activity log", "cached"), /included in input/);
+  assert.match(help.column("Activity log", "reasoning"), /within output/);
+});

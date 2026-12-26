@@ -76,3 +76,157 @@ th button.sort-column:hover {
 tbody tr:hover {
   background: #1a2f40;
 }
+
+[hidden] {
+  display: none !important;
+}
+header,
+nav,
+.page-heading,
+.brand,
+.range {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+header,
+.page-heading {
+  justify-content: space-between;
+}
+header {
+  border-bottom: 1px solid #263747;
+  padding: 18px 0;
+  margin-bottom: 24px;
+  font: 14px/1.45 system-ui;
+}
+nav {
+  gap: 20px;
+}
+nav a {
+  color: #a0b5c7;
+  text-decoration: none;
+}
+nav a[aria-current],
+nav a:hover {
+  color: #64dfc0;
+}
+nav a[aria-current] {
+  font-weight: 650;
+}
+.brand {
+  gap: 9px;
+  font-size: 18px;
+  letter-spacing: -0.55px;
+  padding-right: 20px;
+  border-right: 1px solid #263747;
+}
+.brand i {
+  width: 4px;
+  height: 21px;
+  border-radius: 2px;
+  margin: 0 7px;
+  background: #64dfc0;
+  box-shadow:
+    -7px 4px 0 -0.5px #6f9afc,
+    7px -3px 0 -0.5px #ab91ff;
+}
+#period {
+  font-size: 13px;
+  color: #a0b5c7;
+  margin: 3px 0 0;
+}
+.range {
+  gap: 0;
+  border: 1px solid #354a60;
+  border-radius: 8px;
+  padding: 3px;
+  background: #131f2d;
+}
+.range button {
+  background: none;
+  border: 0;
+  border-radius: 6px;
+  color: #a0b5c7;
+  padding: 6px clamp(9px, 2vw, 15px);
+  font: 550 14px system-ui;
+}
+.range button:hover,
+.range [aria-pressed="true"] {
+  color: #64dfc0;
+  background: #204340;
+}
+.table-wrap {
+  overflow: auto;
+}
+.table-wrap th {
+  white-space: nowrap;
+}
+.scope {
+  display: inline-block;
+  vertical-align: middle;
+  margin-left: 10px;
+  color: #a0b5c7;
+  font: 12px system-ui;
+  letter-spacing: normal;
+}
+button.info {
+  vertical-align: middle;
+  border: 1px solid #547388;
+  border-radius: 50%;
+  background: transparent;
+  padding: 0;
+  width: 20px;
+  height: 20px;
+  margin-left: 6px;
+  font:
+    bold 14px Georgia,
+    serif;
+  color: #a6c6d9;
+  text-align: center;
+  text-transform: none;
+}
+button.info:hover,
+button.info:focus-visible {
+  color: #85ead6;
+  border-color: currentColor;
+}
+.explanation {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  max-height: calc(100dvh - 24px);
+  width: min(340px, calc(100vw - 32px));
+  padding: 16px;
+  border: 1px solid #476579;
+  border-radius: 10px;
+  background: #1c3041;
+  color: #e1edf5;
+  box-shadow: 0 8px 30px #0008;
+  font: 14px/1.5 system-ui;
+  letter-spacing: normal;
+  text-align: left;
+  text-transform: none;
+  white-space: normal;
+}
+.explanation strong {
+  display: block;
+  margin-bottom: 5px;
+  color: #85ead6;
+}
+.explanation p {
+  margin: 8px 0 0;
+  color: #bfd5e4;
+}
+@media (max-width: 650px) {
+  nav {
+    gap: 10px 14px;
+  }
+  .brand {
+    width: 100%;
+    border: 0;
+  }
+  .table-tools {
+    gap: 6px;
+  }
+}

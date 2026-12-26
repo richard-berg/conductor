@@ -3,7 +3,7 @@
   <meta charset="utf-8" /><meta
     name="viewport"
     content="width=device-width,initial-scale=1"
-  /><title>Conductor • Operations</title>
+  /><title>Conductor</title>
   <style>
     * {
       box-sizing: border-box;
@@ -13,25 +13,14 @@
       color: #e6edf2;
       font: 15px system-ui;
       margin: auto;
-      max-width: 1460px;
-      padding: clamp(16px, 2.3vw, 34px);
+      max-width: 1510px;
+      padding: 0 clamp(16px, 4vw, 62px) 40px;
     }
-    header,
     .row {
       display: flex;
       align-items: center;
       flex-wrap: wrap;
       gap: 12px;
-    }
-    header {
-      justify-content: space-between;
-    }
-    header a {
-      color: #85ead6;
-      font-size: 15px;
-      letter-spacing: normal;
-      font-weight: 500;
-      text-underline-offset: 4px;
     }
     h1 {
       font-size: 28px;
@@ -318,15 +307,11 @@
         monospace;
       margin: 10px 0 0;
     }
-    .table-wrap {
-      overflow: auto;
-    }
+
     .table-wrap td:first-child {
       min-width: 155px;
     }
-    .table-wrap th {
-      white-space: nowrap;
-    }
+
     .empty {
       padding: 20px;
       line-height: 1.6;
@@ -404,9 +389,7 @@
     #profiles strong {
       font-weight: 550;
     }
-    header a {
-      margin-left: 14px;
-    }
+
     @media (max-width: 850px) {
       #profiles {
         display: none;
@@ -417,9 +400,6 @@
       #stats {
         grid-template-columns: repeat(2, minmax(0, 1fr));
       }
-      header a {
-        margin-left: 0;
-      }
 
       #focus h2 {
         font-size: 20px;
@@ -428,7 +408,7 @@
       #next {
         max-height: min(60vh, 450px);
       }
-      header h1 {
+      h1 {
         font-size: 24px;
       }
       #controls {
@@ -444,32 +424,48 @@
   </style>
   <link rel="stylesheet" href="/table-tools.css" />
   <header>
-    <h1>
-      Conductor <small> / Operations</small>
-      <a href="/activity">Token activity →</a>
-    </h1>
+    <nav aria-label="Dashboard">
+      <strong class="brand"><i></i>Conductor</strong>
+      <a href="/">Throughput &amp; queueing</a>
+      <a href="/projects">Project status</a>
+      <a href="/activity">Token activity</a>
+    </nav>
     <div id="status">Connecting…</div>
   </header>
-  <div id="error" role="alert"></div>
-  <div id="focus">
-    <section aria-labelledby="liveHeading">
-      <h2 id="liveHeading">Building now <b id="liveCount">–</b></h2>
-      <div id="live"></div>
-      <div id="profiles"></div>
-    </section>
-    <section aria-labelledby="nextHeading">
-      <h2 id="nextHeading">Up next <b id="nextCount">–</b></h2>
-      <div id="next"></div>
-    </section>
+  <div class="page-heading">
+    <div>
+      <h1 id="pageTitle">Throughput &amp; queueing</h1>
+      <p id="period"></p>
+    </div>
+    <div class="range" role="group" aria-label="Time range"></div>
   </div>
-  <div id="capacity"></div>
-  <div id="stats" class="row"></div>
-  <div id="controls" class="row"></div>
-  <small
-    >Pausing a project lets active turns finish and suspends new dispatch and
-    delivery. Model · gpt-6.3-astra</small
-  >
+  <div id="error" role="alert"></div>
+  <div id="throughput" hidden>
+    <div id="focus">
+      <section aria-labelledby="liveHeading">
+        <h2 id="liveHeading">Building now <b id="liveCount">–</b></h2>
+        <div id="live"></div>
+        <div id="profiles"></div>
+      </section>
+      <section aria-labelledby="nextHeading">
+        <h2 id="nextHeading">Up next <b id="nextCount">–</b></h2>
+        <div id="next"></div>
+      </section>
+    </div>
+    <div id="capacity"></div>
+    <div id="stats" class="row"></div>
+    <small id="sampling"></small>
+  </div>
+  <div id="projectStatus" hidden>
+    <div id="controls" class="row"></div>
+    <small
+      >Pausing a project lets active turns finish and suspends new dispatch and
+      delivery. Model · gpt-6.3-astra</small
+    >
+  </div>
   <main></main>
+  <script nonce="NONCE_VALUE" src="/dashboard-help.js"></script>
+  <script nonce="NONCE_VALUE" src="/dashboard-window.js"></script>
   <script nonce="NONCE_VALUE" src="/table-tools.js"></script>
   <script nonce="NONCE_VALUE" src="/github-links.js"></script>
   <script nonce="NONCE_VALUE">
@@ -480,6 +476,11 @@
       if (cls) e.className = cls;
       return e;
     }
+    const projectsPage = location.pathname === "/projects";
+    $("throughput").hidden = projectsPage;
+    $("projectStatus").hidden = !projectsPage;
+    if (projectsPage) $("pageTitle").textContent = "Project status";
+    document.title = $("pageTitle").textContent + " · Conductor";
     let state;
     function reference(key) {
       return Object.hasOwn(state.references, key)
@@ -656,7 +657,7 @@
         el("h3", "Worker profiles"),
         ...s.accounts.map((a) => {
           const node = el("div");
-          node.title = a.lastKnown + " remaining";
+
           node.append(
             el("small", a.lane),
             el(
@@ -791,68 +792,32 @@
               };
         });
     }
-    // Keep inputs and column buttons mounted through polling, so focus,
-    // partially typed searches and scroll positions survive updates.
     const panels = new Map();
-    function makeTable(name) {
-      const box = el("section"),
-        bar = el("div", null, "table-heading"),
-        toolbar = el("div"),
-        scroll = el("div", null, "table-wrap"),
-        t = el("table"),
-        head = el("thead"),
-        body = el("tbody"),
-        empty = el("small");
-      t.setAttribute("aria-label", name);
-      bar.append(el("h2", name), toolbar);
-      t.append(head, body);
-      scroll.append(t);
-      box.append(bar, scroll, empty);
-      let columns = [],
-        records = [];
-      const controls = tableTools.create(name, toolbar, draw);
-      function draw() {
-        const matches = controls.rows(records);
-        body.replaceChildren(...matches.map((r) => r.item));
-        empty.hidden = matches.length > 0;
-        empty.textContent = records.length
-          ? "No matching rows."
-          : "Nothing here right now.";
-        t.hidden = !records.length;
-      }
-      return {
-        box,
-        update(rows) {
-          if (rows.length && !columns.length) {
-            columns = Object.keys(rows[0]);
-            const row = el("tr");
-            for (const key of columns)
-              row.append(el("th", key.replace(/([a-z])([A-Z])/g, "$1 $2")));
-            head.append(row);
-            controls.headers(row.cells);
-          }
-          records = rows.map((row) => {
-            const item = el("tr"),
-              values = [],
-              labels = [];
-            for (const key of columns) {
-              const v = row[key],
-                td = cell(row, key, v);
-              item.append(td);
-              labels.push(td.textContent);
-              if (["job", "change", "evidence"].includes(key) && reference(v)) {
-                values.push(reference(v).title);
-                labels.push(v);
-              } else values.push(v);
-            }
-            return { item, values, search: labels.join(" ") };
-          });
-          draw();
-        },
-      };
+    function record(item, keys) {
+      const labels = [];
+      const values = keys.map((key) => {
+        const v = item[key];
+        if (["job", "change", "evidence"].includes(key) && reference(v)) {
+          const ref = reference(v);
+          labels.push(
+            v,
+            ref.issue ? "#" + ref.issue : "",
+            ref.pr ? "PR #" + ref.pr : "",
+            ref.base,
+          );
+          return ref.title;
+        }
+        if (key === "pr") labels.push(v == null ? "No PR" : "PR #" + v);
+        if (key === "issue") labels.push(v == null ? "No issue" : "#" + v);
+        if (key === "lastVerified" && v)
+          labels.push(new Date(v).toLocaleString());
+        return v;
+      });
+      return { item, values, search: labels.join(" ") };
     }
     function table(name, rows) {
-      if (!panels.has(name)) panels.set(name, makeTable(name));
+      if (!panels.has(name))
+        panels.set(name, tableTools.grid(name, record, cell));
       const panel = panels.get(name);
       panel.update(rows);
       return panel.box;
@@ -866,91 +831,111 @@
           main.insertBefore(box, main.children[i] || null);
       });
     }
+    let request = 0;
     async function load() {
+      const id = ++request;
       try {
-        const s = await (await fetch("/state")).json();
+        const response = await fetch(
+          "/state?minutes=" + dashboardWindow.minutes,
+        );
+        if (!response.ok) throw Error();
+        const s = await response.json();
+        if (id !== request) return;
+        if (state && state.now - state.since !== s.now - s.since)
+          for (const panel of panels.values()) panel.firstPage();
+        dashboardWindow.period(s.now);
         const focused = document.activeElement;
         const focusKey = focused?.href || focused?.getAttribute("aria-label");
         state = s;
-        focusWork(s);
+
         $("status").textContent = [
           s.version,
           s.paused ? "Paused" : s.service,
           s.delivery ? "Delivery on" : "Delivery off",
           new Date().toLocaleTimeString(),
         ].join("   ·   ");
-        $("stats").replaceChildren(
-          ...Object.entries({
-            "Idle minutes": s.report.idleMinutes,
-            "Active or queued · 24h":
-              s.report.availablePercent == null
-                ? "–"
-                : s.report.availablePercent + "%",
-            "Build starts / claims":
-              s.report.modelStarts + " / " + s.report.buildClaims,
-            "Green / resolved CI":
-              s.report.ciGreen + " / " + s.report.ciResolved,
-            Merged: s.merged,
-            "Median start to merge": s.median == null ? "–" : s.median + " min",
-            "First review approval": s.reviews
-              ? Math.round((100 * s.approved) / s.reviews) + "%"
-              : "–",
-            Unread: s.unread,
-          }).map(([k, v]) => {
-            let d = el("div", null, "tile");
-            d.append(el("small", k), el("strong", v));
-            return d;
-          }),
-        );
-        $("controls").replaceChildren(
-          ...s.projects.map((p) => {
-            const group = el("div", null, "project"),
-              repo = repoFor(p.name);
-            group.append(
-              github.link(repo, p.name),
-              p.board ? github.board(repo, p.board) : github.ready(repo),
-              el(
-                "small",
-                p.mode === "observe" ? "Observation only" : p.autonomy,
-              ),
-            );
-            if (p.mode === "observe") return group;
-            let a = p.paused ? "resume" : "pause";
-            let b = el("button", a, p.paused ? "pause" : "");
-            b.onclick = async () => {
-              b.disabled = true;
-              let r = await fetch("/" + a + "/" + p.name, {
-                method: "POST",
-                headers: { "x-control": "NONCE_VALUE" },
-              });
-              if (r.ok) load();
-              else $("error").textContent = "Reload to renew controls";
-            };
-            b.setAttribute("aria-label", a + " " + p.name);
-            group.append(b);
-            return group;
-          }),
-        );
-        showTables(
-          table("Decisions", s.report.decisions),
-          table("Delivery by project · 24h", s.report.portfolio),
-          ...(s.ciBlocks.length
-            ? [table("New PRs paused by repeated CI failures", s.ciBlocks)]
-            : []),
-          table("Delivery · last 24 hours", s.report.results),
-          table("Pull requests", deliveryRows(s.deliveryQueue, true)),
-          table(
-            "Changes without a recorded PR",
-            deliveryRows(s.deliveryQueue, false),
-          ),
-          table("Execution", s.jobs),
-          table("Subscription headroom", s.accounts),
-          table("Planned work", s.plans),
-          table("Board intake", s.intake),
-          table("Delivery outcomes", s.metrics),
-          table("Capacity and reconciliation", s.waiting),
-          table("Operator inbox", s.alerts),
-        );
+        if (!projectsPage) {
+          focusWork(s);
+          $("sampling").textContent =
+            "Active or queued counts minutes with running work or a build reserve, across " +
+            s.report.observedMinutes.toLocaleString() +
+            " observed minutes. Idle time and unread notices are live.";
+          $("stats").replaceChildren(
+            ...Object.entries({
+              "Idle minutes now": s.report.idleMinutes,
+              "Active or queued":
+                s.report.availablePercent == null
+                  ? "–"
+                  : s.report.availablePercent + "%",
+              "Build starts / claims":
+                s.report.modelStarts + " / " + s.report.buildClaims,
+              "Green / resolved CI":
+                s.report.ciGreen + " / " + s.report.ciResolved,
+              Merged: s.merged,
+              "Median start to merge":
+                s.median == null ? "–" : s.median + " min",
+              "First review approval": s.reviews
+                ? Math.round((100 * s.approved) / s.reviews) + "%"
+                : "–",
+              "Unread now": s.unread,
+            }).map(([k, v]) => {
+              let d = el("div", null, "tile");
+              d.append(el("small", k), el("strong", v));
+              return d;
+            }),
+          );
+          showTables(
+            table("Execution", s.jobs),
+            table("Delivery outcomes", s.metrics),
+            table("Capacity and reconciliation", s.waiting),
+          );
+        } else {
+          $("controls").replaceChildren(
+            ...s.projects.map((p) => {
+              const group = el("div", null, "project"),
+                repo = repoFor(p.name);
+              group.append(
+                github.link(repo, p.name),
+                p.board ? github.board(repo, p.board) : github.ready(repo),
+                el(
+                  "small",
+                  p.mode === "observe" ? "Observation only" : p.autonomy,
+                ),
+              );
+              if (p.mode === "observe") return group;
+              let a = p.paused ? "resume" : "pause";
+              let b = el("button", a, p.paused ? "pause" : "");
+              b.onclick = async () => {
+                b.disabled = true;
+                let r = await fetch("/" + a + "/" + p.name, {
+                  method: "POST",
+                  headers: { "x-control": "NONCE_VALUE" },
+                });
+                if (r.ok) load();
+                else $("error").textContent = "Reload to renew controls";
+              };
+              b.setAttribute("aria-label", a + " " + p.name);
+              group.append(b);
+              return group;
+            }),
+          );
+          showTables(
+            table("Decisions", s.report.decisions),
+            table("Delivery by project", s.report.portfolio),
+            ...(s.ciBlocks.length
+              ? [table("New PRs paused by repeated CI failures", s.ciBlocks)]
+              : []),
+            table("Delivery results", s.report.results),
+            table("Pull requests", deliveryRows(s.deliveryQueue, true)),
+            table(
+              "Changes without a recorded PR",
+              deliveryRows(s.deliveryQueue, false),
+            ),
+            table("Planned work", s.plans),
+            table("Board intake", s.intake),
+            table("Operator inbox", s.alerts),
+          );
+        }
         if (focusKey && !focused.isConnected)
           Array.from(document.querySelectorAll("a,button,summary"))
             .find(
@@ -960,10 +945,15 @@
             ?.focus({ preventScroll: true });
         $("error").textContent = "";
       } catch {
-        $("error").textContent =
-          "Connection lost. Displaying the last snapshot.";
+        if (id !== request) return;
+        $("error").textContent = state
+          ? "Connection lost. Showing the last successful window (" +
+            (state.now - state.since) / 60000 +
+            " min)."
+          : "Dashboard unavailable. Retrying…";
       }
     }
+    dashboardWindow.init(load);
     load();
     setInterval(load, 5000);
   </script>

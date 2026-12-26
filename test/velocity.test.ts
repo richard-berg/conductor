@@ -262,6 +262,8 @@ test("dashboard is loopback-only, requires same-origin controls and never leaks 
     assert.ok(html.includes('href="/table-tools.css"'));
   }
   for (const [route, type] of [
+    ["/dashboard-window.js", "text/javascript"],
+    ["/dashboard-help.js", "text/javascript"],
     ["/table-tools.js", "text/javascript"],
     ["/table-tools.css", "text/css"],
   ] as const) {

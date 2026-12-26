@@ -320,6 +320,8 @@ export function dashboard(q: Queue, port = 43127) {
         req.method === "GET" &&
         (req.url === "/github-links.js" ||
           req.url === "/table-tools.js" ||
+          req.url === "/dashboard-help.js" ||
+          req.url === "/dashboard-window.js" ||
           req.url === "/table-tools.css")
       ) {
         res.setHeader(

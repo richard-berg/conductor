@@ -31,6 +31,15 @@ const tableTools = (() => {
       });
     return rows;
   }
+  const pageSize = 10;
+  function paginate(rows, page) {
+    const index = Math.max(
+      0,
+      Math.min(page, Math.ceil(rows.length / pageSize) - 1),
+    );
+    const start = index * pageSize;
+    return { index, start, items: rows.slice(start, start + pageSize) };
+  }
   function create(name, toolbar, change, initial = null) {
     const input = document.createElement("input");
     input.type = "search";
@@ -43,7 +52,21 @@ const tableTools = (() => {
     reset.textContent = "Reset";
     reset.setAttribute("aria-label", "Reset " + name);
     toolbar.classList.add("table-tools");
-    toolbar.append(input, status, reset);
+    function step(label, delta) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = label;
+      button.setAttribute("aria-label", label + " page of " + name);
+      button.onclick = () => {
+        page += delta;
+        change(column, direction);
+      };
+      return button;
+    }
+    let page = 0;
+    const prev = step("Previous", -1),
+      next = step("Next", 1);
+    toolbar.append(input, reset, prev, status, next);
     let headers = [],
       column = initial,
       direction = initial === null ? 1 : -1;
@@ -57,11 +80,13 @@ const tableTools = (() => {
         else th.removeAttribute("aria-sort");
       });
       reset.disabled =
+        page === 0 &&
         !input.value &&
         column === initial &&
         (column === null || direction === -1);
     }
     function setSort(index, order) {
+      page = 0;
       column = index;
       direction = order;
       sync();
@@ -72,6 +97,7 @@ const tableTools = (() => {
       setSort(initial, initial === null ? 1 : -1);
     }
     input.oninput = () => {
+      page = 0;
       sync();
       change(column, direction);
     };
@@ -80,7 +106,10 @@ const tableTools = (() => {
     return {
       clear,
       setSort,
-      headers(cells) {
+      firstPage() {
+        page = 0;
+      },
+      headers(cells, keys) {
         headers = Array.from(cells);
         headers.forEach((th, i) => {
           th.scope = "col";
@@ -93,19 +122,100 @@ const tableTools = (() => {
             "Sort " + name + " by " + th.textContent,
           );
           button.onclick = () => setSort(i, column === i ? -direction : 1);
+          const label = th.textContent;
           th.replaceChildren(button);
+          dashboardHelp.info(
+            th,
+            label,
+            dashboardHelp.column(name, keys?.[i] ?? label.toLowerCase()),
+          );
         });
         sync();
       },
-      rows(records) {
+      rows(records, onFiltered) {
         const result = select(records, input.value, column, direction);
-        const count = input.value
-          ? result.length + " / " + records.length
-          : String(records.length);
+        onFiltered?.(result);
+        const { index, start, items } = paginate(result, page);
+        page = index;
+        prev.hidden = next.hidden = result.length <= pageSize;
+        prev.disabled = page === 0;
+        next.disabled = start + items.length >= result.length;
+        const count =
+          (prev.hidden
+            ? ""
+            : start + 1 + "–" + (start + items.length) + " of ") +
+          result.length +
+          (input.value ? " / " + records.length : "");
         if (status.textContent !== count) status.textContent = count;
-        return result;
+        sync();
+        return items;
       },
     };
   }
-  return { select, create };
+  // Keep controls and headers mounted across polling. Build DOM rows only
+  // for the visible page, after searching and sorting the entire dataset.
+  function grid(name, record, cell) {
+    const make = (tag, cls) => {
+      const node = document.createElement(tag);
+      if (cls) node.className = cls;
+      return node;
+    };
+    const box = make("section"),
+      bar = make("div", "table-heading"),
+      heading = make("h2"),
+      toolbar = make("div"),
+      scroll = make("div", "table-wrap"),
+      table = make("table"),
+      head = make("thead"),
+      body = make("tbody"),
+      empty = make("small");
+    heading.textContent = name;
+    dashboardHelp.heading(heading, name);
+    table.setAttribute("aria-label", name);
+    bar.append(heading, toolbar);
+    table.append(head, body);
+    scroll.append(table);
+    box.append(bar, scroll, empty);
+    let keys = [],
+      records = [];
+    const controls = create(name, toolbar, draw);
+    function draw() {
+      const rows = controls.rows(records);
+      body.replaceChildren(
+        ...rows.map(({ item }) => {
+          const tr = make("tr");
+          for (const key of keys) tr.append(cell(item, key, item[key]));
+          return tr;
+        }),
+      );
+      empty.hidden = rows.length > 0;
+      empty.textContent = records.length
+        ? "No matching rows."
+        : "Nothing here right now.";
+      table.hidden = !records.length;
+    }
+    return {
+      box,
+      firstPage: controls.firstPage,
+      update(rows) {
+        if (rows.length && !keys.length) {
+          keys = Object.keys(rows[0]);
+          const tr = make("tr");
+          for (const key of keys) {
+            const th = make("th");
+            th.textContent = key
+              .replace(/([a-z])([A-Z])/g, "$1 $2")
+              .replace(/^pr(s?)$/, "PR$1")
+              .replace(/^github$/, "GitHub");
+            tr.append(th);
+          }
+          head.append(tr);
+          controls.headers(tr.cells, keys);
+        }
+        records = rows.map((row) => record(row, keys));
+        draw();
+      },
+    };
+  }
+  return { select, create, grid, paginate };
 })();

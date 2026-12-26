@@ -93,18 +93,25 @@ the model check is incomplete. Wait for fresh capacity before testing again.
 
 ### Continuous dispatch
 
-Open the [local console](http://127.0.0.1:43127) for the active version,
-per-project pause switches, cached meters, job phases, plans, delivery and
-alerts. Keep the loopback port private. Anyone using this Windows account
+Open [Throughput & queueing](http://127.0.0.1:43127/) for the active version,
+running jobs, queue and throughput. [Project status](http://127.0.0.1:43127/projects)
+has per-project pause switches, plans, decisions, pull requests and the
+operator inbox. Keep the loopback port private. Anyone using this Windows account
 can control dispatch. Read `node src/main.ts status` for the service pulse.
 Use `node src/main.ts stop` to stop new work and `node src/main.ts resume`
 to resume after a capacity check. A pause lets active jobs finish.
 
-The [token activity view](http://127.0.0.1:43127/activity) shows rolling
-windows from one hour through 30 days. Select a bar to inspect the runs
+Choose a rolling window of 1h, 5h, 24h, 7d or 30d at the top of any page.
+The selection follows dashboard links and is saved in bookmarks. Live tables
+show current readings regardless of the window. Tables marked **Window + open**
+or **Window + live** also keep outstanding work visible.
+
+[Token activity](http://127.0.0.1:43127/activity) shows subscription
+headroom and token usage. The provider sets each subscription's quota periods.
+Select a bar in the token chart to inspect the runs
 in that interval. A run is a Conductor job, one model in a Claude Code
 or Pi session, or an unmatched OpenRouter request. Usage is raw token volume, including cached
-input. Subscription headroom remains on Operations.
+input.
 
 - Conductor reads each job's local usage report after Codex exits, falling
   back to queue totals. Historical totals have no inferred breakdown.
@@ -236,7 +243,7 @@ prior initiatives. No current project opts into this level.
 
 ### Planning and feedback
 
-Open the [local dashboard](http://127.0.0.1:43127) or read
+Open [Project status](http://127.0.0.1:43127/projects) or read
 `data/morning.md` for decisions and results. The supervisor writes a rolling
 24-hour report every five minutes. `node src/main.ts report` prints current
 JSON. Active or queued time samples one minute at a time while the supervisor
@@ -257,11 +264,11 @@ the file list. The **Pull requests** table shows only numbered PRs.
 **Changes without a recorded PR** shows local work, review and publication
 status. **Execution** links each job to its issue, PR and base when known.
 
-Each table has its own filter and sortable headers. Search across displayed
-values with space-separated terms, click a heading again to reverse order,
-or use Reset to restore the original view. Filtering applies to the loaded
-rows. The activity log filters and sorts before pagination. Live refreshes
-preserve the current view.
+Select the **i** beside a table title or column to see what it measures
+and how to use it. Each table filters and sorts all matching rows before
+showing ten per page. Search with space-separated terms, click a column
+again to reverse order, or use Reset to restore the original view.
+Live refreshes preserve the current view.
 
 The browser reads local state every five seconds. Two windowless checks run
 once a minute while the supervisor is enabled, even with an empty queue.

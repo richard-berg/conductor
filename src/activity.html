@@ -28,57 +28,18 @@
           sans-serif;
         font-variant-numeric: tabular-nums;
       }
-      header,
-      nav,
       .row,
       .filters,
       .key,
       .legend,
-      .range,
       .group {
         display: flex;
         align-items: center;
         gap: 12px;
         flex-wrap: wrap;
       }
-      header,
       .row {
         justify-content: space-between;
-      }
-      header {
-        border-bottom: 1px solid var(--line);
-        padding: 18px 0;
-        margin-bottom: 24px;
-      }
-      nav {
-        gap: 20px;
-      }
-      nav a {
-        color: var(--sub);
-        text-decoration: none;
-      }
-      nav b,
-      nav a:hover {
-        color: var(--mint);
-      }
-      .brand {
-        display: flex;
-        align-items: center;
-        gap: 9px;
-        font-size: 18px;
-        letter-spacing: -0.55px;
-        padding-right: 20px;
-        border-right: 1px solid var(--line);
-      }
-      .brand i {
-        width: 4px;
-        height: 21px;
-        border-radius: 2px;
-        margin: 0 7px;
-        background: var(--mint);
-        box-shadow:
-          -7px 4px 0 -0.5px #6f9afc,
-          7px -3px 0 -0.5px #ab91ff;
       }
       h1,
       h2,
@@ -139,25 +100,6 @@
       button:disabled {
         cursor: default;
         opacity: 0.45;
-      }
-      .range {
-        gap: 0;
-        border: 1px solid #354a60;
-        border-radius: 8px;
-        padding: 3px;
-        background: var(--panel);
-      }
-      .range button {
-        background: none;
-        border: 0;
-        color: var(--sub);
-        padding: 5px 15px;
-        font-weight: 550;
-      }
-      .range button:hover,
-      .range [aria-pressed="true"] {
-        color: var(--mint);
-        background: #204340;
       }
       .filters {
         margin: 16px 0;
@@ -252,6 +194,7 @@
         color: var(--mint);
       }
       .timeline,
+      #subscriptions,
       #runs,
       .rankings {
         margin-top: 14px;
@@ -379,6 +322,13 @@
         text-align: right;
         min-width: 43px;
       }
+      #subscriptions table {
+        text-align: left;
+      }
+      #subscriptions td {
+        font-family: inherit;
+        white-space: normal;
+      }
       #runs .row {
         margin-bottom: 12px;
       }
@@ -447,13 +397,6 @@
         }
       }
       @media (max-width: 650px) {
-        nav {
-          gap: 10px;
-        }
-        .brand {
-          padding-right: 10px;
-          font-size: 16px;
-        }
         .cards,
         .rankings {
           gap: 8px;
@@ -464,9 +407,6 @@
         .cards > div,
         section {
           padding: 13px;
-        }
-        .range button {
-          padding: 6px 13px;
         }
         .filters {
           gap: 6px;
@@ -495,22 +435,21 @@
   </head>
   <body>
     <header>
-      <nav>
-        <strong class="brand"><i></i>Conductor</strong><a href="/">Operations</a
-        ><b>Activity</b>
+      <nav aria-label="Dashboard">
+        <strong class="brand"><i></i>Conductor</strong>
+        <a href="/">Throughput &amp; queueing</a>
+        <a href="/projects">Project status</a>
+        <a href="/activity">Token activity</a>
       </nav>
       <span id="stamp" role="status">Connecting…</span>
     </header>
     <main>
-      <div class="row">
+      <div class="page-heading">
         <div>
-          <h1>Token activity</h1>
-          <p class="sub" id="period"></p>
+          <h1 id="pageTitle">Token activity</h1>
+          <p id="period"></p>
         </div>
-        <div class="range" aria-label="Time range">
-          <button>1h</button><button>5h</button><button>24h</button
-          ><button>7d</button><button>30d</button>
-        </div>
+        <div class="range" role="group" aria-label="Time range"></div>
       </div>
       <div class="filters">
         <select id="source" aria-label="Filter by harness"></select>
@@ -524,6 +463,7 @@
         <button id="reset">Reset filters</button>
       </div>
       <div class="cards" id="metrics"></div>
+      <div id="subscriptions"></div>
       <section id="workspace" hidden>
         <div class="row">
           <div class="group">
@@ -583,7 +523,7 @@
           </select>
         </div>
         <div class="scroll">
-          <table>
+          <table aria-label="Activity log">
             <thead>
               <tr>
                 <th>Latest</th>
@@ -608,9 +548,6 @@
         </div>
         <footer class="row">
           <span id="count"></span>
-          <div class="group">
-            <button id="prev">Previous</button><button id="next">Next</button>
-          </div>
         </footer>
       </section>
       <footer>
@@ -622,6 +559,8 @@
         unavailable.
       </footer>
     </main>
+    <script nonce="NONCE_VALUE" src="/dashboard-help.js"></script>
+    <script nonce="NONCE_VALUE" src="/dashboard-window.js"></script>
     <script nonce="NONCE_VALUE" src="/table-tools.js"></script>
     <script nonce="NONCE_VALUE" src="/github-links.js"></script>
     <script nonce="NONCE_VALUE">
@@ -690,21 +629,32 @@
         "#eab6c1",
         "#cdb36d",
       ];
-      const windows = {
-        "1h": [60, 5],
-        "5h": [300, 15],
-        "24h": [1440, 60],
-        "7d": [10080, 360],
-        "30d": [43200, 1440],
-      };
-      let range = "24h",
-        data = { jobs: [], now: Date.now() },
-        page = 0,
+      let data = { jobs: [], now: Date.now() },
         selection = null,
         visible = [],
         since,
         step;
-      const perPage = 15;
+      const subscriptions = tableTools.grid(
+        "Subscription headroom",
+        (item, keys) => ({
+          item,
+          values: keys.map((k) => item[k]),
+          search: item.lastVerified
+            ? new Date(item.lastVerified).toLocaleString()
+            : "",
+        }),
+        (row, key, v) =>
+          el(
+            "td",
+            v == null
+              ? "–"
+              : key === "lastVerified"
+                ? new Date(v).toLocaleString()
+                : v,
+          ),
+      );
+      $("subscriptions").append(subscriptions.box);
+      dashboardHelp.heading(document.querySelector("#runs h2"), "Activity log");
       function filters() {
         for (const [k, plural] of Object.entries(dimensions)) {
           const select = $(k),
@@ -723,15 +673,11 @@
         }
       }
       function change() {
-        page = 0;
+        logTools.firstPage();
         selection = null;
         render();
       }
-      for (const b of document.querySelectorAll(".range button"))
-        b.onclick = () => {
-          range = b.textContent;
-          change();
-        };
+      dashboardWindow.init(change);
       for (const k in dimensions) $(k).onchange = change;
       $("reset").onclick = () => {
         for (const k in dimensions) $(k).value = "";
@@ -786,7 +732,7 @@
           (stale ? "Refresh unavailable · " : "") +
           (workspace.at
             ? "Entire " +
-              range +
+              dashboardWindow.label +
               " window · " +
               number(rows.length - only.length) +
               " matched to Pi · " +
@@ -796,7 +742,7 @@
             : "No verified readings");
         const d = workspace.difference;
         $("comparison").textContent =
-          !workspace.at || range !== "30d"
+          !workspace.at || dashboardWindow.label !== "30d"
             ? ""
             : !d
               ? "Summary comparison unavailable"
@@ -822,7 +768,6 @@
               : order === -1 && index === 5
                 ? "tokens"
                 : "custom";
-          page = 0;
           logs();
         },
         0,
@@ -830,17 +775,9 @@
       logTools.headers(document.querySelectorAll("#runs th"));
       $("sort").onchange = () =>
         logTools.setSort($("sort").value === "at" ? 0 : 5, -1);
-      $("prev").onclick = () => {
-        page--;
-        logs();
-      };
-      $("next").onclick = () => {
-        page++;
-        logs();
-      };
       $("selection").onclick = () => {
         selection = null;
-        page = 0;
+        logTools.firstPage();
         chart();
         logs();
       };
@@ -1138,7 +1075,7 @@
           b.onmouseleave = b.onblur = hide;
           b.onclick = () => {
             selection = selection === bucket.t ? null : bucket.t;
-            page = 0;
+            logTools.firstPage();
             hide();
             for (const other of plot.querySelectorAll("button"))
               other.setAttribute(
@@ -1197,12 +1134,15 @@
             labels[14] = j.usd == null ? "–" : dollars(j.usd);
             return { item: j, values, labels, search: labels.join(" ") };
           }),
+          (matches) => {
+            $("count").textContent = matches.length
+              ? number(matches.length) +
+                " matching runs · " +
+                number(sum(matches, (r) => r.item.tokens)) +
+                " tokens"
+              : "No matching runs";
+          },
         );
-        page = Math.max(
-          0,
-          Math.min(page, Math.ceil(rows.length / perPage) - 1),
-        );
-        const start = page * perPage;
         $("selection").hidden = selection == null;
         if (selection != null)
           $("selection").textContent =
@@ -1210,21 +1150,8 @@
             " – " +
             time(Math.min(selection + step, data.now)) +
             " ×";
-        $("prev").disabled = !page;
-        $("next").disabled = start + perPage >= rows.length;
-        $("count").textContent = rows.length
-          ? start +
-            1 +
-            "–" +
-            Math.min(start + perPage, rows.length) +
-            " of " +
-            rows.length +
-            " runs · " +
-            number(sum(rows, (r) => r.item.tokens)) +
-            " tokens"
-          : "No matching runs";
         $("log").replaceChildren(
-          ...rows.slice(start, start + perPage).map(({ item: j, labels }) => {
+          ...rows.map(({ item: j, labels }) => {
             const tr = el("tr");
             const projectCell = el("td");
             const repo = data.repositories[j.project];
@@ -1251,13 +1178,9 @@
         );
       }
       function render() {
-        const [minutes, interval] = windows[range];
-        since = data.now - minutes * 60000;
-        step = interval * 60000;
-        $("period").textContent =
-          stamp(since) + " – " + stamp(data.now) + " · Local time";
-        for (const b of document.querySelectorAll(".range button"))
-          b.setAttribute("aria-pressed", b.textContent === range);
+        since = data.now - dashboardWindow.minutes * 60000;
+        step = dashboardWindow.interval * 60000;
+        dashboardWindow.period(data.now);
         const keys = Object.keys(dimensions);
         for (const k of keys) {
           $(k).classList.toggle("active", !!$(k).value);
@@ -1350,6 +1273,7 @@
           const response = await fetch("/activity.json");
           if (!response.ok) throw Error();
           const next = await response.json();
+          subscriptions.update(next.accounts);
           await readSessions();
           const signature =
             Math.floor(next.now / 60000) +
