@@ -677,13 +677,18 @@
     if (projectsPage) $("pageTitle").textContent = "Project status";
     document.title = $("pageTitle").textContent + " · Conductor";
     let state;
+    function isRecord(value) {
+      return (
+        value !== null && typeof value === "object" && !Array.isArray(value)
+      );
+    }
     function reference(key) {
-      return Object.hasOwn(state.references, key)
+      return isRecord(state.references) && Object.hasOwn(state.references, key)
         ? state.references[key]
         : null;
     }
     function repoFor(project) {
-      return state.repositories[project];
+      return state.repositories?.[project];
     }
     function badges(node, repo, ref) {
       if (ref?.issue)
@@ -1013,29 +1018,197 @@
       });
       return { item, values, search: labels.join(" ") };
     }
-    function table(name, rows) {
-      if (!panels.has(name))
-        panels.set(name, tableTools.grid(name, record, cell));
-      const panel = panels.get(name);
-      panel.update(rows);
-      return panel.box;
+    const titles = dashboardHelp.titles;
+    const main = document.querySelector("main");
+    const panelError = "Some panels could not be rendered. Retrying…";
+
+    function warnPanel() {
+      // Local filters also repaint while offline. Keep the connection warning.
+      if (!$("error").textContent) $("error").textContent = panelError;
     }
-    function showTables(...boxes) {
-      const main = document.querySelector("main");
-      for (const old of Array.from(main.children))
-        if (!boxes.includes(old)) old.remove();
-      boxes.forEach((box, i) => {
-        if (main.children[i] !== box)
-          main.insertBefore(box, main.children[i] || null);
-      });
-    }
-    function renderProjects(raw) {
-      const s = issueView.filter(raw);
-      if (!s.projects.length) {
-        $("controls").replaceChildren();
-        showTables();
-        return;
+
+    function renderPanel(draw, fallback) {
+      try {
+        return draw();
+      } catch {
+        warnPanel();
+        if (fallback) return renderPanel(fallback);
       }
+    }
+
+    function failedTable(name, panel) {
+      const box = panel?.box ?? el("section");
+      // Remove stale rows from the page. A fully built grid can retain the
+      // user's filters and sorting until a successful refresh.
+      if (panel?.initialized) panel.content ??= Array.from(box.children);
+      else panels.delete(name);
+      box.textContent = "";
+      box.append(
+        el("h2", name),
+        el("p", "Could not render this table.", "held"),
+      );
+      return box;
+    }
+
+    function updateTable(panel, rows) {
+      if (!Array.isArray(rows)) throw Error();
+      panel.update(rows);
+      // The grid records its keys before creating the sort buttons. Only a
+      // successful nonempty update guarantees that its headers are complete.
+      if (rows.length) panel.initialized = true;
+      if (panel.content) {
+        panel.box.replaceChildren(...panel.content);
+        delete panel.content;
+      }
+    }
+
+    function showTables(reset, tables) {
+      const current = new Set(main.children);
+      const visible = new Set();
+      const updates = [];
+      // The order is fixed. Insert only missing sections, so a failed
+      // insertion leaves the tables on either side in place.
+      let before = null;
+      for (const [name, rows] of tables.reverse()) {
+        const panel = renderPanel(() => {
+          if (!panels.has(name))
+            panels.set(name, tableTools.grid(name, record, cell));
+          return panels.get(name);
+        });
+        renderPanel(() => {
+          const box = panel?.box ?? failedTable(name);
+          if (!current.has(box)) main.insertBefore(box, before);
+          before = box;
+          visible.add(box);
+          if (panel) updates.push([name, panel, rows]);
+        });
+      }
+
+      // Commit a range change only after the new layout has mounted.
+      if (reset && visible.size !== tables.length) {
+        for (const box of visible) if (!current.has(box)) box.remove();
+        throw Error();
+      }
+      for (const box of current) if (!visible.has(box)) box.remove();
+      if (reset) for (const panel of panels.values()) panel.firstPage();
+      for (const [name, panel, rows] of updates)
+        renderPanel(
+          () => updateTable(panel, rows()),
+          () => failedTable(name, panel),
+        );
+      return tables.length === 0 || visible.size > 0;
+    }
+
+    let issuesUnavailable = false;
+    function showIssueError() {
+      issuesUnavailable = true;
+      // Row replacement itself may have failed.
+      $("issueRows").textContent = "Could not render issue status.";
+      $("issueCount").textContent = "";
+      $("needsAttention").textContent = "Needs attention";
+    }
+
+    function validIssue(row) {
+      return (
+        typeof row.category === "string" &&
+        Array.isArray(row.evidence) &&
+        row.evidence.every((item) => item != null) &&
+        Array.isArray(row.blocked) &&
+        row.blocked.every((id) => typeof id === "string") &&
+        Array.isArray(row.last)
+      );
+    }
+
+    // projectIssues updates the checkboxes before painting the issue rows.
+    // If painting fails, restrict the other panels to checked registered
+    // projects without attempting a second paint.
+    function filterCheckedProjects(input, groups) {
+      const checked = new Set(
+        Array.from($("projectChoices").querySelectorAll("input"))
+          .filter((box) => box.checked)
+          .map((box) => box.value),
+      );
+      const projects = input.projects.filter((p) => checked.has(p.name));
+      const visible = new Set(projects.map((p) => p.name));
+      for (const [group, keys] of groups)
+        for (const key of keys)
+          group[key] = group[key].filter((row) => visible.has(row.project));
+      const alerts = input.alerts.filter((a) => {
+        const p = a.project || reference(a.job)?.project || a.job;
+        return visible.has(p) || projects.length === input.projects.length;
+      });
+      return { ...input, projects, alerts };
+    }
+
+    function filterProjects(raw) {
+      const input = { ...raw, report: { ...raw.report } };
+      // The shared filter reads all the lists together. Keep malformed lists
+      // out of that pass, then flag only their own tables as unavailable.
+      const groups = [
+        [input.report, ["decisions", "portfolio", "results"]],
+        [
+          input,
+          ["ciBlocks", "deliveryQueue", "reviewHistory", "plans", "intake"],
+        ],
+      ];
+      const invalid = [];
+      for (const [group, keys] of groups) {
+        for (const key of keys) {
+          const rows = group[key];
+          if (
+            Array.isArray(rows) &&
+            rows.every((r) => typeof r?.project === "string")
+          )
+            continue;
+          group[key] = [];
+          invalid.push([group, key]);
+        }
+      }
+
+      if (
+        !Array.isArray(input.alerts) ||
+        input.alerts.some(
+          (a) =>
+            !isRecord(a) ||
+            (a.job != null && typeof a.job !== "string") ||
+            (a.project != null && typeof a.project !== "string"),
+        )
+      ) {
+        input.alerts = [];
+        invalid.push([input, "alerts"]);
+      } else if (!isRecord(input.references)) {
+        // A job name alone cannot establish ownership without the map.
+        const names = new Set(input.projects.map((p) => p.name));
+        input.alerts = input.alerts.filter((a) => names.has(a.project));
+        if (input.alerts.length < raw.alerts.length) warnPanel();
+      }
+
+      const valid =
+        input.repositories &&
+        Array.isArray(input.issues) &&
+        input.issues.every((r) => typeof r?.project === "string");
+      if (!valid) input.issues = [];
+      const selected =
+        renderPanel(() => {
+          const filtered = issueView.filter(input);
+          // Qualified searches and later pages can skip malformed evidence.
+          // Validate all issues belonging to the selected projects.
+          const visible = new Set(filtered.projects.map((p) => p.name));
+          if (
+            !valid ||
+            input.issues.some((r) => visible.has(r.project) && !validIssue(r))
+          )
+            throw Error();
+          issuesUnavailable = false;
+          return filtered;
+        }, showIssueError) ?? filterCheckedProjects(input, groups);
+
+      for (const [group, key] of invalid)
+        (group === input ? selected : selected.report)[key] = null;
+      return selected;
+    }
+
+    function renderProjectControls(s) {
       $("controls").replaceChildren(
         ...s.projects.map((p) => {
           const group = el("div", null, "project"),
@@ -1062,63 +1235,103 @@
           return group;
         }),
       );
-      showTables(
-        table(
-          "Operator decisions",
-          s.report.decisions.filter((d) => d.category === "Decision"),
-        ),
-        table(
-          "Engineering follow-up",
-          s.report.decisions.filter((d) => d.category === "Engineering"),
-        ),
-        table("Delivery by project", s.report.portfolio),
-        ...(s.ciBlocks.length
-          ? [table("New PRs paused by repeated CI failures", s.ciBlocks)]
-          : []),
-        table("Delivery results", s.report.results),
-        table("Pull requests", deliveryRows(s.deliveryQueue, true)),
-        table("Review history", s.reviewHistory),
-        table(
-          "Changes without a recorded PR",
-          deliveryRows(s.deliveryQueue, false),
-        ),
-        table("Planned work", s.plans),
-        table("Board intake", s.intake),
-        table("Operator inbox", s.alerts),
-      );
     }
-    const issueView = projectsPage
-      ? projectIssues("NONCE_VALUE", () => renderProjects(state), load)
-      : null;
-    let request = 0;
-    async function load() {
-      const id = ++request;
-      try {
-        const response = await fetch(
-          "/state?minutes=" + dashboardWindow.minutes,
-        );
-        if (!response.ok) throw Error();
-        const s = await response.json();
-        if (id !== request) return;
-        if (state && state.now - state.since !== s.now - s.since)
-          for (const panel of panels.values()) panel.firstPage();
-        dashboardWindow.period(s.now);
-        const focused = document.activeElement;
-        const focusKey = focused?.href || focused?.getAttribute("aria-label");
-        state = s;
 
-        $("status").textContent = [
-          s.version,
-          s.paused ? "Paused" : s.service,
-          s.delivery ? "Delivery on" : "Delivery off",
-          new Date().toLocaleTimeString(),
-        ].join("   ·   ");
-        if (!projectsPage) {
-          focusWork(s);
+    function projectTables(s) {
+      if (!s.projects.length) return [];
+      return [
+        [
+          titles.operatorDecisions,
+          () => s.report.decisions.filter((d) => d.category === "Decision"),
+        ],
+        [
+          titles.engineeringFollowUp,
+          () => s.report.decisions.filter((d) => d.category === "Engineering"),
+        ],
+        [titles.portfolio, () => s.report.portfolio],
+        ...(s.ciBlocks?.length === 0
+          ? []
+          : [[titles.ciBlocks, () => s.ciBlocks]]),
+        [titles.results, () => s.report.results],
+        [titles.pullRequests, () => deliveryRows(s.deliveryQueue, true)],
+        [titles.reviewHistory, () => s.reviewHistory],
+        [titles.unpublished, () => deliveryRows(s.deliveryQueue, false)],
+        [titles.plans, () => s.plans],
+        [titles.intake, () => s.intake],
+        [titles.inbox, () => s.alerts],
+      ];
+    }
+
+    function renderProjects(raw, previousWindow) {
+      // Don't let a shorter list clamp the issue page before a new range
+      // has been accepted. A failed layout must keep the old page usable.
+      const selected = filterProjects(
+        previousWindow
+          ? { ...raw, issues: issuesUnavailable ? [] : previousWindow.issues }
+          : raw,
+      );
+      if (previousWindow) renderProjectControls(selected);
+      else
+        renderPanel(
+          () => renderProjectControls(selected),
+          () => {
+            $("controls").textContent = "";
+          },
+        );
+      const shown = showTables(!!previousWindow, projectTables(selected));
+      if (previousWindow) filterProjects(raw);
+      return shown;
+    }
+
+    function repaintProjects() {
+      if (!state) return;
+      if ($("error").textContent === panelError) $("error").textContent = "";
+      renderProjects(state);
+    }
+
+    const issueView = projectsPage
+      ? projectIssues("NONCE_VALUE", repaintProjects, load)
+      : null;
+    if (projectsPage) {
+      // These handlers repaint from the issue cache. Preserve local choices
+      // without presenting an unavailable list as an empty search result.
+      for (const [id, event] of [
+        ["issueSearch", "oninput"],
+        ["issueCategory", "onchange"],
+        ["needsAttention", "onclick"],
+        ["issuePrev", "onclick"],
+        ["issueNext", "onclick"],
+      ]) {
+        const control = $(id);
+        const paint = control[event];
+        control[event] = (e) =>
+          renderPanel(() => {
+            paint.call(control, e);
+            if (issuesUnavailable) showIssueError();
+          }, showIssueError);
+      }
+    }
+
+    function renderThroughput(s, reset) {
+      const shown = showTables(reset, [
+        [titles.execution, () => s.jobs.map(({ base, ...job }) => job)],
+        [titles.outcomes, () => s.metrics],
+        [titles.waiting, () => s.waiting],
+      ]);
+      renderPanel(() => focusWork(s));
+      renderPanel(
+        () => {
           $("sampling").textContent =
             "Active or queued counts minutes with running work or a build reserve, across " +
             s.report.observedMinutes.toLocaleString() +
             " observed minutes. Idle time and unread notices are live.";
+        },
+        () => {
+          $("sampling").textContent = "";
+        },
+      );
+      renderPanel(
+        () => {
           $("stats").replaceChildren(
             ...Object.entries({
               "Idle minutes now": s.report.idleMinutes,
@@ -1145,15 +1358,76 @@
               return d;
             }),
           );
-          showTables(
-            table(
-              "Execution",
-              s.jobs.map(({ base, ...job }) => job),
-            ),
-            table("Delivery outcomes", s.metrics),
-            table("Capacity and reconciliation", s.waiting),
-          );
-        } else renderProjects(s);
+        },
+        () => {
+          $("stats").textContent = "Could not render statistics.";
+        },
+      );
+      return shown;
+    }
+
+    function renderSnapshot(s) {
+      const previous = state;
+      const reset =
+        previous && previous.now - previous.since !== s.now - s.since;
+      const period = $("period");
+      const previousPeriod = period.textContent;
+      const controls = $("controls");
+      const oldControls =
+        projectsPage && reset && Array.from(controls.children);
+      dashboardWindow.period(s.now);
+      state = s;
+      try {
+        return projectsPage
+          ? renderProjects(s, reset && previous)
+          : renderThroughput(s, reset);
+      } catch (error) {
+        if (reset) {
+          state = previous;
+          period.textContent = previousPeriod;
+          if (projectsPage) {
+            filterProjects(previous);
+            controls.textContent = "";
+            controls.append(...oldControls);
+          }
+        }
+        throw error;
+      }
+    }
+
+    let request = 0;
+    let lastWindow;
+    async function load() {
+      const id = ++request;
+      let s;
+      try {
+        const response = await fetch(
+          "/state?minutes=" + dashboardWindow.minutes,
+        );
+        if (!response.ok) throw Error();
+        s = await response.json();
+      } catch {
+        if (id !== request) return;
+        $("error").textContent =
+          lastWindow == null
+            ? "Dashboard unavailable. Retrying…"
+            : "Connection lost. Showing the last successful window (" +
+              lastWindow +
+              " min).";
+        return;
+      }
+      if (id !== request) return;
+      try {
+        $("error").textContent = "";
+        const focused = document.activeElement;
+        const focusKey = focused?.href || focused?.getAttribute("aria-label");
+        lastWindow = renderSnapshot(s) ? (s.now - s.since) / 60000 : undefined;
+        $("status").textContent = [
+          s.version,
+          s.paused ? "Paused" : s.service,
+          s.delivery ? "Delivery on" : "Delivery off",
+          new Date().toLocaleTimeString(),
+        ].join("   ·   ");
         if (focusKey && !focused.isConnected)
           Array.from(document.querySelectorAll("a,button,summary"))
             .find(
@@ -1161,14 +1435,8 @@
                 (node.href || node.getAttribute("aria-label")) === focusKey,
             )
             ?.focus({ preventScroll: true });
-        $("error").textContent = "";
       } catch {
-        if (id !== request) return;
-        $("error").textContent = state
-          ? "Connection lost. Showing the last successful window (" +
-            (state.now - state.since) / 60000 +
-            " min)."
-          : "Dashboard unavailable. Retrying…";
+        $("error").textContent = "Could not render the dashboard. Retrying…";
       }
     }
     dashboardWindow.init(load);
