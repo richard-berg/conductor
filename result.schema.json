@@ -7,6 +7,16 @@
       "enum": ["complete", "blocked", "approve", "changes"]
     },
     "report": { "type": "string" },
+    "publication": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "title": { "type": "string" },
+        "summary": { "type": "string" },
+        "verification": { "type": "string" }
+      },
+      "required": ["title", "summary", "verification"]
+    },
     "disposition": {
       "type": "string",
       "enum": ["operator", "repair", "low-risk", "manual-pr"]
@@ -25,5 +35,5 @@
       }
     }
   },
-  "required": ["verdict", "report", "edits", "disposition"]
+  "required": ["verdict", "report", "edits", "disposition", "publication"]
 }

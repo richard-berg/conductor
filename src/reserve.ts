@@ -1,5 +1,6 @@
 import { spec, projectNames, autonomy } from "./registry.ts";
 import { workLabel } from "./work-label.ts";
+import { issueCopy } from "./publication.ts";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { checkTask, type Project, type Task } from "./policy.ts";
@@ -87,13 +88,14 @@ export function acceptReserve(
       continue;
     const initiative = item.mode === "initiative";
     const goal = spec(project).productGoal;
-    if (
-      initiative &&
-      (level !== "autonomous" ||
-        !goal ||
-        /[@<>]|https?:|#\d+|[\x00-\x1f]/i.test(item.acceptance))
-    )
-      continue;
+    if (initiative) {
+      if (level !== "autonomous" || !goal) continue;
+      try {
+        issueCopy(item.title, item.acceptance);
+      } catch {
+        continue;
+      }
+    }
     const identity = createHash("sha256")
       .update(project + "\n" + item.title.trim().toLowerCase())
       .digest("hex");
@@ -224,7 +226,7 @@ export function replenish(q: Queue, now = Date.now()) {
           (autonomy(project) === "autonomous"
             ? "Also identify missing capabilities and develop the roadmap. You may propose ordinary product improvements as initiative within this approved goal: " +
               spec(project).productGoal +
-              ". Their title and acceptance will become a public issue after independent review. No personal data, links, mentions or private details. "
+              ". Their title and acceptance will become a public issue after independent review. Write for someone with no prior context. Name the action and feature in the title. Explain the current gap, who it affects, expected behavior and how to check it in acceptance. Use one plain-English paragraph per field, at least three words each. No Markdown, IDs, personal data, links, mentions or private details. "
             : "No new product capabilities. ") +
           "Return report as a plain JSON array, at most four independent slices, [] if none. Each item contains only mode (fix, maintenance, test or permitted initiative), title (10 to 120 plain characters), acceptance (40 to 1200 characters describing specific evidence, expected outcome and tests), source (one existing tracked path as evidence), line (positive integer), dependsOn and decision (both null for executable work)." +
           "\nBoard " +

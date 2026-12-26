@@ -1,4 +1,5 @@
 import { extraRepair } from "./extra-repair.ts";
+import { issueCopy, publication, type Publication } from "./publication.ts";
 import { conflictFiles, deferRefresh } from "./replay.ts";
 import { wakeIntake } from "./issues.ts";
 import { spec } from "./registry.ts";
@@ -32,7 +33,7 @@ import {
 
 export const deliveryFlag = join(data, "delivery");
 export const enabled = () => existsSync(deliveryFlag);
-type Flow = Omit<Target, "base" | "issue"> & {
+type Flow = Omit<Target, "base" | "issue" | "copy"> & {
   job: string;
   attempt: number;
   digest: string | null;
@@ -40,7 +41,12 @@ type Flow = Omit<Target, "base" | "issue"> & {
   stage: string;
   updated: number;
 };
-export type Decision = { verdict: string; disposition: string; report: string };
+export type Decision = {
+  verdict: string;
+  disposition: string;
+  report: string;
+  publication?: Publication | null;
+};
 export function flow(q: Queue, t: Task) {
   return q.db
     .prepare("SELECT * FROM deliveries WHERE job=?")
@@ -77,10 +83,11 @@ export function openInitiative(
     throw Error("Product mandate changed");
   const prior = initiativeLink(q, root);
   if (prior.issue) return prior.issue;
-  const { number } = api<{ number: number }>("issues", "POST", {
-    title: idea.title,
-    body: idea.body,
-  });
+  const { number } = api<{ number: number }>(
+    "issues",
+    "POST",
+    issueCopy(idea.title, idea.body),
+  );
   if (!Number.isSafeInteger(number) || number <= 0)
     throw Error("Initiative issue creation unconfirmed");
   q.db
@@ -88,9 +95,13 @@ export function openInitiative(
     .run("idea:" + root, String(number));
   return number;
 }
-function target(q: Queue, t: Task, f: Flow): Target {
+export function target(q: Queue, t: Task, f: Flow): Target {
+  const row = q.db
+    .prepare("SELECT value FROM controls WHERE name=?")
+    .get("publication:" + f.root);
   return {
     ...f,
+    ...(row ? { copy: publication(JSON.parse(String(row.value))) } : {}),
     initialBase: initialBase(q, f.root) ?? t.base,
     base: t.base,
     ...(t.boardDigest && t.issue
@@ -234,6 +245,14 @@ export function onOutcome(
       (decision.disposition === "low-risk" ||
         (decision.disposition === "manual-pr" && (t.work || risk(t) === "R3")))
     ) {
+      // Keep the original public contract through CI corrections and base
+      // refreshes. A later review must never bless an external edit on GitHub.
+      if (!f.pr) {
+        const copy = publication(decision.publication);
+        q.db
+          .prepare("INSERT OR REPLACE INTO controls VALUES(?,?)")
+          .run("publication:" + f.root, JSON.stringify(copy));
+      }
       if (t.work && (risk(t) === "R3" || decision.disposition === "manual-pr"))
         q.db
           .prepare("INSERT OR REPLACE INTO controls VALUES(?,?)")
@@ -507,6 +526,7 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
     return;
   }
   if (f.stage === "publish") {
+    publication(dest.copy);
     reviewContext({ ...t, kind: "review", parent: t.id, id: t.id + "-review" });
     const change = candidate(t, patch);
     guards(project);

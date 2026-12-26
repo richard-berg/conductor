@@ -152,6 +152,12 @@ test("a reviewer can escalate ordinary work and a later repair cannot clear that
           verdict: "approve",
           disposition: "manual-pr",
           report: "Needs human judgment",
+          publication: {
+            title: "Filter the event list",
+            summary:
+              "Users can narrow the list by name without changing the order of the events.",
+            verification: "Tests cover filtering and clearing the search.",
+          },
         },
         true,
       );
@@ -223,6 +229,10 @@ test("product ownership is opt-in and publication rechecks the goal and reuses t
     assert.equal(submit(), 0);
     spec.productGoal = "Make events easier to find";
     assert.equal(submit({ acceptance: proposal.acceptance + " @someone" }), 0);
+    assert.equal(
+      submit({ title: "Conductor: maintenance-" + "a".repeat(30) }),
+      0,
+    );
     assert.equal(submit(), 1);
     const t: Task = JSON.parse(
       String(q.db.prepare("SELECT task FROM jobs").get()!.task),

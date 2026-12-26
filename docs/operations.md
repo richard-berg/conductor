@@ -434,6 +434,15 @@ the inbox, run artifacts and remote branch before replacing a held task.
 An interrupted write is never automatically replayed. See the
 [delivery gates](../ARCHITECTURE.md#delivery-and-repair) for details.
 
+On approval the final reviewer writes a standalone PR title, a summary of
+the problem and change, and a short account of what was checked. These
+fields are separate from private reports and work orders. The publisher
+uses the title for the commit and adds the assigned issue link itself.
+It checks the original published text on every CI repair and branch
+refresh. A change on GitHub stops automatic delivery. For new initiatives
+the planner writes the public issue title and acceptance criteria, which
+the reviewer checks before publication.
+
 Two held PRs in one repository with the same failing check names, providers
 and conclusions pause new PRs for that repository. Existing PRs still get
 checked. After fixing the cause, run `node src/main.ts recheck-ci PROJECT PR`

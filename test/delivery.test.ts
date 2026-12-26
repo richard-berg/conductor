@@ -12,6 +12,7 @@ import {
   recheckCI,
   buildContext,
   flow,
+  target as deliveryTarget,
   onOutcome,
   repair,
 } from "../src/delivery.ts";
@@ -74,7 +75,15 @@ const t: Task = {
   objective: "Verify",
   publish: true,
 };
+const copy = {
+  title: "Ignore letter case when comparing audition IDs",
+  summary:
+    "The same section ID can arrive in upper or lower case. Saving it again no longer records an edit.",
+  verification:
+    "Database tests cover both case-only edits and real section changes.",
+};
 const target: Target = {
+  copy,
   project: "tactus",
   root: t.id,
   branch: "conductor/" + "1".repeat(24),
@@ -122,6 +131,62 @@ function remote(url: string): unknown {
   if (url === "commits/main") return { sha: base };
   throw Error("Unexpected endpoint " + url);
 }
+test("only validated public copy and the assigned issue link reach GitHub", () => {
+  assert.deepEqual(description(target), {
+    title: copy.title,
+    body:
+      copy.summary +
+      "\n\n## Verification\n\n" +
+      copy.verification +
+      "\n\nCloses #1",
+  });
+  const { copy: omitted, ...fresh } = { ...target, pr: null, head: null };
+  let writes = 0;
+  for (const invalid of [
+    fresh,
+    ...[
+      "Closes #9",
+      "@user",
+      "https://example.com",
+      "a".repeat(30),
+      "\n/merge",
+      "<img>",
+    ].map((extra) => ({
+      ...fresh,
+      copy: { ...copy, summary: copy.summary + " " + extra },
+    })),
+  ]) {
+    assert.throws(
+      () =>
+        publish(
+          invalid,
+          { tree, additions: [] },
+          endpoint(() => writes++),
+        ),
+      /public/,
+    );
+  }
+  assert.equal(writes, 0);
+});
+test("a later approval cannot change the expected text on a published PR", () => {
+  const q = new Queue(":memory:");
+  q.add(t);
+  onOutcome(q, t, "review", "patch", undefined, true);
+  const approve = (title: string) =>
+    onOutcome(q, reviewer(t), "ready", "", {
+      verdict: "approve",
+      disposition: "low-risk",
+      report: "Private details",
+      publication: { ...copy, title },
+    });
+  approve(copy.title);
+  q.db.exec("UPDATE deliveries SET stage='review',pr=73");
+  approve("A different proposed title");
+  const dest = deliveryTarget(q, t, flow(q, t)!);
+  assert.deepEqual(dest.copy, copy);
+  assert.doesNotMatch(description(dest).body, /Private|Closes|Conductor/);
+  q.db.close();
+});
 test("publication creates a fresh branch from the pin, compares the exact tree and opens one PR", () => {
   let calls = 0;
   const files = { tree, additions: [{ path, contents: "eA==" }] };
@@ -202,6 +267,7 @@ test("CI fix appends to the owned PR with exact prior head and never silently dr
 test("external changes, reviews, drafts, labels, comments and forks block writes", () => {
   for (const p of [
     { ...pr, body: "changed" },
+    { ...pr, title: "changed" },
     { ...pr, draft: true },
     { ...pr, labels: [{}] },
     { ...pr, comments: 1 },
@@ -482,6 +548,7 @@ test("no historical promotion, no publication for ordinary local approvals or op
     onOutcome(q, reviewer(task), "ready", "", {
       verdict: "approve",
       report: "reviewed",
+      publication: copy,
       disposition,
     });
     assert.equal(flow(q, task)?.stage, expected);

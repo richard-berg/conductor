@@ -13,6 +13,7 @@ import { env, root } from "./host.ts";
 import { checks, githubReport, type ProtectedProject } from "./github.ts";
 import { checkTask, creates, type Task } from "./policy.ts";
 import { reports, work } from "./projects.ts";
+import { publication, type Publication } from "./publication.ts";
 
 export const digest = (s: string) =>
   createHash("sha256").update(s).digest("hex");
@@ -157,13 +158,16 @@ export type Target = {
   root: string;
   initialBase?: string;
   issue?: number;
+  copy?: Publication;
 };
 export function description(t: Target) {
+  const { title, summary, verification } = publication(t.copy);
   return {
-    title: "Conductor: " + t.root,
+    title,
     body:
-      "Verified locally and independently reviewed by Conductor.\n\nBase: " +
-      (t.initialBase ?? t.base) +
+      summary +
+      "\n\n## Verification\n\n" +
+      verification +
       (t.issue ? "\n\nCloses #" + t.issue : ""),
   };
 }
@@ -368,6 +372,7 @@ export function ci(t: Target, api: Endpoint, previousBase?: string): Result {
 export function publish(t: Target, change: Candidate, api: Endpoint) {
   if (!/^conductor\/[a-f0-9]{24}$/.test(t.branch) || !!t.pr !== !!t.head)
     throw Error("Invalid branch binding");
+  const { title, body } = description(t);
   if (t.pr) {
     inspect(t, api);
     const files = api<{ filename: string }[]>(
@@ -383,7 +388,6 @@ export function publish(t: Target, change: Candidate, api: Endpoint) {
     // Creation must succeed. Never adopt an existing ref or overwrite a third party.
     api("git/refs", "POST", { ref: "refs/heads/" + t.branch, sha: t.base });
   }
-  const { title, body } = description(t);
   const result = api<{
     data: {
       createCommitOnBranch: { commit: { oid: string; tree: { oid: string } } };

@@ -194,6 +194,11 @@ test("fresh pins retain scope and task authority but invalidate old identities",
 });
 test("a branch refresh requires the previous PR head, new parent and approved tree", () => {
   const t: Target = {
+    copy: {
+      title: "Keep events in calendar order",
+      summary: "The calendar preserves the order of events when a search is cleared.",
+      verification: "Tests cover clearing a filter on the calendar.",
+    },
     project: "tactus",
     branch: "conductor/" + "e".repeat(24),
     pr: 3,
