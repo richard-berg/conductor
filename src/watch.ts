@@ -1,7 +1,7 @@
 import { spec } from "./registry.ts";
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
-import { autonomy } from "./registry.ts";
+import { maintenance } from "./registry.ts";
 import { data, run } from "./host.ts";
 import { projects, type Project, type Task } from "./policy.ts";
 import type { Queue } from "./state.ts";
@@ -18,7 +18,7 @@ export function matches(project: Project, file: string) {
 // Every new audit is bounded to trusted main and a fixed source bundle. No issue text becomes a command.
 export function watch(q: Queue) {
   for (const project of Object.keys(projects) as Project[]) {
-    if (q.paused(project) || autonomy(project) === "directed") continue;
+    if (q.paused(project) || maintenance(project) === "off") continue;
     const cursor = join(data, project + ".last");
     try {
       const base = existsSync(cursor)

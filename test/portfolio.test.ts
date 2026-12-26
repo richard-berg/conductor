@@ -52,6 +52,14 @@ const board: Task = {
   boardDigest: "b".repeat(64),
   priority: 4,
 };
+// These fixtures exercise opt-in discovery and pre-migration history.
+const registration = projects[project]!;
+test.beforeEach(() => {
+  projects[project] = { ...registration, maintenance: "report" };
+});
+test.afterEach(() => {
+  projects[project] = registration;
+});
 const choice = {
   title: "Nested allergen check",
   source: area.source,
@@ -81,13 +89,24 @@ test("a refreshed PR gets its CI turn before other queued heads on the previous 
 test("planner checks source evidence, rejects grants and deduplicates titles and blobs", () => {
   const q = new Queue(":memory:");
   try {
-    const submit = (change: object = {}, input = tree) =>
+    const pending = () =>
+      Number(
+        q.db
+          .prepare(
+            "SELECT count(*) n FROM proposals WHERE state='awaiting issue'",
+          )
+          .get()!.n,
+      );
+    const submit = (change: object = {}, input = tree) => {
+      const before = pending();
       acceptReserve(
         q,
         planner,
         JSON.stringify([{ ...choice, ...change }]),
         input,
       );
+      return pending() - before;
+    };
     for (const bad of [
       { mode: "initiative" },
       { source: "not-present" },
@@ -103,12 +122,13 @@ test("planner checks source evidence, rejects grants and deduplicates titles and
     const updated = tree.replace(base, "b".repeat(40));
     assert.equal(submit({}, updated), 0);
     assert.equal(submit({ title: "New allergen behavior test" }, updated), 1);
-    const t = JSON.parse(
-      String(q.db.prepare("SELECT task FROM jobs LIMIT 1").get()!.task),
+    assert.equal(q.status().length, 0);
+    assert.deepEqual(
+      JSON.parse(
+        String(q.db.prepare("SELECT plan FROM proposals LIMIT 1").get()!.plan),
+      ),
+      choice,
     );
-    assert.equal(t.work, "maintenance");
-    assert.deepEqual(t.paths, []);
-    assert.equal(t.publish, true);
     assert.throws(() =>
       acceptReserve(q, planner, JSON.stringify(Array(5).fill(choice)), tree),
     );
@@ -116,7 +136,7 @@ test("planner checks source evidence, rejects grants and deduplicates titles and
     q.db.close();
   }
 });
-test("the last board priority outranks maintenance but image waits let repairs run before passive audits", () => {
+test("the last board priority outranks maintenance scans but image waits let scans run before passive audits", () => {
   const now = Date.parse("2026-12-24T00:00:00-05:00");
   const m = {
     owner: "p",
@@ -132,14 +152,14 @@ test("the last board priority outranks maintenance but image waits let repairs r
   for (const eligible of [true, false]) {
     const q = new Queue(":memory:");
     q.connect("premium-1", m, now);
-    q.add({ ...original, priority: 0 });
-    q.add({ ...planner, id: "plan", priority: 12 });
+    q.add(planner);
+    q.add({ ...planner, id: "strategy-plan", priority: 12 });
     q.add({ ...board, priority: 5 });
-    const ready = new Set([original.id]);
+    const ready = new Set<string>();
     if (eligible) ready.add(board.id);
     assert.equal(
       q.route([{ lane: "premium-1", m }], now, undefined, ready)?.task.id,
-      eligible ? board.id : original.id,
+      eligible ? board.id : planner.id,
     );
     q.db.close();
   }
@@ -153,11 +173,16 @@ test("a board request outranks priority-zero maintenance and suspends reserve pl
   q.db.prepare("UPDATE jobs SET status='held' WHERE id=?").run(original.id);
   assert.equal(nextReserve(q, project), undefined);
   assert.equal(acceptReserve(q, planner, JSON.stringify([choice]), tree), 0);
+  assert.equal(q.db.prepare("SELECT 1 FROM proposals").get(), undefined);
   q.db
     .prepare("INSERT INTO controls VALUES(?,?)")
     .run("blocked:" + board.id, base);
   assert.equal(nextReserve(q, project), 0);
-  assert.equal(acceptReserve(q, planner, JSON.stringify([choice]), tree), 1);
+  assert.equal(acceptReserve(q, planner, JSON.stringify([choice]), tree), 0);
+  assert.equal(
+    q.db.prepare("SELECT state FROM proposals").get()?.state,
+    "awaiting issue",
+  );
   q.db.close();
 });
 test("throughput separates distinct merged board issues from maintenance and excludes pending and old deliveries", () => {
@@ -326,6 +351,7 @@ test("refilling leaves room for other projects", () => {
   const q = new Queue(":memory:");
   for (let i = 0; i < 4; i++) q.add({ ...original, id: "build-" + i });
   assert.equal(acceptReserve(q, planner, JSON.stringify([choice]), tree), 0);
+  assert.equal(q.db.prepare("SELECT 1 FROM proposals").get(), undefined);
   assert.equal(backlog(q, project), 4);
   assert.equal(backlog(q, "tactus"), 0);
   q.db.close();
@@ -333,7 +359,10 @@ test("refilling leaves room for other projects", () => {
 
 test("a maintenance candidate shows its acceptance and actual citation without inventing an issue", () => {
   const q = new Queue(":memory:");
-  acceptReserve(q, planner, JSON.stringify([choice]), tree);
+  q.add({
+    ...original,
+    objective: "Untrusted proposal follows.\n" + JSON.stringify(choice),
+  });
   const view = snapshot(q);
   const ref = view.references[view.upNext[0]!.job]!;
   assert.equal(ref.issue, null);

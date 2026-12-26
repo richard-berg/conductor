@@ -883,10 +883,10 @@
         exhausted +
         " exhausted · " +
         s.upNext.filter((x) => !x.wait).length +
-        " eligible now · Build reserve " +
-        s.report.reserve +
-        " / " +
-        s.report.target +
+        " eligible now · " +
+        (s.report.target
+          ? "Build reserve " + s.report.reserve + " / " + s.report.target
+          : s.report.reserve + " queued builds") +
         " · Capacity and images rechecked at dispatch";
     }
     function cell(row, key, v) {
@@ -981,7 +981,7 @@
                 ...common,
                 pr: r.pr,
                 head: r.head,
-                stage: r.stage,
+                stage: r.blocker ? "On hold · " + r.blocker : r.stage,
                 repairs: r.repairs,
                 github: r.github,
                 lastVerified: r.lastVerified,
@@ -1216,7 +1216,15 @@
           group.append(
             github.link(repo, p.name),
             p.board ? github.board(repo, p.board) : github.ready(repo),
-            el("small", p.mode === "observe" ? "Observation only" : p.autonomy),
+            el(
+              "small",
+              [
+                p.mode === "observe" ? "Observation only" : null,
+                p.autonomy,
+                "Maintenance " + (p.maintenance ?? "off"),
+                "Automatic delivery " + (p.automaticDelivery ? "on" : "off"),
+              ].filter(Boolean).join(" · "),
+            ),
           );
           if (p.mode === "observe") return group;
           let a = p.paused ? "resume" : "pause";

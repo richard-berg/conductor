@@ -4,6 +4,7 @@ import { creates, type Task } from "./policy.ts";
 // Extract the assignment title without exposing a whole prompt or issue body.
 export function workLabel(t: Task) {
   if (t.planning) {
+    if (t.id.startsWith("product-plan-")) return "Plan product improvements";
     if (t.id.startsWith("reserve-")) return "Find independent maintenance work";
     if (t.id.startsWith("scope-")) return "Review a scope change";
     return t.proposal ? "Plan " + t.proposal : "Review the roadmap and backlog";
@@ -39,11 +40,13 @@ export function workDetails(t: Task) {
   if (t.planning) {
     const summary = t.id.startsWith("reserve-")
       ? "Check the backlog, code and tests for up to four independent maintenance tasks. Skip work already underway."
-      : t.id.startsWith("scope-")
-        ? "Check whether the existing assignment needs a change in scope."
-        : t.proposal
-          ? "Break the approved objective into independently testable steps."
-          : "Review the roadmap, backlog and open pull requests for priorities and dependencies.";
+      : t.id.startsWith("product-plan-")
+        ? "Identify missing capabilities within the approved product goal."
+        : t.id.startsWith("scope-")
+          ? "Check whether the existing assignment needs a change in scope."
+          : t.proposal
+            ? "Break the approved objective into independently testable steps."
+            : "Review the roadmap, backlog and open pull requests for priorities and dependencies.";
     return { kind: "Planning", summary, files };
   }
   if (t.work === "maintenance" || t.work === "initiative") {

@@ -4,6 +4,7 @@ import { legacyProfile } from "../adapters/legacy.ts";
 
 export type Project = string;
 export type Autonomy = "directed" | "managed" | "autonomous";
+export type Maintenance = "off" | "report" | "automatic";
 export type Guide = {
   path: string;
   sha256: string[];
@@ -29,6 +30,7 @@ export type Entry = {
   legacy?: "python" | "synthetic" | "engines";
   mode: "observe" | "active";
   autonomy?: Autonomy;
+  maintenance?: Maintenance;
   productGoal?: string;
   board: number;
   minimumTests: number;
@@ -66,7 +68,7 @@ function strings(value: unknown): value is string[] {
   );
 }
 const fields =
-  "repository branch folder adapter verification legacy mode autonomy productGoal board minimumTests checks watch focus guidance automaticDelivery".split(
+  "repository branch folder adapter verification legacy mode autonomy maintenance productGoal board minimumTests checks watch focus guidance automaticDelivery".split(
     " ",
   );
 export function validateConfig(name: string, raw: unknown): Entry {
@@ -101,6 +103,8 @@ export function validateConfig(name: string, raw: unknown): Entry {
     !["observe", "active"].includes(p.mode) ||
     (p.autonomy !== undefined &&
       !["directed", "managed", "autonomous"].includes(p.autonomy)) ||
+    (p.maintenance !== undefined &&
+      !["off", "report", "automatic"].includes(p.maintenance)) ||
     (p.productGoal !== undefined && typeof p.productGoal !== "string") ||
     (p.autonomy === "autonomous" && !p.productGoal?.trim()) ||
     typeof p.automaticDelivery !== "boolean" ||
@@ -198,6 +202,13 @@ export function spec(project: Project): Entry {
 }
 export const autonomy = (project: Project): Autonomy =>
   spec(project).autonomy ?? "managed";
+// Neither board intake nor publication implies consent to seek new work.
+export function maintenance(project: Project): Maintenance {
+  const p = projects[project];
+  return p?.mode === "active" && autonomy(project) !== "directed"
+    ? (p.maintenance ?? "off")
+    : "off";
+}
 export const pythonProject = (project: Project) =>
   spec(project).adapter === "python";
 export const isolatedEngine = (project: Project) =>

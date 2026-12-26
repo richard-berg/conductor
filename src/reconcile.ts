@@ -64,6 +64,8 @@ export function adopt(q: Queue, id: string) {
     throw Error("Expected a stale verified build");
   const t: Task = JSON.parse(String(r.task));
   if (t.kind !== "build") throw Error("Expected build");
+  const hold = q.maintenanceHold(t);
+  if (hold) throw Error(hold);
   const existing = flow(q, t);
   if (existing) {
     if (
@@ -100,6 +102,7 @@ export function adopt(q: Queue, id: string) {
 }
 export async function reconcile(q: Queue, active: () => boolean) {
   if (!active()) return;
+  q.holdMaintenance(Date.now());
   // Only image preflight can enter this state, before replay creates a checkout.
   q.db
     .prepare(

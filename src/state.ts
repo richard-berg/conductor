@@ -1,6 +1,6 @@
 import { isolatedEngine, autonomy, observer } from "./registry.ts";
 import { checkPilot, pilotProject } from "./pilot-scope.ts";
-import { discoveryAllowed } from "./scope.ts";
+import { discoveryAllowed, maintenanceBlock } from "./scope.ts";
 import { conflicts } from "./risk.ts";
 import { DatabaseSync } from "node:sqlite";
 import {
@@ -345,7 +345,11 @@ export class Queue {
     now: number,
     archive: () => string,
   ) {
-    if (budgetStatus(after, lane, now) !== "exhausted") return false;
+    if (
+      this.maintenanceHold(t) ||
+      budgetStatus(after, lane, now) !== "exhausted"
+    )
+      return false;
     return this.tx(() => {
       if (!this.refresh(lane, after)) return false;
       const changed = this.db
@@ -366,8 +370,73 @@ export class Queue {
       return true;
     });
   }
+  maintenanceHold(t: Task) {
+    // Old scope reviews and hashed retry IDs may lack the original work type.
+    if (!t.work && !t.manual && !t.boardDigest && !t.proposal) {
+      const job =
+        t.planning && t.id.startsWith("scope-")
+          ? this.db
+              .prepare(
+                "SELECT json_extract(value,'$.job') job FROM controls WHERE name=?",
+              )
+              .get(t.id)?.job
+          : (t.subject ?? t.parent ?? t.id);
+      if (typeof job === "string") {
+        const root = this.db
+          .prepare("SELECT root FROM deliveries WHERE job=?")
+          .get(job)?.root;
+        return maintenanceBlock(t, String(root ?? job));
+      }
+    }
+    return maintenanceBlock(t);
+  }
+  holdMaintenance(now: number) {
+    // Policy changes must not discard evidence or take ownership from a worker,
+    // replay or potentially ambiguous remote write. Leave terminal history alone.
+    this.tx(() => {
+      const jobs = this.db
+        .prepare(
+          `SELECT j.id,j.task FROM jobs j WHERE status IN ('queued','waiting','review')
+        AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.job=j.id AND
+          d.stage IN ('publishing','merging','replaying','merged','closed','local','superseded'))`,
+        )
+        .all();
+      for (const row of jobs) {
+        const t: Task = JSON.parse(String(row.task));
+        const reason = this.maintenanceHold(t);
+        if (!reason || t.id !== row.id) continue;
+        this.db
+          .prepare(
+            "UPDATE jobs SET status='held',ended=coalesce(ended,?),reason=? WHERE id=?",
+          )
+          .run(now, reason, t.id);
+        this.record(t.id, "held");
+        this.event(t.id, reason);
+      }
+      const pending = this.db
+        .prepare(
+          `SELECT d.root, d.job, j.task FROM deliveries d JOIN jobs j ON j.id=d.job
+        WHERE d.stage IN ('repair','repairing','scope','review','draft','publish','ci','sync','refresh','image-wait','redraft-review','redraft-repair')
+        AND j.status NOT IN ('running','verifying')`,
+        )
+        .all();
+      for (const row of pending) {
+        const t: Task = JSON.parse(String(row.task));
+        const reason = maintenanceBlock(t, String(row.root));
+        if (!reason || t.id !== row.job) continue;
+        this.db
+          .prepare("UPDATE deliveries SET stage='held',updated=? WHERE job=?")
+          .run(now, t.id);
+        this.db
+          .prepare("INSERT OR REPLACE INTO controls VALUES(?,?)")
+          .run("maintenance-hold:" + t.id, reason);
+        this.event(t.id, "Delivery held. " + reason);
+      }
+    });
+  }
   recover(now: number) {
     this.tx(() => this.holdInterrupted(now));
+    this.holdMaintenance(now);
   }
   private holdInterrupted(now: number) {
     const stale = this.db
@@ -504,6 +573,8 @@ export class Queue {
       if (onlyJob !== undefined && t.id !== onlyJob) continue;
       if (t.kind === "build" && readyBuilds && !readyBuilds.has(t.id)) continue;
       const blocked = () => {
+        const hold = this.maintenanceHold(t);
+        if (hold) return hold;
         if (
           preview &&
           t.kind === "build" &&
@@ -658,6 +729,8 @@ export class Queue {
       const t: Task = JSON.parse(String(row.task));
       checkTask(t);
       if (t.kind !== "build" || t.id !== id) throw Error("Expected a build");
+      const hold = this.maintenanceHold(t);
+      if (hold) throw Error(hold);
       const busy = this.db
         .prepare(
           "SELECT project FROM jobs WHERE status IN ('running','verifying') UNION ALL SELECT project FROM deliveries WHERE stage='replaying'",

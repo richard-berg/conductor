@@ -244,13 +244,45 @@ every level.
 | Level | Work Conductor may initiate |
 | --- | --- |
 | `directed` | Explicit operator assignments, including goals and their required reviews and repairs |
-| `managed` (default) | Directed work, approved issues, roadmap goals, audits, defect fixes, tests, documentation and maintenance |
+| `managed` (default) | Directed work, approved issues and roadmap goals, including required tests, reviews and repairs |
 | `autonomous` | Managed work and new capabilities within a required operator-written `productGoal` |
 
 An autonomous planner can propose a public issue for an improvement. After
 verification and independent review the publisher opens the issue, records
 its number and links the PR. Changing the product goal stops publication of
 prior initiatives. No current project opts into this level.
+
+### Maintenance consent
+
+The optional `maintenance` field in each project registration defaults to
+`off`, including registrations created before the switch. The registry
+rejects unknown values. Observation mode and directed autonomy each force
+the effective level to `off`. Project pauses and the global stop still
+apply. The dashboard shows maintenance alongside autonomy and automatic delivery.
+
+| Setting | Background discovery | Unsolicited fixes |
+| --- | --- | --- |
+| `off` | Disabled | Disabled |
+| `report` | Enabled | Requires independent approval |
+| `automatic` | Enabled | Requires a confirmed issue and existing safeguards |
+
+**Rollout status.** This first stage supports the default-off migration.
+Opted-in scans retain validated findings locally in Plans as `awaiting issue`.
+GitHub filing and confirmation are pending, so neither opt-in currently
+starts unsolicited builds. Leave registrations unset until the operator
+chooses a level for each project in [#26](https://github.com/richard-berg/conductor/issues/26).
+
+Approved board work, explicit goals and their verification, review and
+repair continue with maintenance off. Autonomous projects can still plan new
+capabilities within the written product goal. `automaticDelivery` controls
+publication and merge eligibility separately. Changing it grants no scan
+permission.
+
+On recovery, queued scans, retries and pending deliveries outside policy
+go on hold. The supervisor preserves prior artifacts, PRs, review evidence
+and existing holds. Active turns and uncertain remote writes retain their
+normal completion or recovery path. Legacy unsolicited builds lack confirmed
+issue evidence and stay held even after a later opt-in.
 
 ### Planning and feedback
 
@@ -269,8 +301,7 @@ shows eligible jobs first, then waiting jobs with their current constraints.
 It uses dispatch order and cached readings. Every claim rechecks live
 capacity, conflicts and image availability. Repository names, boards,
 issue and PR references and commit hashes open GitHub in a new tab.
-Maintenance work can start without an issue. Its title links to the cited
-source line. Expand **Work details** to read the acceptance criteria and see
+Historical maintenance without an issue links to its cited source line. Expand **Work details** to read the acceptance criteria and see
 the file list. The **Pull requests** table shows only numbered PRs.
 **Changes without a recorded PR** shows local work, review and publication
 status. **Execution** links each job to its issue and PR when known.
@@ -299,14 +330,15 @@ once a minute while the supervisor is enabled, even with an empty queue.
 The global stop switch pauses both checks. The delivery switch controls
 publication separately from observation.
 
-Automatic board intake enables [background discovery](../src/reserve.ts).
-Approved issues have priority. When fewer than 75% of the target builds
+With board intake enabled, [background discovery](../src/reserve.ts)
+requires maintenance consent or an autonomous product goal. Approved
+issues have priority. When fewer than 75% of the target builds
 are queued, a planner can refill projects that have at most one queued build,
 even while a build runs. Each project can refill to four queued builds. The target is four builds per participating project, capped at 16.
 The planner reads the pinned repository, current board and recent outcomes.
 It must cite a tracked file and line and explain an observable result.
 The host rejects dependencies and unresolved decisions, deduplicates
-titles and source revisions, and sets the priority and delivery permissions.
+titles and source revisions, and keeps maintenance findings separate from builds.
 After a round queues useful work, the next round can start an hour after
 the previous start. Empty or unsuccessful rounds keep the four-hour backoff.
 A planner sees recent and in-flight assignments to avoid duplicating them.
@@ -332,7 +364,8 @@ before checkout, `node src/main.ts resume-unstarted JOB` requires an eligible
 reason, no worktree or run artifacts and unchanged scope and install inputs.
 
 
-Managed and autonomous projects get a read-only strategy report roughly daily. Reports stay local
+Projects with maintenance enabled can receive change-triggered audits and
+a read-only strategy report roughly daily. Reports stay local
 in `data/runs/<id>/result.md`. Use `node src/main.ts strategize PROJECT` for
 an early retry. An explicit `node src/main.ts goal FILE.json` authorizes a
 planner to queue up to eight independent builds. Specify a unique lowercase

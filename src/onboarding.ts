@@ -12,6 +12,7 @@ import {
   registrations,
   spec,
   autonomy,
+  maintenance,
   projects,
   type Project,
 } from "./registry.ts";
@@ -39,6 +40,7 @@ export function projectCheck(q: Queue, project: Project) {
     project,
     mode: spec.mode,
     autonomy: autonomy(project),
+    maintenance: maintenance(project),
     paused: q.paused(project),
     adapter: spec.adapter,
     verification: spec.verification,
