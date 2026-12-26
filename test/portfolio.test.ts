@@ -116,6 +116,34 @@ test("planner checks source evidence, rejects grants and deduplicates titles and
     q.db.close();
   }
 });
+test("the last board priority outranks maintenance but image waits let repairs run before passive audits", () => {
+  const now = Date.parse("2026-12-24T00:00:00-05:00");
+  const m = {
+    owner: "p",
+    at: now,
+    windows: [
+      {
+        windowDurationMins: 10080,
+        resetsAt: now / 1000 + 500000,
+        usedPercent: 3,
+      },
+    ],
+  };
+  for (const eligible of [true, false]) {
+    const q = new Queue(":memory:");
+    q.connect("premium-1", m, now);
+    q.add({ ...original, priority: 0 });
+    q.add({ ...planner, id: "plan", priority: 12 });
+    q.add({ ...board, priority: 5 });
+    const ready = new Set([original.id]);
+    if (eligible) ready.add(board.id);
+    assert.equal(
+      q.route([{ lane: "premium-1", m }], now, undefined, ready)?.task.id,
+      eligible ? board.id : original.id,
+    );
+    q.db.close();
+  }
+});
 test("a board request outranks priority-zero maintenance and suspends reserve planning until blocked", () => {
   const q = new Queue(":memory:");
   q.add({ ...original, priority: 0 });
