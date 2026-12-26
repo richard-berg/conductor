@@ -4,7 +4,7 @@
   "folder": "conductor",
   "board": 0,
   "checks": ["check (ubuntu-24.04)", "check (windows-2025)"],
-  "mode": "observe",
+  "mode": "active",
   "autonomy": "directed",
   "automaticDelivery": false,
   "adapter": "typescript",
@@ -19,5 +19,5 @@
     }
   ],
   "watch": [],
-  "focus": "Observation and disposable verification only. Preserve operator control of the supervisor, permissions, validation, integration and releases."
+  "focus": "Only explicitly assigned dashboard changes with independent review and local output. Preserve operator control of the supervisor, permissions, validation, integration and releases."
 }

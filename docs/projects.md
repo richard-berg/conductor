@@ -43,22 +43,23 @@ New projects cannot select another project's legacy profile.
 - MondaySync, Cantori and Beancount Household use an explicit `Ready` issue
   label. The absence of a board grants no approval by itself.
 
-All five active projects default to Managed. See [project autonomy](operations.md#project-autonomy)
+These five projects default to Managed. See [project autonomy](operations.md#project-autonomy)
 and [publication decisions](operations.md#publication-decisions). Product
 ownership and temporary exclusions belong on the issue or board. Specific
 implementation files are selected in the isolated checkout.
 
-## Conductor observer
+## Conductor dashboard pilot
 
 The [Conductor registration](../projects/conductor.json) is restricted to
-`richard-berg/conductor` on `main`, with directed autonomy and observation
-only. It cannot accept work or deliver changes. The generic discovery
+`richard-berg/conductor` on `main`, with directed autonomy. Only the
+[dashboard pilot](operations.md#directed-dashboard-pilot) can queue work.
+Automatic delivery is disabled. The generic discovery
 command still reserves this name. The [operator publishing procedure](operations.md)
 remains in effect until protected PR cutover.
 
 The [CI workflow](../.github/workflows/check.yml) runs `pnpm check` on
-Windows and Linux with read-only contents access. The observer needs read
-access to repository metadata, contents and branch rules for diagnostics.
+Windows and Linux with read-only contents access. The pilot needs read
+access to issues, comments, metadata, contents and branch rules.
 Do not grant the publisher write access for this trial. Branch protections
 and publisher permissions are separate cutover requirements.
 

@@ -356,6 +356,40 @@ Record total human minutes and escaped defects after a merge with
 `node src/main.ts outcome MERGED_ROOT MINUTES DEFECT_COUNT`. Repeating the
 command replaces that observation. The dashboard shows the sample count.
 
+### Directed dashboard pilot
+
+Use the active release for pilot requests. A private source worktree has
+its own queue. Review the [image and trial](projects.md#conductor-dashboard-pilot)
+first. From the selected release, run `node src/main.ts check-project conductor`
+to initialize its mirror, then prepare and approve the reviewed image there
+at the same verified main SHA. Image approval in a disposable trial does
+not transfer to the live queue.
+
+- For an operator chat, request the dashboard pilot for an issue. Run
+  `node src/main.ts pilot 7` for issue 7.
+- For a scheduled operator assignment, invoke the same command with
+  `--scheduled` and an explicit issue number.
+- On an issue, the configured operator can post the exact standalone
+  comment `/conductor pilot dashboard`. Discovery ignores history before
+  its first scan and edited commands. A rejected request leaves an inbox
+  notice. Resolve its cause and use the CLI to retry.
+
+Each route uses one durable assignment per issue. Repeating the command
+returns its latest status, including holds and repairs. Observe progress
+in **Execution** and **Changes without a recorded PR**. An open, unassigned
+operator issue and verified main are required. The host pins the body and
+base. Changes require reassessment. A label or board placement alone
+cannot commission work.
+
+The only exports are `src/dashboard.html`, `src/dashboard-help.js` and a
+new `test/dashboard-issue-N.test.ts` for issue N. Keep access controls and
+live operations outside this scope. The supervisor verifies the candidate
+offline and schedules architecture, security and final review. Inspect
+the exact reviewed digest, run browser checks separately and keep the
+result local until the operator authorizes publication. Pilot code cannot
+publish, merge or select a release. The operator publishing procedure
+continues to apply until cutover.
+
 ### Operator-approved work
 
 Use a private JSON array of [tasks](../src/policy.ts) for a reviewed batch.

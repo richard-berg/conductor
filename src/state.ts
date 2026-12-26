@@ -1,4 +1,5 @@
 import { isolatedEngine, autonomy, observer } from "./registry.ts";
+import { checkPilot, pilotProject } from "./pilot-scope.ts";
 import { discoveryAllowed } from "./scope.ts";
 import { conflicts } from "./risk.ts";
 import { DatabaseSync } from "node:sqlite";
@@ -86,9 +87,10 @@ export class Queue {
       .prepare("INSERT INTO events VALUES(?,?,?)")
       .run(Date.now(), job, detail);
   }
-  add(task: Task) {
+  add(task: Task, retryOf?: string) {
     checkTask(task);
     if (observer(task.project)) throw Error("Project is observation only");
+    if (task.project === pilotProject) checkPilot(this, task, retryOf);
     const prior = this.db
       .prepare("SELECT task FROM jobs WHERE id=?")
       .get(task.id);
