@@ -37,6 +37,9 @@ import { checkTask, localOnly, type Task } from "./policy.ts";
 import type { Queue } from "./state.ts";
 import {
   candidate,
+  conflicting,
+  MergeConflict,
+  assertPull,
   ci,
   digest,
   github,
@@ -157,23 +160,69 @@ export function target(q: Queue, t: Task, f: Flow): Target {
   }
   return result;
 }
+// A conflict is a disposition of this revision, never a failed CI check.
+// Only abandon work that has not started. In-flight reviewers cannot publish
+// after the delivery leaves review.
+export function holdConflict(q: Queue, f: Flow, files: string[] = []) {
+  q.tx(() => {
+    const live = q.db
+      .prepare(
+        "SELECT * FROM deliveries WHERE root=? AND job=? AND head=? AND stage=? AND updated=?",
+      )
+      .get(f.root, f.job, f.head, f.stage, f.updated) as Flow | undefined;
+    if (!live || !live.pr || live.stage === "held") return;
+    stage(
+      q,
+      live,
+      "held",
+      "Merge conflict with main" +
+        (files.length ? " in " + files.join(", ") : ""),
+    );
+    q.db
+      .prepare("DELETE FROM controls WHERE name IN (?,?,?)")
+      .run("approved:" + f.root, "ci-stop:" + f.job, "rereview:" + f.job);
+    conflictNotice(q, live);
+  });
+}
+
+function conflictNotice(q: Queue, f: Flow) {
+  if (control(q, "dirty:" + f.root) === f.head) return;
+  queueNotice(
+    q,
+    f.root,
+    "This PR conflicts with main. Its branch is unchanged and other work can continue. Resolve through a separate GitHub PR from current main, or request /conductor review when the conflict clears. Changed heads require fresh verification and review.",
+  );
+  save(q, "dirty:" + f.root, f.head!);
+}
+
 export function stage(q: Queue, f: Flow, next: string, reason?: string) {
   const changed = q.db
     .prepare("UPDATE deliveries SET stage=?,updated=? WHERE job=? AND stage=?")
     .run(next, Date.now(), f.job, f.stage);
   if (!changed.changes) throw Error("Delivery ownership changed");
-  if (next === "held" && ["draft", "publishing", "sync"].includes(f.stage)) {
+  if (
+    next === "held" &&
+    (["draft", "publishing", "sync", "review"].includes(f.stage) ||
+      reason?.startsWith("Merge conflict"))
+  ) {
     q.db
       .prepare(
-        "UPDATE jobs SET status='held',ended=?,reason='Draft publication requires inspection' WHERE (id=? AND status='review') OR (status='queued' AND (json_extract(task,'$.parent')=? OR json_extract(task,'$.subject')=?))",
+        "UPDATE jobs SET status='held',ended=?,reason=? WHERE (id=? AND status='review') OR (status='queued' AND (json_extract(task,'$.parent')=? OR json_extract(task,'$.subject')=?))",
       )
-      .run(Date.now(), f.job, f.job, f.job);
+      .run(
+        Date.now(),
+        reason ?? "Draft publication requires inspection",
+        f.job,
+        f.job,
+        f.job,
+      );
   }
   if (next === "merged") wakeIntake(q, f.project);
   if (
     next === "held" &&
     f.pr &&
     f.stage === "ci" &&
+    !reason?.startsWith("Merge conflict") &&
     control(q, "draft:" + f.root) &&
     reason
   ) {
@@ -921,6 +970,7 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
   }
   q.event(t.id, "CI " + (result.kind === "merge" ? "green" : result.kind));
   if (result.kind === "operator") {
+    if (result.reason === "Merge conflict") return holdConflict(q, f);
     q.tx(() => {
       if (result.signature)
         q.db.prepare("INSERT OR REPLACE INTO controls VALUES(?,?)").run(
@@ -1043,7 +1093,7 @@ export function ciBlocks(q: Queue) {
     .prepare(
       `SELECT d.project,json_extract(c.value,'$.reason') reason,group_concat(d.pr) prs
     FROM deliveries d JOIN controls c ON c.name='ci-stop:'||d.job LEFT JOIN pull_status s ON s.job=d.job
-    WHERE d.stage='held' AND d.head=json_extract(c.value,'$.head') AND coalesce(s.state,'') NOT IN ('closed','merged')
+    WHERE d.stage='held' AND d.head=json_extract(c.value,'$.head') AND coalesce(s.state,'') NOT IN ('closed','merged','conflict')
     GROUP BY d.project,json_extract(c.value,'$.signature') HAVING count(distinct d.pr)>=2`,
     )
     .all();
@@ -1053,9 +1103,9 @@ export function nextPublished(q: Queue, project: string) {
     .prepare(
       `SELECT d.job FROM deliveries d LEFT JOIN integrations i ON i.job=d.job LEFT JOIN jobs j ON j.id=d.job
     LEFT JOIN issue_impact x ON x.project=d.project AND x.issue=json_extract(j.task,'$.issue')
-    WHERE d.project=? AND d.pr IS NOT NULL AND d.stage IN
-    ('refresh','replaying','review','publish','publishing','sync','merging','repair','repairing','ci')
-    ORDER BY coalesce(x.downstream,0) DESC,d.stage='ci', i.job IS NULL, d.pr LIMIT 1`,
+    WHERE d.project=? AND d.pr IS NOT NULL AND d.stage='ci'
+    AND NOT EXISTS(SELECT 1 FROM controls WHERE name='freeze:'||d.root)
+    ORDER BY coalesce(x.downstream,0) DESC, i.job IS NULL, d.pr LIMIT 1`,
     )
     .get(project)?.job;
 }
@@ -1136,6 +1186,7 @@ export function ingestFeedback(
   created: number,
   fresh: import("./discussion.ts").Activity[],
   active: () => boolean,
+  dirty = false,
 ) {
   q.tx(() => {
     const owner = flow(q, t);
@@ -1182,7 +1233,7 @@ export function ingestFeedback(
         } else if (valid && cmd === "resume" && control(q, key) === f.head) {
           q.db.prepare("DELETE FROM controls WHERE name=?").run(key);
           outcome = "resumed";
-        } else if (valid && !control(q, key)) {
+        } else if (valid && !dirty && !control(q, key)) {
           if (
             cmd === "approve" &&
             !control(q, "partial:" + f.job) &&
@@ -1267,9 +1318,11 @@ export function ingestFeedback(
               ? " The operator pause is lifted. The existing review hold and repair budget are unchanged."
               : "") +
             (outcome === "rejected"
-              ? tip !== t.base
-                ? " Main has moved. Request /conductor review for fresh verification."
-                : " Check the current hold, review status and repair budget."
+              ? dirty
+                ? " This PR conflicts with main. Request review after the conflict clears."
+                : tip !== t.base
+                  ? " Main has moved. Request /conductor review for fresh verification."
+                  : " Check the current hold, review status and repair budget."
               : ""),
         );
         q.event(
@@ -1289,29 +1342,33 @@ export function ingestFeedback(
     }
   });
 }
-export function poll(q: Queue, t: Task, f: Flow, active: () => boolean) {
-  const api = github(t.project, active),
-    dest = target(q, t, f);
+export function poll(
+  q: Queue,
+  t: Task,
+  f: Flow,
+  active: () => boolean,
+  api = github(t.project, active),
+) {
+  const dest = target(q, t, f);
   const p = api<import("./publisher.ts").Pull>("pulls/" + f.pr);
   const currentBase = p.base.sha;
+  const dirty = conflicting(p);
   const report =
+    !dirty &&
     f.stage === "held" &&
     dest.draft &&
     !control(q, "reported:" + t.id) &&
     !!q.db.prepare("SELECT 1 FROM jobs WHERE id=? AND status='held'").get(t.id);
-  if (
-    f.stage === "held" &&
-    (p.mergeable === false || p.mergeable_state === "dirty") &&
-    control(q, "dirty:" + f.root) !== f.head
-  ) {
-    queueNotice(
-      q,
-      f.root,
-      "GitHub reports a conflict with main. This PR stays on hold. A new review requires reconciliation and fresh verification. No repair has been authorized by this notice.",
-    );
-    save(q, "dirty:" + f.root, f.head!);
+  if (dirty) {
+    // A conflict can prevent CI from starting. Check it before discussion,
+    // image preflight and the merge queue, even for a stale base.
+    assertPull({ ...dest, base: currentBase }, p);
+    if (!active()) return;
+    if (f.stage !== "held") return holdConflict(q, f);
+    conflictNotice(q, f);
   }
   if (
+    !dirty &&
     f.stage === "held" &&
     dest.draft &&
     control(q, "waiting:" + f.root) !== f.head &&
@@ -1385,7 +1442,17 @@ export function poll(q: Queue, t: Task, f: Flow, active: () => boolean) {
       currentBase !== dest.recordedBase
     )
       throw Error("Unexpected PR base");
-    ingestFeedback(q, t, f, dest, tip, Number(rev.created), fresh, active);
+    ingestFeedback(
+      q,
+      t,
+      f,
+      dest,
+      tip,
+      Number(rev.created),
+      fresh,
+      active,
+      dirty,
+    );
   }
   if (control(q, "pr-notice:" + f.root)) {
     if (
@@ -1459,6 +1526,19 @@ export function advance(
             "held",
             "Check GitHub before retrying review publication",
           );
+        } else if (
+          live &&
+          live.stage === f.stage &&
+          live.stage !== "held" &&
+          !control(q, "freeze:" + f.root) &&
+          Date.now() - live.updated > 6 * 3600000
+        ) {
+          stage(
+            q,
+            live,
+            "held",
+            "GitHub discussion unresolved after six hours",
+          );
         } else
           q.event(
             f.job,
@@ -1500,7 +1580,7 @@ export function advance(
       !f.pr &&
       q.db
         .prepare(
-          "SELECT 1 FROM deliveries WHERE project=? AND job!=? AND (stage IN ('publishing','merging','sync','ci') OR (pr IS NOT NULL AND stage NOT IN ('held','merged','closed','local')))",
+          "SELECT 1 FROM deliveries WHERE project=? AND job!=? AND (stage IN ('publishing','merging','sync') OR (stage='ci' AND NOT EXISTS(SELECT 1 FROM controls WHERE name='freeze:'||deliveries.root)))",
         )
         .get(f.project, f.job)
     )
@@ -1568,6 +1648,10 @@ export function advance(
         .prepare("SELECT * FROM deliveries WHERE job=?")
         .get(f.job) as Flow | undefined;
       if (!live || live.stage === "held" || live.stage === "merged") continue;
+      if (e instanceof MergeConflict && live.pr) {
+        holdConflict(q, live);
+        continue;
+      }
       const writing = live.stage === "publishing" || live.stage === "merging";
       if (writing) save(q, "ambiguous:" + f.job, "yes");
       if (!writing && (!active() || live.stage !== f.stage)) continue;

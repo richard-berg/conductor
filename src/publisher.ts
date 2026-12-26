@@ -220,6 +220,16 @@ export type Result = {
   signature?: string;
   advisory?: boolean;
 };
+// Raised only on a read before submitting a GitHub mutation.
+export class MergeConflict extends Error {
+  constructor() {
+    super("Merge conflict");
+  }
+}
+
+export function conflicting(p: Pull) {
+  return p.mergeable === false || p.mergeable_state === "dirty";
+}
 export function assessCI(
   project: ProtectedProject,
   head: string,
@@ -230,8 +240,7 @@ export function assessCI(
   const wait: Result = { kind: "wait", reason: "Waiting for green checks" };
   if (!head || p.head.sha !== head || runs.some((r) => r.head_sha !== head))
     return stop("Unexpected check revision");
-  if (p.mergeable === false || p.mergeable_state === "dirty")
-    return stop("Merge conflict");
+  if (conflicting(p)) return stop("Merge conflict");
   for (const name of checks[project]!) {
     const matching = runs.filter((r) => r.name === name);
     if (!matching.length) return wait;
@@ -390,6 +399,7 @@ function inspectResponse(
 }
 export function ci(t: Target, api: Endpoint, previousBase?: string): Result {
   const p = inspect(t, api, previousBase);
+  if (conflicting(p)) return { kind: "operator", reason: "Merge conflict" };
   const page = api<{ total_count: number; check_runs: Check[] }>(
     "commits/" + t.head + "/check-runs?per_page=100",
   );
@@ -428,7 +438,7 @@ export function publish(t: Target, change: Candidate, api: Endpoint) {
     throw Error("Invalid branch binding");
   const { title, body } = description(t);
   if (t.pr) {
-    inspect(t, api);
+    if (conflicting(inspect(t, api))) throw new MergeConflict();
     const files = api<{ filename: string }[]>(
       "pulls/" + t.pr + "/files?per_page=100",
     );
@@ -479,6 +489,7 @@ export function publish(t: Target, change: Candidate, api: Endpoint) {
 export function merge(t: Target, api: Endpoint) {
   if (t.draft) throw Error("Draft cannot merge");
   const p = inspect(t, api);
+  if (conflicting(p)) throw new MergeConflict();
   if (
     p.mergeable !== true ||
     p.mergeable_state !== "clean" ||
@@ -504,7 +515,7 @@ export function merge(t: Target, api: Endpoint) {
   return result.sha;
 }
 export function syncBranch(t: Target, api: Endpoint, previousBase?: string) {
-  inspect(t, api, previousBase);
+  if (conflicting(inspect(t, api, previousBase))) throw new MergeConflict();
   api("pulls/" + t.pr + "/update-branch", "PUT", { expected_head_sha: t.head });
 }
 export function confirmSync(t: Target, expectedTree: string, api: Endpoint) {

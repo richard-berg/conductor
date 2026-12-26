@@ -20,7 +20,7 @@ import {
   readFileSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import {
   checkTask,
   briefHash,
@@ -385,9 +385,29 @@ export function checkout(t: Task) {
   if (existsSync(work(t.id)))
     throw Error("Checkout already exists. Inspect previous work.");
   if (git(dir, "rev-parse", "HEAD") !== t.base)
-    git(dir, "fetch", "--depth=1", url, "refs/heads/" + spec(t.project).branch);
+    git(
+      dir,
+      "fetch",
+      "--no-write-fetch-head",
+      "--depth=1",
+      url,
+      "refs/heads/" + spec(t.project).branch,
+    );
   git(dir, "worktree", "add", "--detach", work(t.id), t.base);
-  if (git(work(t.id), "rev-parse", "HEAD") !== t.base)
+  if (
+    git(work(t.id), "rev-parse", "HEAD") !== t.base ||
+    git(work(t.id), "branch", "--show-current") ||
+    resolve(
+      git(
+        work(t.id),
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-common-dir",
+      ),
+    ) !== resolve(dir) ||
+    resolve(git(work(t.id), "rev-parse", "--show-toplevel")) !==
+      resolve(work(t.id))
+  )
     throw Error("Unexpected checkout");
   if (t.kind === "build")
     for (const file of t.paths)

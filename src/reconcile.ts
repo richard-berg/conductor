@@ -15,6 +15,7 @@ import { env } from "./host.ts";
 import { trustedTip, assertBoardCurrent, prepare } from "./intake.ts";
 import {
   candidate,
+  conflicting,
   sealedPatch,
   digest,
   inspect,
@@ -23,6 +24,7 @@ import {
 import { assertCurrent, reports, work, verify, checkout } from "./projects.ts";
 import {
   queueNotice,
+  holdConflict,
   flow,
   onOutcome,
   current,
@@ -125,6 +127,8 @@ export async function reconcile(q: Queue, active: () => boolean) {
       .run(Date.now(), id).changes
   )
     return;
+  const replaying = flow(q, previous)!;
+  if (replaying.stage !== "replaying") return;
   let targetBase = "";
   try {
     const base = (targetBase = trustedTip(previous.project));
@@ -159,8 +163,13 @@ export async function reconcile(q: Queue, active: () => boolean) {
       else assertCurrent(t);
     };
     gate();
-    if (f.pr)
-      inspect(target(q, t, f), github(t.project, active), previous.base);
+    if (
+      f.pr &&
+      conflicting(
+        inspect(target(q, t, f), github(t.project, active), previous.base),
+      )
+    )
+      return holdConflict(q, replaying);
     const original = sealedPatch(previous, f.digest!);
     const ready = prepare(q, t, true);
     if (ready === "needs reviewed validation image") {
@@ -196,8 +205,8 @@ export async function reconcile(q: Queue, active: () => boolean) {
         previous.id,
         "Content conflict in " + files.join(", ") + " on " + base.slice(0, 12),
       );
-      if (f.pr || f.head)
-        throw Error("Published branch conflict in " + files.join(", "));
+      if (f.pr) return holdConflict(q, replaying, files);
+      if (f.head) throw Error("Unexpected unpublished branch head");
     }
     if (clean) {
       checkout(t);
@@ -325,9 +334,7 @@ export async function reconcile(q: Queue, active: () => boolean) {
       queueNotice(
         q,
         f.root,
-        e instanceof Error && e.message.startsWith("Published branch conflict")
-          ? "Fresh verification stopped because this branch conflicts with main. The branch was left unchanged."
-          : "Fresh verification stopped before a checked update could be published. Inspect the reconciliation hold in Project Status before retrying.",
+        "Fresh verification stopped before a checked update could be published. Inspect the reconciliation hold in Project Status before retrying.",
       );
     q.notice(
       id,

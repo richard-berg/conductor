@@ -55,7 +55,10 @@ export function productGuidance(
         "PRODUCT GUIDE " +
         name +
         "\n" +
-        checkedGuide(g, readFileSync(path, "utf8"))
+        checkedGuide(g, readFileSync(path, "utf8")).replace(
+          "Other sessions may share the checkout.",
+          "Stay in your assigned isolated worktree.",
+        )
       );
     })
     .join("\n\n");

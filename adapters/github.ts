@@ -111,8 +111,19 @@ export function discover(repository: string) {
   else {
     if (git("rev-parse", "--is-bare-repository") !== "true")
       throw Error("Expected bare mirror");
-    git("fetch", "--no-tags", "--depth=1", url, "refs/heads/" + branch);
-    if (git("rev-parse", "FETCH_HEAD") !== base)
+    git(
+      "fetch",
+      "--no-write-fetch-head",
+      "--no-tags",
+      "--depth=1",
+      url,
+      "refs/heads/" + branch,
+    );
+    if (
+      git("ls-remote", "--exit-code", url, "refs/heads/" + branch).split(
+        "\t",
+      )[0] !== base
+    )
       throw Error("Branch advanced during discovery. Retry.");
   }
   const tree = git("ls-tree", "-rz", base);

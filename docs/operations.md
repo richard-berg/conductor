@@ -155,18 +155,29 @@ six, twelve and finally fifteen minutes. A change or read error resets it.
 The dashboard displays the most recent decisions and the current delay.
 These are minimum intervals. Slow work can extend them.
 
+For an operator chat, run `./Start-Agent.ps1` for Conductor or
+`./Start-Agent.ps1 -Project tactus` for a managed repository. Use the
+project name from `projects/`. The launcher checks the GitHub origin, pins
+main, creates a unique sibling worktree and starts Codex there with
+workspace writes scoped to that tree. Add `-PrepareOnly` to print the path
+without starting a chat. Keep one owner per tree, including after a resume.
+Retire only your own clean, inactive worktree after publication. Existing
+chats, custom launchers and local overrides must follow the same rules.
+
 Use PowerShell 7.4+ and `fnm use` for Node 24.21.0. Run `pnpm check` and
-commit each verified change locally before deployment. Run `./deploy.ps1` to
-typecheck, copy a release, run its tests, check SQLite and select the new
-version. The old supervisor drains before restarting. Check the console for
-activation. `./deploy.ps1 -StageOnly` validates without activation.
-`./deploy.ps1 -Rollback VERSION` checks and selects a previous compatible
-release. Rollback preserves SQLite, artifacts, jobs and remote changes.
-The deploy script records the checkout commit and dirty flag in
-`release.json` when Git is available. It warns about uncommitted changes
-and never stages or commits files. The release inventory identifies the
-exact bytes copied from the checkout. The launcher checks release file
-hashes under `%LOCALAPPDATA%\Conductor`.
+commit verified changes in a private worktree. Until Conductor itself is
+managed, fast-forward GitHub main with an ordinary push. Never force an
+update. Fetch and reverify if main advances. Use a clean worktree at the
+published SHA to run `./deploy.ps1`. The script takes an exclusive release
+lock, archives the GitHub main commit, adds only hash-pinned local guides,
+runs checks and rechecks GitHub main immediately before activation. A busy
+lock or stale SHA leaves the selected release unchanged. Wait for the old
+supervisor to drain. Verify the selected version against the dashboard
+at `http://127.0.0.1:43127/state`.
+`./deploy.ps1 -StageOnly` validates without activation. Only the operator
+should run `./deploy.ps1 -Rollback VERSION` to select a prior checked release.
+Rollback preserves SQLite, artifacts, jobs and remote changes. The launcher
+checks release file hashes under `%LOCALAPPDATA%\Conductor`.
 Keep the launcher, version pointer and state writable only by trusted users.
 The development checkout and each release share the original `data` directory
 so registered worktrees and queue state stay valid. Run operational commands
@@ -507,7 +518,12 @@ Use `node src/main.ts reconcile BUILD_ID` to recheck a historical verified
 patch on newer main. This route stays local even for a former board build.
 Repeat the command after resolving an image hold on the original local
 patch. Reconciliation runs while delivery is enabled. Active deliveries refresh
-automatically when eligible. Inspect conflicts on published branches manually.
+automatically when eligible. A GitHub merge conflict holds only that PR.
+The engine cancels queued reviews
+of the obsolete patch, preserves the published branch and repair budget and
+continues other CI. Resolve via a new isolated worktree and replacement PR.
+If the original head becomes mergeable again, request /conductor review.
+A pause, repair or pending review does not reserve another PR's merge slot.
 
 ### Following an issue
 

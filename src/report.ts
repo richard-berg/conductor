@@ -136,32 +136,40 @@ export function summary(
           note ||
           r.veto ||
           r.escalation ||
-          ((r.green || r.approval) && r.github !== "changed")
+          ((r.green || r.approval) &&
+            r.github !== "changed" &&
+            r.github !== "conflict")
             ? "Decision"
             : "Engineering",
-        action: r.veto
-          ? "Check explicit hold and feedback"
-          : note
-            ? note.action
-            : r.approval && r.github === "draft"
-              ? "Review draft PR #" + r.pr
-              : r.pr &&
-                  r.github &&
-                  (r.github !== "open" || Number(r.checked) < now - 2 * minute)
-                ? "Inspect PR #" +
-                  r.pr +
-                  " (" +
-                  (Number(r.checked) < now - 2 * minute ? "stale" : r.github) +
-                  ")"
-                : r.green
-                  ? "Review and merge PR #" + r.pr
-                  : r.stage === "image-wait"
-                    ? "Check validation inputs"
-                    : r.pr
-                      ? "Inspect PR #" + r.pr
-                      : /Specialist/.test(String(r.reason))
-                        ? "Resolve review findings"
-                        : "Inspect hold",
+        action:
+          r.github === "conflict"
+            ? "Resolve conflict on PR #" + r.pr
+            : r.veto
+              ? "Check explicit hold and feedback"
+              : note
+                ? note.action
+                : r.approval && r.github === "draft"
+                  ? "Review draft PR #" + r.pr
+                  : r.pr &&
+                      r.github &&
+                      (r.github !== "open" ||
+                        Number(r.checked) < now - 2 * minute)
+                    ? "Inspect PR #" +
+                      r.pr +
+                      " (" +
+                      (Number(r.checked) < now - 2 * minute
+                        ? "stale"
+                        : r.github) +
+                      ")"
+                    : r.green
+                      ? "Review and merge PR #" + r.pr
+                      : r.stage === "image-wait"
+                        ? "Check validation inputs"
+                        : r.pr
+                          ? "Inspect PR #" + r.pr
+                          : /Specialist/.test(String(r.reason))
+                            ? "Resolve review findings"
+                            : "Inspect hold",
         evidence: r.job,
       };
     });

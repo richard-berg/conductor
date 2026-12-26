@@ -72,6 +72,24 @@ const poll = (
     login,
   );
 
+test("a conflicting draft is visible without reactivating it", () => {
+  const q = setup(false);
+  assert.equal(
+    poll(q, () => ({ ...open, draft: true, mergeable_state: "dirty" }))
+      .resolved,
+    0,
+  );
+  assert.equal(
+    q.db.prepare("SELECT state FROM pull_status").get()?.state,
+    "conflict",
+  );
+  assert.equal(stage(q), "held");
+  assert.equal(
+    summary(q, now).decisions[0]?.action,
+    "Resolve conflict on PR #99",
+  );
+  q.db.close();
+});
 test("manual merge uses GitHub time, tolerates metadata edits and clears just the outstanding request", () => {
   const q = setup();
   q.notice(task.id, "Keep another decision visible");

@@ -104,6 +104,18 @@ test("opaque branch digits and external changelog anchors do not claim issues", 
     body: "[v4.2](https://redirect.github.com/vendor/lib/CHANGELOG.md#42)",
   };
   assert.equal(typeof plan({}, pr), "object");
+  assert.equal(
+    typeof plan({}, { ...pr, headRefName: "pi/17-42b3b7d42dc9598f" }),
+    "object",
+  );
+  assert.equal(
+    typeof plan({}, { ...pr, headRefName: "agent/" + "a42b".repeat(8) }),
+    "object",
+  );
+  assert.match(
+    String(plan({}, { ...pr, headRefName: "drive/42-abcdef0123456789" })),
+    /existing pull request/,
+  );
   for (const body of [
     "Fixes #42",
     "(#42)",
@@ -207,6 +219,20 @@ test("one board build per issue across schedulers, including held jobs, and one 
     q.db.close();
     other.db.close();
   }
+});
+test("a paused issue review does not reserve the project for intake", () => {
+  const q = new Queue(":memory:");
+  const t = task();
+  assert.ok(enqueue(q, t));
+  q.db.exec("UPDATE jobs SET status='review'");
+  q.db
+    .prepare(
+      "INSERT INTO deliveries(root,project,job,stage,branch,updated) VALUES(?,?,?,'review','topic',1)",
+    )
+    .run(t.id, t.project, t.id);
+  q.db.prepare("INSERT INTO controls VALUES(?,?)").run("freeze:" + t.id, base);
+  assert.ok(enqueue(q, { ...t, issue: 43, id: "other" }));
+  q.db.close();
 });
 test("only named engine imports and the amount helper body may change in the cook route", () => {
   const s =

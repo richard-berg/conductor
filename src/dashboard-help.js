@@ -12,7 +12,7 @@ const dashboardHelp = (() => {
     ],
     "New PRs paused by repeated CI failures": [
       "Live",
-      "Two or more distinct held pull requests in one project share a continuous integration (CI) failure signature on their current revisions. Known closed or merged requests are excluded.",
+      "Two or more distinct held pull requests in one project share a continuous integration (CI) failure signature on their current revisions. Conflicting, closed or merged requests are excluded.",
       "Investigate the shared failure before sending more changes through the same checks.",
     ],
     "Delivery results": [

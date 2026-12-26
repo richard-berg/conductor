@@ -69,23 +69,20 @@ export function detail(project: Project, n: number): Issue {
   ).data.repository.issue;
 }
 function openPulls(project: Project): Pull[] {
-  const pulls = JSON.parse(
-    run("gh", [
-      "pr",
-      "list",
-      "--repo",
-      owner + "/" + project,
-      "--state",
-      "open",
-      "--limit",
-      "100",
-      "--json",
-      "number,title,headRefName,body",
-    ]),
-  );
-  if (!Array.isArray(pulls) || pulls.length >= 100)
-    throw Error("Incomplete PR list");
-  return pulls;
+  // Conflicting PRs can remain open indefinitely. Read every page, or fail
+  // closed on an incomplete GitHub response before scheduling duplicate work.
+  const pages = run("gh", [
+    "api",
+    "--paginate",
+    "repos/" + owner + "/" + project + "/pulls?state=open&per_page=100",
+    "--jq",
+    '[.[] | {number,title,headRefName:.head.ref,body:(.body // "")}] | @json',
+  ]);
+  return pages.split(/\r?\n/).flatMap((line) => {
+    const pulls = JSON.parse(line);
+    if (!Array.isArray(pulls)) throw Error("Incomplete PR list");
+    return pulls;
+  });
 }
 export function trustedTip(project: Project): string {
   const tip = JSON.parse(
@@ -133,9 +130,11 @@ export function planIssue(
     "i",
   );
   const branch = new RegExp("(^|\\D)" + i.number + "(\\D|$)");
-  // Conductor's 96 random bits are never an issue identifier.
+  // Session IDs and random branch suffixes are never issue identifiers.
   const namesIssue = (name: string) =>
-    !/^conductor\/[a-f0-9]{24}$/.test(name) && branch.test(name);
+    !/^(?:conductor\/[a-f0-9]{24}|agent\/[a-f0-9]{32}|agent-[a-f0-9]{16})$/.test(
+      name,
+    ) && branch.test(name.replace(/^(pi|drive)\/(\d+)-[a-f0-9]{16}$/, "$1/$2"));
   const linked = i.closedByPullRequestsReferences;
   if (linked.totalCount !== 0) {
     const number = linked.nodes?.[0]?.number;
@@ -269,7 +268,7 @@ export function enqueue(q: Queue, t: Task) {
       trackedIssue(q, t.project, t.issue) ||
       q.db
         .prepare(
-          "SELECT task FROM jobs WHERE project=? AND (status IN ('queued','running','verifying','review') AND json_extract(task,'$.work')='issue')",
+          "SELECT task FROM jobs WHERE project=? AND status IN ('queued','running','verifying','review') AND json_extract(task,'$.work')='issue' AND NOT EXISTS(SELECT 1 FROM deliveries d JOIN controls c ON c.name='freeze:'||d.root WHERE d.job IN (jobs.id,json_extract(task,'$.parent'),json_extract(task,'$.subject')))",
         )
         .all(t.project)
         .some((r) => conflicts(t, JSON.parse(String(r.task))))
@@ -293,12 +292,12 @@ export function treeAt(project: Project, base: string) {
     git(
       project,
       "fetch",
+      "--no-write-fetch-head",
       "--depth=1",
       "https://github.com/" + owner + "/" + project + ".git",
       "refs/heads/" + spec(project).branch,
     );
-    if (git(project, "rev-parse", "FETCH_HEAD") !== base)
-      throw Error("Main advanced during fetch");
+    if (trustedTip(project) !== base) throw Error("Main advanced during fetch");
     return git(project, "ls-tree", "-rz", base);
   }
 }

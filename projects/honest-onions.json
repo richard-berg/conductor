@@ -27,7 +27,8 @@
     {
       "path": "AGENTS.md",
       "sha256": [
-        "91b4a0eff4df7baba585465c8cef1947ea0c95f4cd434ed9010dbf653ae2f618"
+        "91b4a0eff4df7baba585465c8cef1947ea0c95f4cd434ed9010dbf653ae2f618",
+        "e1baea1808ba1c2756a366e27017bd8292e5afa2c01f32a46cf33cf3f0c78455"
       ],
       "scoped": "honest-onions.md",
       "scopedSha256": "c73702225f960fd6dbe91fd0dfc077847a9a307cc5fde31fda0da8aa4d05d4e9"

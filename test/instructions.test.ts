@@ -48,6 +48,8 @@ test("product rules apply across roles without importing driver prompts or roles
   for (const kind of ["build", "review", "audit"] as const) {
     const t = { ...task, kind };
     const prompt = jobPrompt(t, dir, "");
+    assert.match(prompt, /assigned isolated worktree/);
+    assert.match(prompt, /integrates through GitHub pull requests/);
     assert.match(prompt, /Fixture AGENTS\.md/);
     assert.match(prompt, /Fixture \.agents\/skills\/honest-onions-domain/);
     assert.match(prompt, /PRODUCT GUIDE honest-onions-domain/);

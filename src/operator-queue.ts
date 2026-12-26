@@ -52,6 +52,13 @@ export function guidance(
       jobs.every((id) => n.jobs.includes(id)),
   );
   if (note) return note;
+  if (pr && /merge conflict|published branch conflict/i.test(reason))
+    return {
+      category: "Engineering",
+      action: "Resolve the conflict on GitHub",
+      detail:
+        "Leave the published branch intact. Use a fresh isolated worktree from current main for a replacement PR. If the original head becomes mergeable, request /conductor review for fresh verification.",
+    };
   if (
     /operator review required|restricted work|no authorized repair|requires operator decision|reserved for operator|approval|veto/i.test(
       reason,

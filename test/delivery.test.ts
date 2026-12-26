@@ -17,6 +17,11 @@ import { join } from "node:path";
 import { Queue } from "../src/state.ts";
 import { checks } from "../src/github.ts";
 import {
+  poll,
+  nextPublished,
+  save,
+  control,
+  holdConflict,
   checkPrivateMaterial,
   ingestFeedback,
   queueDraft,
@@ -32,6 +37,8 @@ import {
 import { notify } from "../src/notify.ts";
 import {
   assessCI,
+  MergeConflict,
+  syncBranch,
   assertPull,
   candidate,
   checkPythonChanges,
@@ -201,6 +208,96 @@ test("after a repair only a lagging read of the exact prior draft can retry", ()
       ),
     /New feedback/,
   );
+});
+test("a late merge conflict stops every branch write before submission", () => {
+  for (const state of [{ mergeable: false }, { mergeable_state: "dirty" }]) {
+    const api = endpoint((url, method) => {
+      assert.equal(method, undefined);
+      if (url === "pulls/73") return { ...pr, ...state };
+      if (url === "git/commits/" + head) return { tree: { sha: tree } };
+      if (url === "pulls/73/reviews") return [];
+      throw Error("unexpected request " + url);
+    });
+    assert.throws(() => merge(target, api), MergeConflict);
+    assert.throws(
+      () => publish(target, { tree, additions: [] }, api),
+      MergeConflict,
+    );
+    assert.throws(() => syncBranch(target, api), MergeConflict);
+    assert.deepEqual(ci(target, api), {
+      kind: "operator",
+      reason: "Merge conflict",
+    });
+  }
+});
+test("a conflicting published revision releases its queue slot without writing or consuming repairs", () => {
+  for (const stage of ["review", "publish", "ci", "repair"]) {
+    const q = new Queue(":memory:");
+    q.add(t);
+    q.add(reviewer(t));
+    q.db.prepare("UPDATE jobs SET status='review' WHERE id=?").run(t.id);
+    onOutcome(q, t, "review", "patch", undefined, true);
+    q.db
+      .prepare("UPDATE deliveries SET branch=?,stage=?,pr=73,head=?,tree=?")
+      .run(target.branch, stage, head, tree);
+    q.db.exec(
+      "INSERT INTO deliveries(root,project,job,stage,branch,updated,pr) VALUES('other','tactus','other','ci','other',1,74)",
+    );
+    save(q, "publication:" + t.id, JSON.stringify(copy));
+    save(q, "draft:" + t.id, "no");
+    save(q, "approved:" + t.id, head);
+    const f = flow(q, t)!;
+    const dirty = {
+      ...pr,
+      ...description(deliveryTarget(q, t, f)),
+      mergeable: null,
+      mergeable_state: "dirty",
+      base: { ...pr.base, sha: "e".repeat(40) },
+    };
+    const api = endpoint((url, method) => {
+      assert.equal(url, "pulls/73");
+      assert.equal(method, undefined);
+      return dirty;
+    });
+    poll(q, t, f, () => true, api);
+    holdConflict(q, f);
+    assert.equal(flow(q, t)?.stage, "held");
+    assert.equal(flow(q, t)?.attempt, 0);
+    assert.equal(nextPublished(q, t.project), "other");
+    assert.equal(
+      q.db.prepare("SELECT count(*) n FROM jobs WHERE status!='held'").get()?.n,
+      0,
+    );
+    assert.equal(q.db.prepare("SELECT count(*) n FROM notices").get()?.n, 1);
+    assert.equal(control(q, "approved:" + t.id), undefined);
+    assert.match(control(q, "pr-notice:" + t.id)!, /conflicts with main/);
+    assert.deepEqual(ciBlocks(q), []);
+    q.db.close();
+  }
+});
+test("waiting or operator-paused work cannot monopolize CI", () => {
+  const q = new Queue(":memory:");
+  for (const stage of [
+    "refresh",
+    "replaying",
+    "review",
+    "repair",
+    "repairing",
+    "publish",
+    "ci",
+  ]) {
+    q.db
+      .prepare(
+        "INSERT INTO deliveries(root,project,job,stage,branch,updated,pr) VALUES(?,'tactus',?,?,?,1,1)",
+      )
+      .run(stage, stage, stage, stage);
+  }
+  save(q, "freeze:ci", head);
+  q.db.exec(
+    "INSERT INTO deliveries(root,project,job,stage,branch,updated,pr) VALUES('other','tactus','other','ci','other',1,74)",
+  );
+  assert.equal(nextPublished(q, "tactus"), "other");
+  q.db.close();
 });
 test("eligible builds wait for a draft before review, while local work stays private", () => {
   const local = { ...t };

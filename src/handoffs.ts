@@ -25,6 +25,7 @@ type Remote = {
   merged: boolean;
   draft: boolean;
   mergeable_state: string;
+  mergeable?: boolean | null;
   merged_at: string | null;
   closed_at: string | null;
   merge_commit_sha: string | null;
@@ -79,11 +80,14 @@ function observe(
     p.closed_at === null
   )
     return {
-      state: p.draft
-        ? "draft"
-        : p.mergeable_state === "clean"
-          ? "open"
-          : "check PR",
+      state:
+        p.mergeable === false || p.mergeable_state === "dirty"
+          ? "conflict"
+          : p.draft
+            ? "draft"
+            : p.mergeable_state === "clean"
+              ? "open"
+              : "check PR",
     };
   if (p.state !== "closed" || typeof p.merged !== "boolean" || !p.closed_at)
     throw Error("Inconsistent PR");
