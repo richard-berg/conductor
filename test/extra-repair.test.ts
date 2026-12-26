@@ -26,7 +26,7 @@ const task: Task = {
   objective: "Improve example",
   priority: 1,
 };
-test("explicit Max follows the authorized builder through reconciliation while reviews stay high", () => {
+test("explicit Max follows the authorized builder through reconciliation while reviews stay xhigh", () => {
   const q = new Queue(":memory:");
   const feedback = "architecture review: fix the demonstrated failure";
   q.add(task);
@@ -81,7 +81,7 @@ test("explicit Max follows the authorized builder through reconciliation while r
       id: "specialist",
       subject: next.id,
     }),
-    "high",
+    "xhigh",
   );
   assert.equal(
     modelEffort(q, {
@@ -90,7 +90,7 @@ test("explicit Max follows the authorized builder through reconciliation while r
       id: next.id + "-review",
       parent: next.id,
     }),
-    "high",
+    "xhigh",
   );
   assert.equal(modelEffort(q, { ...next, id: "unrelated" }), "medium");
   q.db
@@ -133,7 +133,7 @@ test("issue builds escalate on substantive corrections only, with Fast independe
     launch(build, expected);
     launch(
       { ...build, kind: "review", parent: build.id, id: build.id + "-review" },
-      "high",
+      "xhigh",
     );
     launch(
       {
@@ -143,7 +143,7 @@ test("issue builds escalate on substantive corrections only, with Fast independe
         subject: build.id,
         id: "specialist",
       },
-      "high",
+      "xhigh",
     );
     onOutcome(q, build, "review", "patch", undefined, true);
   }
@@ -167,6 +167,7 @@ test("issue builds escalate on substantive corrections only, with Fast independe
     work: "maintenance",
   };
   launch(other, "xhigh");
+  launch({ ...other, kind: "audit" }, "high");
   launch({ ...other, kind: "audit", planning: true }, "xhigh");
   q.db.close();
 });

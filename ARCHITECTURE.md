@@ -57,8 +57,8 @@ flowchart TD
 | [Planner](src/planner.ts) | Native Codex, `gpt-6.3-astra`, `xhigh` | Read-only exploration and proposals. Host checks every step against the operator's goal. |
 | Build                                                                 | Native `codex exec`, `gpt-6.3-astra`, issue attempts `medium` → `xhigh` → `max`, other builds `xhigh`         | One job-specific `worker.linux_shell` tool. Edits and tests in the Linux guest.             |
 | [Export](src/linux.ts) and [verification](src/projects.ts)            | Host code and clean Linux test processes              | Check scope and actual test outcomes independently of the builder's claims.                 |
-| Review                                                                | New native Codex session, same model, `high`         | Supplied diff, selected base sources, evidence and untrusted builder report. Pinned source reader only.      |
-| [Specialists](src/quality.ts) | Independent Codex sessions, same model, `high` | Pinned source reader, with the diff withheld from the test author. |
+| Review                                                                | New native Codex session, same model, `xhigh`         | Supplied diff, selected base sources, evidence and untrusted builder report. Pinned source reader only.      |
+| [Specialists](src/quality.ts) | Independent Codex sessions, same model, `xhigh` | Pinned source reader, with the diff withheld from the test author. |
 | Audit                                                                 | New native Codex session, same model, `high`          | Read-only source bundle and findings. No tools or automatic fixes.                          |
 | Publication                                                           | [Host publisher](src/publisher.ts) and GitHub Actions | A project can have one active integration at a time. Automatic merges require protected CI.             |
 

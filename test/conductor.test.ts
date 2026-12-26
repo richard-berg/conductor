@@ -100,6 +100,10 @@ test("all inference paths request Fast through the last second of December Easte
       const argsAt = (at: number) => codexArgs(kind, "answer.json", worker, at);
       for (const at of [now, Date.parse("2026-12-31T23:59:59.999-05:00")]) {
         const args = argsAt(at);
+        assert.equal(
+          args[args.indexOf("--effort") + 1],
+          kind === "audit" ? "high" : "xhigh",
+        );
         const index = args.indexOf("--service-tier");
         assert(index > 0);
         assert.equal(args[index + 1], "fast");

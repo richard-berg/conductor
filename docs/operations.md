@@ -373,7 +373,7 @@ Use the current held build and its full verified patch digest. Conductor
 rechecks eligibility, reconciles any base change, and loads the verified
 files into the isolated worker. GPT-6.3-Astra uses Max effort for that
 delivery's remaining conflict resolution and extra correction. Specialist
-and final reviews continue at high effort. This
+and final reviews continue at `xhigh` effort. This
 one-time grant cannot reopen a veto, failed challenge or published PR.
 The normal verification, review and delivery checks still apply.
 
@@ -422,7 +422,8 @@ An issue builder gets up to three automatic attempts. The initial build
 uses `medium` reasoning, the first correction `xhigh` and the second
 `max`. Specialist reviews, final reviews and CI share the two correction
 slots. Each correction starts from the pinned base, repeats independent
-verification and gets fresh reviews at `high`. A conflict worker normally
+verification and gets fresh reviews at `xhigh`. Routine audits use
+`high`. A conflict worker normally
 uses `xhigh` and spends a separate budget. Retrying infrastructure before
 the model starts preserves the current effort. Other builds and planning
 continue at `xhigh`. Expand **Recent runs** under Issue status to see the

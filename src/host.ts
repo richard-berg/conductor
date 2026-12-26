@@ -402,7 +402,7 @@ export function codexArgs(
     "--model",
     "gpt-6.3-astra",
     "--effort",
-    effort ?? (kind === "build" ? "xhigh" : "high"),
+    effort ?? (kind === "audit" ? "high" : "xhigh"),
     ...(now < fastEnd ? ["--service-tier", "fast"] : []),
     "-o",
     output,

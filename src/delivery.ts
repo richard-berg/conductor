@@ -135,7 +135,8 @@ export function current(q: Queue, t: Task) {
 // Count only substantive attempts. Infrastructure retries keep the same
 // delivery counter, and conflict resolution has its own budget.
 export function modelEffort(q: Queue, t: Task) {
-  if (t.kind !== "build") return t.planning ? "xhigh" : "high";
+  if (t.kind === "audit") return t.planning || t.specialist ? "xhigh" : "high";
+  if (t.kind === "review") return "xhigh";
   if (!(t.work === "issue" || t.issue || t.brief?.issue)) return "xhigh";
   const delivery = q.db
     .prepare(
