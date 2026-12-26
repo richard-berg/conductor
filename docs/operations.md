@@ -366,6 +366,16 @@ waits for all checks and combines findings into a repair. An operator veto,
 failed challenge, incomplete evidence or exhausted budget holds the work.
 A correction gets new checks, specialists and a fresh general review.
 
+After inspecting an unpublished issue held for specialist corrections at
+the two-repair limit, an operator can explicitly authorize one more repair
+with `node src/main.ts authorize-repair BUILD_ID PATCH_SHA256 --effort max`.
+Use the current held build and its full verified patch digest. Conductor
+rechecks eligibility, reconciles any base change, and loads the verified
+files into the isolated worker. GPT-6.3-Astra uses Max effort for that
+delivery's remaining conflict resolution, correction and reviews. This
+one-time grant cannot reopen a veto, failed challenge or published PR.
+The normal verification, review and delivery checks still apply.
+
 ### Publication decisions
 
 | Verified change | Publication and merge |

@@ -191,14 +191,18 @@ export function prewarm(t: Task) {
 export function copyCandidate(
   id: string,
   t: Task,
-  cwd: string,
+  source: string | ReadonlyMap<string, Buffer>,
   paths: string[],
 ) {
   if (!/^[a-f0-9]{64}$/.test(id)) throw Error("Invalid guest");
   checkTask(t);
   for (const path of paths) {
     if (!t.paths.includes(path)) throw Error("Unexpected warm input");
-    const bytes = readFileSync(join(cwd, path));
+    const bytes =
+      typeof source === "string"
+        ? readFileSync(join(source, path))
+        : source.get(path);
+    if (!bytes) throw Error("Missing candidate file");
     const result = execFileSync(
       "docker",
       [

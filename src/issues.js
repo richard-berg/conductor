@@ -117,7 +117,8 @@ function projectIssues(nonce, repaint, reload) {
           time(r.updated) +
           " · Code repairs " +
           r.repairs +
-          "/2 · Conflict turns " +
+          (r.repairs > 2 ? "/3 (operator authorized)" : "/2") +
+          " · Conflict turns " +
           (r.turns || 0) +
           "/6",
       );

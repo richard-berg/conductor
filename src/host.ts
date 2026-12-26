@@ -271,6 +271,7 @@ export function runCodex(
   context: string,
   profile: Lane,
   worker?: string,
+  effort?: "max",
 ): Promise<number> {
   if (!lanes.includes(profile) || (t.kind === "build" && !worker))
     throw Error(
@@ -284,7 +285,7 @@ export function runCodex(
     worker || t.planning
       ? ""
       : contextFiles(t.specialist ? { ...t, kind: "review" } : t, cwd);
-  const args = codexArgs(t.kind, output, worker, Date.now());
+  const args = codexArgs(t.kind, output, worker, Date.now(), effort);
   if (t.kind === "review" || t.planning || t.specialist) {
     if (!/^[a-f0-9]{40}$/.test(t.base)) throw Error("Invalid pin");
     const sourceArgs = JSON.stringify([
@@ -299,7 +300,7 @@ export function runCodex(
       `mcp_servers.reader={command=${JSON.stringify(node)},args=${sourceArgs},required=true,enabled_tools=["source"],tools={source={approval_mode="approve"}}}`,
     );
     const at = args.indexOf("--effort");
-    args[at + 1] = "xhigh";
+    args[at + 1] = effort ?? "xhigh";
   }
   return new Promise((ok, fail) => {
     const child = spawn(codex, args, {
@@ -338,6 +339,7 @@ export function runCodex(
           tokens,
           split,
           model: args[args.indexOf("--model") + 1],
+          effort: args[args.indexOf("--effort") + 1],
           at: Date.now(),
           requestedTier: args.includes("--service-tier") ? "fast" : "default",
         }),
@@ -369,6 +371,7 @@ export function codexArgs(
   output: string,
   worker: string | undefined,
   now: number,
+  effort?: "max",
 ) {
   if (worker !== undefined && (kind !== "build" || !worker))
     throw Error("Only a build can use a Linux worker");
@@ -400,7 +403,7 @@ export function codexArgs(
     "--model",
     "gpt-6.3-astra",
     "--effort",
-    kind === "audit" ? "high" : "xhigh",
+    effort ?? (kind === "audit" ? "high" : "xhigh"),
     ...(now < fastEnd ? ["--service-tier", "fast"] : []),
     "-o",
     output,

@@ -14,6 +14,11 @@ import {
   deferInfrastructure,
   wakeRetries,
 } from "./preflight.ts";
+import {
+  authorizeRepair,
+  repairEffort,
+  seedExtraRepair,
+} from "./extra-repair.ts";
 import { prepareRecovery } from "./recovery.ts";
 import {
   conflictFiles,
@@ -145,6 +150,8 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
     const executeModel = async (worker?: string) => {
       if (t.boardDigest) current(db, t);
       if (t.kind === "review") checkEvidence(db, t);
+      const effort = repairEffort(db, t);
+      if (worker && effort) seedExtraRepair(db, t, worker);
       evidence = evidenceFor();
       phase = t.specialist ?? (t.planning ? "planning" : t.kind);
       beat();
@@ -167,6 +174,7 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
           evidence,
           db.home(lane),
           worker,
+          effort,
         );
       } catch (e) {
         if (
@@ -371,6 +379,26 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
   }
 }
 async function main() {
+  if (command === "authorize-repair") {
+    if (
+      !arg ||
+      process.argv.length !== 7 ||
+      process.argv[5] !== "--effort" ||
+      process.argv[6] !== "max"
+    )
+      throw Error("Use authorize-repair BUILD_ID PATCH_SHA256 --effort max");
+    authorizeRepair(
+      db,
+      arg,
+      process.argv[4]!,
+      () => !stopped() && deliveryEnabled(),
+    );
+    console.log(
+      "Authorized one extra code repair with gpt-6.3-astra --effort max for " +
+        arg,
+    );
+    return;
+  }
   if (command === "approve-pr" && arg && process.argv[4]) {
     approveProposal(db, arg, process.argv[4]);
     return;
@@ -818,7 +846,7 @@ async function main() {
     return;
   }
   throw Error(
-    "Use approve-pr BUILD_ID PATCH_SHA256, status, report, meters, handoffs, strategize [PROJECT], goal FILE, reconcile JOB, inbox [all | ack ID], delivery on|off, check-project [PROJECT], recheck-ci PROJECT PR... [--resume], check-github, check-routes [--all], connect-all [--resume], connect LANE, disable LANE, once LANE JOB, scan, plan, board-builds on|off, add FILE [--deliver | --reviewed-manifest], recover-patches FILE [--deliver], reverify JOB, tick, cycle, stop or resume",
+    "Use authorize-repair BUILD_ID PATCH_SHA256 --effort max, approve-pr BUILD_ID PATCH_SHA256, status, report, meters, handoffs, strategize [PROJECT], goal FILE, reconcile JOB, inbox [all | ack ID], delivery on|off, check-project [PROJECT], recheck-ci PROJECT PR... [--resume], check-github, check-routes [--all], connect-all [--resume], connect LANE, disable LANE, once LANE JOB, scan, plan, board-builds on|off, add FILE [--deliver | --reviewed-manifest], recover-patches FILE [--deliver], reverify JOB, tick, cycle, stop or resume",
   );
 }
 try {
