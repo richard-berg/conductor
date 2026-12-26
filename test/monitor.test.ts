@@ -146,6 +146,26 @@ test("changes to identity, branch or head, malformed results and outages never r
   assert.equal(poll(q, () => merged, now + 3).resolved, 1);
   q.db.close();
 });
+test("private decision notes follow only the exact current held build", () => {
+  const q = setup(false);
+  const note = {
+    category: "Decision",
+    stage: "held",
+    jobs: [task.id],
+    action: "Choose email policy",
+    detail: "Review current behavior",
+  } as const;
+  const item = (jobs: string[]) =>
+    summary(q, now, 0, 25, [{ ...note, jobs }]).decisions[0];
+  assert.equal(item([task.id])?.category, "Engineering");
+  q.db.exec("UPDATE deliveries SET pr=NULL");
+  assert.equal(item([task.id])?.action, note.action);
+  assert.equal(item([task.id, "another"])?.category, "Engineering");
+  q.db.exec("DELETE FROM deliveries");
+  q.db.prepare("UPDATE jobs SET status='held', ended=?").run(now);
+  assert.equal(item([task.id])?.category, "Decision");
+  q.db.close();
+});
 test("a recorded draft can be externally merged without authorizing any writes", () => {
   for (const hold of ["", "ambiguous:", "freeze:"]) {
     const q = setup(false);

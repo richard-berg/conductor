@@ -4,6 +4,7 @@ import { data } from "./host.ts";
 import type { Queue } from "./state.ts";
 import { backlog, queueTarget } from "./reserve.ts";
 import { projects } from "./policy.ts";
+import { readHandoffs } from "./operator-queue.ts";
 
 const minute = 60000;
 export function sample(q: Queue, now = Date.now()) {
@@ -66,7 +67,16 @@ export function summary(
   now = Date.now(),
   since = now - 1440 * minute,
   holdLimit = 25,
+  handoffs = readHandoffs(data),
 ) {
+  const operatorNote = (job: unknown) =>
+    handoffs.find(
+      (note) =>
+        note.category === "Decision" &&
+        note.stage === "held" &&
+        note.jobs.length === 1 &&
+        note.jobs[0] === job,
+    );
   const sample = q.db
     .prepare(
       "SELECT round(100*avg(CAST(value AS INTEGER))) pct,count(*) minutes FROM controls WHERE name LIKE 'sample:%' AND CAST(substr(name,8) AS INTEGER) BETWEEN ? AND ?",
@@ -116,36 +126,45 @@ export function summary(
  FROM deliveries d JOIN jobs j ON j.id=d.job LEFT JOIN pull_status s ON s.job=d.job WHERE d.stage IN ('held','image-wait') AND (d.updated BETWEEN ? AND ? OR d.pr IS NOT NULL) ORDER BY d.pr IS NULL,d.updated DESC`,
     )
     .all(since, now)
-    .map((r) => ({
-      project: r.project,
-      change: r.change,
-      category:
-        r.green || r.approval || r.veto || r.escalation
-          ? "Decision"
-          : "Engineering",
-      action: r.veto
-        ? "Check explicit hold and feedback"
-        : r.approval && r.github === "draft"
-          ? "Review draft PR #" + r.pr
-          : r.pr &&
-              r.github &&
-              (r.github !== "open" || Number(r.checked) < now - 2 * minute)
-            ? "Inspect PR #" +
-              r.pr +
-              " (" +
-              (Number(r.checked) < now - 2 * minute ? "stale" : r.github) +
-              ")"
-            : r.green
-              ? "Review and merge PR #" + r.pr
-              : r.stage === "image-wait"
-                ? "Check validation inputs"
-                : r.pr
-                  ? "Inspect PR #" + r.pr
-                  : /Specialist/.test(String(r.reason))
-                    ? "Resolve review findings"
-                    : "Inspect hold",
-      evidence: r.job,
-    }));
+    .map((r) => {
+      const note =
+        !r.pr && r.stage === "held" ? operatorNote(r.job) : undefined;
+      return {
+        project: r.project,
+        change: r.change,
+        category:
+          note ||
+          r.veto ||
+          r.escalation ||
+          ((r.green || r.approval) && r.github !== "changed")
+            ? "Decision"
+            : "Engineering",
+        action: r.veto
+          ? "Check explicit hold and feedback"
+          : note
+            ? note.action
+            : r.approval && r.github === "draft"
+              ? "Review draft PR #" + r.pr
+              : r.pr &&
+                  r.github &&
+                  (r.github !== "open" || Number(r.checked) < now - 2 * minute)
+                ? "Inspect PR #" +
+                  r.pr +
+                  " (" +
+                  (Number(r.checked) < now - 2 * minute ? "stale" : r.github) +
+                  ")"
+                : r.green
+                  ? "Review and merge PR #" + r.pr
+                  : r.stage === "image-wait"
+                    ? "Check validation inputs"
+                    : r.pr
+                      ? "Inspect PR #" + r.pr
+                      : /Specialist/.test(String(r.reason))
+                        ? "Resolve review findings"
+                        : "Inspect hold",
+        evidence: r.job,
+      };
+    });
   const holds = q.db
     .prepare(
       `SELECT j.project,j.id AS change,CASE WHEN EXISTS(SELECT 1 FROM controls WHERE name='blocked:'||j.id) THEN 'Check validation image' WHEN reason LIKE '%scope%' OR reason LIKE '%source%' THEN 'Reassess source scope' ELSE 'Inspect build' END action,j.id evidence FROM jobs j WHERE json_extract(j.task,'$.kind')='build' AND ((j.status='queued' AND EXISTS(SELECT 1 FROM controls WHERE name='blocked:'||j.id)) OR (j.ended BETWEEN ? AND ? AND j.status='held' AND NOT EXISTS(SELECT 1 FROM controls WHERE name='superseded:'||j.id) AND NOT EXISTS(SELECT 1 FROM deliveries WHERE job=j.id OR root=j.id) AND j.id NOT IN (SELECT job FROM events WHERE job IS NOT NULL AND detail LIKE 'Infrastructure retry %') AND NOT EXISTS(SELECT 1 FROM integrations WHERE previous=j.id) AND 'Bounded repair of '||j.id NOT IN (SELECT detail FROM events WHERE detail LIKE 'Bounded repair of %'))) ORDER BY j.rowid DESC LIMIT ?`,
@@ -216,7 +235,16 @@ export function summary(
     retries: infrastructure.n,
     decisions: [
       ...decisions,
-      ...activeHolds.map((r) => Object.assign(r, { category: "Engineering" })),
+      ...activeHolds.map((r) => {
+        const note =
+          r.action === "Check validation image"
+            ? undefined
+            : operatorNote(r.evidence);
+        return Object.assign(r, {
+          category: note ? "Decision" : "Engineering",
+          action: note?.action ?? r.action,
+        });
+      }),
       ...plans.map((r) => Object.assign(r, { category: "Decision" })),
     ],
   };
