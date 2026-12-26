@@ -1128,6 +1128,24 @@ export function ingestFeedback(
     let changed = false;
     for (const item of fresh) {
       const { c, kind } = item;
+      // GitHub's code scanning reviewer is external evidence. It cannot
+      // steer delivery, approve a head or earn additional repair attempts.
+      if (
+        c.user.type === "Bot" &&
+        c.user.id === 62310815 &&
+        c.user.login === "github-advanced-security[bot]" &&
+        (kind === "review" || kind === "inline") &&
+        c.commit_id === f.head
+      ) {
+        q.db
+          .prepare("DELETE FROM controls WHERE name=?")
+          .run("approved:" + f.root);
+        save(q, "human:" + f.root, "required");
+        save(q, "feedback:" + f.root, f.head!);
+        record(q, dest, item, "feedback");
+        q.event(t.id, "GitHub code scanning feedback requires human review");
+        continue;
+      }
       if (c.user.type !== "User" || c.user.login.endsWith("[bot]"))
         throw Error("Untracked automation on PR");
       const cmd = command(item);

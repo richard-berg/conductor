@@ -228,6 +228,61 @@ test("ready transition and merge require exactly the recorded revision", () => {
   assert.throws(() => toggle(draft, api, false), /unconfirmed/);
   assert.throws(() => inspect(target, api), /ownership/);
 });
+test("GitHub code scanning is feedback only and cannot give commands or leave a prior approval intact", () => {
+  const q = new Queue(":memory:");
+  q.add(t);
+  onOutcome(q, t, "review", "test", undefined, true);
+  q.db
+    .prepare("UPDATE deliveries SET pr=73,stage='held',head=?,tree=?")
+    .run(head, tree);
+  q.db
+    .prepare("INSERT INTO controls VALUES(?,?)")
+    .run("approved:" + t.id, "old");
+  const dest = { ...target, draft: true },
+    time = new Date().toISOString();
+  const run = (id: number, sha = head) =>
+    ingestFeedback(
+      q,
+      t,
+      flow(q, t)!,
+      dest,
+      base,
+      0,
+      [
+        {
+          kind: "inline",
+          c: {
+            id: 123,
+            user: { id, type: "Bot", login: "github-advanced-security[bot]" },
+            commit_id: sha,
+            body: "/conductor repair",
+            created_at: time,
+            updated_at: time,
+          },
+        },
+      ],
+      () => true,
+    );
+  assert.throws(() => run(1), /Untracked/);
+  assert.throws(() => run(62310815, base), /Untracked/);
+  run(62310815);
+  assert.equal(flow(q, t)?.stage, "held");
+  assert.equal(
+    q.db.prepare("select outcome from discussion").get()?.outcome,
+    "feedback",
+  );
+  assert(
+    !q.db
+      .prepare("select 1 from controls where name=?")
+      .get("approved:" + t.id),
+  );
+  assert.equal(
+    q.db.prepare("select value from controls where name=?").get("human:" + t.id)
+      ?.value,
+    "required",
+  );
+  q.db.close();
+});
 test("operator grants exactly one additional checked repair and stale commands cannot start work", () => {
   const q = new Queue(":memory:");
   const patch = "verified patch";
