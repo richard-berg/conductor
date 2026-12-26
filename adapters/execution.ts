@@ -5,6 +5,12 @@ export function suite(p: Entry) {
     case "unittest":
     case "pytest":
       return ["python", "-m", p.verification];
+    case "conductor-check":
+      return [
+        "sh",
+        "-ec",
+        "node node_modules/typescript/bin/tsc --noEmit && node --test 'test/*.test.ts'",
+      ];
     case "workspace-all":
       return ["pnpm", "verify", "--all"];
     case "workspace-changed":

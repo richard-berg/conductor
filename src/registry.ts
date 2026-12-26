@@ -24,7 +24,8 @@ export type Entry = {
     | "npm-test"
     | "npm-verify"
     | "pnpm-test"
-    | "pnpm-verify";
+    | "pnpm-verify"
+    | "conductor-check";
   legacy?: "python" | "synthetic" | "engines";
   mode: "observe" | "active";
   autonomy?: Autonomy;
@@ -70,18 +71,33 @@ const fields =
   );
 export function validateConfig(name: string, raw: unknown): Entry {
   const p = raw as Entry;
+  // Keep the supervisor reserved for a manually reviewed observer. Generic
+  // discovery and every other project must still reject its name and folder.
+  const self = name === "conductor";
   const invalid = () => {
     throw Error("Invalid project registration: " + name);
   };
   if (
-    !validKey(name) ||
+    (!self && !validKey(name)) ||
     !p ||
     Object.keys(p).some((k) => !fields.includes(k)) ||
     p.repository !== owner + "/" + name ||
     !validBranch(p.branch) ||
     typeof p.folder !== "string" ||
     !/^[a-zA-Z0-9_][\w.-]*$/.test(p.folder) ||
-    /\.$|^(?:conductor|con|nul|aux|prn|com\d|lpt\d)(?:\.|$)/i.test(p.folder) ||
+    (self
+      ? p.folder !== name ||
+        p.branch !== "main" ||
+        p.mode !== "observe" ||
+        p.autonomy !== "directed" ||
+        p.adapter !== "typescript" ||
+        p.board !== 0 ||
+        p.watch?.length !== 0 ||
+        p.guidance?.length !== 1 ||
+        p.guidance[0]?.path !== "AGENTS.md"
+      : /\.$|^(?:conductor|con|nul|aux|prn|com\d|lpt\d)(?:\.|$)/i.test(
+          p.folder,
+        )) ||
     !["observe", "active"].includes(p.mode) ||
     (p.autonomy !== undefined &&
       !["directed", "managed", "autonomous"].includes(p.autonomy)) ||
@@ -104,9 +120,11 @@ export function validateConfig(name: string, raw: unknown): Entry {
       ? !["unittest", "pytest"].includes(p.verification) || p.minimumTests < 1
       : p.adapter !== "typescript" ||
         !(
-          p.legacy
-            ? ["workspace-changed", "workspace-all"]
-            : ["npm-test", "npm-verify", "pnpm-test", "pnpm-verify"]
+          self
+            ? ["conductor-check"]
+            : p.legacy
+              ? ["workspace-changed", "workspace-all"]
+              : ["npm-test", "npm-verify", "pnpm-test", "pnpm-verify"]
         ).includes(p.verification))
   )
     invalid();
