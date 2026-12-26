@@ -1,9 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { archiveInterrupted } from "../src/projects.ts";
 import { snapshots } from "../src/candidates.ts";
 test("immutable Git evidence preserves new files and isolates incomplete work without staging other edits", () => {
   const cwd = mkdtempSync(join(tmpdir(), "conductor-git-"));
@@ -42,4 +43,59 @@ test("immutable Git evidence preserves new files and isolates incomplete work wi
   assert.throws(() => built.read("f".repeat(40)), /tree mismatch/);
   assert.equal(git("diff", "--cached"), "");
   assert.equal(git("rev-parse", "HEAD").trim(), base);
+});
+
+test("a quota interruption preserves evidence and frees the pinned checkout for retry", () => {
+  const base = mkdtempSync(join(tmpdir(), "conductor-quota-"));
+  const repo = join(base, "repos", "tactus.git"),
+    work = join(base, "work", "trial"),
+    run = join(base, "runs", "trial");
+  mkdirSync(run, { recursive: true });
+  const git = (...args: string[]) =>
+    execFileSync("git", args, {
+      cwd: base,
+      encoding: "utf8",
+      stdio: "pipe",
+    }).trim();
+  git("init", "--bare", repo);
+  git("-C", repo, "worktree", "add", "--orphan", "-b", "fixture", work);
+  git(
+    "-C",
+    work,
+    "-c",
+    "user.name=Example",
+    "-c",
+    "user.email=test@example.test",
+    "commit",
+    "--allow-empty",
+    "-m",
+    "fixture",
+  );
+  const pin = git("-C", work, "rev-parse", "HEAD");
+  git("-C", work, "switch", "--detach", pin);
+  writeFileSync(join(run, "failure.txt"), "limit");
+  writeFileSync(join(work, "partial"), "incomplete");
+  const archived = archiveInterrupted(
+    {
+      id: "trial",
+      kind: "audit",
+      project: "tactus",
+      priority: 1,
+      objective: "Inspect",
+      base: pin,
+      paths: [],
+    },
+    base,
+  );
+  assert.equal(
+    readFileSync(join(archived, "run", "failure.txt"), "utf8"),
+    "limit",
+  );
+  assert.equal(
+    readFileSync(join(archived, "work", "partial"), "utf8"),
+    "incomplete",
+  );
+  git("-C", repo, "worktree", "add", "--detach", work, pin);
+  assert.equal(git("-C", work, "status", "--porcelain"), "");
+  mkdirSync(run);
 });

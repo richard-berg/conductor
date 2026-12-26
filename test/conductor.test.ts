@@ -203,17 +203,19 @@ test("CLI 0.180 Premium plan is distinct from pay-as-you-go and personal Pro", (
     () => parseMeter(account, { ...limits, planType: "team" }, now),
     /differ/,
   );
-  assert.throws(
-    () =>
-      parseMeter(account, { ...limits, rateLimitReachedType: "weekly" }, now),
-    /usage limit/,
+  const limited = parseMeter(
+    account,
+    { ...limits, rateLimitReachedType: "weekly" },
+    now,
   );
+  assert(validReading(limited, "premium-1", now));
+  assert(!eligible(limited, "premium-1", task, now));
 });
 test("refuse missing, stale, wrong-tier and expired readings", () => {
   for (const m of [
     { ...meter(), windows: [] },
     { ...meter(), at: now - 120001 },
-    meter(84),
+    meter(100),
     meter(0, 0),
     meter(NaN),
     {
@@ -223,26 +225,20 @@ test("refuse missing, stale, wrong-tier and expired readings", () => {
       ],
     },
   ])
-    assert.equal(eligible(m, "premium-1", task, now, 3, 10), false);
-  assert(
-    !eligible({ ...meter(), at: cutoff }, "premium-1", task, cutoff, 3, 10),
-  );
-  assert(!eligible(meter(), "standard-1", task, now, 3, 10));
+    assert.equal(eligible(m, "premium-1", task, now), false);
+  assert(!eligible({ ...meter(), at: cutoff }, "premium-1", task, cutoff));
+  assert(!eligible(meter(), "standard-1", task, now));
 });
-test("both windows and the interactive reserve bind", () => {
-  assert(eligible(meter(3, 10), "standard-1", task, now, 3, 10));
-  assert(!eligible(meter(3, 76), "standard-1", task, now, 3, 10));
-  assert(!eligible(meter(84, 1), "standard-1", task, now, 3, 10));
+test("both windows remain usable through the last fraction of quota", () => {
+  assert(eligible(meter(99.9, 99.9), "standard-1", task, now));
+  assert(!eligible(meter(3, 100), "standard-1", task, now));
+  assert(!eligible(meter(100, 1), "standard-1", task, now));
   const m = meter(45);
   for (const w of m.windows) w.resetsAt = now / 1000 + 604800;
-  assert(!eligible(m, "premium-1", task, now, 3, 10));
+  assert(eligible(m, "premium-1", task, now));
 });
-test("Standard uses independent costs and rejects unknown or duplicated windows", () => {
+test("Standard rejects unknown or duplicated windows", () => {
   const m = meter(10, 80);
-  m.windows[1]!.resetsAt = now / 1000 + 60;
-  assert(eligible(m, "standard-1", task, now, 10, 3));
-  assert(!eligible(m, "standard-1", task, now, 3, 10));
-  assert(!eligible(m, "standard-1", task, now, 3, -1));
   for (const n of [300, 10080, 1440]) {
     assert(
       !validReading(
@@ -307,7 +303,7 @@ test("six registered profiles dispatch independent work by priority within proje
   assert.equal(q.route(profiles, now), undefined);
   assert.equal(q.status().find((r) => r.id === "fast")?.status, "held");
 });
-test("identity mismatch, stale telemetry, offline and reserved profiles are quarantined", async () => {
+test("identity mismatch, stale telemetry, offline and exhausted profiles are quarantined", async () => {
   const { q, read } = six();
   q.disable("premium-4");
   const live = await available(
@@ -317,7 +313,7 @@ test("identity mismatch, stale telemetry, offline and reserved profiles are quar
       if (lane === "premium-1") return { ...read(lane), owner: "different" };
       if (lane === "premium-2") throw Error("login expired");
       if (lane === "premium-3") return { ...read(lane), at: now - 120001 };
-      if (lane === "standard-1") return { ...meter(5, 90), owner: lane };
+      if (lane === "standard-1") return { ...meter(5, 100), owner: lane };
       return read(lane);
     },
     () => now,
@@ -423,7 +419,7 @@ test("resumable enrollment skips verified profiles and rechecks all six at the e
   assert.match(report[5]!.fiveHour, /90%/);
   assert(!JSON.stringify(report).includes("owner"));
 });
-test("readiness separates billing windows, login drift, busy profiles and pacing", async () => {
+test("readiness separates billing windows, login drift, busy profiles and exhaustion", async () => {
   const { q, read } = six();
   q.disable("standard-2");
   q.add(task);
@@ -432,13 +428,13 @@ test("readiness separates billing windows, login drift, busy profiles and pacing
     q,
     async (lane) => {
       const m: Meter = read(lane);
-      if (lane === "premium-2") m.windows[0]!.usedPercent = 83;
+      if (lane === "premium-2") m.windows[0]!.usedPercent = 100;
       if (lane === "premium-3") m.owner = "wrong";
       if (lane === "premium-4") {
         m.windows[0]!.usedPercent = 50;
         m.windows[0]!.resetsAt = now / 1000 + 604800;
       }
-      if (lane === "standard-1") m.windows[1]!.usedPercent = 71;
+      if (lane === "standard-1") m.windows[1]!.usedPercent = 100;
       return m;
     },
     () => now,
@@ -447,10 +443,10 @@ test("readiness separates billing windows, login drift, busy profiles and pacing
     rows.map((r) => r.status),
     [
       "busy",
-      "weekly reserve",
+      "exhausted",
       "identity mismatch",
-      "weekly pacing",
-      "5h reserve",
+      "ready",
+      "exhausted",
       "inactive",
     ],
   );
@@ -501,10 +497,12 @@ test("unreported usage survives restart, never double counts, and ages out", () 
     reopened.budget("premium-1", m, now).windows[0]!.usedPercent,
     84,
   );
-  assert.equal(reopened.claim("premium-1", m, now), undefined);
   const shifted = structuredClone(m);
   shifted.windows[0]!.resetsAt += 120;
-  assert.equal(reopened.claim("premium-1", shifted, now), undefined);
+  assert.equal(
+    reopened.budget("premium-1", shifted, now).windows[0]!.usedPercent,
+    84,
+  );
   const live = structuredClone(m);
   live.windows[0]!.usedPercent = 85;
   assert.equal(
@@ -512,6 +510,10 @@ test("unreported usage survives restart, never double counts, and ages out", () 
     85,
   );
   const later = now + 11 * 60000;
+  assert.equal(
+    reopened.budget("premium-1", m, later).windows[0]!.usedPercent,
+    81,
+  );
   assert.equal(
     reopened.claim("premium-1", { ...m, at: later }, later)?.id,
     "second",
@@ -527,7 +529,7 @@ test("a five-hour reset clears only the short estimate and keeps the weekly floo
   db.add({ ...task, id: "second" });
   assert(db.claim("standard-1", m, now));
   db.finish(task, "standard-1", "complete", "ok", 10, m, m, now);
-  assert.equal(db.claim("standard-1", m, now), undefined);
+  assert.equal(db.budget("standard-1", m, now).windows[1]!.usedPercent, 84);
   const later = now + 61000;
   const fresh = { ...meter(3, 0), at: later };
   fresh.windows[1]!.resetsAt = later / 1000 + 18000;
@@ -841,7 +843,7 @@ test("late verification admits only its own review, with fresh quota and the sam
       read: async () => {
         if (mode === "crossing" && started.length) time = reviewDeadline;
         return {
-          ...meter(mode === "quota" && started.length ? 90 : 5),
+          ...meter(mode === "quota" && started.length ? 100 : 5),
           at: time,
         };
       },
@@ -897,7 +899,7 @@ test("stop, deadline, unavailable quota and legacy-only logins leave queued work
     "pause",
     "deadline",
     "legacy",
-    "reserved",
+    "exhausted",
     "drift",
     "offline",
   ]) {
@@ -916,7 +918,7 @@ test("stop, deadline, unavailable quota and legacy-only logins leave queued work
         if (mode === "pause") stop = true;
         if (mode === "offline") throw Error("offline");
         if (mode === "drift") return { ...meter(), owner: "other" };
-        return meter(mode === "reserved" ? 90 : 5);
+        return meter(mode === "exhausted" ? 100 : 5);
       },
       execute: async () => assert.fail("unexpected launch"),
     });

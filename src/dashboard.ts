@@ -100,13 +100,11 @@ function subscriptions(q: Queue, now: number) {
       };
       let status = "inactive";
       if (r.enabled) {
-        if (r.problem) status = String(r.problem);
+        if (r.problem && r.problem !== "exhausted") status = String(r.problem);
         else if (!r.verified || !validReading(m, lane, now)) status = "stale";
         else if (r.busy) status = "busy";
-        else {
-          const { budget, ratio } = q.placement(lane, m, now);
-          status = budgetStatus(budget, lane, now, undefined, undefined, ratio);
-        }
+        else if (r.problem === "exhausted") status = "exhausted";
+        else status = budgetStatus(m, lane, now);
       }
       return {
         lane,

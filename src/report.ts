@@ -40,7 +40,7 @@ export function sample(q: Queue, now = Date.now()) {
       q.notice(
         "capacity",
         n
-          ? "Idle 15 minutes with queued builds. Check account pacing, conflicts and validation."
+          ? "Idle 15 minutes with queued builds. Check profile availability, conflicts and validation."
           : "Idle 15 minutes. No available build reserve. Inspect report decisions and planner proposals.",
       );
   }

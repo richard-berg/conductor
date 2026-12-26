@@ -68,7 +68,7 @@ const dashboardHelp = (() => {
     "Subscription headroom": [
       "Live",
       "Each worker profile's latest subscription reading. For example, 70% / 5h means 70% remains in the provider’s five-hour quota. The time picker and activity filters do not affect these readings.",
-      "Check whether dispatch is limited by available quota, pacing or an outdated reading.",
+      "Ready profiles can take work even when quota is low. Exhausted means a window is empty or the provider reports a usage limit.",
     ],
     "Activity log": [
       "Window",

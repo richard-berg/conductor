@@ -40,7 +40,7 @@ import {
   unlinkSync,
   statSync,
 } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import {
   lanes,
   cutoff,
@@ -59,11 +59,12 @@ import {
   pollMeters,
 } from "./router.ts";
 import { exportWorker, inWorker, prewarm } from "./linux.ts";
-import { data, stopFile, probe, runCodex } from "./host.ts";
+import { data, stopFile, probe, runCodex, InterruptedTurn } from "./host.ts";
 import {
   assertCurrent,
   assertScope,
   checkout,
+  archiveInterrupted,
   scan,
   work,
   verify,
@@ -310,6 +311,21 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
     );
     return t.id + " " + outcome;
   } catch (e) {
+    if (e instanceof InterruptedTurn && command !== "once") {
+      try {
+        await warm?.dispose();
+        const reading = await probe(db.home(lane));
+        if (
+          db.retryExhausted(t, lane, reading, Date.now(), () =>
+            basename(archiveInterrupted(t)),
+          )
+        )
+          return null;
+      } catch {
+        // A failed probe, ownership change or archival error requires inspection.
+        db.event(t.id, "Could not safely retry interrupted turn");
+      }
+    }
     const message =
       e instanceof Error
         ? (e.message.split("\n")[0]?.slice(0, 230) ?? "failed")
@@ -577,7 +593,7 @@ async function main() {
     const stamp = statSync(stopFile, { bigint: true }).mtimeNs;
     const ready = await available(db, db.routes() ?? []);
     if (!ready.length || Date.now() >= cutoff)
-      throw Error("No verified native profile above reserve. Still paused.");
+      throw Error("No verified native profile with quota. Still paused.");
     if (statSync(stopFile, { bigint: true }).mtimeNs !== stamp)
       throw Error("Pause changed during resume");
     unlinkSync(stopFile);
@@ -626,7 +642,7 @@ async function main() {
     if (arg && arg !== "--all") throw Error("Use check-routes [--all]");
     const report = await routeReport(db);
     console.log(
-      "Live remaining allowance and reset times (Eastern). Status uses the default job estimate.",
+      "Live remaining allowance and reset times (Eastern). Job estimates affect preference only.",
     );
     console.table(report);
     const count = report.filter((r) => r.verified).length;

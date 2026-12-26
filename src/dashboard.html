@@ -869,14 +869,14 @@
         }),
       );
       const available = s.accounts.filter((a) => a.status === "ready").length;
-      const paced = s.accounts.filter((a) =>
-        a.status.includes("pacing"),
+      const exhausted = s.accounts.filter(
+        (a) => a.status === "exhausted",
       ).length;
       $("capacity").textContent =
         available +
         (available === 1 ? " profile ready · " : " profiles ready · ") +
-        paced +
-        " pacing · " +
+        exhausted +
+        " exhausted · " +
         s.upNext.filter((x) => !x.wait).length +
         " eligible now · Build reserve " +
         s.report.reserve +

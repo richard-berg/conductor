@@ -16,6 +16,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  renameSync,
   readFileSync,
   writeFileSync,
 } from "node:fs";
@@ -348,6 +349,23 @@ export function assertCurrent(t: Task) {
       throw Error("Issue is not eligible");
   }
 }
+// Keep the interrupted attempt for inspection and let checkout create a
+// fresh worktree at the same pin. Never reuse a prior answer or partial edits.
+export function archiveInterrupted(t: Task, base = data) {
+  const archive = mkdtempSync(join(base, "quota-"));
+  const checkout = join(base, "work", t.id);
+  const dir = join(base, "runs", t.id);
+  git(
+    join(base, "repos", t.project + ".git"),
+    "worktree",
+    "move",
+    checkout,
+    join(archive, "work"),
+  );
+  renameSync(dir, join(archive, "run"));
+  return archive;
+}
+
 export function checkout(t: Task) {
   checkTask(t);
   const dir = repo(t.project);

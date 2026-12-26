@@ -5,15 +5,12 @@ import { codex, nativeEnv, probe, stopFile } from "./host.ts";
 import {
   budgetStatus,
   validReading,
-  reserve,
   lanes,
   type Lane,
   type Meter,
 } from "./policy.ts";
 import type { Queue } from "./state.ts";
 
-// The tightest window gates eligibility. Placement happens once per
-// job. A failed turn stays held on its original worker.
 async function readings(
   db: Queue,
   profiles: Lane[],
@@ -28,12 +25,7 @@ async function readings(
         const m = await read(db.home(lane));
         if (!validReading(m, lane, clock())) throw Error("Unexpected reading");
         if (!db.refresh(lane, m)) return undefined;
-        const choice = db.placement(lane, m, clock());
-        const { budget } = choice;
-        const remaining = Math.min(
-          ...budget.windows.map((w) => 100 - w.usedPercent),
-        );
-        return { ...choice, remaining };
+        return db.placement(lane, m, clock());
       } catch (error) {
         const detail = error instanceof Error ? error.message : "";
         const reason =
@@ -85,7 +77,7 @@ export async function available(
   clock = Date.now,
 ) {
   return (await readings(db, profiles, read, clock))
-    .filter((r) => r.remaining > reserve)
+    .filter((r) => budgetStatus(r.m, r.lane, clock()) === "ready")
     .sort((a, b) => b.score - a.score);
 }
 
@@ -123,14 +115,7 @@ export async function routeReport(
           ? (failures.get(lane) ?? "unverified")
           : busy
             ? "busy"
-            : budgetStatus(
-                found.budget,
-                lane,
-                clock(),
-                undefined,
-                undefined,
-                found.ratio,
-              ),
+            : budgetStatus(found.m, lane, clock()),
       weekly: window(10080),
       fiveHour: window(300),
       weeklyPer5h: found?.forecast ? found.forecast.perWindow.toFixed(1) : "-",

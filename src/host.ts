@@ -96,8 +96,6 @@ export function parseMeter(
   if (!limits) throw Error("Missing Codex usage reading");
   if (limits.planType && limits.planType !== account.planType)
     throw Error("Account and quota plan types differ");
-  if (limits.rateLimitReachedType)
-    throw Error("Provider reports a usage limit");
   const owner = createHash("sha256")
     .update(JSON.stringify([account.email, account.workspaceName]))
     .digest("hex");
@@ -105,7 +103,12 @@ export function parseMeter(
     (w): w is Window => !!w,
   );
   if (!windows.length) throw Error("No live quota");
-  return { owner, windows, at: now };
+  return {
+    owner,
+    windows,
+    at: now,
+    ...(limits.rateLimitReachedType ? { limited: true } : {}),
+  };
 }
 /** Ask the installed client for usage. No auth files or account details are stored. */
 export function probe(
@@ -271,6 +274,8 @@ export function jobPrompt(t: Task, cwd: string, context: string) {
   ].join("\n");
 }
 type Effort = "medium" | "high" | "xhigh" | "max";
+export class InterruptedTurn extends Error {}
+
 export function runCodex(
   t: Task,
   cwd: string,
@@ -315,6 +320,7 @@ export function runCodex(
       stdio: "pipe",
     });
     const usage = turnUsage();
+    let completed = false;
     let bytes = 0,
       errors = "";
     const timer = setTimeout(() => child.kill(), 40 * 60000);
@@ -327,7 +333,10 @@ export function runCodex(
       bytes += s.length;
       try {
         const event = JSON.parse(s);
-        if (event.type === "turn.completed") usage.add(event.usage);
+        if (event.type === "turn.completed") {
+          completed = true;
+          usage.add(event.usage);
+        }
         if (event.type === "error") errors = String(event.message).slice(-500);
       } catch {
         /* Ignore non-protocol messages. */
@@ -349,16 +358,19 @@ export function runCodex(
           requestedTier: args.includes("--service-tier") ? "fast" : "default",
         }),
       );
-      if (
-        code !== 0 ||
-        !existsSync(output) ||
-        !readFileSync(output, "utf8").trim()
-      ) {
+      const answered =
+        existsSync(output) && !!readFileSync(output, "utf8").trim();
+      if (code !== 0 || !answered) {
         writeFileSync(
           resolve(dir, "failure.txt"),
           errors.replace(/(?:sk-|ghp_|eyJ)[\w.-]+/g, "[redacted]"),
         );
-        fail(Error("Local Codex failed, inspect " + dir));
+        const message = "Local Codex failed, inspect " + dir;
+        fail(
+          code !== null && code !== 0 && !answered && !completed
+            ? new InterruptedTurn(message)
+            : Error(message),
+        );
       } else
         try {
           accept(t, cwd, dir, !!worker);

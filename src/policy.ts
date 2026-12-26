@@ -31,14 +31,18 @@ export const cutoff = Date.parse("2027-02-23T00:00:00-05:00");
 // Business Fast is priced at Standard through Dec 31. Use the operator's
 // Eastern calendar for dispatch, consistent with the campaign cutoff.
 export const fastEnd = Date.parse("2027-01-01T00:00:00-05:00");
-export const reserve = 15;
 export const defaultCost = { weekly: 3, short: 15 };
 export type Window = {
   windowDurationMins: number;
   usedPercent: number;
   resetsAt: number;
 };
-export type Meter = { at: number; owner: string; windows: Window[] };
+export type Meter = {
+  at: number;
+  owner: string;
+  windows: Window[];
+  limited?: true;
+};
 export type Task = {
   id: string;
   project: Project;
@@ -302,7 +306,6 @@ export function cost75(history: number[], initial: number) {
     costs[Math.ceil(0.75 * costs.length) - 1] ?? 0,
   );
 }
-const usable = 100 - reserve;
 export const initialRatio = defaultCost.short / defaultCost.weekly;
 
 // Percentage points of the five-hour meter per weekly point. Use totals
@@ -319,36 +322,67 @@ export function usageRatio(weekly: number, short: number) {
   return (short + 5 * initialRatio) / (weekly + 5);
 }
 
-// Call only on a fresh meter, after applying reservations. Current capacity
-// expires at the earlier boundary. Count partial future windows pro rata.
+// Only verified, live quota determines readiness. The lag-adjusted estimate
+// below can exceed 100 and is used exclusively for placement.
+export function budgetStatus(m: Meter, lane: Lane, now: number) {
+  if (!validReading(m, lane, now)) return "invalid reading";
+  return m.limited || m.windows.some((w) => w.usedPercent >= 100)
+    ? "exhausted"
+    : "ready";
+}
+
+export function eligible(m: Meter, lane: Lane, task: Task, now: number) {
+  return (
+    (!task.lane || task.lane === lane) && budgetStatus(m, lane, now) === "ready"
+  );
+}
+
+// Prefer a profile that can finish the turn. If none can, prefer the one
+// covering the largest fraction of the estimate in its tightest window.
+export function coverage(m: Meter, weekly: number, short: number) {
+  return Math.min(
+    1,
+    ...m.windows.map(
+      (w) =>
+        Math.max(0, 100 - w.usedPercent) /
+        (w.windowDurationMins === 300 ? short : weekly),
+    ),
+  );
+}
+
 export function placement(m: Meter, now: number, ratio = initialRatio) {
+  // Penalize consumption ahead of elapsed time without delaying dispatch.
+  const ahead = (w: Window) =>
+    Math.max(
+      0,
+      w.usedPercent / 100 -
+        1 +
+        (w.resetsAt * 1000 - now) / (w.windowDurationMins * 60000),
+    );
   const week = m.windows.find((w) => w.windowDurationMins === 10080)!;
-  const spare = Math.max(0, usable - week.usedPercent);
-  const weeklyScore = spare / usable;
+  const spare = Math.max(0, 100 - week.usedPercent);
+  const weeklyScore = spare / 100 - ahead(week);
   const short = m.windows.find((w) => w.windowDurationMins === 300);
   if (!short) return { score: weeklyScore, forecast: null };
   const windowMs = 300 * 60000;
-  const remaining = 100 - short.usedPercent;
-  const room = Math.max(0, remaining - reserve);
-  const perWindow = Math.min(usable, usable / ratio);
+  const remaining = Math.max(0, 100 - short.usedPercent);
+  const perWindow = Math.min(100, 100 / ratio);
   const futureWindows = Math.max(
     0,
     ((week.resetsAt - short.resetsAt) * 1000) / windowMs,
   );
   const capacityLater = futureWindows * perWindow;
-  // How much weekly allowance is at risk if we skip the current window?
   const atRisk = Math.max(0, spare - capacityLater);
-  const recoverable = Math.min(atRisk, (room / usable) * perWindow);
+  const recoverable = Math.min(atRisk, (remaining / 100) * perWindow);
   const expiresIn = Math.min(short.resetsAt, week.resetsAt) * 1000 - now;
   const urgency = Math.max(0, 1 - expiresIn / windowMs);
   const bias =
     remaining >= 75 ? 1 : remaining >= 50 ? 0.5 : remaining >= 30 ? -1 : -2;
-  // Give scarce weekly capacity a chance to fall behind a full Premium
-  // profile in the middle band. Low five-hour capacity is a fallback.
   const score =
     weeklyScore +
-    bias +
-    (0.5 * urgency * room) / usable +
+    bias -
+    0.5 * ahead(short) +
+    (0.4 * urgency * remaining) / 100 +
     recoverable / perWindow;
   return {
     score,
@@ -356,58 +390,6 @@ export function placement(m: Meter, now: number, ratio = initialRatio) {
   };
 }
 
-export function budgetStatus(
-  m: Meter,
-  lane: Lane,
-  now: number,
-  weekly = defaultCost.weekly,
-  short = defaultCost.short,
-  ratio = initialRatio,
-) {
-  if (!validReading(m, lane, now)) return "invalid reading";
-  if (!Number.isFinite(ratio) || ratio <= 0) return "invalid estimate";
-  const { forecast } = placement(m, now, ratio);
-  for (const w of m.windows) {
-    const window = w.windowDurationMins === 300 ? "5h" : "weekly";
-    const cost = w.windowDurationMins === 300 ? short : weekly;
-    if (!Number.isFinite(cost) || cost <= 0) return "invalid estimate";
-    const remaining = 100 - reserve - w.usedPercent;
-    if (remaining < cost) return window + " reserve";
-    const elapsed = Math.max(
-      0,
-      1 - (w.resetsAt * 1000 - now) / (w.windowDurationMins * 60000),
-    );
-    const initial = w.windowDurationMins === 10080 ? usable / 7 : 0;
-    let ceiling = Math.max(initial, elapsed * usable + 2 * cost);
-    if (forecast) {
-      // Allow one extra five-hour window of weekly burn, capped at a
-      // quarter of the usable week. Increase that only for deadline risk.
-      const lead = Math.min(usable / 4, forecast.perWindow);
-      ceiling =
-        w.windowDurationMins === 10080
-          ? Math.max(
-              ceiling,
-              elapsed * usable + lead,
-              usable - forecast.capacityLater,
-            )
-          : Math.max(ceiling, 50);
-    }
-    if (w.usedPercent + cost > ceiling) return window + " pacing";
-  }
-  return "ready";
-}
-export function eligible(
-  m: Meter,
-  lane: Lane,
-  task: Task,
-  now: number,
-  weekly: number,
-  short: number,
-  ratio = initialRatio,
-) {
-  if (task.lane && task.lane !== lane) return false;
-  return budgetStatus(m, lane, now, weekly, short, ratio) === "ready";
-}
 export function sanitizedEnv(source: NodeJS.ProcessEnv = process.env) {
   const out: NodeJS.ProcessEnv = {
     GIT_TERMINAL_PROMPT: "0",

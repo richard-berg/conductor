@@ -5,6 +5,8 @@ import { DatabaseSync } from "node:sqlite";
 import {
   checkTask,
   eligible,
+  budgetStatus,
+  coverage,
   cost75,
   defaultCost,
   placement,
@@ -195,7 +197,7 @@ export class Queue {
       this.checkIdentity(lane, m);
       if (!validReading(m, lane, m.at)) throw Error("Invalid meter");
       const newer = this.db
-        .prepare("SELECT 1 FROM meter_status WHERE lane=? AND verified>?")
+        .prepare("SELECT 1 FROM meter_status WHERE lane=? AND checked>?")
         .get(lane, m.at);
       if (newer) return false;
       if (
@@ -206,11 +208,11 @@ export class Queue {
         throw Error("Worker not enrolled or workspace changed");
       this.db
         .prepare(
-          `INSERT INTO meter_status VALUES(?,?,?,NULL) ON CONFLICT(lane) DO UPDATE SET
-       verified=excluded.verified, checked=max(checked,excluded.checked),
-       problem=CASE WHEN checked>excluded.checked THEN problem END`,
+          `INSERT INTO meter_status VALUES(?,?,?,?) ON CONFLICT(lane) DO UPDATE SET
+       verified=excluded.verified, checked=excluded.checked,
+       problem=excluded.problem`,
         )
-        .run(lane, m.at, m.at);
+        .run(lane, m.at, m.at, m.limited ? "exhausted" : null);
       return true;
     };
     return this.db.isTransaction ? save() : this.tx(save);
@@ -331,6 +333,36 @@ export class Queue {
         w.usedPercent,
         w.windowDurationMins === 300 ? short : weekly,
       );
+  }
+  // Only called before any model result was accepted or exported. Keep the
+  // job identity, priority, pin, parent review and repair authorization intact.
+  retryExhausted(
+    t: Task,
+    lane: Lane,
+    after: Meter,
+    now: number,
+    archive: () => string,
+  ) {
+    if (budgetStatus(after, lane, now) !== "exhausted") return false;
+    return this.tx(() => {
+      if (!this.refresh(lane, after)) return false;
+      const changed = this.db
+        .prepare(
+          "UPDATE jobs SET status='queued',lane=NULL,started=NULL,reason=NULL WHERE id=? AND lane=? AND status='running' AND task=?",
+        )
+        .run(t.id, lane, JSON.stringify(t));
+      if (!changed.changes) throw Error("Lost job ownership");
+      this.endTurn(t.id, lane, now);
+      this.db.prepare("DELETE FROM pulses WHERE id=?").run(t.id);
+      this.record(t.id, "queued");
+      this.event(
+        t.id,
+        lane +
+          " exhausted. Requeued after archiving interruption in " +
+          archive(),
+      );
+      return true;
+    });
   }
   recover(now: number) {
     this.tx(() => this.holdInterrupted(now));
@@ -544,8 +576,13 @@ export class Queue {
         if (preview) yield { task: t, wait };
         continue;
       }
-      let fits = false;
-      for (const { lane, m, budget, ratio } of candidates) {
+      let best:
+        { lane: Lane; m: Meter; weekly: number; short: number } | undefined;
+      let bestFit = -1,
+        bestEstimated = -1;
+      // Sorted by placement score. Keep that order for equally good fits.
+      for (const { lane, m, budget } of candidates) {
+        if (!eligible(m, lane, t, now)) continue;
         if (busy.some((b) => b.status === "running" && b.lane === lane))
           continue;
         const history = this.db
@@ -567,16 +604,17 @@ export class Queue {
             defaultCost.short,
           ),
         );
-        if (!eligible(budget, lane, t, now, weekly, short, ratio)) continue;
-        fits = true;
-        yield {
-          task: t,
-          wait: null,
-          claim: { lane, m, weekly, short },
-        };
-        break;
+        const fit = coverage(m, weekly, short);
+        const estimated = coverage(budget, weekly, short);
+        if (fit > bestFit || (fit === bestFit && estimated > bestEstimated)) {
+          best = { lane, m, weekly, short };
+          bestFit = fit;
+          bestEstimated = estimated;
+        }
+        if (preview || estimated === 1) break;
       }
-      if (preview && !fits)
+      if (best) yield { task: t, wait: null, claim: best };
+      else if (preview)
         yield {
           task: t,
           wait: t.lane

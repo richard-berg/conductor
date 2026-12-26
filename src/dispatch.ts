@@ -5,7 +5,8 @@ import type { Queue } from "./state.ts";
 type Options = {
   stopped: () => boolean;
   read: (lane: Lane) => Promise<Meter>;
-  execute: (task: Task, lane: Lane, before: Meter) => Promise<string>;
+  // null means the interrupted job is back in the queue. Re-probe on refill.
+  execute: (task: Task, lane: Lane, before: Meter) => Promise<string | null>;
   imageReady: (task: Task) => boolean;
   clock?: () => number;
   deadline: number;
@@ -88,7 +89,7 @@ export async function dispatch(db: Queue, options: Options) {
         idle = !profiles.length
           ? "no free native profile"
           : !readings.length
-            ? "no verified profile above reserve"
+            ? "no verified profile with quota"
             : "waiting for quota, project or worker capacity";
         while (open() && readings.length) {
           // A long database suite can outlast the new-work window. Only
@@ -105,7 +106,7 @@ export async function dispatch(db: Queue, options: Options) {
             }
           if (!claim) break;
           const { task, lane, before } = claim;
-          followups.delete(task.id);
+          const followup = followups.delete(task.id);
           readings.splice(
             readings.findIndex((r) => r.lane === lane),
             1,
@@ -115,6 +116,11 @@ export async function dispatch(db: Queue, options: Options) {
             lane,
             execute(task, lane, before).then(
               (result) => {
+                if (result === null) {
+                  if (followup) followups.add(task.id);
+                  results.push(task.id + " requeued after quota exhaustion");
+                  return lane;
+                }
                 if (task.kind === "build") followups.add(task.id + "-review");
                 results.push(result);
                 return lane;

@@ -55,7 +55,7 @@ and disabled slots cannot be remapped. Back up the database securely.
 1. Confirm the workspace permits unattended project work under each identity.
    Keep credentials with their authorized owner. Do not aggregate seats to evade
    usage limits. Confirm that spending from workspace credits is blocked for each
-   member. A local reserve cannot enforce this for other clients or in-flight work.
+   member. Conductor relies on the workspace to enforce this limit.
 2. For just one slot, stop dispatch and use `node src/main.ts connect premium-1`
    in an interactive PowerShell. Check
    the selected workspace during Codex sign-in. Confirm the lane locally. The
@@ -66,8 +66,8 @@ and disabled slots cannot be remapped. Back up the database securely.
    `standard-2` follows the workspace of `premium-2` and `premium-4`.
 3. Run `node src/main.ts check-routes --all` for live checks without a model
    turn. It returns a failure if fewer than six logins verify. The ready
-   count reflects a default job, with job-specific estimates checked at
-   dispatch. The `home` column identifies the actual profile directory under
+   count includes every idle, verified profile with quota in all windows.
+   The `home` column identifies the actual profile directory under
    `%LOCALAPPDATA%\Conductor\codex`. Status displays cached readings.
    Scheduling requires an enabled native
    profile and never falls back to the desktop. Use
@@ -652,18 +652,22 @@ fixture attributes leave the install fingerprint intact. An altered tag,
 recipe or dependency package requires investigation. Dispatch never builds
 or pulls images.
 
-Job priority and explicit profile pins come first. Among eligible profiles the
-router strongly prefers Standard at 75% or more five-hour headroom and gives
-it a smaller preference at 50–75%. Below 50% it favors Premium, with Standard
-last in line below 30%. These are scoring bands. An approaching reset or
-weekly capacity that would go unused can raise a Standard profile's priority.
-Unknown windows and stale readings exclude a profile.
+Job priority and explicit profile pins come first. A profile is `exhausted`
+when any live window reaches 100% usage or the provider reports a limit.
+It becomes available again on a fresh reading with quota in every window.
+Unknown windows, login drift and stale readings still exclude a profile.
 
-Standard can run ahead of its weekly pace by one estimated five-hour window,
-capped at a quarter of the usable weekly budget. It can spend up to 50 points
-early in a five-hour window. The weekly ceiling rises when the remaining
-short windows cannot absorb the usable weekly allowance. Premium keeps its
-weekly pacing. Estimated job costs must fit the 15% reserve in every window.
+The router prefers profiles with enough quota for the estimated job. When
+none can cover it, the router favors the profile that can cover the largest
+fraction of the estimate in its tightest window. Recent turns, consumption
+ahead of pace and reset forecasts affect preference only. Even the last
+fraction of a percent is available for dispatch.
+
+For otherwise comparable profiles, the router strongly prefers Standard
+at 75% or more five-hour headroom and gives it a smaller preference at
+50–75%. Below 50% it favors Premium, with Standard last in line below 30%.
+An approaching reset or weekly capacity that could go unused can raise
+a Standard profile's priority.
 
 `node src/main.ts check-routes` shows the estimated weekly points available
 per full Standard window (`weeklyPer5h`) and weekly points at risk if this
@@ -674,12 +678,22 @@ Partial future windows count proportionally. The estimate assumes work is
 available and cannot predict the exact cost of a future turn.
 To cover meter lag, a claim records an estimated usage floor for each window
 until ten minutes after that model turn ends. Later turns and offline
-verification do not extend it. A new window resets its own floor. Each
-decision uses the greater of observed and estimated usage. The default job
+verification do not extend it. A new window resets its own floor. Ranking
+uses the greater of observed and estimated usage to break ties. The default job
 estimate is at least three weekly points and, for Standard, fifteen five-hour
 points. These estimates cannot cap the cost of an individual turn. Check
 [Business spend controls](https://help.openai.com/en/articles/20001155-managing-credits-and-spend-controls-in-chatgpt-business)
 and individual overrides separately.
+
+A completed turn proceeds through normal checks even if its post-turn
+reading shows exhaustion. If the CLI exits unsuccessfully without a
+completed turn or answer, scheduled work can retry after a fresh reading
+confirms exhaustion on the same identity. Conductor archives the checkout
+and run under `data/quota-*` and requeues the original job with its pin,
+priority and review or repair state intact. The next attempt starts from
+a fresh checkout. An explicit `once` run, an ambiguous result, a failed
+archive or an unverified limit still requires inspection. No publication
+operation is replayed.
 
 ### Work environments
 
