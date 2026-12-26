@@ -553,7 +553,9 @@ and verification, **Decision** for approval and scope questions, or
 normally appears under its actionable prerequisite. Clear the filter to
 search the full board. Expand a hold to read the current build and review
 reports. Reports are untrusted plain text served locally. Check the run
-directory for logs and patch files. The dashboard follows legacy manual
+directory for logs. Inspect the saved candidate with
+`git --git-dir=data/repos/PROJECT.git show refs/conductor/builds/BUILD_ID`
+from the source checkout. The dashboard follows legacy manual
 assignment IDs, replay history and reviewer links within each project.
 
 Record a prior operator decision in the private file
@@ -653,11 +655,13 @@ The queue makes no GitHub assignment, so another developer can still start
 work concurrently. Check the dashboard and `data/runs/<id>/` for evidence.
 
 If verification failed after export but before a review existed, inspect
-the failure and saved patch. After fixing the underlying problem, run
+the failure and saved commit. After fixing the underlying problem, run
 `node src/main.ts reverify BUILD_ID`. This checks the pinned base, eligibility
-and exact saved diff, reruns the independent checks and queues a first
-review on success. It cannot override a rejected review. A changed patch
-requires a new task.
+and exact saved Git commit, then reruns verification. With dispatch and
+delivery enabled, an eligible build queues its draft PR before independent
+review, just like a fresh build. Local work stays private. This command
+cannot take over an existing delivery or override a rejected review. A
+changed patch requires a new task.
 
 ### Verification and capacity
 

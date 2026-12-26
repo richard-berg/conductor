@@ -19,6 +19,9 @@ import {
 } from "../src/projects.ts";
 import { checkTask, cookRoute, type Task } from "../src/policy.ts";
 import { Queue } from "../src/state.ts";
+import { reverifySaved } from "../src/recovery.ts";
+import { flow, save } from "../src/delivery.ts";
+import { digest } from "../src/publisher.ts";
 test("Python image reuse requires both original dependency blobs", () => {
   const entry = "100644 blob " + "a".repeat(40) + "\t";
   const tree = entry + "requirements.txt\0" + entry + "requirements-dev.txt\0";
@@ -385,6 +388,131 @@ test("reverification holds failures and cannot override an existing review", asy
     q.db.close();
   }
 });
+function savedBuild(path = "apps/api/test/draft-concurrent.test.ts") {
+  const q = new Queue(":memory:");
+  const build = { ...task(), paths: [path], create: [] };
+  q.add(build);
+  q.db.exec("UPDATE jobs SET status='held',tokens=123");
+  return { q, build };
+}
+
+test("reverify seals the verified bytes and waits for a draft before first review", async () => {
+  const { q, build } = savedBuild();
+  try {
+    const patch = "verified test change";
+    const retry = () =>
+      reverifySaved(
+        q,
+        build.id,
+        () => true,
+        async (db, task) => {
+          assert.deepEqual(task, build);
+          assert.equal(flow(db, build), undefined);
+          assert.equal(db.status()[0]?.status, "verifying");
+          return patch;
+        },
+      );
+    assert.equal(await retry(), true);
+    const delivery = flow(q, build);
+    assert.equal(delivery?.stage, "draft");
+    assert.equal(delivery.digest, digest(patch));
+    assert.equal(delivery.pr, null);
+    assert.equal(delivery.attempt, 0);
+    assert.equal(q.status().find((r) => r.id === build.id)?.tokens, 123);
+    const waiting = q.preview(Date.now());
+    assert.ok(waiting.some((r) => r.task.parent === build.id));
+    assert.ok(waiting.every((r) => r.wait === "Waiting for draft or operator"));
+    await assert.rejects(retry(), /already tracked/);
+    assert.deepEqual(flow(q, build), delivery);
+    q.db.exec("UPDATE deliveries SET stage='review'");
+    assert.ok(
+      q
+        .preview(Date.now())
+        .every((r) => r.wait !== "Waiting for draft or operator"),
+    );
+  } finally {
+    q.db.close();
+  }
+});
+
+test("reverify preserves disabled delivery and local-only gates, including specialist review", async () => {
+  for (const mode of ["disabled", "local", "protected", "active"]) {
+    const { q, build } = savedBuild(
+      mode === "protected" ? "scripts/verify.ts" : "apps/api/src/commit.ts",
+    );
+    try {
+      if (mode === "local") save(q, "local:" + build.id, "true");
+      const queued = await reverifySaved(
+        q,
+        build.id,
+        () => mode !== "disabled",
+        async () => "verified",
+      );
+      assert.equal(queued, mode === "active");
+      assert.equal(
+        flow(q, build)?.stage,
+        mode === "disabled" ? undefined : queued ? "draft" : "review",
+      );
+      const jobs = q.preview(Date.now());
+      assert.ok(jobs.some((r) => r.task.specialist === "architecture"));
+      assert.ok(jobs.some((r) => r.task.kind === "review"));
+      assert.equal(
+        jobs.every((r) => r.wait === "Waiting for draft or operator"),
+        queued,
+      );
+    } finally {
+      q.db.close();
+    }
+  }
+});
+
+test("reverify leaves no partial delivery or review after failure or a concurrent pause", async () => {
+  for (const reason of ["verification", "pause", "registration"]) {
+    const { q, build } = savedBuild();
+    try {
+      if (reason === "registration")
+        q.db.exec(
+          "CREATE TRIGGER deny BEFORE INSERT ON jobs BEGIN SELECT RAISE(ABORT, 'registration failed'); END",
+        );
+      let active = true;
+      await assert.rejects(
+        reverifySaved(
+          q,
+          build.id,
+          () => active,
+          async () => {
+            if (reason === "verification") throw Error("verification failed");
+            if (reason === "pause") active = false;
+            return "verified";
+          },
+        ),
+        new RegExp(reason),
+      );
+      assert.deepEqual(
+        q.status().map((r) => r.status),
+        ["held"],
+      );
+      assert.equal(flow(q, build), undefined);
+      assert.equal(q.db.prepare("SELECT 1 FROM pulses").get(), undefined);
+      if (reason === "registration") {
+        assert.match(String(q.status()[0]?.reason), /registration failed/);
+        q.db.exec("DROP TRIGGER deny");
+        assert.equal(
+          await reverifySaved(
+            q,
+            build.id,
+            () => true,
+            async () => "verified",
+          ),
+          true,
+        );
+      }
+    } finally {
+      q.db.close();
+    }
+  }
+});
+
 test("ordinary prose, additional labels and existing briefs no longer block ready issues", () => {
   for (const title of [
     "Compiler fuzz and equivalence tests",

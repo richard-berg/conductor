@@ -1,4 +1,5 @@
 import { snapshots } from "./candidates.ts";
+import { schedulePanel } from "./quality.ts";
 import { assess, extended, ceiling } from "./repair-budget.ts";
 import {
   activity,
@@ -624,6 +625,18 @@ export function eligible(q: Queue, t: Task, f: Flow) {
     risk(t) !== "R4" &&
     discoveryAllowed(t.project, t.work)
   );
+}
+// Called in the job completion transaction. The queue creates the general
+// review there too, so no reviewer can run before the draft reservation.
+export function registerBuildReview(
+  q: Queue,
+  t: Task,
+  patch: string,
+  active: boolean,
+) {
+  onOutcome(q, t, "review", patch, undefined, active);
+  schedulePanel(q, t);
+  queueDraft(q, t);
 }
 export function queueDraft(q: Queue, t: Task) {
   const f = flow(q, t);

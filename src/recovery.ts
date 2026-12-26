@@ -1,9 +1,56 @@
 import { snapshots } from "./candidates.ts";
 import { candidate, digest } from "./publisher.ts";
-import { flow, onOutcome } from "./delivery.ts";
+import { current, flow, onOutcome, registerBuildReview } from "./delivery.ts";
+import { dispatchImageReady } from "./intake.ts";
+import { verify } from "./projects.ts";
 import { checkTask, type Task } from "./policy.ts";
 
 import type { Queue } from "./state.ts";
+
+async function verifySaved(q: Queue, t: Task) {
+  const patch = snapshots(t).read();
+  if (!patch || !dispatchImageReady(q, t))
+    throw Error("Missing patch or verification image");
+  current(q, t);
+  const verified = await verify(t, patch);
+  current(q, t);
+  return verified;
+}
+
+// CLI recovery is for a first verification hold. A prior delivery has its
+// own recovery path, including any review veto or outstanding repair.
+export async function reverifySaved(
+  q: Queue,
+  id: string,
+  active: () => boolean,
+  check = verifySaved,
+) {
+  const enabled = active();
+  let patch = "";
+  let draft = false;
+  const untracked = () => {
+    if (
+      q.db.prepare("SELECT 1 FROM deliveries WHERE root=? OR job=?").get(id, id)
+    )
+      throw Error("Delivery already tracked");
+  };
+  await q.reverify(
+    id,
+    async (t) => {
+      if (q.paused(t.project)) throw Error("Project paused");
+      patch = await check(q, t);
+    },
+    (t) => {
+      untracked();
+      if (q.paused(t.project) || (enabled && !active()))
+        throw Error("Delivery paused during verification");
+      registerBuildReview(q, t, patch, enabled);
+      draft = flow(q, t)?.stage === "draft";
+    },
+    untracked,
+  );
+  return draft;
+}
 
 // These local grants are separate from the historical approvals. They identify
 // the old bytes and authorize a new round of verification and review.
