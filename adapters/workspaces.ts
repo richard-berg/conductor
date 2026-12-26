@@ -1,6 +1,73 @@
+import { createHash } from "node:crypto";
 import { spec, isolatedEngine, type Project } from "../src/registry.ts";
-import type { Task } from "../src/policy.ts";
-export function workspaceEvidence(project: Project, log: string) {
+import { creates, type Task } from "../src/policy.ts";
+
+export type CandidateScope = { task: Task; paths: string[] };
+
+// The board and the host bind scope independently of the log. A path in the
+// issue can only narrow the set of existing test files eligible for review.
+function namedTests(task: Task, tests: string[]) {
+  if (
+    task.project !== "honest-onions" ||
+    task.work !== "issue" ||
+    !task.issue ||
+    !task.boardDigest ||
+    !task.create
+  )
+    return;
+  const requirement = task.objective.slice(task.objective.indexOf("\n") + 1);
+  if (
+    createHash("sha256").update(requirement).digest("hex") !== task.boardDigest
+  )
+    return;
+  let issue;
+  try {
+    issue = JSON.parse(requirement);
+  } catch {
+    return false;
+  }
+  if (issue?.number !== task.issue || typeof issue.body !== "string") return;
+  const names = new Set(issue.body.split(/[\s`"'()[\]{},:;]|\.(?=\s|$)/));
+  return tests.every(
+    (p) => task.paths.includes(p) && names.has(p) && /\.test\.tsx?$/.test(p),
+  );
+}
+
+function goldenEvidence(prefix: string[], scope?: CandidateScope) {
+  if (
+    scope?.paths.some((p) => /^(fixtures|packages\/reference-data)\//.test(p))
+  )
+    return;
+  const tests = scope?.paths.filter(
+    (p) => /^(apps|packages)\/[^/]+\/test\//.test(p) && !creates(scope.task, p),
+  );
+  const notice = prefix.findIndex((line) =>
+    line.startsWith("GOLDEN FILES CHANGED"),
+  );
+  if (notice < 0) return tests?.length ? undefined : "";
+  if (!scope || !tests?.length || !namedTests(scope.task, tests)) return;
+  const expected = [
+    "GOLDEN FILES CHANGED (vs origin/main). The brief's Files list must name each one; if it doesn't, undo the change and stop:",
+    ...tests.map((path) => "  M " + path),
+    "",
+  ];
+  if (
+    prefix.length !== notice + expected.length ||
+    !expected.every((line, index) => prefix[notice + index] === line)
+  )
+    return;
+  return (
+    " Check that the changes to " +
+    tests.join(", ") +
+    " preserve every test contract."
+  );
+}
+
+export function workspaceEvidence(
+  project: Project,
+  log: string,
+  scope?: CandidateScope,
+) {
   const tactus = isolatedEngine(project);
   const steps = tactus
     ? ["landed migrations unchanged", "typecheck", "lint", "test", "format"]
@@ -13,7 +80,7 @@ export function workspaceEvidence(project: Project, log: string) {
         "format",
         "action pins",
       ];
-  const lines = log.trim().split(/\r?\n/);
+  const lines = log.trim().split(/\r\n|[\r\n\u2028\u2029]/);
   const success = tactus
     ? "verify: all checks passed (changed since origin/main)."
     : "verify: all checks passed (CI's set, nothing written).";
@@ -22,9 +89,14 @@ export function workspaceEvidence(project: Project, log: string) {
     !steps.every(
       (name, i) => lines.at(i - steps.length - 1) === "PASS  " + name,
     ) ||
-    /^(?:FAIL |GOLDEN FILES CHANGED)/m.test(log)
+    /^FAIL /m.test(log)
   )
     return;
+  const golden = goldenEvidence(
+    lines.slice(0, -steps.length - 1),
+    project === "honest-onions" ? scope : undefined,
+  );
+  if (golden === undefined) return;
   if (tactus)
     return (
       "Fresh offline pnpm verify passed for changed packages and dependents with a private Docker engine. Checks included " +
@@ -34,7 +106,8 @@ export function workspaceEvidence(project: Project, log: string) {
   return (
     "Fresh offline pnpm verify --all passed. Checks included " +
     steps.join(", ") +
-    "."
+    "." +
+    golden
   );
 }
 export function challengePath(t: Task) {

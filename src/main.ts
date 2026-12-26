@@ -16,7 +16,7 @@ import {
   wakeRetries,
 } from "./preflight.ts";
 import { authorizeRepair, seedExtraRepair } from "./extra-repair.ts";
-import { prepareRecovery } from "./recovery.ts";
+import { prepareRecovery, reverifySaved } from "./recovery.ts";
 import {
   conflictFiles,
   retryConflict,
@@ -25,12 +25,7 @@ import {
 } from "./replay.ts";
 import { reconcile, adopt } from "./reconcile.ts";
 import { planned, registerGoal, strategize } from "./planner.ts";
-import {
-  qualityContext,
-  challenge,
-  schedulePanel,
-  finishPanel,
-} from "./quality.ts";
+import { qualityContext, challenge, finishPanel } from "./quality.ts";
 import { head, readBrief } from "./projects.ts";
 import { flow } from "./delivery.ts";
 import {
@@ -94,13 +89,12 @@ import {
   approveProposal,
   deliveryFlag,
   enabled as deliveryEnabled,
-  queueDraft,
+  registerBuildReview,
   feedbackContext,
   onOutcome,
   type Decision,
 } from "./delivery.ts";
 import { migratePull } from "./migrate.ts";
-import { snapshots } from "./candidates.ts";
 import { recheckHeld, openHeld } from "./backfill.ts";
 import { notify } from "./notify.ts";
 import { githubReport } from "./github.ts";
@@ -278,7 +272,9 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
           db.db
             .prepare("SELECT value FROM controls WHERE name=?")
             .get("correction:" + t.id);
-        if (t.kind === "build" && !pending) schedulePanel(db, t);
+        const active = command !== "once" && deliveryEnabled();
+        if (t.kind === "build" && !pending)
+          return registerBuildReview(db, t, patch, active);
         if (t.planning && t.id.startsWith("scope-"))
           finishExtension(
             db,
@@ -287,15 +283,7 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
           );
         else if (t.planning) planned(db, t);
         finishPanel(db, t, true);
-        onOutcome(
-          db,
-          t,
-          outcome,
-          patch,
-          decision,
-          command !== "once" && deliveryEnabled(),
-        );
-        if (t.kind === "build" && !pending) queueDraft(db, t);
+        onOutcome(db, t, outcome, patch, decision, active);
         if (pending) {
           db.db
             .prepare(
@@ -674,19 +662,16 @@ async function main() {
     return;
   }
   if (command === "reverify" && arg) {
-    await db.reverify(
+    const draft = await reverifySaved(
+      db,
       arg,
-      async (t) => {
-        const patch = snapshots(t).read();
-        if (!patch || !dispatchImageReady(db, t))
-          throw Error("Missing patch or verification image");
-        current(db, t);
-        await verify(t, patch);
-        current(db, t);
-      },
-      (t) => schedulePanel(db, t),
+      () => !stopped() && deliveryEnabled(),
     );
-    console.log("Verified saved patch and queued independent review.");
+    console.log(
+      draft
+        ? "Verified saved commit. Draft queued ahead of independent review."
+        : "Verified saved commit and queued independent review.",
+    );
     return;
   }
   if (command === "add" && arg) {

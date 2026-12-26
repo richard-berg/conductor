@@ -317,6 +317,13 @@ and prepare isolated proposals for protected changes. Each repair gets
 fresh verification and independent review. Open-ended builds serialize
 while another build for that project is running or verifying.
 
+For Honest Onions board work, name each existing test file to change by its
+full repository path in the issue body. The host checks the golden-file notice
+against the pinned requirements and actual changes during verification and
+review. Only modifications to named `.test.ts` or `.test.tsx` files qualify.
+Fixture data, reference data and unexpected golden changes still stop the job.
+All seven checks and independent review remain required.
+
 The original queue entry and reports survive a pre-launch infrastructure
 failure. Eligible builds retry twice with fresh checkout IDs and increasing
 delays. A blocked model can leave a commit under `refs/conductor/partial/JOB` for inspection. Candidate commits live under `refs/conductor/builds/JOB` in each bare project repository. SQLite binds verification and review to the exact diff from the pinned parent. No local diff files are required.
@@ -546,7 +553,9 @@ and verification, **Decision** for approval and scope questions, or
 normally appears under its actionable prerequisite. Clear the filter to
 search the full board. Expand a hold to read the current build and review
 reports. Reports are untrusted plain text served locally. Check the run
-directory for logs and patch files. The dashboard follows legacy manual
+directory for logs. Inspect the saved candidate with
+`git --git-dir=data/repos/PROJECT.git show refs/conductor/builds/BUILD_ID`
+from the source checkout. The dashboard follows legacy manual
 assignment IDs, replay history and reviewer links within each project.
 
 Record a prior operator decision in the private file
@@ -646,11 +655,13 @@ The queue makes no GitHub assignment, so another developer can still start
 work concurrently. Check the dashboard and `data/runs/<id>/` for evidence.
 
 If verification failed after export but before a review existed, inspect
-the failure and saved patch. After fixing the underlying problem, run
+the failure and saved commit. After fixing the underlying problem, run
 `node src/main.ts reverify BUILD_ID`. This checks the pinned base, eligibility
-and exact saved diff, reruns the independent checks and queues a first
-review on success. It cannot override a rejected review. A changed patch
-requires a new task.
+and exact saved Git commit, then reruns verification. With dispatch and
+delivery enabled, an eligible build queues its draft PR before independent
+review, just like a fresh build. Local work stays private. This command
+cannot take over an existing delivery or override a rejected review. A
+changed patch requires a new task.
 
 ### Verification and capacity
 

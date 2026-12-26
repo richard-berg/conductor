@@ -669,7 +669,7 @@ export class Queue {
         )
         .run(Date.now(), id);
       this.record(id, "verifying");
-      this.event(id, "Rechecking saved patch");
+      this.event(id, "Rechecking saved commit");
       return t;
     });
     const pulse = () =>
@@ -685,10 +685,10 @@ export class Queue {
     } finally {
       clearInterval(timer);
       this.db.prepare("DELETE FROM pulses WHERE id=?").run(id);
-      this.tx(() => {
-        const reason = passed
-          ? "Saved patch verified"
-          : "Saved patch verification failed";
+      let reason = passed
+        ? "Saved commit verified"
+        : "Saved commit verification failed";
+      const finish = () => {
         const result = this.db
           .prepare(
             "UPDATE jobs SET status=?,reason=?,ended=? WHERE id=? AND status='verifying' AND task=?",
@@ -709,7 +709,7 @@ export class Queue {
               .get(id)
           ) {
             this.record(id, "held");
-            this.event(id, "Reverified saved patch. Original hold preserved");
+            this.event(id, "Reverified saved commit. Original hold preserved");
             return;
           }
           if (
@@ -727,7 +727,7 @@ export class Queue {
             this.record(id, "repair");
             this.event(
               id,
-              "Saved patch verified. Updated requirements queued for repair",
+              "Saved commit verified. Updated requirements queued for repair",
             );
             return;
           }
@@ -735,7 +735,19 @@ export class Queue {
         }
         this.record(id, passed ? "review" : "held");
         this.event(id, reason);
-      });
+      };
+      try {
+        this.tx(finish);
+      } catch (error) {
+        // Registration and review rolled back together. Release the verifying
+        // reservation only if we still own the same unchanged task.
+        if (passed) {
+          passed = false;
+          reason = "Saved commit verified, but review registration failed";
+          this.tx(finish);
+        }
+        throw error;
+      }
     }
   }
   recordLocal(t: Task, reason: string) {

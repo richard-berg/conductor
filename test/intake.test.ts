@@ -15,9 +15,13 @@ import {
   candidatePaths,
   boardRows,
   regressionEvidence,
+  testEvidence,
 } from "../src/projects.ts";
 import { checkTask, cookRoute, type Task } from "../src/policy.ts";
 import { Queue } from "../src/state.ts";
+import { reverifySaved } from "../src/recovery.ts";
+import { flow, save } from "../src/delivery.ts";
+import { digest } from "../src/publisher.ts";
 test("Python image reuse requires both original dependency blobs", () => {
   const entry = "100644 blob " + "a".repeat(40) + "\t";
   const tree = entry + "requirements.txt\0" + entry + "requirements-dev.txt\0";
@@ -82,6 +86,76 @@ function task(): Task {
   if (typeof t === "string") throw Error(t);
   return t;
 }
+test("only named existing board tests can explain an Honest Onions golden notice", () => {
+  const file = "apps/api/test/draft-concurrent.test.ts";
+  const second = "apps/web/test/editor.test.tsx";
+  const build = (body: string): Task => {
+    const t = plan({ body });
+    if (typeof t === "string") throw Error(t);
+    return { ...t, paths: [file], create: [] };
+  };
+  const t = build("Limit edits to " + file + ". Preserve all assertions.");
+  const log = [
+    "$ node scripts/verify.ts --all",
+    "GOLDEN FILES CHANGED (vs origin/main). The brief's Files list must name each one; if it doesn't, undo the change and stop:",
+    "  M " + file,
+    "",
+    "PASS  typecheck",
+    "PASS  lint",
+    "PASS  test",
+    "PASS  fixtures (hon check)",
+    "PASS  build (apps)",
+    "PASS  format",
+    "PASS  action pins",
+    "verify: all checks passed (CI's set, nothing written).",
+  ].join("\n");
+  const evidence = (task: Task, output = log, paths = task.paths) =>
+    testEvidence(project, output, { task, paths });
+  assert.match(evidence(t)!, /draft-concurrent\.test\.ts/);
+  assert.ok(evidence(t, log.replaceAll("\n", "\r\n")));
+  const clean = log.slice(log.indexOf("PASS  typecheck"));
+  assert.ok(evidence({ ...t, create: [file] }, clean));
+  assert.equal(evidence(t, clean), undefined);
+  const both = {
+    ...build(file + " and `" + second + "`"),
+    paths: [file, second],
+  };
+  assert.ok(evidence(both, log.replace(file, file + "\n  M " + second)));
+  assert.equal(evidence(both), undefined);
+  assert.equal(evidence(t, log, []), undefined);
+  assert.equal(testEvidence(project, log), undefined);
+  for (const bad of [
+    build("Fix tests"),
+    build(file + ".bak"),
+    build("other/" + file),
+    { ...t, create: [file] },
+    { ...t, boardDigest: "a".repeat(64) },
+    { ...t, issue: 12 },
+    { ...t, work: "maintenance" as const },
+  ])
+    assert.equal(evidence(bad), undefined);
+  for (const path of [
+    "fixtures/soup.json",
+    "packages/reference-data/test/a.test.ts",
+    "apps/api/test/helper.ts",
+  ]) {
+    assert.equal(
+      evidence({ ...build(path), paths: [path] }, log.replace(file, path)),
+      undefined,
+    );
+  }
+  for (const bad of [
+    log.replace("  M ", "  D "),
+    log.replace(file, file + "\n  M " + file),
+    log.replace(file, file + "\n  M fixtures/soup.json"),
+    log.replace("origin/main", "HEAD"),
+    log.replace("PASS  lint", "FAIL  lint"),
+    log.replace("PASS  test\n", ""),
+    "GOLDEN FILES CHANGED\n" + log,
+    "FAIL  test\n" + log,
+  ])
+    assert.equal(evidence(t, bad), undefined);
+});
 test("an approved issue binds the objective, never commands or filenames", () => {
   const t = task();
   assert.equal(t.priority, 2);
@@ -314,6 +388,131 @@ test("reverification holds failures and cannot override an existing review", asy
     q.db.close();
   }
 });
+function savedBuild(path = "apps/api/test/draft-concurrent.test.ts") {
+  const q = new Queue(":memory:");
+  const build = { ...task(), paths: [path], create: [] };
+  q.add(build);
+  q.db.exec("UPDATE jobs SET status='held',tokens=123");
+  return { q, build };
+}
+
+test("reverify seals the verified bytes and waits for a draft before first review", async () => {
+  const { q, build } = savedBuild();
+  try {
+    const patch = "verified test change";
+    const retry = () =>
+      reverifySaved(
+        q,
+        build.id,
+        () => true,
+        async (db, task) => {
+          assert.deepEqual(task, build);
+          assert.equal(flow(db, build), undefined);
+          assert.equal(db.status()[0]?.status, "verifying");
+          return patch;
+        },
+      );
+    assert.equal(await retry(), true);
+    const delivery = flow(q, build);
+    assert.equal(delivery?.stage, "draft");
+    assert.equal(delivery.digest, digest(patch));
+    assert.equal(delivery.pr, null);
+    assert.equal(delivery.attempt, 0);
+    assert.equal(q.status().find((r) => r.id === build.id)?.tokens, 123);
+    const waiting = q.preview(Date.now());
+    assert.ok(waiting.some((r) => r.task.parent === build.id));
+    assert.ok(waiting.every((r) => r.wait === "Waiting for draft or operator"));
+    await assert.rejects(retry(), /already tracked/);
+    assert.deepEqual(flow(q, build), delivery);
+    q.db.exec("UPDATE deliveries SET stage='review'");
+    assert.ok(
+      q
+        .preview(Date.now())
+        .every((r) => r.wait !== "Waiting for draft or operator"),
+    );
+  } finally {
+    q.db.close();
+  }
+});
+
+test("reverify preserves disabled delivery and local-only gates, including specialist review", async () => {
+  for (const mode of ["disabled", "local", "protected", "active"]) {
+    const { q, build } = savedBuild(
+      mode === "protected" ? "scripts/verify.ts" : "apps/api/src/commit.ts",
+    );
+    try {
+      if (mode === "local") save(q, "local:" + build.id, "true");
+      const queued = await reverifySaved(
+        q,
+        build.id,
+        () => mode !== "disabled",
+        async () => "verified",
+      );
+      assert.equal(queued, mode === "active");
+      assert.equal(
+        flow(q, build)?.stage,
+        mode === "disabled" ? undefined : queued ? "draft" : "review",
+      );
+      const jobs = q.preview(Date.now());
+      assert.ok(jobs.some((r) => r.task.specialist === "architecture"));
+      assert.ok(jobs.some((r) => r.task.kind === "review"));
+      assert.equal(
+        jobs.every((r) => r.wait === "Waiting for draft or operator"),
+        queued,
+      );
+    } finally {
+      q.db.close();
+    }
+  }
+});
+
+test("reverify leaves no partial delivery or review after failure or a concurrent pause", async () => {
+  for (const reason of ["verification", "pause", "registration"]) {
+    const { q, build } = savedBuild();
+    try {
+      if (reason === "registration")
+        q.db.exec(
+          "CREATE TRIGGER deny BEFORE INSERT ON jobs BEGIN SELECT RAISE(ABORT, 'registration failed'); END",
+        );
+      let active = true;
+      await assert.rejects(
+        reverifySaved(
+          q,
+          build.id,
+          () => active,
+          async () => {
+            if (reason === "verification") throw Error("verification failed");
+            if (reason === "pause") active = false;
+            return "verified";
+          },
+        ),
+        new RegExp(reason),
+      );
+      assert.deepEqual(
+        q.status().map((r) => r.status),
+        ["held"],
+      );
+      assert.equal(flow(q, build), undefined);
+      assert.equal(q.db.prepare("SELECT 1 FROM pulses").get(), undefined);
+      if (reason === "registration") {
+        assert.match(String(q.status()[0]?.reason), /registration failed/);
+        q.db.exec("DROP TRIGGER deny");
+        assert.equal(
+          await reverifySaved(
+            q,
+            build.id,
+            () => true,
+            async () => "verified",
+          ),
+          true,
+        );
+      }
+    } finally {
+      q.db.close();
+    }
+  }
+});
+
 test("ordinary prose, additional labels and existing briefs no longer block ready issues", () => {
   for (const title of [
     "Compiler fuzz and equivalence tests",
