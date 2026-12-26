@@ -42,6 +42,7 @@ import {
   github,
   guards,
   inspect,
+  inspectPublished,
   merge,
   publish,
   sealedPatch,
@@ -889,7 +890,7 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
     });
     const now = { ...f, ...published, stage: "publishing" };
     const live = target(q, t, now);
-    inspect(live, api);
+    inspectPublished(live, api, f.head);
     if (fix)
       postReview(
         q,

@@ -40,6 +40,7 @@ import {
   digest,
   merge,
   inspect,
+  inspectPublished,
   publish,
   type Check,
   type Pull,
@@ -137,6 +138,70 @@ function endpoint(
   return <T>(url: string, method?: string, body?: unknown) =>
     fn(url, method, body) as T;
 }
+test("after a repair only a lagging read of the exact prior draft can retry", () => {
+  const previous = "d".repeat(40);
+  const fresh = { ...pr, draft: true };
+  const stale = { ...fresh, head: { ...pr.head, sha: previous } };
+  const published = { ...target, draft: true };
+  const read = (pulls: Pull[], expectedTree = tree) =>
+    endpoint((url, method = "GET") => {
+      assert.equal(method, "GET");
+      if (url === "pulls/73") return pulls.shift();
+      if (url === "git/commits/" + head) return { tree: { sha: expectedTree } };
+      assert.equal(url, "pulls/73/reviews");
+      return [];
+    });
+  const delays: number[] = [];
+  const wait = (ms: number) => {
+    delays.push(ms);
+  };
+  assert.equal(
+    inspectPublished(published, read([stale, stale, fresh]), previous, wait),
+    fresh,
+  );
+  assert.deepEqual(delays, [500, 1000]);
+  for (const changed of [
+    { ...stale, title: "edited" },
+    { ...stale, draft: false },
+    { ...stale, head: { ...pr.head, sha: base } },
+  ]) {
+    assert.throws(
+      () => inspectPublished(published, read([changed, fresh]), previous, wait),
+      /ownership/,
+    );
+  }
+  assert.deepEqual(delays, [500, 1000]);
+  assert.throws(
+    () =>
+      inspectPublished(published, read([stale, fresh], base), previous, wait),
+    /tree/,
+  );
+  assert.throws(
+    () =>
+      inspectPublished(
+        published,
+        read([stale, stale, stale, stale, fresh]),
+        previous,
+        wait,
+      ),
+    /ownership/,
+  );
+  assert.throws(
+    () =>
+      inspectPublished(
+        {
+          ...published,
+          discussion: () => {
+            throw Error("New feedback");
+          },
+        },
+        read([stale, fresh]),
+        previous,
+        wait,
+      ),
+    /New feedback/,
+  );
+});
 test("eligible builds wait for a draft before review, while local work stays private", () => {
   const local = { ...t };
   delete local.publish;

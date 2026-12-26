@@ -325,6 +325,42 @@ export function github(
 }
 export function inspect(t: Target, api: Endpoint, previousBase?: string) {
   const p = api<Pull>("pulls/" + t.pr);
+  return inspectResponse(t, api, p, previousBase);
+}
+
+// GitHub can acknowledge the new commit before pulls/{number} shows it.
+// Retry only that GET and only for the exact previous draft. Never retry a
+// write. A different head, changed scope or persistent lag still stops work.
+export function inspectPublished(
+  t: Target,
+  api: Endpoint,
+  previousHead: string | null,
+  wait = (ms: number) => {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  },
+) {
+  let p = api<Pull>("pulls/" + t.pr);
+  for (const ms of [500, 1000, 2000]) {
+    if (
+      !t.draft ||
+      !previousHead ||
+      previousHead === t.head ||
+      p.head.sha !== previousHead
+    )
+      break;
+    assertPull({ ...t, head: previousHead }, p);
+    wait(ms);
+    p = api<Pull>("pulls/" + t.pr);
+  }
+  return inspectResponse(t, api, p);
+}
+
+function inspectResponse(
+  t: Target,
+  api: Endpoint,
+  p: Pull,
+  previousBase?: string,
+) {
   // While preparing an update, GitHub can report the previous base SHA
   // on a main-targeting PR. Require an independent current main read.
   // Never accept this for a synchronized head or a merge.
