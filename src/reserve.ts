@@ -27,6 +27,21 @@ export function backlog(q: Queue, project?: Project) {
   );
 }
 
+// Do not spend a planning turn or consume a source citation while a board
+// build can advance. Blocked and frozen work must still allow a fallback.
+function boardActive(q: Queue, project: Project) {
+  return q.db
+    .prepare(
+      `SELECT 1 FROM jobs j WHERE j.project=? AND json_extract(j.task,'$.work')='issue'
+       AND json_extract(j.task,'$.kind')='build' AND j.status IN ('queued','running','verifying','review')
+       AND NOT EXISTS(SELECT 1 FROM controls WHERE name='blocked:'||j.id)
+       AND NOT EXISTS(SELECT 1 FROM deliveries d LEFT JOIN controls c ON c.name='freeze:'||d.root
+                      WHERE d.job=j.id AND (d.stage IN ('held','image-wait') OR c.name IS NOT NULL))
+       LIMIT 1`,
+    )
+    .get(project);
+}
+
 // A citation is evidence for a proposal, never a file or permission grant.
 export function acceptReserve(
   q: Queue,
@@ -41,7 +56,8 @@ export function acceptReserve(
     t.kind !== "audit" ||
     !t.id.startsWith("reserve-") ||
     q.paused(project) ||
-    level === "directed"
+    level === "directed" ||
+    boardActive(q, project)
   )
     return 0;
   const choices = JSON.parse(report);
@@ -145,7 +161,8 @@ export function nextReserve(q: Queue, project: Project) {
   if (
     q.paused(project) ||
     autonomy(project) === "directed" ||
-    backlog(q, project) > 1
+    backlog(q, project) > 1 ||
+    boardActive(q, project)
   )
     return;
   if (

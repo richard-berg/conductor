@@ -44,6 +44,14 @@ const planner: Task = {
   planning: true,
 };
 const tree = "100644 blob " + base + "\t" + area.source + "\0";
+const board: Task = {
+  ...original,
+  id: "board-honest-onions-42",
+  work: "issue",
+  issue: 42,
+  boardDigest: "b".repeat(64),
+  priority: 4,
+};
 const choice = {
   title: "Nested allergen check",
   source: area.source,
@@ -107,6 +115,47 @@ test("planner checks source evidence, rejects grants and deduplicates titles and
   } finally {
     q.db.close();
   }
+});
+test("a board request outranks priority-zero maintenance and suspends reserve planning until blocked", () => {
+  const q = new Queue(":memory:");
+  q.add({ ...original, priority: 0 });
+  q.add(board);
+  const first = () => q.preview(Date.now())[0]?.task.id;
+  assert.equal(first(), board.id);
+  q.db.prepare("UPDATE jobs SET status='held' WHERE id=?").run(original.id);
+  assert.equal(nextReserve(q, project), undefined);
+  assert.equal(acceptReserve(q, planner, JSON.stringify([choice]), tree), 0);
+  q.db
+    .prepare("INSERT INTO controls VALUES(?,?)")
+    .run("blocked:" + board.id, base);
+  assert.equal(nextReserve(q, project), 0);
+  assert.equal(acceptReserve(q, planner, JSON.stringify([choice]), tree), 1);
+  q.db.close();
+});
+test("throughput separates distinct merged board issues from maintenance and excludes pending and old deliveries", () => {
+  const q = new Queue(":memory:");
+  const now = Date.now();
+  function deliver(t: Task, stage = "merged", updated = now) {
+    q.add(t);
+    q.db
+      .prepare(
+        "INSERT INTO deliveries(root,project,job,stage,branch,updated,pr) VALUES(?,?,?,?,?,?,1)",
+      )
+      .run(t.id, t.project, t.id, stage, t.id, updated);
+  }
+  deliver(original);
+  deliver(board);
+  deliver({ ...board, id: "other-change" });
+  deliver({ ...board, id: "pending", issue: 43 }, "ci");
+  deliver({ ...original, id: "stale" }, "merged", now - 86400001);
+  const report = summary(q, now);
+  assert.equal(report.boardIssues, 1);
+  assert.equal(report.maintenance, 1);
+  const p = report.portfolio.find((r) => r.project === project)!;
+  assert.equal(p.merged, 3);
+  assert.equal(p.boardIssues, 1);
+  assert.equal(p.maintenance, 1);
+  q.db.close();
 });
 test("portfolio reporting counts merged roots and keeps missing evidence separate from zero defects", () => {
   const q = new Queue(":memory:");

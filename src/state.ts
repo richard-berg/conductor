@@ -482,11 +482,17 @@ export class Queue {
       busy.filter((b) => b.status === "running").length >= 4 ||
       busy.length + replaying.size >= 7;
     const running = busy.map((b) => JSON.parse(String(b.task)) as Task);
+    // A repair inherits priority zero. Keep self-generated work (including
+    // its reviews and repairs) behind requested work, but still consider it
+    // when no higher-ranked task can use a free profile.
     const queued = this.db
       .prepare(
         `SELECT j.task FROM jobs j LEFT JOIN jobs parent ON parent.id=json_extract(j.task,'$.subject')
          LEFT JOIN issue_impact x ON x.project=j.project AND x.issue=coalesce(json_extract(j.task,'$.issue'),json_extract(parent.task,'$.issue'))
-         WHERE j.status='queued' ORDER BY j.priority, coalesce(x.downstream,0) DESC,
+         WHERE j.status='queued' ORDER BY
+            CASE WHEN coalesce(json_extract(j.task,'$.work'),json_extract(parent.task,'$.work')) IN ('maintenance','initiative')
+                 OR (j.id LIKE 'reserve-%' AND json_extract(j.task,'$.planning')=1) THEN 1 ELSE 0 END,
+            j.priority, coalesce(x.downstream,0) DESC,
             CASE WHEN j.priority>0 THEN coalesce((SELECT max(k.started) FROM jobs k WHERE k.project=j.project AND k.priority=j.priority),0) ELSE 0 END,
             j.rowid`,
       )

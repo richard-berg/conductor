@@ -1123,7 +1123,9 @@
                 s.report.modelStarts + " / " + s.report.buildClaims,
               "Green / resolved CI":
                 s.report.ciGreen + " / " + s.report.ciResolved,
-              Merged: s.merged,
+              "Board issues merged": s.report.boardIssues,
+              "Maintenance merged": s.report.maintenance,
+              "Total merged": s.merged,
               "Median start to merge":
                 s.median == null ? "–" : s.median + " min",
               "First review approval": s.reviews

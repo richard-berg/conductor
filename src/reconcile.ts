@@ -106,7 +106,8 @@ export async function reconcile(q: Queue, active: () => boolean) {
     .run(Date.now(), Date.now() - 300000);
   const row = q.db
     .prepare(
-      "SELECT d.job,j.task FROM deliveries d JOIN jobs j ON j.id=d.job LEFT JOIN issue_impact x ON x.project=d.project AND x.issue=json_extract(j.task,'$.issue') WHERE stage='refresh' AND NOT EXISTS (SELECT 1 FROM refresh_budget b WHERE b.root=d.root AND b.due>?) AND d.project NOT IN (SELECT project FROM paused_projects) AND d.project NOT IN (SELECT project FROM jobs WHERE status IN ('running','verifying')) ORDER BY coalesce(x.downstream,0) DESC,updated LIMIT 1",
+      `SELECT d.job,j.task FROM deliveries d JOIN jobs j ON j.id=d.job LEFT JOIN issue_impact x ON x.project=d.project AND x.issue=json_extract(j.task,'$.issue') WHERE stage='refresh' AND NOT EXISTS (SELECT 1 FROM refresh_budget b WHERE b.root=d.root AND b.due>?) AND d.project NOT IN (SELECT project FROM paused_projects) AND d.project NOT IN (SELECT project FROM jobs WHERE status IN ('running','verifying'))
+       ORDER BY CASE WHEN json_extract(j.task,'$.work') IN ('maintenance','initiative') THEN 1 ELSE 0 END, coalesce(x.downstream,0) DESC,updated LIMIT 1`,
     )
     .get(Date.now());
   if (!row || !active()) return;

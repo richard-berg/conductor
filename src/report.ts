@@ -93,7 +93,7 @@ export function summary(
     .get(since, now)!;
   const results = q.db
     .prepare(
-      `SELECT d.root,d.project,d.pr,d.stage,j.task,c.value category,EXISTS(SELECT 1 FROM controls WHERE name='restore:'||d.root) recovered FROM deliveries d JOIN jobs j ON j.id=d.job LEFT JOIN controls c ON c.name='kind:'||d.job WHERE d.updated BETWEEN ? AND ? AND (d.stage IN ('merged','local') OR d.pr IS NOT NULL) ORDER BY d.updated DESC`,
+      `SELECT d.root,d.project,d.pr,d.stage,j.task,json_extract(j.task,'$.work') work,json_extract(j.task,'$.issue') issue,c.value category,EXISTS(SELECT 1 FROM controls WHERE name='restore:'||d.root) recovered FROM deliveries d JOIN jobs j ON j.id=d.job LEFT JOIN controls c ON c.name='kind:'||d.job WHERE d.updated BETWEEN ? AND ? AND (d.stage IN ('merged','local') OR d.pr IS NOT NULL) ORDER BY d.updated DESC`,
     )
     .all(since, now)
     .map((x) => ({
@@ -101,6 +101,8 @@ export function summary(
       project: x.project,
       pr: x.pr,
       status: x.stage,
+      work: x.work,
+      issue: x.issue,
       kind: x.category ?? kind(JSON.parse(String(x.task)).paths),
       origin: x.recovered ? "recovered" : "new",
     }));
@@ -171,6 +173,10 @@ export function summary(
     return {
       project,
       merged: merged.length,
+      boardIssues: new Set(
+        merged.filter((r) => r.work === "issue" && r.issue).map((r) => r.issue),
+      ).size,
+      maintenance: merged.filter((r) => r.work === "maintenance").length,
       product: merged.filter((r) => r.kind === "product").length,
       tests: merged.filter((r) => r.kind === "tests").length,
       local: results.filter(
@@ -183,6 +189,8 @@ export function summary(
   });
   return {
     portfolio,
+    boardIssues: portfolio.reduce((n, p) => n + p.boardIssues, 0),
+    maintenance: portfolio.reduce((n, p) => n + p.maintenance, 0),
     reserve: backlog(q),
     target: queueTarget(q),
     idleMinutes: sinceIdle
@@ -231,8 +239,8 @@ export function writeReport(q: Queue) {
     "",
     "## Delivery by project",
     "",
-    "| Project | Merged | Product | Tests | Local | Outcomes recorded | Human minutes | Reported defects |",
-    "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    "| Project | Merged | Board issues merged | Maintenance merged | Product | Tests | Local | Outcomes recorded | Human minutes | Reported defects |",
+    "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ...s.portfolio.map(
       (p) =>
         "| " +
@@ -242,7 +250,7 @@ export function writeReport(q: Queue) {
         " |",
     ),
     "",
-    "Product and test changes are subsets of merges. Human time and defects cover recorded outcomes only.",
+    "Board issues count distinct issue numbers with merged board assignments per project. Maintenance counts merged maintenance changes. Product and test changes are subsets of merges. Human time and defects cover recorded outcomes only.",
     "",
     "## Decisions",
     "",
