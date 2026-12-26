@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { bindFiles, validateFiles, discoveryAllowed } from "../src/scope.ts";
 import { autonomy, projects } from "../src/registry.ts";
 import { checkTask, creates, localOnly, type Task } from "../src/policy.ts";
-import { risk, conflicts, panel } from "../src/risk.ts";
+import { risk, conflicts, panel, operatorBoundary } from "../src/risk.ts";
 import { Queue } from "../src/state.ts";
 import { schedulePanel } from "../src/quality.ts";
 import { flow, onOutcome, requiresHuman } from "../src/delivery.ts";
@@ -115,6 +115,7 @@ test("sensitive work can reach a PR but never automatic merge, CI inputs stay lo
     assert.equal(risk(t), "R3");
     assert.ok(panel(t).includes("security"));
     assert.equal(localOnly(t), false);
+    assert.equal(operatorBoundary(t, ""), true);
   }
   for (const file of [
     ".github/workflows/test.yml",
@@ -128,10 +129,67 @@ test("sensitive work can reach a PR but never automatic merge, CI inputs stay lo
     checkTask(t);
     assert.equal(risk(t), "R3");
     assert.equal(localOnly(t), true);
+    assert.equal(operatorBoundary(t, ""), true);
   }
   assert.throws(() =>
     checkTask({ ...assignment, objective: "Deploy to production" }),
   );
+});
+test("R3 keeps its specialist panel but routine work can earn digest-bound merge clearance", () => {
+  for (const [path, line, human] of [
+    ["apps/api/src/dates.ts", "+return normalize(date)", false],
+    ["packages/db/src/facts.ts", "+return constraint.isPartial", false],
+    [
+      "packages/domain/src/auth.test.ts",
+      "+expect(hasRole(actor)).toBe(false)",
+      false,
+    ],
+    ["apps/api/src/dates.ts", "-if (!hasRole(actor)) return deny()", true],
+    ["apps/api/src/dates.ts", "+await send_email(message)", true],
+    ["apps/api/src/auth/login.ts", "+return result", true],
+  ] as const) {
+    const q = new Queue(":memory:");
+    try {
+      const t = exportPaths([path], {
+        ...assignment,
+        objective: "Correct a tenant-specific date regression",
+      });
+      assert.ok(panel(t).includes("security"));
+      q.add(t);
+      onOutcome(
+        q,
+        t,
+        "review",
+        "diff --git a/" + path + " b/" + path + "\n" + line,
+        undefined,
+        true,
+      );
+      assert.ok(requiresHuman(q, t, t.id));
+      onOutcome(
+        q,
+        { ...t, kind: "review", id: t.id + "-review", parent: t.id },
+        "ready",
+        "",
+        {
+          verdict: "approve",
+          disposition: "low-risk",
+          report: "Verified",
+          publication: {
+            title: "Normalize event dates",
+            summary:
+              "Handle repeated midnight without shifting the event date.",
+            verification: "Regression tests cover both timezone offsets.",
+          },
+        },
+        true,
+      );
+      assert.equal(requiresHuman(q, t, t.id), human, path);
+      q.db.prepare("UPDATE deliveries SET digest='different'").run();
+      assert.ok(requiresHuman(q, t, t.id));
+    } finally {
+      q.db.close();
+    }
+  }
 });
 test("a reviewer can escalate ordinary work and a later repair cannot clear that decision", () => {
   const q = new Queue(":memory:");

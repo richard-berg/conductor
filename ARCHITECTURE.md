@@ -88,10 +88,10 @@ The [router](src/router.ts) selects a native `CODEX_HOME` for an entire turn. Th
 | R0 | Planning, specialist checks and audits | Record findings or submit a bounded proposal |
 | R1 | One supported TypeScript test | Merge after independent approval and protected CI |
 | R2 | Other supported routine changes | Merge with required specialist evidence, final approval and protected CI |
-| R3 | Sensitive paths or changes such as authorization | Submit an authorized, cleared PR and wait for human merge |
+| R3 | Sensitive paths or changes such as authorization | Security review required. Routine product work can earn clearance for the verified patch. |
 | R4 | Production access, irreversible operations or unresolved decisions | Stop before execution |
 
-The host classifies the objective and actual exported files. An independent reviewer can require human merge even when these checks classify the change as routine. This decision persists across retries. The [planner](src/reserve.ts) selects evidence from the pinned revision. It has no publication credentials.
+The host checks the objective, exported files and edited lines for protected changes. For R3 product work, both host screening and a final independent low-risk approval must cover the exact job and patch digest. Existing holds, protected boundaries and explicit reviewer escalations persist across retries. The [planner](src/reserve.ts) selects evidence from the pinned revision. It has no publication credentials.
 
 Production changes get a blind challenge test in a disposable guest. The author sees the original requirements and base. The host keeps the test separate from the exported patch. Architecture review starts at R2, security at R3 and performance review is triggered by the objective. The final reviewer waits for each assigned specialist, gets their reports and can explore the same pin. Specialists can veto. A blocked challenge or failed test requires inspection. When every assigned specialist has returned and there are concrete corrections with no veto, the supervisor combines the findings and uses the same repair limit as CI and final review. A verified candidate may already have a draft PR. Unresolved findings block readiness and merge.
 

@@ -24,7 +24,7 @@ import { discoveryAllowed } from "./scope.ts";
 import { kind } from "./report.ts";
 import { projects } from "./registry.ts";
 import { requestExtension, expanded } from "./extension.ts";
-import { risk } from "./risk.ts";
+import { operatorBoundary, risk } from "./risk.ts";
 import { syncBranch, confirmSync } from "./publisher.ts";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -291,6 +291,11 @@ export function onOutcome(
   const f = flow(q, t);
   if (t.kind === "build" && outcome === "review" && (active || f)) {
     if (!patch) throw Error("Missing verified bytes");
+    if (t.work) {
+      if (operatorBoundary(t, patch))
+        save(q, "human:" + (f?.root ?? t.id), "required");
+      else if (risk(t) === "R3") save(q, "screened:" + t.id, digest(patch));
+    }
     q.db
       .prepare("INSERT OR REPLACE INTO controls VALUES(?,?)")
       .run(
@@ -341,10 +346,14 @@ export function onOutcome(
           .prepare("INSERT OR REPLACE INTO controls VALUES(?,?)")
           .run("publication:" + f.root, JSON.stringify(copy));
       }
-      if (t.work && (risk(t) === "R3" || decision.disposition === "manual-pr"))
-        q.db
-          .prepare("INSERT OR REPLACE INTO controls VALUES(?,?)")
-          .run("human:" + f.root, "required");
+      if (decision.disposition === "manual-pr")
+        save(q, "human:" + f.root, "required");
+      else if (
+        t.work &&
+        f.digest &&
+        control(q, "screened:" + f.job) === f.digest
+      )
+        save(q, "routine:" + f.job, f.digest);
       if (risk(t) === "R4") {
         stage(q, f, "held", "Restricted work requires operator review");
         return;
@@ -405,7 +414,14 @@ export function onOutcome(
 export function requiresHuman(q: Queue, t: Task, root: string) {
   return !!(
     t.manual ||
-    risk(t) >= "R3" ||
+    risk(t) === "R4" ||
+    (risk(t) === "R3" &&
+      (!t.work ||
+        !q.db
+          .prepare(
+            "SELECT 1 FROM deliveries d JOIN controls c ON c.name='routine:'||d.job AND c.value=d.digest WHERE d.root=? AND d.job=?",
+          )
+          .get(root, t.id))) ||
     q.db.prepare("SELECT 1 FROM controls WHERE name=?").get("human:" + root)
   );
 }

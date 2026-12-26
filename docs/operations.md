@@ -382,9 +382,15 @@ The normal verification, review and delivery checks still apply.
 | Verified change | Publication and merge |
 | --- | --- |
 | Routine features, fixes, tests and refactors | Automatic PR and squash merge after independent low-risk approval and protected CI |
-| Authentication, authorization, sensitive data, migrations or reviewer escalation | PR with mandatory human merge |
+| Changes to authentication, permissions, data exposure, retention, migrations, external writes or reviewer escalation | PR with mandatory human merge |
 | Workflow, infrastructure, install input or governance proposal | Local pending review of CI effects, then an explicitly approved PR and human merge |
 | Live operations, spending, real credentials, production data, destructive changes or unresolved decisions | Stop and request an operator decision |
+
+Sensitive areas still require security review. A scoped test, defensive fix or
+record of a settled decision can proceed when the host and independent
+reviewers clear the actual change. A hold for a failing check or a concrete
+review finding calls for engineering work. The operator decides new product
+policy, grants of authority, spending and real-world effects.
 
 For a new product proposal marked local for CI safety, inspect the patch,
 test results, review and workflows that would execute on branch creation

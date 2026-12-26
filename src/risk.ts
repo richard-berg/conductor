@@ -1,5 +1,5 @@
 import { elevatedPaths } from "../adapters/review.ts";
-import { sensitiveFile } from "./scope.ts";
+import { localProposal, sensitiveFile } from "./scope.ts";
 import type { Task } from "./policy.ts";
 export type Risk = "R0" | "R1" | "R2" | "R3" | "R4";
 export const roles = [
@@ -36,6 +36,49 @@ export function risk(t: Task): Risk {
   if (t.paths.some((p) => !p.endsWith(".test.ts")) || t.paths.length > 1)
     return "R2";
   return "R1";
+}
+// R3 selects specialist scrutiny. Only the final independent reviewer can
+// clear routine product work, and these boundaries remain host-enforced.
+export function operatorBoundary(t: Task, patch: string): boolean {
+  if (t.manual || risk(t) === "R4") return true;
+  if (!t.work) return risk(t) === "R3";
+  if (!t.paths.length || t.paths.some(localProposal)) return true;
+  const executable = t.paths.filter(
+    (p) =>
+      !/(?:^|\/)(?:tests?|__tests__|test_[^/]+\.py)(?:\/|$)|\.(?:test|spec)\.[jt]sx?$|\.md$/i.test(
+        p,
+      ),
+  );
+  if (
+    t.paths.some((p) =>
+      /(?:^|\/)(?:LICENSE(?:\.\w+)?|THIRD_PARTY\.md|migrations?)(?:\/|$)/i.test(
+        p,
+      ),
+    ) ||
+    executable.some((p) =>
+      /(?:^|[\/_.-])(?:auth\w*|security|permission\w*|access[-_]?control|identity|sessions?|credentials?|secrets?|privacy|tenants?|billing|payments?|roles?|password\w*|oauth\w*|tokens?|schema)(?:[\/_.-]|$)|^packages\/audience\/|\/go-live-gates\.ts$/i.test(
+        p,
+      ),
+    )
+  )
+    return true;
+  if (!executable.length) return false;
+  if (
+    /\b(?:access control|tenant isolation|authorization|authentication|secret rotation|credential handling|security boundary|schema change|data retention|consent policy|billing policy|contract-change|mass[- ](?:send|update|delete)|live (?:writes?|notifications?))\b/i.test(
+      t.objective,
+    )
+  )
+    return true;
+  // Inspect both additions and removals. A neutral filename or brief
+  // assignment must not hide changes to an authorization or write guard.
+  const changes = patch.split(/^diff --git /m);
+  return changes.some((section) => {
+    const file = /^a\/\S+ b\/(\S+)/.exec(section)?.[1];
+    if (file && !executable.includes(file)) return false;
+    return /^[+-](?![+-]).*(?:authoriz|authenticat|permission|isAdmin|hasRole|access[_-]?control|canAccess|tenantId\s*[!=]=|credentials?|password|secret|access[_-]?token|private[_-]?key|opt[_-]?out|consent|sendMail|send_email|deleteMany|updateMany|\b(?:grant|revoke|drop table|alter table)\b)/im.test(
+      section,
+    );
+  });
 }
 export function panel(t: Task): Role[] {
   if (t.kind !== "build" || risk(t) === "R4") return [];
