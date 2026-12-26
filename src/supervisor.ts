@@ -1,3 +1,4 @@
+import { consumeWakeups } from "./issues.ts";
 import { sample, writeReport } from "./report.ts";
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
@@ -114,6 +115,8 @@ function step() {
   )
     launch("handoffs", "handoffs", 60000, 2);
   launch("integration", "integrate", 45000, 12);
+  if (!children.has("discovery") && consumeWakeups(q))
+    clock.delete("discovery");
   launch("discovery", "discover", 180000, 12);
   launch("planner", "strategize", 300000, 10);
   launch("refresh", "refresh", 60000, 40);

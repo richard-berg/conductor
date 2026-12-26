@@ -1,3 +1,4 @@
+import { issueStatus, retryReconciliation } from "./issues.ts";
 import { spec, autonomy, projectNames } from "./registry.ts";
 import { workLabel, workDetails } from "./work-label.ts";
 import { nextReserve } from "./reserve.ts";
@@ -156,6 +157,15 @@ export function snapshot(q: Queue, now = Date.now(), minutes = 1440) {
     activeWork,
     upNext,
     service,
+    issues: issueStatus(
+      q,
+      now,
+      since,
+      paused,
+      existsSync(intakeFlag),
+      existsSync(join(data, "delivery")),
+      new Map(upNext.map((r) => [String(r.job), r.wait ?? ""])),
+    ),
     version: existsSync(path)
       ? JSON.parse(readFileSync(path, "utf8")).version
       : "development",
@@ -319,6 +329,7 @@ export function dashboard(q: Queue, port = 43127) {
       if (
         req.method === "GET" &&
         (req.url === "/github-links.js" ||
+          req.url === "/issues.js" ||
           req.url === "/table-tools.js" ||
           req.url === "/dashboard-help.js" ||
           req.url === "/dashboard-window.js" ||
@@ -374,6 +385,26 @@ export function dashboard(q: Queue, port = 43127) {
         res.end(
           JSON.stringify(sessionReport(undefined, Date.now(), readWorkspace())),
         );
+        return;
+      }
+      const retry = /^\/retry-reconciliation\/([-a-z0-9]{1,73})\/(\d+)$/.exec(
+        req.url ?? "",
+      );
+      if (retry) {
+        if (
+          req.method !== "POST" ||
+          req.headers.origin !== "http://" + address ||
+          req.headers["x-control"] !== nonce ||
+          existsSync(stopFile) ||
+          !existsSync(join(data, "delivery"))
+        )
+          return reject();
+        if (!retryReconciliation(q, retry[1]!, Number(retry[2]))) {
+          res.writeHead(409);
+          res.end();
+          return;
+        }
+        res.end("ok");
         return;
       }
       const match = /^\/(pause|resume)\/([a-z][a-z0-9-]*)$/.exec(req.url ?? "");

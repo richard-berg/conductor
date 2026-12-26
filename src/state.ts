@@ -34,6 +34,7 @@ export class Queue {
  CREATE TABLE IF NOT EXISTS pulses(id TEXT PRIMARY KEY,at INTEGER,phase TEXT,pid INTEGER);
  CREATE TABLE IF NOT EXISTS proposals(id TEXT PRIMARY KEY,project TEXT,base TEXT,plan TEXT,state TEXT,created INTEGER);
  CREATE TABLE IF NOT EXISTS paused_projects(project TEXT PRIMARY KEY);
+ CREATE TABLE IF NOT EXISTS issue_impact(project TEXT NOT NULL,issue INTEGER NOT NULL,downstream INTEGER NOT NULL,PRIMARY KEY(project,issue));
  CREATE TABLE IF NOT EXISTS refresh_budget(root TEXT PRIMARY KEY,started INTEGER NOT NULL,tries INTEGER NOT NULL,turns INTEGER NOT NULL,due INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS refresh_conflicts(job TEXT PRIMARY KEY,root TEXT NOT NULL,base TEXT NOT NULL,files TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS integrations(job TEXT PRIMARY KEY,previous TEXT,digest TEXT,mode TEXT);
@@ -448,7 +449,9 @@ export class Queue {
     const running = busy.map((b) => JSON.parse(String(b.task)) as Task);
     const queued = this.db
       .prepare(
-        `SELECT task FROM jobs j WHERE status='queued' ORDER BY priority,
+        `SELECT j.task FROM jobs j LEFT JOIN jobs parent ON parent.id=json_extract(j.task,'$.subject')
+         LEFT JOIN issue_impact x ON x.project=j.project AND x.issue=coalesce(json_extract(j.task,'$.issue'),json_extract(parent.task,'$.issue'))
+         WHERE j.status='queued' ORDER BY j.priority, coalesce(x.downstream,0) DESC,
             CASE WHEN j.priority>0 THEN coalesce((SELECT max(k.started) FROM jobs k WHERE k.project=j.project AND k.priority=j.priority),0) ELSE 0 END,
             j.rowid`,
       )

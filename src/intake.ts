@@ -1,3 +1,4 @@
+import { observation, updateImpact } from "./issues.ts";
 import { pgSetup, dependencyInputs } from "../adapters/legacy-images.ts";
 export { dependencyInputs } from "../adapters/legacy-images.ts";
 import { isolatedEngine, spec, pythonProject } from "./registry.ts";
@@ -23,7 +24,10 @@ import { imageReady } from "./linux.ts";
 
 export const intakeFlag = join(data, "board-builds");
 const owner = "richard-berg";
-type Row = Omit<ReturnType<typeof boardQueue>[number], "Unlocks"> & {
+type Row = Omit<
+  ReturnType<typeof boardQueue>[number],
+  "Unlocks" | "Dependencies"
+> & {
   Unlocks?: number;
 };
 export type Issue = {
@@ -492,11 +496,52 @@ function prepareImage(q: Queue, t: Task, tree: string, live: boolean) {
     ? "eligible"
     : "image tag differs from approved image";
 }
+// Metadata only. An old local hold may have been closed or replaced outside
+// Conductor. This query never adds a candidate to the approved board.
+export function heldIssues(
+  q: Queue,
+  project: Project,
+  board: ReturnType<typeof boardQueue>,
+) {
+  const seen = new Set(board.map((r) => r.Issue));
+  const ids = q.db
+    .prepare(
+      `SELECT DISTINCT json_extract(j.task,'$.issue') AS n FROM jobs j
+ JOIN deliveries d ON j.id=d.job WHERE d.project=? AND d.stage='held' AND n IS NOT NULL`,
+    )
+    .all(project)
+    .map((r) => Number(r.n))
+    .filter((n) => Number.isSafeInteger(n) && n > 0 && !seen.has(n));
+  const items: { number: number; title: string; state: string }[] = [];
+  for (let i = 0; i < ids.length; i += 50) {
+    const fields = ids
+      .slice(i, i + 50)
+      .map((n) => "i" + n + ":issue(number:" + n + "){number title state}")
+      .join(" ");
+    const res = JSON.parse(
+      run("gh", [
+        "api",
+        "graphql",
+        "-f",
+        "repo=" + project,
+        "-f",
+        'query=query($repo:String!){repository(owner:"richard-berg",name:$repo){' +
+          fields +
+          "}}",
+      ]),
+    );
+    for (const issue of Object.values(res.data.repository) as typeof items)
+      if (issue) items.push(issue);
+  }
+  return items;
+}
 export function recordIntake(
   q: Queue,
   project: Project,
   rows: { issue?: number; decision: string }[],
   now = Date.now(),
+  board: ReturnType<typeof boardQueue> = [],
+  historical: ReturnType<typeof heldIssues> = [],
 ) {
   const name = "intake:" + project;
   const old = q.db.prepare("SELECT value FROM controls WHERE name=?").get(name);
@@ -504,6 +549,15 @@ export function recordIntake(
   const details = rows.map(
     (r) => "Intake " + (r.issue ? "#" + r.issue + " " : "") + r.decision,
   );
+  const scan = observation(board, rows, now, prev?.scan);
+  for (const item of historical)
+    scan.items.push({
+      issue: item.number,
+      title: item.title,
+      dependencies: [],
+      decision: "Outside the Ready queue",
+      closed: item.state === "CLOSED",
+    });
   const changed = JSON.stringify(details) !== JSON.stringify(prev?.details);
   const delay =
     changed ||
@@ -513,12 +567,17 @@ export function recordIntake(
   q.tx(() => {
     for (const detail of details)
       if (!prev?.details.includes(detail)) q.event(project, detail);
-    q.db
-      .prepare("INSERT OR REPLACE INTO controls VALUES(?,?)")
-      .run(
-        name,
-        JSON.stringify({ details, delay, at: now, next: now + delay * 60000 }),
-      );
+    q.db.prepare("INSERT OR REPLACE INTO controls VALUES(?,?)").run(
+      name,
+      JSON.stringify({
+        details,
+        delay,
+        at: now,
+        next: now + delay * 60000,
+        scan,
+      }),
+    );
+    updateImpact(q);
   });
 }
 export function intake(q: Queue, active?: () => boolean) {
@@ -537,53 +596,72 @@ export function intake(q: Queue, active?: () => boolean) {
       active &&
       q.db
         .prepare(
-          "SELECT 1 FROM controls WHERE name=? AND json_extract(value,'$.next')>?",
+          "SELECT 1 FROM controls WHERE name=? AND json_type(value,'$.scan')='object' AND json_extract(value,'$.next')>?",
         )
         .get("intake:" + project, Date.now())
     )
       continue;
-    let stage = "board";
+    let stage = "board",
+      boardRead = false;
+    let candidates: ReturnType<typeof boardQueue> = [];
     try {
-      const rows = boardQueue(project, board).filter((r) => !r.BlockedBy);
-      if (!rows.length) {
-        if (active && active()) recordIntake(q, project, []);
-        continue;
-      }
-      stage = "verified owner-authored main";
-      const base = trustedTip(project);
-      stage = "open PRs";
-      const prs = openPulls(project);
-      for (const row of rows) {
-        if (active && !active()) return result;
-        const issue = row.Issue;
-        const tracked = trackedIssue(q, project, issue);
-        if (tracked) {
+      candidates = boardQueue(project, board);
+      boardRead = true;
+      for (const r of candidates)
+        if (r.BlockedBy)
           result.push({
             project,
-            issue,
-            decision: String(tracked.id) + " " + String(tracked.status),
+            issue: r.Issue,
+            decision:
+              r.BlockedBy === "incomplete"
+                ? "incomplete dependencies"
+                : "blocked by " + r.BlockedBy,
           });
-          continue;
+      const rows = candidates.filter((r) => !r.BlockedBy);
+      if (rows.length) {
+        stage = "verified owner-authored main";
+        const base = trustedTip(project);
+        stage = "open PRs";
+        const prs = openPulls(project);
+        for (const row of rows) {
+          if (active && !active()) return result;
+          const issue = row.Issue;
+          const tracked = trackedIssue(q, project, issue);
+          if (tracked) {
+            result.push({
+              project,
+              issue,
+              decision: String(tracked.id) + " " + String(tracked.status),
+            });
+            continue;
+          }
+          stage = "issue #" + issue;
+          const task = planIssue(
+            project,
+            base,
+            row,
+            detail(project, issue),
+            prs,
+          );
+          if (typeof task === "string") {
+            result.push({ project, issue, decision: task });
+            continue;
+          }
+          stage = "source and validation image for #" + issue;
+          let decision = prepare(q, task, !!active);
+          stage = "queue for #" + issue;
+          if (active && active() && decision === "eligible")
+            decision = enqueue(q, task)
+              ? "queued"
+              : "already tracked or project busy";
+          result.push({ project, issue, base, decision, paths: task.paths });
+          if (
+            result.filter(
+              (r) => r.project === project && r.decision === "queued",
+            ).length >= 2
+          )
+            break;
         }
-        stage = "issue #" + issue;
-        const task = planIssue(project, base, row, detail(project, issue), prs);
-        if (typeof task === "string") {
-          result.push({ project, issue, decision: task });
-          continue;
-        }
-        stage = "source and validation image for #" + issue;
-        let decision = prepare(q, task, !!active);
-        stage = "queue for #" + issue;
-        if (active && active() && decision === "eligible")
-          decision = enqueue(q, task)
-            ? "queued"
-            : "already tracked or project busy";
-        result.push({ project, issue, base, decision, paths: task.paths });
-        if (
-          result.filter((r) => r.project === project && r.decision === "queued")
-            .length >= 2
-        )
-          break;
       }
     } catch {
       result.push({
@@ -591,12 +669,24 @@ export function intake(q: Queue, active?: () => boolean) {
         decision: "unable to confirm " + stage,
       });
     }
-    if (active && active())
+    if (active && active()) {
+      let historical: ReturnType<typeof heldIssues> = [];
+      if (boardRead) {
+        try {
+          historical = heldIssues(q, project, candidates);
+        } catch {
+          result.push({ project, decision: "unable to confirm held issues" });
+        }
+      }
       recordIntake(
         q,
         project,
         result.filter((r) => r.project === project),
+        Date.now(),
+        candidates,
+        historical,
       );
+    }
   }
   return result;
 }

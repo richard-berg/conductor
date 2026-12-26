@@ -86,5 +86,17 @@ const github = (() => {
     if (file) return source(repo, title, base, file.path);
     return link(repo, title);
   }
-  return { link, text, board, ready, source, destination };
+  function compare(repo, base, branch) {
+    if (
+      !repoPattern.test(repo) ||
+      !/^[0-9a-f]{40}$/.test(base) ||
+      !/^[\w.-]+$/.test(branch)
+    )
+      return "";
+    return anchor(
+      "Inspect changes on " + branch,
+      repo + "/compare/" + base + "..." + branch,
+    );
+  }
+  return { link, text, board, ready, source, destination, compare };
 })();

@@ -104,7 +104,7 @@ export async function reconcile(q: Queue, active: () => boolean) {
     .run(Date.now(), Date.now() - 300000);
   const row = q.db
     .prepare(
-      "SELECT d.job,j.task FROM deliveries d JOIN jobs j ON j.id=d.job WHERE stage='refresh' AND NOT EXISTS (SELECT 1 FROM refresh_budget b WHERE b.root=d.root AND b.due>?) AND d.project NOT IN (SELECT project FROM paused_projects) AND d.project NOT IN (SELECT project FROM jobs WHERE status IN ('running','verifying')) ORDER BY updated LIMIT 1",
+      "SELECT d.job,j.task FROM deliveries d JOIN jobs j ON j.id=d.job LEFT JOIN issue_impact x ON x.project=d.project AND x.issue=json_extract(j.task,'$.issue') WHERE stage='refresh' AND NOT EXISTS (SELECT 1 FROM refresh_budget b WHERE b.root=d.root AND b.due>?) AND d.project NOT IN (SELECT project FROM paused_projects) AND d.project NOT IN (SELECT project FROM jobs WHERE status IN ('running','verifying')) ORDER BY coalesce(x.downstream,0) DESC,updated LIMIT 1",
     )
     .get(Date.now());
   if (!row || !active()) return;
@@ -146,6 +146,7 @@ export async function reconcile(q: Queue, active: () => boolean) {
       recovery ? restored(previous, recovery) : previous,
       base,
     );
+    beginRefresh(q, f.root, Date.now());
     const gate = () => {
       if (t.boardDigest) assertBoardCurrent(t, f);
       else assertCurrent(t);
@@ -166,6 +167,9 @@ export async function reconcile(q: Queue, active: () => boolean) {
     const ready = prepare(q, t, true);
     if (ready === "needs reviewed validation image") {
       q.db
+        .prepare("UPDATE refresh_budget SET tries=tries-1 WHERE root=?")
+        .run(f.root);
+      q.db
         .prepare(
           "UPDATE deliveries SET stage='image-wait',updated=? WHERE job=? AND stage='replaying'",
         )
@@ -180,7 +184,6 @@ export async function reconcile(q: Queue, active: () => boolean) {
     }
     if (ready !== "eligible") throw Error(ready);
     if (!active() || q.paused(t.project)) throw Error("Reconciliation paused");
-    beginRefresh(q, f.root, Date.now());
     if (q.db.prepare("SELECT id FROM jobs WHERE id=?").get(t.id))
       throw Error("Reconciliation already exists");
     const { patch, files } = replayPatch(
@@ -293,10 +296,6 @@ export async function reconcile(q: Queue, active: () => boolean) {
     ) {
       // Throw away the obsolete replay, retaining the last sealed evidence.
       q.tx(() => {
-        if (
-          !q.db.prepare("SELECT 1 FROM refresh_budget WHERE root=?").get(f.root)
-        )
-          beginRefresh(q, f.root, Date.now());
         deferRefresh(q, f.root, Date.now());
         q.db
           .prepare(

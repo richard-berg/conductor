@@ -1,4 +1,5 @@
 import { conflictFiles, deferRefresh } from "./replay.ts";
+import { wakeIntake } from "./issues.ts";
 import { spec } from "./registry.ts";
 import { discoveryAllowed } from "./scope.ts";
 import { kind } from "./report.ts";
@@ -101,6 +102,7 @@ function stage(q: Queue, f: Flow, next: string, reason?: string) {
     .prepare("UPDATE deliveries SET stage=?,updated=? WHERE job=? AND stage=?")
     .run(next, Date.now(), f.job, f.stage);
   if (!changed.changes) throw Error("Delivery ownership changed");
+  if (next === "merged") wakeIntake(q, f.project);
   if (reason)
     q.notice(
       f.job,
@@ -609,12 +611,25 @@ export function ciBlocks(q: Queue) {
 export function nextPublished(q: Queue, project: string) {
   return q.db
     .prepare(
-      `SELECT d.job FROM deliveries d LEFT JOIN integrations i ON i.job=d.job
+      `SELECT d.job FROM deliveries d LEFT JOIN integrations i ON i.job=d.job LEFT JOIN jobs j ON j.id=d.job
+    LEFT JOIN issue_impact x ON x.project=d.project AND x.issue=json_extract(j.task,'$.issue')
     WHERE d.project=? AND d.pr IS NOT NULL AND d.stage IN
     ('refresh','replaying','review','publish','publishing','sync','merging','repair','repairing','ci')
-    ORDER BY d.stage='ci', i.job IS NULL, d.pr LIMIT 1`,
+    ORDER BY coalesce(x.downstream,0) DESC,d.stage='ci', i.job IS NULL, d.pr LIMIT 1`,
     )
     .get(project)?.job;
+}
+// Give a blocker in final review up to five minutes to publish first.
+// Never delay an already published PR that must clear the single-PR gate.
+export function mergeWindow(q: Queue, project: string, now: number) {
+  return q.db
+    .prepare(
+      `SELECT 1 FROM deliveries d JOIN jobs j ON j.id=d.job
+   JOIN issue_impact x ON x.project=d.project AND x.issue=json_extract(j.task,'$.issue')
+   WHERE d.project=? AND x.downstream>0 AND d.stage IN ('review','publish','refresh','replaying')
+   AND d.pr IS NULL AND d.updated>?`,
+    )
+    .get(project, now - 300000);
 }
 export function advance(
   q: Queue,
@@ -626,7 +641,7 @@ export function advance(
   // or killed process needs reconciliation by a human, never a blind retry.
   const rows = q.db
     .prepare(
-      "SELECT d.*,j.task,j.status FROM deliveries d JOIN jobs j ON j.id=d.job WHERE stage NOT IN ('held','merged','closed','local','superseded') ORDER BY updated",
+      "SELECT d.*,j.task,j.status FROM deliveries d JOIN jobs j ON j.id=d.job LEFT JOIN issue_impact x ON x.project=d.project AND x.issue=json_extract(j.task,'$.issue') WHERE stage NOT IN ('held','merged','closed','local','superseded') ORDER BY coalesce(x.downstream,0) DESC,updated",
     )
     .all();
   for (const row of rows) {
@@ -666,6 +681,13 @@ export function advance(
           "SELECT 1 FROM deliveries WHERE project=? AND job!=? AND (stage IN ('publishing','merging','sync','ci') OR (pr IS NOT NULL AND stage NOT IN ('held','merged','closed','local')))",
         )
         .get(f.project, f.job)
+    )
+      continue;
+    if (
+      f.stage === "publish" &&
+      !f.pr &&
+      JSON.parse(String(row.task)).work === "maintenance" &&
+      mergeWindow(q, f.project, Date.now())
     )
       continue;
     if (freshOnly && f.stage !== "publish" && f.stage !== "repair") continue;

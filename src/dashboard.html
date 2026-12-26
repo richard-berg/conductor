@@ -323,6 +323,140 @@
       color: #aac4d1;
       margin: 12px 0 22px;
     }
+    #projectFilters {
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    #projectFilters button,
+    #issues button {
+      font-size: 13px;
+      padding: 5px 10px;
+      border-radius: 6px;
+    }
+    #projectChoices {
+      display: contents;
+    }
+    #projectChoices label {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 13px;
+      cursor: pointer;
+      padding: 6px 10px;
+      border: 1px solid #385064;
+      border-radius: 8px;
+      color: #a5bdcb;
+    }
+    #projectChoices label:has(:checked),
+    #issues [aria-pressed="true"] {
+      color: #99f0dc;
+      background: #123337;
+      border-color: #366963;
+    }
+    #projectChoices input {
+      margin: 0;
+      accent-color: #68ddc1;
+    }
+    #issues {
+      padding: 0;
+    }
+    #issues .bar {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin: 14px 16px;
+    }
+    #issues h2 {
+      margin: 0 auto 0 0;
+    }
+    #issueSearch {
+      font: inherit;
+      font-size: 14px;
+      color: inherit;
+      background: #0c1823;
+      border: 1px solid #416077;
+      border-radius: 6px;
+      padding: 8px 10px;
+      width: min(310px, 100%);
+    }
+    #issueRows article {
+      border-top: 1px solid #2b4150;
+    }
+    .issueRow {
+      display: grid;
+      grid-template-columns: minmax(240px, 1.4fr) minmax(225px, 1.1fr) minmax(
+          145px,
+          0.7fr
+        ) 106px;
+      gap: 16px;
+      padding: 13px 16px;
+      align-items: center;
+      font-size: 14px;
+      line-height: 1.45;
+      overflow-wrap: anywhere;
+    }
+    .issueRow strong {
+      text-transform: capitalize;
+      display: block;
+      font-size: 13px;
+    }
+    .issueRow small {
+      display: block;
+      margin-bottom: 3px;
+    }
+    #issues .plain {
+      text-align: left;
+      border: none;
+      background: transparent;
+      font: inherit;
+      color: #c5e8ff;
+      padding: 0;
+    }
+    #issues .plain:hover {
+      text-decoration: underline;
+    }
+    #issues .jump {
+      padding: 2px 6px;
+      margin: 2px 5px 2px 0;
+    }
+    .issueBody {
+      background: #0e1c28;
+      padding: 12px 20px 16px;
+      font-size: 14px;
+      overflow-wrap: anywhere;
+      line-height: 1.7;
+    }
+    .issueBody ol {
+      margin: 6px 0;
+      padding-left: 19px;
+    }
+    .issueBody code {
+      color: #b6cdda;
+      font-size: 12px;
+    }
+    #issueRows article:has([aria-expanded="true"]) {
+      box-shadow: inset 3px 0 #7edac6;
+    }
+    #issueCount {
+      margin-right: auto;
+      color: #9cb8ca;
+      font-size: 13px;
+    }
+    @media (max-width: 900px) {
+      .issueRow {
+        grid-template-columns: 1fr 1fr;
+        gap: 9px;
+      }
+    }
+    @media (max-width: 560px) {
+      .issueRow {
+        grid-template-columns: 1fr;
+      }
+      .issueBody {
+        padding: 10px 14px;
+      }
+    }
     .project {
       display: flex;
       align-items: center;
@@ -457,6 +591,38 @@
     <small id="sampling"></small>
   </div>
   <div id="projectStatus" hidden>
+    <div
+      class="row"
+      id="projectFilters"
+      role="group"
+      aria-label="Show projects"
+    >
+      <strong>Projects</strong>
+      <button id="selectAll">Select all</button
+      ><button id="selectNone">Select none</button>
+      <div id="projectChoices"></div>
+      <small id="selectedCount" aria-live="polite"></small>
+    </div>
+    <section id="issues" aria-labelledby="issueTitle">
+      <div class="bar">
+        <h2 id="issueTitle">Issue status</h2>
+        <button id="needsAttention" aria-pressed="false">
+          Needs attention
+        </button>
+        <input
+          type="search"
+          id="issueSearch"
+          placeholder="Issue number, URL, title or status"
+          aria-label="Find an issue"
+        />
+      </div>
+      <div id="issueRows"></div>
+      <div class="bar">
+        <span id="issueCount" aria-live="polite"></span>
+        <button id="issuePrev" aria-label="Previous issues">Previous</button>
+        <button id="issueNext" aria-label="Next issues">Next</button>
+      </div>
+    </section>
     <div id="controls" class="row"></div>
     <small
       >Pausing a project lets active turns finish and suspends new dispatch and
@@ -468,6 +634,7 @@
   <script nonce="NONCE_VALUE" src="/dashboard-window.js"></script>
   <script nonce="NONCE_VALUE" src="/table-tools.js"></script>
   <script nonce="NONCE_VALUE" src="/github-links.js"></script>
+  <script nonce="NONCE_VALUE" src="/issues.js"></script>
   <script nonce="NONCE_VALUE">
     const $ = (id) => document.getElementById(id);
     function el(tag, text, cls) {
@@ -830,6 +997,59 @@
           main.insertBefore(box, main.children[i] || null);
       });
     }
+    function renderProjects(raw) {
+      const s = issueView.filter(raw);
+      if (!s.projects.length) {
+        $("controls").replaceChildren();
+        showTables();
+        return;
+      }
+      $("controls").replaceChildren(
+        ...s.projects.map((p) => {
+          const group = el("div", null, "project"),
+            repo = repoFor(p.name);
+          group.append(
+            github.link(repo, p.name),
+            p.board ? github.board(repo, p.board) : github.ready(repo),
+            el("small", p.mode === "observe" ? "Observation only" : p.autonomy),
+          );
+          if (p.mode === "observe") return group;
+          let a = p.paused ? "resume" : "pause";
+          let b = el("button", a, p.paused ? "pause" : "");
+          b.onclick = async () => {
+            b.disabled = true;
+            let r = await fetch("/" + a + "/" + p.name, {
+              method: "POST",
+              headers: { "x-control": "NONCE_VALUE" },
+            });
+            if (r.ok) load();
+            else $("error").textContent = "Reload to renew controls";
+          };
+          b.setAttribute("aria-label", a + " " + p.name);
+          group.append(b);
+          return group;
+        }),
+      );
+      showTables(
+        table("Decisions", s.report.decisions),
+        table("Delivery by project", s.report.portfolio),
+        ...(s.ciBlocks.length
+          ? [table("New PRs paused by repeated CI failures", s.ciBlocks)]
+          : []),
+        table("Delivery results", s.report.results),
+        table("Pull requests", deliveryRows(s.deliveryQueue, true)),
+        table(
+          "Changes without a recorded PR",
+          deliveryRows(s.deliveryQueue, false),
+        ),
+        table("Planned work", s.plans),
+        table("Board intake", s.intake),
+        table("Operator inbox", s.alerts),
+      );
+    }
+    const issueView = projectsPage
+      ? projectIssues("NONCE_VALUE", () => renderProjects(state), load)
+      : null;
     let request = 0;
     async function load() {
       const id = ++request;
@@ -891,53 +1111,7 @@
             table("Delivery outcomes", s.metrics),
             table("Capacity and reconciliation", s.waiting),
           );
-        } else {
-          $("controls").replaceChildren(
-            ...s.projects.map((p) => {
-              const group = el("div", null, "project"),
-                repo = repoFor(p.name);
-              group.append(
-                github.link(repo, p.name),
-                p.board ? github.board(repo, p.board) : github.ready(repo),
-                el(
-                  "small",
-                  p.mode === "observe" ? "Observation only" : p.autonomy,
-                ),
-              );
-              if (p.mode === "observe") return group;
-              let a = p.paused ? "resume" : "pause";
-              let b = el("button", a, p.paused ? "pause" : "");
-              b.onclick = async () => {
-                b.disabled = true;
-                let r = await fetch("/" + a + "/" + p.name, {
-                  method: "POST",
-                  headers: { "x-control": "NONCE_VALUE" },
-                });
-                if (r.ok) load();
-                else $("error").textContent = "Reload to renew controls";
-              };
-              b.setAttribute("aria-label", a + " " + p.name);
-              group.append(b);
-              return group;
-            }),
-          );
-          showTables(
-            table("Decisions", s.report.decisions),
-            table("Delivery by project", s.report.portfolio),
-            ...(s.ciBlocks.length
-              ? [table("New PRs paused by repeated CI failures", s.ciBlocks)]
-              : []),
-            table("Delivery results", s.report.results),
-            table("Pull requests", deliveryRows(s.deliveryQueue, true)),
-            table(
-              "Changes without a recorded PR",
-              deliveryRows(s.deliveryQueue, false),
-            ),
-            table("Planned work", s.plans),
-            table("Board intake", s.intake),
-            table("Operator inbox", s.alerts),
-          );
-        }
+        } else renderProjects(s);
         if (focusKey && !focused.isConnected)
           Array.from(document.querySelectorAll("a,button,summary"))
             .find(

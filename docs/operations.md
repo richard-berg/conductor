@@ -431,6 +431,31 @@ Repeat the command after resolving an image hold on the original local
 patch. Reconciliation runs while delivery is enabled. Active deliveries refresh
 automatically when eligible. Inspect conflicts on published branches manually.
 
+### Following an issue
+
+On [Project status](http://127.0.0.1:43127/projects), select the projects to
+show. The browser remembers that choice across reloads. Use the separate
+pause buttons to change dispatch. Search by issue number, URL or title.
+Expand a row to see the last intake, dependencies, recent runs, PR and repair
+counts. Follow a dependency to see its own blockers. **Needs attention**
+shows operator actions first by the number of distinct downstream issues.
+Counts cover known open edges in the latest intake. A failed board read
+keeps the previous snapshot marked stale.
+
+Conductor retries a moving base with a delay of up to five minutes. Clean
+and three-way replays repeat verification and review. For unpublished
+conflicts, a worker can resolve the conflicting files and retry once after
+failed verification. The limits are two conflict turns per base, six per
+delivery, and 12 replay attempts within six hours. Code corrections retain
+their own two attempts. **Retry reconciliation** returns an eligible old
+unpublished base-change hold to normal preflight. It cannot clear review
+vetoes, reopen published branches or authorize delivery on its own.
+
+At equal priority, issues with more downstream dependents go first. A
+blocker in review, refresh or publication can delay new maintenance PRs
+for five minutes. Existing PRs still progress. Merges wake intake for
+the repository and known dependent projects.
+
 ### Dedicated publisher
 
 Until configured, publication uses the operator's GitHub CLI identity. To switch,

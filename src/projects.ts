@@ -64,7 +64,7 @@ const boardQuery = `query($number:Int!, $endCursor:String) {
         priority: fieldValueByName(name:"Priority") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
         content { ... on Issue {
           number title state repository { nameWithOwner }
-          blockedBy(first:50) { totalCount nodes { number state repository { nameWithOwner } } }
+          blockedBy(first:50) { totalCount nodes { number title state repository { nameWithOwner } } }
         } }
       }
     }
@@ -84,6 +84,7 @@ type BoardItem = {
       totalCount: number;
       nodes: {
         number: number;
+        title?: string;
         state: string;
         repository?: { nameWithOwner: string };
       }[];
@@ -124,12 +125,27 @@ export function boardRows(project: Project, items: BoardItem[]) {
           Title: content.title,
           Priority: priority?.name ?? "",
           Unlocks: unlocks.get(content.number) ?? 0,
+          Dependencies: nodes.map((b) => ({
+            repository: b.repository?.nameWithOwner ?? "",
+            issue: b.number,
+            title: b.title ?? "",
+            closed: b.state === "CLOSED",
+          })),
           BlockedBy:
             nodes.length !== totalCount
               ? "incomplete"
               : nodes
                   .filter((b) => b.state !== "CLOSED")
-                  .map((b) => "#" + b.number)
+                  .map(
+                    (b) =>
+                      (b.repository &&
+                      b.repository.nameWithOwner !==
+                        content.repository.nameWithOwner
+                        ? b.repository.nameWithOwner
+                        : "") +
+                      "#" +
+                      b.number,
+                  )
                   .join(" "),
         },
       ];
@@ -159,7 +175,7 @@ export function boardQueue(project: Project, board: number) {
         "-F",
         "repo=" + project,
         "-f",
-        'query=query($repo:String!, $endCursor:String){repository(owner:"richard-berg",name:$repo){issues(first:50,after:$endCursor,states:OPEN,labels:["ready"]){pageInfo{hasNextPage endCursor} nodes{number title state repository{nameWithOwner} blockedBy(first:50){totalCount nodes{number state repository{nameWithOwner}}}}}}}',
+        'query=query($repo:String!, $endCursor:String){repository(owner:"richard-berg",name:$repo){issues(first:50,after:$endCursor,states:OPEN,labels:["ready"]){pageInfo{hasNextPage endCursor} nodes{number title state repository{nameWithOwner} blockedBy(first:50){totalCount nodes{number title state repository{nameWithOwner}}}}}}}',
       ]),
     );
     return boardRows(
