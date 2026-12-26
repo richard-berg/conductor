@@ -315,6 +315,8 @@ export function repin(q: Queue, t: Task, base: string) {
       .get(t.id)
   )
     throw Error("Published or verified work needs reconciliation");
+  if (t.project === "conductor" && t.base !== base)
+    throw Error("Pilot base moved. Request operator reassessment.");
   const next = { ...t, base };
   const oldTree = treeAt(t.project, t.base),
     newTree = treeAt(t.project, base);

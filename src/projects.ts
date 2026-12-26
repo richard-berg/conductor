@@ -313,12 +313,18 @@ export function readBrief(t: Task) {
     "view",
     String(t.brief.issue),
     "--json",
-    "state,author,labels,body",
+    "state,author,labels,body,assignees",
   ]);
   if (
     i.state !== "OPEN" ||
     i.author.login !== "richard-berg" ||
-    i.labels.some((l: { name: string }) => l.name === "external") ||
+    (t.project === "conductor" && i.assignees.length !== 0) ||
+    i.labels.some(
+      (l: { name: string }) =>
+        l.name === "external" ||
+        (t.project === "conductor" &&
+          ["needs-operator", "needs-review"].includes(l.name)),
+    ) ||
     briefHash(i.body) !== t.brief.hash
   )
     throw Error("Approved issue changed. Reassess the operator brief.");

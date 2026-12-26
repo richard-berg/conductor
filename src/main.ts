@@ -1,3 +1,4 @@
+import { requestPilot, scanPilots } from "./pilot.ts";
 import { buildImage } from "../adapters/images.ts";
 import { summary } from "./report.ts";
 import { projectCheck, onboard } from "./onboarding.ts";
@@ -322,6 +323,7 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
     let stale = false;
     if (
       command !== "once" &&
+      t.project !== "conductor" &&
       deliveryEnabled() &&
       (patch || (t.kind === "review" && flow(db, t)?.digest) || t.specialist)
     ) {
@@ -449,6 +451,21 @@ async function main() {
   }
   if (command === "approve-pr" && arg && process.argv[4]) {
     approveProposal(db, arg, process.argv[4]);
+    return;
+  }
+  if (command === "pilot") {
+    const scheduled = process.argv[4] === "--scheduled";
+    if (
+      !arg ||
+      !/^[1-9]\d*$/.test(arg) ||
+      process.argv.length !== (scheduled ? 5 : 4)
+    )
+      throw Error("Use pilot ISSUE [--scheduled]");
+    console.log(
+      JSON.stringify(
+        requestPilot(db, Number(arg), scheduled ? "schedule" : "operator"),
+      ),
+    );
     return;
   }
   if (command === "onboard") {
@@ -682,6 +699,7 @@ async function main() {
     db.tx(() =>
       tasks.forEach((t) => {
         if (
+          t.project === "conductor" ||
           t.work !== undefined ||
           t.idea !== undefined ||
           t.adjacent ||
@@ -842,6 +860,13 @@ async function main() {
       }
       watch(db);
     }
+    if (!stopped()) {
+      try {
+        scanPilots(db);
+      } catch {
+        db.event("conductor", "Pilot comment scan unavailable. Will retry.");
+      }
+    }
     if (command === "discover") return;
     const value = await tick(4, start);
     db.event("cycle", value);
@@ -905,7 +930,7 @@ async function main() {
     return;
   }
   throw Error(
-    "Use resume-board BUILD_ID REVIEWED_MAIN_SHA, authorize-repair BUILD_ID PATCH_SHA256 --effort max, approve-pr BUILD_ID PATCH_SHA256, status, report, meters, handoffs, strategize [PROJECT], goal FILE, reconcile JOB, inbox [all | ack ID], delivery on|off, check-project [PROJECT], recheck-ci PROJECT PR... [--resume], check-github, check-routes [--all], connect-all [--resume], connect LANE, disable LANE, once LANE JOB, scan, plan, board-builds on|off, add FILE [--deliver | --reviewed-manifest], recover-patches FILE [--deliver], reverify JOB, tick, cycle, stop or resume",
+    "Use pilot ISSUE [--scheduled], resume-board BUILD_ID REVIEWED_MAIN_SHA, authorize-repair BUILD_ID PATCH_SHA256 --effort max, approve-pr BUILD_ID PATCH_SHA256, status, report, meters, handoffs, strategize [PROJECT], goal FILE, reconcile JOB, inbox [all | ack ID], delivery on|off, check-project [PROJECT], recheck-ci PROJECT PR... [--resume], check-github, check-routes [--all], connect-all [--resume], connect LANE, disable LANE, once LANE JOB, scan, plan, board-builds on|off, add FILE [--deliver | --reviewed-manifest], recover-patches FILE [--deliver], reverify JOB, tick, cycle, stop or resume",
   );
 }
 try {

@@ -1,4 +1,5 @@
 import { spec } from "./registry.ts";
+import { dashboardScope, pilotProject } from "./pilot-scope.ts";
 import {
   newTestFile,
   manualSource,
@@ -103,6 +104,10 @@ export function checkTask(t: Task) {
     (t.kind !== "review" && t.parent !== undefined)
   )
     throw Error("Invalid task or unpinned base");
+  const manualPath = (p: string) =>
+    t.project === pilotProject
+      ? !!t.brief && dashboardScope(t.brief.issue).paths.includes(p)
+      : manualSource(t.project, p);
   if (t.work !== undefined) {
     if (
       !["issue", "maintenance", "initiative", "goal"].includes(t.work) ||
@@ -141,7 +146,7 @@ export function checkTask(t: Task) {
       !t.paths.length ||
       t.paths.length > 48 ||
       new Set(t.paths.map((p) => p.toLowerCase())).size !== t.paths.length ||
-      t.paths.some((p) => !manualSource(t.project, p)) ||
+      t.paths.some((p) => !manualPath(p)) ||
       (t.create !== undefined &&
         (!Array.isArray(t.create) ||
           new Set(t.create).size !== t.create.length ||
@@ -161,7 +166,7 @@ export function checkTask(t: Task) {
     t.work
       ? productFile(p)
       : t.manual
-        ? manualSource(t.project, p)
+        ? manualPath(p)
         : allowedSource(t.project, p);
   if (
     (t.planning || t.specialist || t.subject) &&

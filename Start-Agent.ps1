@@ -46,6 +46,8 @@ if ([DateTimeOffset]::UtcNow -lt [DateTimeOffset]'2027-01-01T00:00:00-05:00') {
 $policy = "This session owns only the isolated worktree $tree on $branch from GitHub main $sha. Keep all edits and tests private to it. Never touch other checkouts, stashes, running apps or shared services. Synchronize only via GitHub. Leave conflicts on the PR and continue unrelated work. Wait for the operator's task."
 if ($Project -cne 'conductor') {
   $policy += ' Never deploy. Publish only when authorized, through a reviewed PR with required checks.'
+} else {
+  $policy += ' For an explicit dashboard pilot assignment, use node src/main.ts pilot ISSUE from the active release as documented in docs/operations.md. Report its job and status. Leave editing to the assigned worker and keep publication separate.'
 }
 Push-Location -LiteralPath $tree
 try {

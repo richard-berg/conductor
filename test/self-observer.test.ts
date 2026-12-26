@@ -12,12 +12,12 @@ import { suite } from "../adapters/execution.ts";
 const project = "conductor";
 const p = spec(project);
 
-test("only the canonical directed observer may use the supervisor name and check", () => {
+test("only the canonical directed registration may use the supervisor name and check", () => {
   for (const changed of [
     { repository: "other/conductor" },
     { branch: "test" },
     { folder: "Conductor" },
-    { mode: "active" },
+    { mode: "other" },
     { automaticDelivery: true },
     { autonomy: "managed" },
     { watch: ["src/"] },
@@ -39,12 +39,13 @@ test("only the canonical directed observer may use the supervisor name and check
   assert.deepEqual(p.checks, ["check (ubuntu-24.04)", "check (windows-2025)"]);
 });
 
-test("the dashboard shows a paused observer and the queue refuses even direct builds", (t) => {
+test("the dashboard shows directed mode and the queue refuses unapproved builds", (t) => {
   const q = new Queue(":memory:");
   t.after(() => q.db.close());
   const row = snapshot(q).projects.find((r) => r.name === project);
-  assert.equal(row?.mode, "observe");
-  assert.equal(row?.paused, true);
+  assert.equal(row?.mode, "active");
+  assert.equal(row?.autonomy, "directed");
+  assert.equal(row?.paused, false);
   assert.throws(
     () =>
       q.add({
@@ -57,7 +58,7 @@ test("the dashboard shows a paused observer and the queue refuses even direct bu
         work: "goal",
         paths: [],
       }),
-    /observation only/,
+    /directed local pilot/,
   );
   for (const name of projectNames)
     if (!q.paused(name))

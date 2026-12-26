@@ -340,7 +340,12 @@ export function onOutcome(
   active = enabled(),
 ) {
   const f = flow(q, t);
-  if (t.kind === "build" && outcome === "review" && (active || f)) {
+  // Seal local pilot reviews even when fleet publication is switched off.
+  if (
+    t.kind === "build" &&
+    outcome === "review" &&
+    (active || f || t.project === "conductor")
+  ) {
     if (!patch) throw Error("Missing verified bytes");
     if (t.work) {
       if (operatorBoundary(t, patch))
@@ -567,7 +572,7 @@ export function repair(
         .run(t.id, f.digest, "extra-repair:" + f.root).changes
     )
       throw Error("Extra repair already consumed");
-    q.add(next);
+    q.add(next, t.id);
     const r = q.db
       .prepare(
         "UPDATE deliveries SET job=?,stage='repairing',attempt=attempt+1,digest=NULL,feedback=?,updated=? WHERE job=? AND stage=? AND attempt=? AND attempt<4 AND digest=? AND head IS ? AND tree IS ?",
@@ -786,6 +791,8 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
     return;
   }
   if (f.stage === "repair" && trustedTip(t.project) !== t.base) {
+    if (t.project === "conductor")
+      throw Error("Pilot base moved. Request operator reassessment.");
     sealedPatch(t, f.digest!);
     q.tx(() => {
       q.db

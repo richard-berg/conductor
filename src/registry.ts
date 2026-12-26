@@ -71,7 +71,7 @@ const fields =
   );
 export function validateConfig(name: string, raw: unknown): Entry {
   const p = raw as Entry;
-  // Keep the supervisor reserved for a manually reviewed observer. Generic
+  // Keep the supervisor reserved for a local, directed pilot. Generic
   // discovery and every other project must still reject its name and folder.
   const self = name === "conductor";
   const invalid = () => {
@@ -88,7 +88,7 @@ export function validateConfig(name: string, raw: unknown): Entry {
     (self
       ? p.folder !== name ||
         p.branch !== "main" ||
-        p.mode !== "observe" ||
+        p.automaticDelivery !== false ||
         p.autonomy !== "directed" ||
         p.adapter !== "typescript" ||
         p.board !== 0 ||

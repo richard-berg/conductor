@@ -87,7 +87,7 @@ export function deferInfrastructure(q: Queue, t: Task, message: string) {
   const id =
     "retry-" + createHash("sha256").update(t.id).digest("hex").slice(0, 28);
   if (q.db.prepare("SELECT 1 FROM jobs WHERE id=?").get(id)) return false;
-  q.add({ ...t, id });
+  q.add({ ...t, id }, t.id);
   const until = Date.now() + (count + 1) * 120000;
   q.db
     .prepare("UPDATE jobs SET status='waiting',reason=? WHERE id=?")
