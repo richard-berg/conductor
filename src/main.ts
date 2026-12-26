@@ -98,6 +98,7 @@ import {
   type Decision,
 } from "./delivery.ts";
 import { migratePull } from "./migrate.ts";
+import { snapshots } from "./candidates.ts";
 import { recheckHeld, openHeld } from "./backfill.ts";
 import { notify } from "./notify.ts";
 import { githubReport } from "./github.ts";
@@ -192,7 +193,10 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
           try {
             exportWorker(t, work(t.id), worker);
             saveDraft(t);
-            db.event(t.id, "Saved unverified.patch for inspection only");
+            db.event(
+              t.id,
+              "Preserved incomplete work in an isolated Git commit",
+            );
           } catch {
             db.event(t.id, "No complete scoped draft available");
           }
@@ -640,10 +644,7 @@ async function main() {
     await db.reverify(
       arg,
       async (t) => {
-        const patch = readFileSync(
-          join(reports(t.id), "changes.patch"),
-          "utf8",
-        );
+        const patch = snapshots(t).read();
         if (!patch || !dispatchImageReady(db, t))
           throw Error("Missing patch or verification image");
         current(db, t);

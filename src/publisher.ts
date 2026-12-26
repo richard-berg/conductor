@@ -6,19 +6,20 @@ import { author, operator, publisherEnvironment } from "./identity.ts";
 import { branch, pythonProject } from "./registry.ts";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { snapshots } from "./candidates.ts";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { env, root } from "./host.ts";
 import { checks, githubReport, type ProtectedProject } from "./github.ts";
 import { checkTask, creates, type Task } from "./policy.ts";
-import { reports, work } from "./projects.ts";
+import { work } from "./projects.ts";
 import { publication, type Publication } from "./publication.ts";
 
 export const digest = (s: string) =>
   createHash("sha256").update(s).digest("hex");
 export function sealedPatch(t: Task, hash: string) {
-  const patch = readFileSync(join(reports(t.id), "changes.patch"), "utf8");
+  const patch = snapshots(t).read();
   if (!patch || patch.length > 80000 || digest(patch) !== hash)
     throw Error("Verified patch changed");
   return patch;
@@ -160,6 +161,7 @@ export type Target = {
   root: string;
   initialBase?: string;
   issue?: number;
+  reference?: number;
   copy?: Publication;
   legacyOwner?: true;
   draft?: boolean;
@@ -174,7 +176,11 @@ export function description(t: Target) {
       summary +
       "\n\n## Verification\n\n" +
       verification +
-      (t.issue ? "\n\nCloses #" + t.issue : ""),
+      (t.issue
+        ? "\n\nCloses #" + t.issue
+        : t.reference
+          ? "\n\nRelated to #" + t.reference
+          : ""),
   };
 }
 export function assertPull(t: Target, p: Pull) {

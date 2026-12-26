@@ -141,6 +141,9 @@ export function target(q: Queue, t: Task, f: Flow): Target {
       JSON.stringify([f.project, f.pr, f.branch, operator])
   )
     result.legacyOwner = true;
+  const reference = Number(control(q, "reference:" + f.root));
+  if (Number.isSafeInteger(reference) && reference > 0 && !result.issue)
+    result.reference = reference;
   if (f.pr && control(q, "draft:" + f.root)) {
     result.draft = control(q, "draft:" + f.root) === "yes";
     result.discussion = tracked(q, result);

@@ -4,6 +4,7 @@ import {
   deferRefresh,
   reserveConflict,
 } from "./replay.ts";
+import { snapshots } from "./candidates.ts";
 import { restored } from "./recovery.ts";
 import { execFileSync } from "node:child_process";
 import { readFileSync, mkdirSync, existsSync, writeFileSync } from "node:fs";
@@ -86,7 +87,7 @@ export function adopt(q: Queue, id: string) {
     q.event(id, "Retry local reconciliation");
     return;
   }
-  const patch = readFileSync(join(reports(id), "changes.patch"), "utf8");
+  const patch = snapshots(t).read();
   candidate(t, patch);
   if (trustedTip(t.project) === t.base) throw Error("Main unchanged");
   q.tx(() => {

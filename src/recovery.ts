@@ -1,9 +1,8 @@
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { snapshots } from "./candidates.ts";
 import { candidate, digest } from "./publisher.ts";
 import { flow, onOutcome } from "./delivery.ts";
 import { checkTask, type Task } from "./policy.ts";
-import { reports } from "./projects.ts";
+
 import type { Queue } from "./state.ts";
 
 // These local grants are separate from the historical approvals. They identify
@@ -70,7 +69,7 @@ export function prepareRecovery(q: Queue, entries: Grant[], apply = false) {
       throw Error("Missing historical approval " + g.id);
     const t: Task = JSON.parse(String(row.task));
     checkTask(t);
-    const patch = readFileSync(join(reports(t.id), "changes.patch"), "utf8");
+    const patch = snapshots(t).read();
     if (g.project !== t.project || digest(patch) !== g.hash)
       throw Error("Historical bytes changed " + g.id);
     const key = "restore:" + t.id;

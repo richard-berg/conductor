@@ -308,7 +308,7 @@ while another build for that project is running or verifying.
 
 The original queue entry and reports survive a pre-launch infrastructure
 failure. Eligible builds retry twice with fresh checkout IDs and increasing
-delays. A blocked model may leave an `unverified.patch` draft for inspection.
+delays. A blocked model can leave a commit under `refs/conductor/partial/JOB` for inspection. Candidate commits live under `refs/conductor/builds/JOB` in each bare project repository. SQLite binds verification and review to the exact diff from the pinned parent. No local diff files are required.
 Publication and recovery accept only verified evidence. For a legacy hold
 before checkout, `node src/main.ts resume-unstarted JOB` requires an eligible
 reason, no worktree or run artifacts and unchanged scope and install inputs.

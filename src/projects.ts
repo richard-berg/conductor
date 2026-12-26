@@ -1,3 +1,4 @@
+import { snapshots } from "./candidates.ts";
 import { workspaceEvidence, proposalChecks } from "../adapters/workspaces.ts";
 import {
   baselineCommand,
@@ -399,15 +400,14 @@ export function assertScope(t: Task) {
   if (!t.work) checkHistoricalEdit(t, paths, cwd, git);
   return paths;
 }
-// Preserve a blocked builder's partial work separately. No verification or
-// delivery code reads this filename. Scope rules still apply.
+// Incomplete work has a separate ref namespace and cannot satisfy verification.
 export function saveDraft(t: Task) {
   const paths = assertScope(t);
   if (t.kind !== "build" || !paths.length) throw Error("No draft");
   git(work(t.id), "add", "-N", "--", ...paths);
   const diff = patch(work(t.id), paths);
   if (diff.length > 80000) throw Error("Draft exceeds review limit");
-  writeFileSync(join(reports(t.id), "unverified.patch"), diff, { flag: "wx" });
+  snapshots(t, true).save(diff);
 }
 export async function verify(
   t: Task,
@@ -423,7 +423,7 @@ export async function verify(
   const diff = patch(cwd, paths);
   if (expectedPatch !== undefined) {
     if (diff !== expectedPatch) throw Error("Candidate changed since export");
-  } else writeFileSync(join(reports(t.id), "changes.patch"), diff);
+  } else snapshots(t).save(diff);
   if (t.regression && !pythonProject(t.project)) {
     // Separate one-use guests let the baseline and candidate run concurrently.
     // Always wait for teardown of both, even on the first failure.
@@ -711,7 +711,7 @@ export async function validate(t: Task) {
 }
 export function reviewContext(t: Task) {
   if (!t.parent) return "";
-  const diff = readFileSync(join(reports(t.parent), "changes.patch"), "utf8");
+  const diff = snapshots({ ...t, id: t.parent }).read();
   if (!diff || diff.length > 80000)
     throw Error("Missing or oversized review patch");
   const build: Task = { ...t, kind: "build", id: t.parent };
