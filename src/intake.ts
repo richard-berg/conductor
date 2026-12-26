@@ -133,6 +133,9 @@ export function planIssue(
     "i",
   );
   const branch = new RegExp("(^|\\D)" + i.number + "(\\D|$)");
+  // Conductor's 96 random bits are never an issue identifier.
+  const namesIssue = (name: string) =>
+    !/^conductor\/[a-f0-9]{24}$/.test(name) && branch.test(name);
   const linked = i.closedByPullRequestsReferences;
   if (linked.totalCount !== 0) {
     const number = linked.nodes?.[0]?.number;
@@ -142,15 +145,17 @@ export function planIssue(
   }
   const match = prs.find(
     (p) =>
-      ref.test(p.title + "\n" + p.body) ||
-      branch.test(p.headRefName) ||
+      ref.test(
+        (p.title + "\n" + p.body).replace(/(https?:\/\/[^\s#]+)#\d+\b/gi, "$1"),
+      ) ||
+      namesIssue(p.headRefName) ||
       p.title === i.title,
   );
   if (match) {
     const why =
       match.title === i.title
         ? "same title"
-        : branch.test(match.headRefName)
+        : namesIssue(match.headRefName)
           ? "branch name"
           : "text reference";
     return match.number

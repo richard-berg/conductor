@@ -97,6 +97,32 @@ test("an approved issue binds the objective, never commands or filenames", () =>
     assert.throws(() => assertPlan(t, altered));
   assert.throws(() => checkTask({ ...t, paths: ["../../foo"], create: [] }));
 });
+test("opaque branch digits and external changelog anchors do not claim issues", () => {
+  const pr = {
+    title: "Update packages",
+    headRefName: "conductor/42b3b7d42dc9598f774c3cc6",
+    body: "[v4.2](https://redirect.github.com/vendor/lib/CHANGELOG.md#42)",
+  };
+  assert.equal(typeof plan({}, pr), "object");
+  for (const body of [
+    "Fixes #42",
+    "(#42)",
+    "/issues/42",
+    "#42",
+    "richard-berg/honest-onions#42",
+    "https://github.com/richard-berg/honest-onions/issues/42#123",
+  ]) {
+    assert.equal(plan({}, { ...pr, body }), "existing pull request");
+  }
+  assert.equal(
+    plan({}, { ...pr, headRefName: "fix/42-race" }),
+    "existing pull request",
+  );
+  assert.equal(
+    plan({}, { ...pr, title: issue.title }),
+    "existing pull request",
+  );
+});
 test("stale approvals, partial data and claimed work are never builds", () => {
   assert.equal(
     planIssue(project, base, row, issue, [
