@@ -52,8 +52,14 @@ export function snapshots(
       "--",
     ]);
   };
-  function read() {
-    return diff(git(["rev-parse", "--verify", ref + "^{commit}"]).trim());
+  function read(expectedTree?: string) {
+    const commit = git(["rev-parse", "--verify", ref + "^{commit}"]).trim();
+    if (
+      expectedTree !== undefined &&
+      git(["rev-parse", commit + "^{tree}"]).trim() !== expectedTree
+    )
+      throw Error("Snapshot tree mismatch");
+    return diff(commit);
   }
   function save(bytes: string) {
     if (!bytes) throw Error("Empty snapshot");

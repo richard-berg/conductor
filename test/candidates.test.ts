@@ -38,7 +38,8 @@ test("immutable Git evidence preserves new files and isolates incomplete work wi
   assert.equal(built.save(bytes), sha);
   assert.throws(() => built.save(bytes.replace("+new text", "+changed")));
   assert.throws(() => snapshots({ ...pin, base: sha }, false, cwd).read());
-  assert.equal(built.read(), bytes);
+  assert.equal(built.read(git("rev-parse", sha + "^{tree}").trim()), bytes);
+  assert.throws(() => built.read("f".repeat(40)), /tree mismatch/);
   assert.equal(git("diff", "--cached"), "");
   assert.equal(git("rev-parse", "HEAD").trim(), base);
 });

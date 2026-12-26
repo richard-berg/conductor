@@ -473,6 +473,17 @@ test("Graph fixture routes do not hide other private material", () => {
   const patch =
     'diff --git a/test_end_to_end.py b/test_end_to_end.py\n+  self.route("POST", f"{GRAPH}/v1.0/users/id-new/extensions", None)';
   checkPrivateMaterial(task, patch);
+  checkPrivateMaterial(
+    task,
+    patch + '\n+    ("POST", "/v1.0/users/id-new/extensions"),',
+  );
+  assert.throws(() =>
+    checkPrivateMaterial(
+      task,
+      patch +
+        '\n+    ("POST", "/v1.0/users/id-new/extensions"), /Users/name/file',
+    ),
+  );
   for (const bad of [
     patch + " /Users/name/file",
     patch + " github_pat_",

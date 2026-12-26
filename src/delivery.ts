@@ -1,3 +1,4 @@
+import { snapshots } from "./candidates.ts";
 import { assess, extended, ceiling } from "./repair-budget.ts";
 import {
   activity,
@@ -642,10 +643,15 @@ export function checkPrivateMaterial(t: Task, patch: string) {
           fixture =
             line === "diff --git a/test_end_to_end.py b/test_end_to_end.py";
         return fixture
-          ? line.replace(
-              /^(\+\s+self\.route\("(?:POST|PATCH)", f"\{GRAPH\}\/v1\.0)\/users\/id-(?:new|sam)\/(?=extensions[/"])/,
-              "$1/",
-            )
+          ? line
+              .replace(
+                '("POST", "/v1.0/users/id-new/extensions")',
+                '("POST", "synthetic Graph extension route")',
+              )
+              .replace(
+                /^(\+\s+self\.route\("(?:POST|PATCH)", f"\{GRAPH\}\/v1\.0)\/users\/id-(?:new|sam)\/(?=extensions[/"])/,
+                "$1/",
+              )
           : line;
       })
       .join("\n");
@@ -1139,6 +1145,7 @@ export function ingestFeedback(
         } else if (valid && !control(q, key)) {
           if (
             cmd === "approve" &&
+            !control(q, "partial:" + f.job) &&
             tip === t.base &&
             ["ci", "held", "publish", "review"].includes(f.stage)
           ) {
@@ -1312,8 +1319,20 @@ export function poll(q: Queue, t: Task, f: Flow, active: () => boolean) {
     .prepare("SELECT created FROM revisions WHERE root=? AND head=?")
     .get(f.root, f.head);
   if (!rev || !active()) throw Error("Inactive revision");
-  const patch = sealedPatch(t, f.digest!);
-  if (candidate(t, patch).tree !== f.tree)
+  // Incomplete and documentation-only imports can receive discussion.
+  // Their isolated refs must never be read as successful build evidence.
+  const partial = control(q, "partial:" + f.job) === f.digest && !!f.digest;
+  if (
+    partial &&
+    (!f.tree || f.stage !== "held" || !dest.draft || eligible(q, t, f))
+  )
+    throw Error("Partial import is read-only");
+  const patch = partial
+    ? snapshots(t, true).read(f.tree!)
+    : sealedPatch(t, f.digest!);
+  if (
+    partial ? digest(patch) !== f.digest : candidate(t, patch).tree !== f.tree
+  )
     throw Error("Unexpected published tree");
   if (fresh.length) {
     const tip = trustedTip(t.project);
