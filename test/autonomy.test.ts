@@ -16,7 +16,7 @@ const acceptance =
   "Verify that a specific documented and previously untested input produces the expected output through the public API.";
 const project = "honest-onions";
 const t: Task = {
-  id: "contract-honest-onions-core-expand",
+  id: "assigned-honest-onions-core-expand",
   base,
   project,
   kind: "build",
@@ -117,6 +117,44 @@ test("scope assessment never overrides a changed delivery", () => {
   );
   q.db.close();
 });
+test("old contract refreshes and their scope reviews cannot inherit new maintenance permission", () => {
+  const q = new Queue(":memory:");
+  const refresh = {
+    ...t,
+    id: "refresh-old",
+    lineage: "contract-honest-onions-core-expand",
+  };
+  q.add(refresh);
+  q.db
+    .prepare(
+      "INSERT INTO deliveries(root,project,job,stage,branch,updated) VALUES(?,?,?,'scope','branch',1)",
+    )
+    .run(refresh.lineage, project, refresh.id);
+  q.db
+    .prepare("INSERT INTO controls VALUES('scope-old',?)")
+    .run(JSON.stringify({ job: refresh.id }));
+  q.add({
+    id: "scope-old",
+    project,
+    base,
+    kind: "audit",
+    planning: true,
+    objective: "Check scope",
+    paths: [],
+    priority: 0,
+  });
+  q.recover(Date.now());
+  assert.deepEqual(
+    q.status().map((r) => r.status),
+    ["held", "held"],
+  );
+  assert.equal(
+    q.db.prepare("SELECT stage FROM deliveries").get()?.stage,
+    "held",
+  );
+  q.db.close();
+});
+
 test("prelaunch equipment failures retry with fresh worktrees and no extra repair charge", () => {
   const q = db();
   attach(q, "repairing");

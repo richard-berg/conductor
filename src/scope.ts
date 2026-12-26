@@ -1,7 +1,6 @@
 import { productSensitive } from "../adapters/review.ts";
-import { spec } from "./registry.ts";
+import { autonomy, maintenance, spec, type Project } from "./registry.ts";
 import type { Task } from "./policy.ts";
-import { autonomy, projects, type Project } from "./registry.ts";
 
 // A worker may name regular UTF-8 product files only. The host resolves their
 // type at the pinned revision. This grammar is also used at the guest boundary.
@@ -46,9 +45,44 @@ export function discoveryAllowed(project: Project, source: Task["work"]) {
   const level = autonomy(project);
   return source === "initiative"
     ? level === "autonomous" && !!spec(project).productGoal?.trim()
-    : source === "issue" || source === "maintenance"
-      ? level !== "directed"
-      : true;
+    : source === "maintenance"
+      ? maintenance(project) === "automatic"
+      : source !== "issue" || level !== "directed";
+}
+
+// Only host-assigned origins count. Older reserve prompts mixed product
+// planning with maintenance, so they cannot be reused as product-only scans.
+export function maintenanceBlock(t: Task, root?: string) {
+  if (
+    t.work === "maintenance" ||
+    (!t.work &&
+      !t.manual &&
+      !t.boardDigest &&
+      !t.proposal &&
+      [t.id, t.subject, t.parent, t.lineage, root].some(
+        (id) =>
+          id?.startsWith("contract-" + t.project + "-") ||
+          (id && /^maintenance-[a-f0-9]{30}(?:-|$)/.test(id)),
+      ))
+  ) {
+    // Pre-migration assignments have no confirmed finding-to-issue binding.
+    // A later opt-in cannot supply that missing evidence.
+    return maintenance(t.project) === "automatic"
+      ? "Maintenance requires a confirmed issue"
+      : "Unsolicited maintenance is not authorized";
+  }
+  if (t.kind === "audit" && !t.specialist && !t.proposal) {
+    if (t.planning && t.id.startsWith("product-plan-"))
+      return discoveryAllowed(t.project, "initiative")
+        ? undefined
+        : "Product mandate changed";
+    if (
+      (t.id.startsWith("watch-") ||
+        (t.planning && /^(reserve|strategy)-/.test(t.id))) &&
+      maintenance(t.project) === "off"
+    )
+      return "Proactive maintenance is off";
+  }
 }
 
 // Publication itself can run workflows. Keep changes to CI execution, install

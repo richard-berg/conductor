@@ -160,6 +160,7 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
         !validReading(before, lane, Date.now()) ||
         !db.routes()?.includes(lane) ||
         cancel() ||
+        db.maintenanceHold(t) ||
         db.paused(t.project)
       )
         throw Error("Stopped or reading expired before dispatch");

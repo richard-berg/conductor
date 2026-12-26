@@ -477,6 +477,28 @@ function checkNoneSelected(view: Page) {
   assert.equal(view.main.children.length, 0);
 }
 
+test("project controls show independent maintenance and automatic delivery settings", async (t) => {
+  const view = await page(t);
+  const project = view.data.projects[0]!;
+  Object.assign(project, {
+    mode: "active",
+    autonomy: "managed",
+    maintenance: "off",
+    automaticDelivery: true,
+  });
+  await view.poll();
+  assert.match(
+    view.controls.textContent,
+    /managed · Maintenance off · Automatic delivery on/,
+  );
+  Object.assign(project, { maintenance: "report", automaticDelivery: false });
+  await view.poll();
+  assert.match(
+    view.controls.textContent,
+    /managed · Maintenance report · Automatic delivery off/,
+  );
+});
+
 test("project tables split actions, show help and refresh conditional and empty tables", async (t) => {
   const view = await page(t);
   checkTables(view);

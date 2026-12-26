@@ -245,7 +245,7 @@ import { acceptReserve, queueTarget } from "../src/reserve.ts";
 import { openInitiative } from "../src/delivery.ts";
 import { registerGoal, propose } from "../src/planner.ts";
 const plan: Task = {
-  id: "reserve-test",
+  id: "product-plan-test",
   base: assignment.base,
   project: "tactus",
   kind: "audit",
@@ -286,6 +286,8 @@ test("product ownership is opt-in and publication rechecks the goal and reuses t
     spec.autonomy = "autonomous";
     assert.equal(submit(), 0);
     spec.productGoal = "Make events easier to find";
+    assert.equal(submit({ mode: "fix" }), 0);
+    assert.equal(q.db.prepare("SELECT 1 FROM proposals").get(), undefined);
     assert.equal(submit({ acceptance: proposal.acceptance + " @someone" }), 0);
     assert.equal(
       submit({ title: "Conductor: maintenance-" + "a".repeat(30) }),
@@ -319,6 +321,7 @@ test("directed allows decomposition only on assignment and never adopts proposed
   );
   try {
     for (const p of others) p.mode = "observe";
+    spec.maintenance = "automatic";
     assert.equal(queueTarget(q), 4);
     spec.autonomy = "directed";
     assert.equal(
@@ -350,6 +353,7 @@ test("directed allows decomposition only on assignment and never adopts proposed
     assert.deepEqual(task?.paths, []);
   } finally {
     for (const p of others) p.mode = "active";
+    delete spec.maintenance;
     delete spec.autonomy;
     q.db.close();
   }

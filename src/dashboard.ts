@@ -4,7 +4,7 @@ import {
   retryReconciliation,
 } from "./issues.ts";
 import { readHandoffs } from "./operator-queue.ts";
-import { spec, autonomy, projectNames } from "./registry.ts";
+import { spec, autonomy, maintenance, projectNames } from "./registry.ts";
 import { workLabel, workDetails } from "./work-label.ts";
 import { nextReserve } from "./reserve.ts";
 import { intakeFlag } from "./intake.ts";
@@ -225,7 +225,9 @@ export function snapshot(q: Queue, now = Date.now(), minutes = 1440) {
     projects: Object.keys(projects).map((name) => ({
       name,
       mode: spec(name as keyof typeof projects).mode,
-      autonomy: autonomy(name as keyof typeof projects),
+      autonomy: autonomy(name),
+      maintenance: maintenance(name),
+      automaticDelivery: spec(name).automaticDelivery,
       paused: q.paused(name),
       board: spec(name).board,
       refill: existsSync(intakeFlag) ? (nextReserve(q, name) ?? null) : null,
@@ -242,19 +244,22 @@ export function snapshot(q: Queue, now = Date.now(), minutes = 1440) {
     ),
     deliveryQueue: rows(
       `SELECT d.root AS change,d.project,d.stage,d.attempt AS repairs,d.pr,d.head,
-       CASE WHEN d.stage='held' AND d.pr IS NULL THEN
+       CASE WHEN d.stage='held' AND m.value IS NOT NULL THEN m.value
+       WHEN d.stage='held' AND d.pr IS NULL THEN
           CASE WHEN d.digest IS NULL THEN 'No verified patch'
           WHEN coalesce(json_extract(j.task,'$.publish'),0)=0 AND json_extract(j.task,'$.boardDigest') IS NULL THEN 'Publication not authorized'
           ELSE (SELECT value FROM controls WHERE name='held-audit:'||d.job||':'||d.digest) END
         END AS blocker,
        s.state github,s.verified,s.checked,json_extract(j.task,'$.base') base
        FROM deliveries d LEFT JOIN pull_status s ON s.job=d.job LEFT JOIN jobs j ON j.id=d.job
+       LEFT JOIN controls m ON m.name='maintenance-hold:'||d.job
       WHERE d.stage NOT IN ('merged','closed','superseded','local') OR d.updated BETWEEN ? AND ? ORDER BY d.updated DESC`,
       since,
       now,
     ).map(({ verified, checked, github, ...row }) => ({
       ...row,
       change: row.change,
+      blocker: row.blocker,
       github:
         row.stage === "held" && checked && Number(checked) < now - 600000
           ? "stale"

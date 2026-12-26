@@ -1,5 +1,5 @@
 import { acceptReserve } from "./reserve.ts";
-import { autonomy, pythonProject } from "./registry.ts";
+import { maintenance, pythonProject } from "./registry.ts";
 import { intakeFlag } from "./intake.ts";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -104,7 +104,7 @@ export function strategize(q: Queue, retry?: string) {
         "SELECT name,value FROM controls WHERE name LIKE 'goal:%' AND json_extract(value,'$.project')=? AND NOT EXISTS(SELECT 1 FROM jobs WHERE id='plan-'||substr(controls.name,6)) LIMIT 1",
       )
       .get(project);
-    if (!goal && autonomy(project) === "directed") continue;
+    if (!goal && maintenance(project) === "off") continue;
     if (
       !goal &&
       q.db
@@ -193,15 +193,15 @@ export function strategize(q: Queue, retry?: string) {
   }
 }
 export function planned(q: Queue, t: Task) {
+  const hold = q.maintenanceHold(t);
+  if (hold) return q.event(t.id, hold);
   const report = readFileSync(join(reports(t.id), "result.md"), "utf8");
   let state = "suggested";
-  if (t.id.startsWith("reserve-")) {
+  if (/^(reserve|product-plan)-/.test(t.id)) {
     state = "operator";
     if (existsSync(intakeFlag)) {
       try {
-        state = acceptReserve(q, t, report)
-          ? "queued"
-          : "no independent slices";
+        state = acceptReserve(q, t, report) ? "queued" : "no builds queued";
       } catch {
         q.event(t.id, "Invalid reserve response");
       }

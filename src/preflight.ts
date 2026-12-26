@@ -25,6 +25,7 @@ export function resumeUnstarted(q: Queue, id: string) {
     t.id !== id ||
     existsSync(work(id)) ||
     existsSync(reports(id)) ||
+    q.maintenanceHold(t) ||
     q.paused(t.project)
   )
     throw Error("Prior checkout, evidence or project pause");
@@ -61,7 +62,7 @@ export function resumeUnstarted(q: Queue, id: string) {
 // Inside Queue.finish's transaction. No write or model call has started.
 // Preserve the repair reservation across bounded retries with fresh worktrees.
 export function deferInfrastructure(q: Queue, t: Task, message: string) {
-  if (t.kind !== "build") return false;
+  if (t.kind !== "build" || q.maintenanceHold(t)) return false;
   const flow = q.db.prepare("SELECT * FROM deliveries WHERE job=?").get(t.id);
   if (
     flow &&
@@ -106,6 +107,7 @@ export function deferInfrastructure(q: Queue, t: Task, message: string) {
   return true;
 }
 export function wakeRetries(q: Queue, now: number) {
+  q.holdMaintenance(now);
   q.db
     .prepare(
       "UPDATE jobs SET status='queued',reason=NULL WHERE status='waiting' AND project NOT IN (SELECT project FROM paused_projects) AND EXISTS (SELECT 1 FROM controls WHERE name='after:'||jobs.id AND CAST(value AS INTEGER)<=?)",

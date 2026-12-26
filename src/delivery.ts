@@ -21,7 +21,7 @@ import { issueCopy, publication, type Publication } from "./publication.ts";
 import { conflictFiles, deferRefresh } from "./replay.ts";
 import { wakeIntake } from "./issues.ts";
 import { spec } from "./registry.ts";
-import { discoveryAllowed } from "./scope.ts";
+import { discoveryAllowed, maintenanceBlock } from "./scope.ts";
 import { kind } from "./report.ts";
 import { projects } from "./registry.ts";
 import { requestExtension, expanded } from "./extension.ts";
@@ -532,6 +532,8 @@ export function repair(
   feedback: string,
   patch: string,
 ) {
+  const hold = maintenanceBlock(t, f.root);
+  if (hold) throw Error(hold);
   if (!f.digest || digest(patch) !== f.digest || !feedback.trim())
     throw Error("Missing repair evidence");
   const extra =
@@ -602,6 +604,7 @@ export function gate(t: Task, f: Flow) {
   if (
     t.kind !== "build" ||
     t.project !== f.project ||
+    maintenanceBlock(t, f.root) ||
     !discoveryAllowed(t.project, t.work) ||
     t.id !== f.job ||
     !f.digest
@@ -628,6 +631,7 @@ export function eligible(q: Queue, t: Task, f: Flow) {
     !localOnly(t) &&
     !control(q, "local:" + f.root) &&
     risk(t) !== "R4" &&
+    !maintenanceBlock(t, f.root) &&
     discoveryAllowed(t.project, t.work)
   );
 }
@@ -1079,6 +1083,7 @@ export function recheckCI(
     !f.head ||
     !f.tree ||
     !f.digest ||
+    maintenanceBlock(t, f.root) ||
     !discoveryAllowed(t.project, t.work) ||
     t.id !== f.job ||
     t.project !== project ||
@@ -1369,6 +1374,7 @@ export function poll(
   active: () => boolean,
   api = github(t.project, active),
 ) {
+  if (maintenanceBlock(t, f.root)) return;
   const dest = target(q, t, f);
   const p = api<import("./publisher.ts").Pull>("pulls/" + f.pr);
   const currentBase = p.base.sha;
@@ -1500,6 +1506,8 @@ export function advance(
   startBefore = Infinity,
   freshOnly = false,
 ) {
+  if (!active() || Date.now() >= startBefore) return;
+  q.holdMaintenance(Date.now());
   // Atomically enter a write stage BEFORE any mutation. An ambiguous timeout
   // or killed process needs reconciliation by a human, never a blind retry.
   const rows = q.db
@@ -1514,6 +1522,12 @@ export function advance(
       q.paused(f.project) ||
       f.stage === "refresh" ||
       f.stage === "image-wait"
+    )
+      continue;
+    // Even polling a draft can send notices or schedule a repair.
+    if (
+      maintenanceBlock(JSON.parse(String(row.task)), f.root) &&
+      !["publishing", "merging", "replaying"].includes(f.stage)
     )
       continue;
     if (
