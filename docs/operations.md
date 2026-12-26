@@ -262,9 +262,9 @@ Maintenance work can start without an issue. Its title links to the cited
 source line. Expand **Work details** to read the acceptance criteria and see
 the file list. The **Pull requests** table shows only numbered PRs.
 **Changes without a recorded PR** shows local work, review and publication
-status. **Execution** links each job to its issue, PR and base when known.
+status. **Execution** links each job to its issue and PR when known.
 
-Select the **i** beside a table title or column to see what it measures
+Select the **i** beside a table title to see what it measures
 and how to use it. Each table filters and sorts all matching rows before
 showing ten per page. Search with space-separated terms, click a column
 again to reverse order, or use Reset to restore the original view.

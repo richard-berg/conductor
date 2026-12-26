@@ -109,7 +109,7 @@ const tableTools = (() => {
       firstPage() {
         page = 0;
       },
-      headers(cells, keys) {
+      headers(cells) {
         headers = Array.from(cells);
         headers.forEach((th, i) => {
           th.scope = "col";
@@ -122,13 +122,7 @@ const tableTools = (() => {
             "Sort " + name + " by " + th.textContent,
           );
           button.onclick = () => setSort(i, column === i ? -direction : 1);
-          const label = th.textContent;
           th.replaceChildren(button);
-          dashboardHelp.info(
-            th,
-            label,
-            dashboardHelp.column(name, keys?.[i] ?? label.toLowerCase()),
-          );
         });
         sync();
       },
@@ -210,7 +204,7 @@ const tableTools = (() => {
             tr.append(th);
           }
           head.append(tr);
-          controls.headers(tr.cells, keys);
+          controls.headers(tr.cells);
         }
         records = rows.map((row) => record(row, keys));
         draw();

@@ -78,6 +78,48 @@
       #stamp.error:before {
         background: currentColor;
       }
+      #loading {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 16px;
+        min-height: 35vh;
+        color: var(--sub);
+      }
+      #loading:not([hidden]) ~ * {
+        display: none;
+      }
+      #loading .bars {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+      }
+      .bars i {
+        width: 5px;
+        height: 28px;
+        border-radius: 3px;
+        background: var(--mint);
+      }
+      .bars i:first-child {
+        height: 20px;
+        background: #6f9afc;
+        animation-delay: -0.3s;
+      }
+      .bars i:last-child {
+        height: 34px;
+        background: #ab91ff;
+        animation-delay: 0.3s;
+      }
+      @media (prefers-reduced-motion: no-preference) {
+        .bars i {
+          animation: pulse 1.2s ease-in-out infinite;
+        }
+        @keyframes pulse {
+          50% {
+            transform: scaleY(0.35);
+          }
+        }
+      }
       button,
       select {
         cursor: pointer;
@@ -450,6 +492,10 @@
           <p id="period"></p>
         </div>
         <div class="range" role="group" aria-label="Time range"></div>
+      </div>
+      <div id="loading" role="status">
+        <span class="bars" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span id="loadingText">Loading token activity…</span>
       </div>
       <div class="filters">
         <select id="source" aria-label="Filter by harness"></select>
@@ -1270,6 +1316,8 @@
       }
       async function refresh() {
         try {
+          if (!previous)
+            $("loadingText").textContent = "Loading token activity…";
           const response = await fetch("/activity.json");
           if (!response.ok) throw Error();
           const next = await response.json();
@@ -1294,6 +1342,8 @@
                 .concat(sessions),
             };
             filters();
+            // The chart needs its visible width to space the time labels.
+            $("loading").hidden = true;
             render();
             previous = signature;
           }
@@ -1301,6 +1351,11 @@
             "Updated " + new Date(next.now).toLocaleTimeString();
           $("stamp").className = "";
         } catch {
+          if (!previous) {
+            $("loading").hidden = false;
+            $("loadingText").textContent =
+              "Activity unavailable. Retrying in 5 seconds…";
+          }
           $("stamp").textContent = previous
             ? "Offline · Showing last update"
             : "Activity unavailable · Retrying";

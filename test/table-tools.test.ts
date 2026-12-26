@@ -56,23 +56,37 @@ test("tables page ten filtered rows at a time and clamp after a refresh", () => 
   assert.equal(paginate([], 1).index, 0);
 });
 
-test("activity column help covers the visible headers and explains token subsets", () => {
+test("column headers have only a sort button, with help on the table title", () => {
+  const element = () => ({
+    textContent: "",
+    classList: { add() {} },
+    setAttribute() {},
+    removeAttribute() {},
+    append() {},
+    replaceChildren(...children: unknown[]) {
+      this.children = children;
+    },
+    children: [] as unknown[],
+  });
+  const tools = runInNewContext(script + "\ntableTools", {
+    document: { createElement: element },
+  });
+  const controls = tools.create("Activity log", element(), () => {});
+  const th = element();
+  th.textContent = "Tokens";
+  controls.headers([th]);
+  assert.equal(th.children.length, 1);
+  assert.equal(
+    (th.children[0] as { className: string }).className,
+    "sort-column",
+  );
   const help = runInNewContext(
     readFileSync(new URL("../src/dashboard-help.js", import.meta.url), "utf8") +
       "\ndashboardHelp",
-  ) as {
-    column: (name: string, key: string) => string;
-  };
-  const page = readFileSync(
-    new URL("../src/activity.html", import.meta.url),
-    "utf8",
+    { document: { createElement: element } },
   );
-  const headers = Array.from(page.matchAll(/<th>([^<]+)<\/th>/g), (m) =>
-    m[1]!.toLowerCase(),
-  );
-  assert.ok(headers.length > 0);
-  for (const name of headers)
-    assert.ok(help.column("Activity log", name), name);
-  assert.match(help.column("Activity log", "cached"), /included in input/);
-  assert.match(help.column("Activity log", "reasoning"), /within output/);
+  const title = element();
+  title.append = (...nodes: unknown[]) => title.children.push(...nodes);
+  help.heading(title, "Activity log");
+  assert.equal((title.children[0] as { className: string }).className, "info");
 });

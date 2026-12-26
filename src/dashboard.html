@@ -704,7 +704,7 @@
         td.append(github.link(repo, "PR #" + v, "pull", v));
       else if (key === "issue")
         td.append(github.link(repo, "#" + v, "issues", v));
-      else if (key === "head" || key === "base") {
+      else if (key === "head") {
         td.append(
           /^0+$/.test(v)
             ? "–"
@@ -785,7 +785,6 @@
               }
             : {
                 ...common,
-                base: r.base,
                 stage: progress[r.stage] || r.stage,
                 repairs: r.repairs,
                 head: r.head,
@@ -803,7 +802,7 @@
             v,
             ref.issue ? "#" + ref.issue : "",
             ref.pr ? "PR #" + ref.pr : "",
-            ref.base,
+            key === "evidence" ? ref.base : "",
           );
           return ref.title;
         }
@@ -885,7 +884,10 @@
             }),
           );
           showTables(
-            table("Execution", s.jobs),
+            table(
+              "Execution",
+              s.jobs.map(({ base, ...job }) => job),
+            ),
             table("Delivery outcomes", s.metrics),
             table("Capacity and reconciliation", s.waiting),
           );
