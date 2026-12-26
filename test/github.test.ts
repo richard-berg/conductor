@@ -1,3 +1,4 @@
+import { publisherApp } from "../src/identity.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { checkBranchRules, requiresApproval } from "../src/github.ts";
@@ -67,6 +68,15 @@ function fixture(): Snapshot {
     current_user_can_bypass: "exempt",
     bypass_actors: [
       { actor_type: "RepositoryRole", actor_id: 5, bypass_mode: "exempt" },
+      ...(publisherApp()
+        ? [
+            {
+              actor_type: "Integration",
+              actor_id: publisherApp()!.appId,
+              bypass_mode: "always",
+            },
+          ]
+        : []),
     ],
   });
   sets.set(2, regular);

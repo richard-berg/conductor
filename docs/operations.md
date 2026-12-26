@@ -434,14 +434,40 @@ the inbox, run artifacts and remote branch before replacing a held task.
 An interrupted write is never automatically replayed. See the
 [delivery gates](../ARCHITECTURE.md#delivery-and-repair) for details.
 
-On approval the final reviewer writes a standalone PR title, a summary of
+Before specialist review, the builder supplies a standalone draft title, a summary of
 the problem and change, and a short account of what was checked. These
 fields are separate from private reports and work orders. The publisher
 uses the title for the commit and adds the assigned issue link itself.
 It checks the original published text on every CI repair and branch
 refresh. A change on GitHub stops automatic delivery. For new initiatives
 the planner writes the public issue title and acceptance criteria, which
-the reviewer checks before publication.
+the host checks before publication.
+
+Use a standalone, unedited PR conversation comment from richard-berg (GitHub
+user 23229242) to steer a tracked App draft. SQLite records comment IDs,
+authors, revision and outcomes. Commands must post after the recorded head.
+Prose goes to the next review or repair as untrusted evidence.
+
+- `/conductor hold` pauses dispatch and further progression. Use
+  `/conductor resume` to lift that pause.
+- `/conductor repair` requests a correction on a held draft within the
+  two-repair budget. After exhaustion, `/conductor repair +1` grants a
+  single additional attempt on this exact head and patch.
+- `/conductor review` rechecks a held draft with fresh verification and
+  review. `/conductor retry` requests the same on a draft or resumes CI
+  inspection for a reviewed ready PR. Inspect uncertain writes manually.
+- `/conductor approve` records approval for this base, head and patch. The
+  independent review, CI checks and mandatory human merges still apply.
+
+For an individually selected specialist hold, run
+`node src/main.ts recheck-held BUILD_ID`. A clean replay on newer main
+runs offline verification and prints the new build ID. A conflict stops
+without spending a repair. Inspect the new patch and place its digest,
+public copy (title, summary, verification) and findings (role and items
+with path, line and summary) in `data/manifests/BUILD_ID.draft.json`.
+Use `node src/main.ts draft-held BUILD_ID` once. The PR remains a draft
+and the delivery stays held. Check **Review history** in Project status
+for commit and finding links.
 
 Two held PRs in one repository with the same failing check names, providers
 and conclusions pause new PRs for that repository. Existing PRs still get
@@ -485,7 +511,7 @@ the repository and known dependent projects.
 
 ### Dedicated publisher
 
-Until configured, publication uses the operator's GitHub CLI identity. To switch,
+Automated writes require the configured GitHub App. To configure it,
 pause and drain deliveries, then install a private GitHub App on the selected
 repositories with Contents and Pull requests write permissions. Allow that
 App on the separate Conductor branch lock only. Preserve all main protections.

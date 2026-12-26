@@ -98,5 +98,27 @@ const github = (() => {
       repo + "/compare/" + base + "..." + branch,
     );
   }
-  return { link, text, board, ready, source, destination, compare };
+  function finding(repo, pr, kind, id) {
+    const anchor = link(
+      repo,
+      kind === "inline"
+        ? "Inline finding"
+        : kind === "review"
+          ? "Review"
+          : "Comment",
+      "pull",
+      pr,
+    );
+    if (typeof anchor !== "string" && /^[1-9]\d*$/.test(id))
+      anchor.href +=
+        "#" +
+        (kind === "inline"
+          ? "discussion_r"
+          : kind === "review"
+            ? "pullrequestreview-"
+            : "issuecomment-") +
+        id;
+    return anchor;
+  }
+  return { finding, link, text, board, ready, source, destination, compare };
 })();

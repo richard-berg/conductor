@@ -5,13 +5,20 @@ export type Publication = {
   verification: string;
 };
 
-function prose(value: unknown, min: number, max: number): value is string {
+export function prose(
+  value: unknown,
+  min: number,
+  max: number,
+): value is string {
   return (
     typeof value === "string" &&
     value.trim() === value &&
     value.length >= min &&
     value.length <= max &&
     value.split(/\s+/).length >= 3 &&
+    !/(?:\b(?:token|secret|password|private key|bearer)\s*[:=]|[A-Za-z0-9_+/=-]{36}|\x60)/i.test(
+      value,
+    ) &&
     !/[\p{Cc}\p{Cf}@<>#\[\]\\]|https?:|www\.|\b(?:gh[pousr]_|github_pat_|sk-)|[a-f0-9]{16}|\b(?:conductor:|board-|refresh-|maintenance-|idea-)|(?:^|\s)\/(?:home|source|mnt|users)\//iu.test(
       value,
     )

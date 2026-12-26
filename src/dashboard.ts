@@ -203,6 +203,9 @@ export function snapshot(q: Queue, now = Date.now(), minutes = 1440) {
       since,
       now,
     ),
+    reviewHistory: rows(
+      `SELECT d.root AS change,d.project,v.pr,v.head,coalesce(c.kind,'commit') AS activity,c.id AS finding,c.outcome FROM revisions v JOIN deliveries d ON v.root=d.root LEFT JOIN discussion c ON c.root=v.root AND c.head=v.head ORDER BY v.created DESC,c.rowid DESC LIMIT 500`,
+    ),
     deliveryQueue: rows(
       `SELECT d.root AS change,d.project,d.stage,d.attempt AS repairs,d.pr,d.head,
        s.state github,s.verified,s.checked,json_extract(j.task,'$.base') base
@@ -263,6 +266,7 @@ export function snapshot(q: Queue, now = Date.now(), minutes = 1440) {
     view.alerts,
     view.waiting,
     view.deliveryQueue,
+    view.reviewHistory,
     view.report.decisions,
     view.report.results,
   ]) {

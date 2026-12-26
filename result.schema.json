@@ -6,14 +6,22 @@
       "type": "string",
       "enum": ["complete", "blocked", "approve", "changes"]
     },
-    "report": { "type": "string" },
+    "report": {
+      "type": "string"
+    },
     "publication": {
       "type": ["object", "null"],
       "additionalProperties": false,
       "properties": {
-        "title": { "type": "string" },
-        "summary": { "type": "string" },
-        "verification": { "type": "string" }
+        "title": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "verification": {
+          "type": "string"
+        }
       },
       "required": ["title", "summary", "verification"]
     },
@@ -27,13 +35,45 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
-          "path": { "type": "string" },
-          "before": { "type": "string" },
-          "after": { "type": "string" }
+          "path": {
+            "type": "string"
+          },
+          "before": {
+            "type": "string"
+          },
+          "after": {
+            "type": "string"
+          }
         },
         "required": ["path", "before", "after"]
       }
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "line": {
+            "type": "integer"
+          },
+          "summary": {
+            "type": "string"
+          }
+        },
+        "required": ["path", "line", "summary"]
+      }
     }
   },
-  "required": ["verdict", "report", "edits", "disposition", "publication"]
+  "required": [
+    "verdict",
+    "report",
+    "edits",
+    "disposition",
+    "publication",
+    "findings"
+  ]
 }

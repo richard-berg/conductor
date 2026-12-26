@@ -92,9 +92,12 @@ import {
   approveProposal,
   deliveryFlag,
   enabled as deliveryEnabled,
+  queueDraft,
+  feedbackContext,
   onOutcome,
   type Decision,
 } from "./delivery.ts";
+import { recheckHeld, openHeld } from "./backfill.ts";
 import { notify } from "./notify.ts";
 import { githubReport } from "./github.ts";
 mkdirSync(data, { recursive: true });
@@ -134,6 +137,7 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
   const evidenceFor = () =>
     [
       readBrief(t),
+      feedbackContext(db, t),
       t.kind === "build"
         ? buildContext(db, t)
         : [reviewContext(t), qualityContext(db, t)].filter(Boolean).join("\n"),
@@ -284,6 +288,7 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
           decision,
           command !== "once" && deliveryEnabled(),
         );
+        if (t.kind === "build" && !pending) queueDraft(db, t);
         if (pending) {
           db.db
             .prepare(
@@ -380,6 +385,27 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
   }
 }
 async function main() {
+  if (
+    (command === "recheck-held" || command === "draft-held") &&
+    arg &&
+    /^[-a-z0-9]{1,73}$/.test(arg)
+  ) {
+    const active = () => !stopped() && deliveryEnabled();
+    if (command === "recheck-held")
+      console.log(await recheckHeld(db, arg, active));
+    else
+      console.log(
+        openHeld(
+          db,
+          arg,
+          JSON.parse(
+            readFileSync(join(data, "manifests", arg + ".draft.json"), "utf8"),
+          ),
+          active,
+        ),
+      );
+    return;
+  }
   if (command === "authorize-repair") {
     if (
       !arg ||

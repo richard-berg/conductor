@@ -29,7 +29,7 @@ export function author() {
 }
 export function publisherEnvironment(project: Project) {
   const app = publisherApp();
-  if (!app) return env();
+  if (!app) throw Error("GitHub App required for automated writes");
   try {
     const key = join(folder, "private-key.pem");
     if (!lstatSync(key).isFile()) throw Error();
@@ -48,25 +48,15 @@ export function publisherEnvironment(project: Project) {
       );
     const request = (path: string, body?: unknown) =>
       JSON.parse(
-        execFileSync(
-          "gh",
-          [
-            "api",
-            "--hostname",
-            "github.com",
-            path,
-            ...(body ? ["--method", "POST", "--input", "-"] : []),
-          ],
-          {
-            env: { ...env(), GH_TOKEN: jwt },
-            cwd: root,
-            input: body ? JSON.stringify(body) : undefined,
-            windowsHide: true,
-            stdio: "pipe",
-            encoding: "utf8",
-            timeout: 20000,
-          },
-        ),
+        execFileSync(process.execPath, [join(root, "src", "app-request.ts")], {
+          env: env(),
+          cwd: root,
+          input: JSON.stringify({ path, jwt, body }),
+          windowsHide: true,
+          stdio: "pipe",
+          encoding: "utf8",
+          timeout: 20000,
+        }),
       );
     const installation = request("app/installations/" + app.installationId);
     if (

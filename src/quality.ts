@@ -130,6 +130,10 @@ export function finishPanel(q: Queue, t: Task, passed: boolean) {
         fix ? "repair" : "complete",
         report.slice(0, 8000),
       );
+    if (fix)
+      q.db
+        .prepare("INSERT INTO controls VALUES(?,?)")
+        .run("findings:" + t.id, JSON.stringify(answer.findings ?? []));
     resolvePanel(q, t.subject!);
     return;
   }

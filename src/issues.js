@@ -165,6 +165,15 @@ function projectIssues(nonce, repaint, reload) {
           " ",
           el("code", run.id),
         );
+        if (run.pr)
+          li.append(
+            " · ",
+            github.link(repo, "PR #" + run.pr, "pull", run.pr),
+            " · ",
+            github.link(repo, run.head.slice(0, 8), "commit", run.head),
+          );
+        for (const note of run.notes ?? [])
+          li.append(" · ", github.finding(repo, run.pr, note.kind, note.id));
         if (run.reason) li.append(" — ", run.reason);
         ol.append(li);
       }
@@ -293,6 +302,7 @@ function projectIssues(nonce, repaint, reload) {
         portfolio: keep(s.report.portfolio),
         results: keep(s.report.results),
       },
+      reviewHistory: keep(s.reviewHistory),
       ciBlocks: keep(s.ciBlocks),
       deliveryQueue: keep(s.deliveryQueue),
       plans: keep(s.plans),

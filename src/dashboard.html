@@ -385,10 +385,9 @@
     }
     .issueRow {
       display: grid;
-      grid-template-columns: minmax(240px, 1.4fr) minmax(225px, 1.1fr) minmax(
-          145px,
-          0.7fr
-        ) 106px;
+      grid-template-columns:
+        minmax(240px, 1.4fr) minmax(225px, 1.1fr) minmax(145px, 0.7fr)
+        106px;
       gap: 16px;
       padding: 13px 16px;
       align-items: center;
@@ -871,6 +870,8 @@
         td.append(github.link(repo, "PR #" + v, "pull", v));
       else if (key === "issue")
         td.append(github.link(repo, "#" + v, "issues", v));
+      else if (key === "finding")
+        td.append(github.finding(repo, row.pr, row.activity, v));
       else if (key === "head") {
         td.append(
           /^0+$/.test(v)
@@ -919,6 +920,7 @@
     }
     function deliveryRows(rows, published) {
       const progress = {
+        draft: "Opening draft",
         review: "In review",
         repair: "Correction requested",
         repairing: "Repair in progress",
@@ -1038,6 +1040,7 @@
           : []),
         table("Delivery results", s.report.results),
         table("Pull requests", deliveryRows(s.deliveryQueue, true)),
+        table("Review history", s.reviewHistory),
         table(
           "Changes without a recorded PR",
           deliveryRows(s.deliveryQueue, false),

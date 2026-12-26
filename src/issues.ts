@@ -163,6 +163,7 @@ type Entry = {
   reference?: boolean;
 };
 const activeStages: Record<string, string> = {
+  draft: "Opening draft",
   review: "Independent review",
   publish: "Awaiting publication",
   publishing: "Publishing",
@@ -223,8 +224,10 @@ export function issueStatus(
       `SELECT j.id,j.project,j.status,j.started,j.ended,j.reason,json_extract(j.task,'$.base') base,
  coalesce(json_extract(j.task,'$.issue'),json_extract(j.task,'$.brief.issue'),json_extract(s.task,'$.issue'),json_extract(s.task,'$.brief.issue')) issue,
  coalesce(json_extract(j.task,'$.specialist'),json_extract(j.task,'$.kind')) role,
+ v.head revision,v.pr linked,(SELECT json_group_array(json_object('id',x.id,'kind',x.kind)) FROM discussion x WHERE x.root=v.root AND x.head=v.head AND x.outcome='published') notes,
  d.stage,d.root,d.pr,d.updated,d.attempt,b.due,b.turns,c.files,e.value AS effort
  FROM jobs j LEFT JOIN jobs s ON s.id=json_extract(j.task,'$.subject')
+ LEFT JOIN revisions v ON v.job=coalesce(json_extract(j.task,'$.parent'),json_extract(j.task,'$.subject'),j.id)
  LEFT JOIN controls e ON e.name='effort:'||j.id
  LEFT JOIN deliveries d ON d.job=j.id LEFT JOIN refresh_budget b ON b.root=d.root LEFT JOIN refresh_conflicts c ON c.job=j.id
  WHERE issue IS NOT NULL ORDER BY j.rowid DESC`,
@@ -415,6 +418,13 @@ export function issueStatus(
           started: r.started,
           ended: r.ended,
           base: r.base,
+          ...(r.linked
+            ? {
+                pr: r.linked,
+                head: r.revision,
+                notes: JSON.parse(String(r.notes)),
+              }
+            : {}),
           reason: String(r.reason ?? "").replace(/^See data\/runs\/.*/, ""),
         })),
       };

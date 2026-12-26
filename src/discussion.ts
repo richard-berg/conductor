@@ -1,0 +1,264 @@
+import { author } from "./identity.ts";
+import {
+  digest,
+  inspect,
+  type Target,
+  type Endpoint,
+  type Pull,
+} from "./publisher.ts";
+import type { Queue } from "./state.ts";
+import { prose } from "./publication.ts";
+export const operator = 23229242;
+type Comment = {
+  id: number;
+  user: { id: number; login: string; type: string };
+  body: string | null;
+  created_at: string;
+  updated_at?: string;
+  submitted_at?: string;
+  state?: string;
+  commit_id?: string;
+  original_commit_id?: string;
+  path?: string;
+  line?: number;
+  pull_request_review_id?: number;
+};
+export type Activity = { kind: string; c: Comment };
+export function command({ kind, c }: Activity) {
+  if (
+    kind !== "issue" ||
+    c.user.id !== operator ||
+    c.user.type !== "User" ||
+    c.user.login !== "richard-berg" ||
+    c.created_at !== c.updated_at
+  )
+    return;
+  return /^\/conductor (repair(?: \+1)?|review|hold|resume|approve|retry)$/.exec(
+    c.body?.trim() ?? "",
+  )?.[1];
+}
+export function activity(p: Pull, api: Endpoint) {
+  const list = (path: string, kind: string, count?: number) => {
+    const rows = api<Comment[]>(path + "?per_page=100");
+    if (rows.length >= 100 || (count !== undefined && rows.length !== count))
+      throw Error("Incomplete PR discussion");
+    return rows.map((c) => ({ kind, c }));
+  };
+  return [
+    ...(p.comments
+      ? list("issues/" + p.number + "/comments", "issue", p.comments)
+      : []),
+    ...(p.review_comments
+      ? list("pulls/" + p.number + "/comments", "inline", p.review_comments)
+      : []),
+    ...list("pulls/" + p.number + "/reviews", "review"),
+  ];
+}
+function hash(c: Comment) {
+  return digest(
+    JSON.stringify([
+      c.user.id,
+      c.user.login,
+      c.user.type,
+      c.body,
+      c.state,
+      c.original_commit_id ?? c.commit_id,
+      c.path,
+      c.created_at,
+      c.submitted_at,
+    ]),
+  );
+}
+export function untracked(q: Queue, t: Target, items: Activity[]) {
+  const known = q.db
+    .prepare("SELECT kind,id,hash FROM discussion WHERE root=?")
+    .all(t.root);
+  const fresh = items.filter(({ kind, c }) => {
+    const old = known.find((r) => r.kind === kind && r.id === c.id);
+    if (old && old.hash !== hash(c)) throw Error("PR discussion edited");
+    return !old;
+  });
+  if (items.length - fresh.length !== known.length)
+    throw Error("PR discussion missing");
+  return fresh;
+}
+export function record(
+  q: Queue,
+  t: Target,
+  { kind, c }: Activity,
+  outcome: string,
+) {
+  if (!Number.isSafeInteger(c.id) || !Number.isSafeInteger(c.user.id))
+    throw Error("Invalid PR activity");
+  q.db
+    .prepare("INSERT INTO discussion VALUES(?,?,?,?,?,?,?,?)")
+    .run(
+      t.root,
+      t.head,
+      kind,
+      c.id,
+      c.user.id,
+      hash(c),
+      (c.body ?? "").slice(0, 4000),
+      outcome,
+    );
+}
+export function tracked(q: Queue, t: Target) {
+  return (p: Pull, api: Endpoint) => {
+    if (untracked(q, t, activity(p, api)).length)
+      throw Error("Unprocessed GitHub feedback");
+  };
+}
+export function toggle(t: Target, api: Endpoint, draft: boolean) {
+  const p = inspect(t, api);
+  if (!p.node_id) throw Error("Missing PR node");
+  const action = draft
+    ? "convertPullRequestToDraft"
+    : "markPullRequestReadyForReview";
+  const response = api<{
+    data: Record<
+      string,
+      { pullRequest: { isDraft: boolean; headRefOid: string } }
+    >;
+  }>("graphql", "POST", {
+    query:
+      "mutation($id:ID!){" +
+      action +
+      "(input:{pullRequestId:$id}){pullRequest{isDraft headRefOid}}}",
+    variables: { id: p.node_id },
+  });
+  const result = response.data[action]?.pullRequest;
+  if (result?.isDraft !== draft || result.headRefOid !== t.head)
+    throw Error("PR transition unconfirmed");
+}
+export type Finding = { path: string; line: number; summary: string };
+export function publicFindings(role: string, values: Finding[], patch: string) {
+  if (!/^(architecture|security|performance|challenge|review)$/.test(role))
+    throw Error("Unknown role");
+  const lines = new Set<string>();
+  let path = "",
+    n = 0;
+  for (const row of patch.split("\n")) {
+    if (row.startsWith("diff --git ")) {
+      path = "";
+      n = 0;
+    } else if (!n && row.startsWith("+++ b/")) path = row.slice(6);
+    else if (row.startsWith("@@ ")) n = Number(/ \+(\d+)/.exec(row)?.[1]);
+    else if (n && row.startsWith("+")) lines.add(path + ":" + n++);
+    else if (n && row.startsWith(" ")) n++;
+  }
+  const safe = Array.isArray(values)
+    ? values.filter((v) => v && prose(v.summary, 25, 500)).slice(0, 12)
+    : [];
+  return (
+    safe.length
+      ? safe
+      : [
+          {
+            summary: "A correction is required. The details remain private.",
+            path: "",
+            line: 0,
+          },
+        ]
+  ).map((v) => ({
+    body: "**" + role + " review**\n\n" + v.summary,
+    ...(typeof v.path === "string" &&
+    Number.isSafeInteger(v.line) &&
+    lines.has(v.path + ":" + v.line)
+      ? { path: v.path, line: v.line, side: "RIGHT" }
+      : {}),
+  }));
+}
+type Note = ReturnType<typeof publicFindings>[number];
+export function postReview(
+  q: Queue,
+  t: Target,
+  api: Endpoint,
+  summary: string,
+  notes: Note[],
+) {
+  inspect(t, api);
+  const comments = notes.filter((n) => n.path);
+  const body = [
+    summary,
+    ...notes.filter((n) => !n.path).map((n) => n.body),
+  ].join("\n\n");
+  const url = "pulls/" + t.pr + "/reviews";
+  const review = api<Comment>(url, "POST", {
+    commit_id: t.head,
+    event: "COMMENT",
+    body,
+    ...(comments.length ? { comments } : {}),
+  });
+  const ours = (c: Comment) =>
+    c.user.type === "Bot" &&
+    c.user.login === author() &&
+    c.commit_id === t.head;
+  if (
+    !ours(review) ||
+    review.body?.replaceAll("\r\n", "\n") !== body ||
+    review.state !== "COMMENTED"
+  )
+    throw Error("Review submission unconfirmed");
+  const p = api<Pull>("pulls/" + t.pr);
+  const items = activity(p, api).filter(({ kind, c }) =>
+    kind === "review"
+      ? c.id === review.id && c.body === review.body && c.state === review.state
+      : kind === "inline" &&
+        c.pull_request_review_id === review.id &&
+        comments.some(
+          (n) =>
+            n.body === c.body?.replaceAll("\r\n", "\n") &&
+            n.path === c.path &&
+            n.line === c.line,
+        ),
+  );
+  if (items.length !== 1 + comments.length || items.some(({ c }) => !ours(c)))
+    throw Error("Incomplete submitted review");
+  q.tx(() => {
+    for (const item of items) record(q, t, item, "published");
+  });
+}
+export function resolveAddressed(q: Queue, t: Target, api: Endpoint) {
+  const ids = q.db
+    .prepare(
+      "SELECT id FROM discussion WHERE root=? AND head!=? AND kind='inline' AND outcome='published'",
+    )
+    .all(t.root, t.head);
+  if (!ids.length) return;
+  const p = inspect(t, api);
+  type Thread = {
+    id: string;
+    isResolved: boolean;
+    comments: { totalCount: number; nodes: { databaseId: number }[] };
+  };
+  const threads = api<{
+    data: {
+      node: {
+        reviewThreads: { nodes: Thread[]; pageInfo: { hasNextPage: boolean } };
+      };
+    };
+  }>("graphql", "POST", {
+    query:
+      "query($id:ID!){node(id:$id){... on PullRequest{reviewThreads(first:100){pageInfo{hasNextPage} nodes{id isResolved comments(first:1){totalCount nodes{databaseId}}}}}}}",
+    variables: { id: p.node_id },
+  }).data.node.reviewThreads;
+  if (threads.pageInfo.hasNextPage) throw Error("Incomplete review threads");
+  for (const thread of threads.nodes) {
+    if (
+      thread.isResolved ||
+      thread.comments.totalCount !== 1 ||
+      !ids.some((r) => r.id === thread.comments.nodes[0]?.databaseId)
+    )
+      continue;
+    const r = api<{
+      data: { resolveReviewThread: { thread: { isResolved: boolean } } };
+    }>("graphql", "POST", {
+      query:
+        "mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}",
+      variables: { id: thread.id },
+    });
+    if (!r.data.resolveReviewThread.thread.isResolved)
+      throw Error("Unconfirmed thread resolution");
+  }
+}

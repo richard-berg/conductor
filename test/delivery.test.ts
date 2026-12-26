@@ -1,3 +1,11 @@
+import {
+  command,
+  publicFindings,
+  record,
+  untracked,
+  toggle,
+} from "../src/discussion.ts";
+import { author } from "../src/identity.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -7,6 +15,8 @@ import { join } from "node:path";
 import { Queue } from "../src/state.ts";
 import { checks } from "../src/github.ts";
 import {
+  ingestFeedback,
+  queueDraft,
   advance,
   ciBlocks,
   recheckCI,
@@ -98,7 +108,7 @@ const pr: Pull = {
   number: 73,
   ...description(target),
   state: "open",
-  user: { login: "richard-berg" },
+  user: { login: author() },
   draft: false,
   merged: false,
   base: { ref: "main", sha: base, repo },
@@ -124,6 +134,139 @@ function endpoint(
   return <T>(url: string, method?: string, body?: unknown) =>
     fn(url, method, body) as T;
 }
+test("eligible builds wait for a draft before review, while local work stays private", () => {
+  const local = { ...t };
+  delete local.publish;
+  for (const task of [t, local]) {
+    const q = new Queue(":memory:");
+    onOutcome(q, task, "review", "patch", undefined, true);
+    queueDraft(q, task);
+    assert.equal(flow(q, task)?.stage, task.publish ? "draft" : "review");
+  }
+});
+test("only an original operator comment can grant a repair and tracked feedback cannot disappear", () => {
+  const q = new Queue(":memory:");
+  const user = { login: "richard-berg", type: "User", id: 23229242 };
+  const c = {
+    id: 78,
+    body: "/conductor repair +1",
+    created_at: "2026-11-01",
+    updated_at: "2026-11-01",
+    user,
+  };
+  const item = { kind: "issue", c };
+  assert.equal(command(item), "repair +1");
+  for (const changed of [
+    { updated_at: "2026-11-02" },
+    { user: { ...user, id: 1 } },
+    { user: { ...user, type: "Bot" } },
+    { body: "Please /conductor repair +1" },
+  ])
+    assert.equal(command({ ...item, c: { ...c, ...changed } }), undefined);
+  assert.equal(command({ ...item, kind: "inline" }), undefined);
+  assert.deepEqual(untracked(q, target, [item]), [item]);
+  record(q, target, item, "approved");
+  assert.deepEqual(untracked(q, target, [item]), []);
+  assert.throws(() => untracked(q, target, []), /missing/);
+  assert.throws(
+    () =>
+      untracked(q, target, [
+        { ...item, c: { ...c, body: "/conductor approve" } },
+      ]),
+    /edited/,
+  );
+  assert.throws(() => record(q, target, item, "approved"));
+});
+test("only validated public findings can anchor to an added line", () => {
+  const patch =
+    "diff --git a/x b/x\\n--- a/x\\n+++ b/x\\n@@ -2 +2,2 @@\\n context\\n+new".replaceAll(
+      "\\n",
+      "\n",
+    );
+  const note = {
+    path: "x",
+    line: 3,
+    summary: "Preserve the previous value when saving a correction fails.",
+  };
+  const items = publicFindings(
+    "architecture",
+    [
+      note,
+      { ...note, line: 2 },
+      {
+        ...note,
+        summary: "See https://localhost/private for secret evidence.",
+      },
+    ],
+    patch,
+  );
+  assert.equal(items.length, 2);
+  assert.equal(items[0]?.path, "x");
+  assert.equal(items[1]?.path, undefined);
+  assert.match(items[0]!.body, /architecture review/);
+  assert.doesNotMatch(JSON.stringify(items), /localhost/);
+});
+test("ready transition and merge require exactly the recorded revision", () => {
+  const draft = { ...target, draft: true };
+  const api = endpoint((url) =>
+    url === "pulls/73"
+      ? { ...pr, draft: true, node_id: "PR" }
+      : url === "graphql"
+        ? {
+            data: {
+              markPullRequestReadyForReview: {
+                pullRequest: { isDraft: false, headRefOid: base },
+              },
+            },
+          }
+        : remote(url),
+  );
+  assert.throws(() => merge(draft, api), /Draft/);
+  assert.throws(() => toggle(draft, api, false), /unconfirmed/);
+  assert.throws(() => inspect(target, api), /ownership/);
+});
+test("operator grants exactly one additional checked repair and stale commands cannot start work", () => {
+  const q = new Queue(":memory:");
+  const patch = "verified patch";
+  q.add(t);
+  onOutcome(q, t, "review", patch, undefined, true);
+  q.db
+    .prepare("UPDATE deliveries SET pr=73,stage='held',head=?,tree=?,attempt=3")
+    .run(head, tree);
+  const draft = { ...target, draft: true };
+  const created = Date.now();
+  const comment = (id: number, body: string, at = created + 1000) => {
+    const time = new Date(at).toISOString();
+    return {
+      kind: "issue",
+      c: {
+        id,
+        user: { id: 23229242, login: "richard-berg", type: "User" },
+        body,
+        created_at: time,
+        updated_at: time,
+      },
+    };
+  };
+  const send = (item: ReturnType<typeof comment>) =>
+    ingestFeedback(q, t, flow(q, t)!, draft, base, created, [item], () => true);
+  send(comment(1, "/conductor repair +1", created - 1000));
+  send(comment(2, "/conductor repair"));
+  assert.equal(flow(q, t)?.stage, "held");
+  send(comment(3, "/conductor hold"));
+  send(comment(4, "/conductor repair +1"));
+  assert.equal(flow(q, t)?.stage, "held");
+  send(comment(5, "/conductor resume"));
+  send(comment(6, "/conductor repair +1"));
+  const f = flow(q, t)!;
+  assert.equal(f.stage, "repair");
+  assert.throws(() => send(comment(6, "/conductor repair +1")));
+  repair(q, t, f, f.feedback!, patch);
+  const next = q.db.prepare("SELECT attempt,stage FROM deliveries").get();
+  assert.equal(next?.attempt, 4);
+  assert.equal(next?.stage, "repairing");
+  assert.equal(q.db.prepare("SELECT count(*) n FROM discussion").get()?.n, 6);
+});
 function remote(url: string): unknown {
   if (url === "pulls/73") return pr;
   if (url === "pulls/73/reviews") return [];
@@ -214,6 +357,7 @@ test("publication creates a fresh branch from the pin, compares the exact tree a
     assert.equal(url, "pulls");
     assert.deepEqual(body, {
       head: target.branch,
+      draft: true,
       base: "main",
       ...description(target),
     });

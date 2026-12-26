@@ -1,3 +1,4 @@
+import { author } from "../src/identity.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { onOutcome } from "../src/delivery.ts";
@@ -196,7 +197,8 @@ test("a branch refresh requires the previous PR head, new parent and approved tr
   const t: Target = {
     copy: {
       title: "Keep events in calendar order",
-      summary: "The calendar preserves the order of events when a search is cleared.",
+      summary:
+        "The calendar preserves the order of events when a search is cleared.",
       verification: "Tests cover clearing a filter on the calendar.",
     },
     project: "tactus",
@@ -226,7 +228,7 @@ test("a branch refresh requires the previous PR head, new parent and approved tr
       } as T;
     return {
       ...description(t),
-      user: { login: "richard-berg" },
+      user: { login: author() },
       number: 3,
       base: { repo, sha: tip, ref: "main" },
       head: { repo, ref: t.branch, sha: head },

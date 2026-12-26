@@ -20,13 +20,13 @@ import {
   github,
 } from "./publisher.ts";
 import { assertCurrent, reports, work, verify, checkout } from "./projects.ts";
-import { flow, onOutcome, current, target } from "./delivery.ts";
+import { flow, onOutcome, current, target, queueDraft } from "./delivery.ts";
 import { schedulePanel } from "./quality.ts";
 
-export function refreshed(t: Task, base: string): Task {
+export function refreshed(t: Task, base: string, repeat = false): Task {
   const generation = (t.generation ?? 0) + 1;
   const lineage = t.lineage ?? t.id;
-  if (t.kind !== "build" || generation > 12 || t.base === base)
+  if (t.kind !== "build" || generation > 12 || (!repeat && t.base === base))
     throw Error("Reconciliation budget exhausted or invalid base");
   const task = {
     ...t,
@@ -139,6 +139,10 @@ export async function reconcile(q: Queue, active: () => boolean) {
     const t = refreshed(
       recovery ? restored(previous, recovery) : previous,
       base,
+      !!f.pr &&
+        q.db
+          .prepare("SELECT value FROM controls WHERE name=?")
+          .get("rereview:" + previous.id)?.value === f.head,
     );
     beginRefresh(q, f.root, Date.now());
     const gate = () => {
@@ -208,6 +212,14 @@ export async function reconcile(q: Queue, active: () => boolean) {
         windowsHide: true,
       });
     const register = () => {
+      // Queued reviews belong to the old bytes. Never let them escape
+      // the draft gate when the delivery moves to a different job.
+      q.db
+        .prepare(
+          "UPDATE jobs SET status='held',ended=?,reason='Superseded by fresh verification' WHERE (id=? AND status='review') OR (status='queued' AND (json_extract(task,'$.parent')=? OR json_extract(task,'$.subject')=?))",
+        )
+        .run(Date.now(), previous.id, previous.id, previous.id);
+
       if (!clean) {
         reserveConflict(q, f.root, t, files, Date.now());
         if (feedback)
@@ -260,7 +272,10 @@ export async function reconcile(q: Queue, active: () => boolean) {
                 "UPDATE deliveries SET stage='repair',feedback=? WHERE job=? AND stage='review'",
               )
               .run(feedback, t.id);
-          } else schedulePanel(q, t);
+          } else {
+            schedulePanel(q, t);
+            queueDraft(q, t);
+          }
         },
         register,
       );

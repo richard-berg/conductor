@@ -133,6 +133,7 @@ export type Check = {
 };
 export type Pull = {
   number: number;
+  node_id?: string;
   user: { login: string };
   title: string;
   body: string;
@@ -159,6 +160,9 @@ export type Target = {
   initialBase?: string;
   issue?: number;
   copy?: Publication;
+  draft?: boolean;
+  discussion?: (p: Pull, api: Endpoint) => void;
+  headline?: string;
 };
 export function description(t: Target) {
   const { title, summary, verification } = publication(t.copy);
@@ -188,12 +192,11 @@ export function assertPull(t: Target, p: Pull) {
     p.title !== title ||
     p.body.replaceAll("\r\n", "\n") !== body ||
     p.state !== "open" ||
-    p.draft !== false ||
+    p.draft !== (t.draft ?? false) ||
     p.merged !== false ||
     p.labels.length ||
     p.assignees.length ||
-    p.comments !== 0 ||
-    p.review_comments !== 0
+    (!t.discussion && (p.comments !== 0 || p.review_comments !== 0))
   )
     throw Error("PR ownership, scope or discussion changed");
 }
@@ -261,7 +264,7 @@ export function guards(project: ProtectedProject, beforeMerge = false) {
   if (beforeMerge && report.manual)
     throw Error("Classic protection requires approval");
 }
-type Endpoint = <T>(path: string, method?: string, body?: unknown) => T;
+export type Endpoint = <T>(path: string, method?: string, body?: unknown) => T;
 export function github(
   project: Task["project"],
   active: () => boolean,
@@ -329,9 +332,10 @@ export function inspect(t: Target, api: Endpoint, previousBase?: string) {
   if (
     !t.tree ||
     commit.tree.sha !== t.tree ||
-    api<unknown[]>("pulls/" + t.pr + "/reviews").length
+    (!t.discussion && api<unknown[]>("pulls/" + t.pr + "/reviews").length)
   )
     throw Error("Changed tree or external review");
+  t.discussion?.(p, api);
   return p;
 }
 export function ci(t: Target, api: Endpoint, previousBase?: string): Result {
@@ -402,7 +406,7 @@ export function publish(t: Target, change: Candidate, api: Endpoint) {
           branchName: t.branch,
         },
         expectedHeadOid: t.head ?? t.base,
-        message: { headline: title },
+        message: { headline: t.headline ?? title },
         fileChanges: { additions: change.additions },
       },
     },
@@ -415,6 +419,7 @@ export function publish(t: Target, change: Candidate, api: Endpoint) {
     api<Pull>("pulls", "POST", {
       head: t.branch,
       base: branch(t.project),
+      draft: true,
       title,
       body,
     }).number;
@@ -422,6 +427,7 @@ export function publish(t: Target, change: Candidate, api: Endpoint) {
   return { pr, head: commit.oid, tree: change.tree };
 }
 export function merge(t: Target, api: Endpoint) {
+  if (t.draft) throw Error("Draft cannot merge");
   const p = inspect(t, api);
   if (
     p.mergeable !== true ||
