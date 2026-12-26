@@ -1,4 +1,9 @@
-import { issueStatus, retryReconciliation } from "./issues.ts";
+import {
+  assignmentIssues,
+  issueStatus,
+  retryReconciliation,
+} from "./issues.ts";
+import { readHandoffs } from "./operator-queue.ts";
 import { spec, autonomy, projectNames } from "./registry.ts";
 import { workLabel, workDetails } from "./work-label.ts";
 import { nextReserve } from "./reserve.ts";
@@ -11,7 +16,7 @@ import { sessionReport } from "./sessions.ts";
 import { readWorkspace } from "./openrouter.ts";
 import { createServer } from "node:http";
 import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, lstatSync } from "node:fs";
 import { join } from "node:path";
 import { root, data, stopFile } from "./host.ts";
 import {
@@ -29,7 +34,12 @@ function timestamp(at: unknown) {
 const repositories = Object.fromEntries(
   projectNames.map((p) => [p, spec(p).repository]),
 );
-function references(q: Queue, keys: Set<string>, cards: Set<string>) {
+function references(
+  q: Queue,
+  keys: Set<string>,
+  cards: Set<string>,
+  links: Map<string, number>,
+) {
   const rows = q.db
     .prepare(
       `WITH RECURSIVE related(root,job) AS (
@@ -59,6 +69,7 @@ function references(q: Queue, keys: Set<string>, cards: Set<string>) {
             b.issue ??
             b.brief?.issue ??
             row.originalIssue ??
+            links.get(String(row.id)) ??
             (Number(row.idea) || null),
           pr: row.pr,
           base: b.base,
@@ -114,6 +125,27 @@ function subscriptions(q: Queue, now: number) {
     });
 }
 
+// Only the fixed text report of a recorded issue run is browsable. Never
+// resolve a client-supplied filename, a junction or a linked report.
+function reportPath(id: string) {
+  if (!/^[-a-z0-9]{1,80}$/.test(id)) return;
+  const runs = join(data, "runs"),
+    dir = join(runs, id),
+    path = join(dir, "result.md");
+  try {
+    const file = lstatSync(path);
+    if (
+      file.isFile() &&
+      file.nlink === 1 &&
+      file.size <= 1024 * 1024 &&
+      lstatSync(dir).isDirectory() &&
+      lstatSync(runs).isDirectory()
+    )
+      return path;
+  } catch {
+    /* Some jobs stop before writing a report. */
+  }
+}
 export function snapshot(q: Queue, now = Date.now(), minutes = 1440) {
   const since = now - minutes * 60000;
   const rows = (sql: string, ...params: number[]) =>
@@ -150,6 +182,7 @@ export function snapshot(q: Queue, now = Date.now(), minutes = 1440) {
         : wait,
   }));
   const report = morningSummary(q, now, since, -1);
+  const links = assignmentIssues(q);
   const view = {
     now,
     since,
@@ -165,6 +198,9 @@ export function snapshot(q: Queue, now = Date.now(), minutes = 1440) {
       existsSync(intakeFlag),
       existsSync(join(data, "delivery")),
       new Map(upNext.map((r) => [String(r.job), r.wait ?? ""])),
+      links,
+      readHandoffs(data),
+      (id) => !!reportPath(id),
     ),
     version: existsSync(path)
       ? JSON.parse(readFileSync(path, "utf8")).version
@@ -287,6 +323,7 @@ export function snapshot(q: Queue, now = Date.now(), minutes = 1440) {
     q,
     keys,
     new Set([...activeWork, ...upNext].map((item) => String(item.job))),
+    links,
   );
   return {
     ...view,
@@ -374,6 +411,16 @@ export function dashboard(q: Queue, port = 43127) {
       const state = /^\/state(?:\?minutes=(60|300|1440|10080|43200))?$/.exec(
         req.url ?? "",
       );
+      const report = /^\/run-report\/([-a-z0-9]{1,80})$/.exec(req.url ?? "");
+      if (req.method === "GET" && report) {
+        const id = report[1]!;
+        if (!assignmentIssues(q).has(id)) return reject();
+        const path = reportPath(id);
+        if (!path) return reject();
+        res.setHeader("Content-Type", "text/plain; charset=utf-8");
+        res.end(readFileSync(path));
+        return;
+      }
       if (req.method === "GET" && (state || req.url === "/activity.json")) {
         res.setHeader("Content-Type", "application/json");
         res.end(

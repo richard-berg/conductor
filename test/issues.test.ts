@@ -7,8 +7,10 @@ import {
   retryReconciliation,
   wakeIntake,
   consumeWakeups,
+  assignmentIssues,
 } from "../src/issues.ts";
-import { boardRows } from "../src/projects.ts";
+import { boardRows, observedRows } from "../src/projects.ts";
+import { guidance, type Handoff } from "../src/operator-queue.ts";
 import { recordIntake } from "../src/intake.ts";
 import { mergeWindow } from "../src/delivery.ts";
 import { snapshot } from "../src/dashboard.ts";
@@ -30,6 +32,198 @@ const job: Task = {
 };
 const view = (q: Queue) => issueStatus(q, now, 0, false, true, true, new Map());
 const repo = repository.nameWithOwner;
+function item(
+  number: number,
+  status: string,
+  parents: number[] = [],
+  executor = "Agent",
+) {
+  return {
+    status: { name: status },
+    executor: { name: executor },
+    content: {
+      number,
+      title: "Issue " + number,
+      state: "OPEN",
+      repository,
+      blockedBy: {
+        totalCount: parents.length,
+        nodes: parents.map((number) => ({ number, state: "OPEN", repository })),
+      },
+    },
+  };
+}
+test("blocked trackers and backlog prerequisites extend impact without expanding approvals", () => {
+  const q = new Queue(":memory:");
+  const board = [
+    item(159, "Ready"),
+    item(160, "Backlog", [159]),
+    item(161, "Backlog", [159, 160]),
+    item(118, "Blocked", [159, 160, 161]),
+    item(22, "Ready", [118]),
+    item(12, "Ready", [], "Pair"),
+    item(13, "Ready", [12]),
+    item(14, "Backlog"),
+    item(15, "", [], ""),
+  ];
+  assert.deepEqual(
+    boardRows(project, board)
+      .map((r) => r.Issue)
+      .sort(),
+    [13, 159, 22],
+  );
+  recordIntake(q, project, [], now, observedRows(project, board));
+  const all = view(q),
+    row = (n: number) => all.find((r) => r.issue === n)!;
+  assert.equal(row(159).impact, 4);
+  assert.deepEqual(row(159).last, [repo + "#160"]);
+  assert.equal(row(118).status, "blocked");
+  assert.equal(row(118).manual, false);
+  assert.equal(row(118).blocked.length, 3);
+  assert.equal(row(12).category, "Decision");
+  assert.equal(row(14).manual, false);
+  assert.equal(row(160).outside, "Backlog · Agent");
+  assert.equal(row(161).impact, 2);
+  q.db.close();
+});
+test("a held patch observed outside intake or with incomplete dependencies cannot retry", () => {
+  const q = new Queue(":memory:");
+  held(q);
+  const incomplete = item(36, "Ready", [35]);
+  incomplete.content.blockedBy.totalCount = 2;
+  for (const candidate of [item(36, "Backlog"), incomplete]) {
+    recordIntake(q, project, [], now, observedRows(project, [candidate]));
+    assert.equal(view(q).find((r) => r.issue === 36)?.retry, null);
+    assert.equal(retryReconciliation(q, job.id, now), false);
+    assert.deepEqual(view(q).find((r) => r.issue === 35)?.last ?? [], []);
+  }
+  q.db.close();
+});
+test("manual roots, replay chains and interrupted reviewers share one issue without parsing prompts", () => {
+  const q = new Queue(":memory:");
+  const add = (id: string, fields: object = {}, p = project) => {
+    q.db
+      .prepare(
+        "INSERT INTO jobs(id,project,task,priority,status) VALUES(?,?,?,1,'held')",
+      )
+      .run(
+        id,
+        p,
+        JSON.stringify({
+          id,
+          project: p,
+          kind: "build",
+          base: job.base,
+          manual: true,
+          paths: [],
+          objective: "See #999",
+          ...fields,
+        }),
+      );
+  };
+  const root = project + "-159-scope";
+  add(root);
+  add("replay");
+  add("current");
+  add("current-review", { kind: "review", parent: "current" });
+  add("security", {
+    kind: "audit",
+    subject: "current",
+    specialist: "security",
+  });
+  add("foreign", { subject: "current" }, "tactus");
+  add(project + "-12-unrelated", { manual: false });
+  add(project + "-55-explicit", { issue: 56 });
+  q.db
+    .prepare(
+      "INSERT INTO integrations(job,previous) VALUES('replay',?),('current','replay')",
+    )
+    .run(root);
+  q.db
+    .prepare(
+      "INSERT INTO deliveries(root,project,job,stage,branch,updated) VALUES(?,?,'current','held','branch',?)",
+    )
+    .run(root, project, now);
+  q.db.exec(
+    "UPDATE jobs SET reason='Specialist review needs attention' WHERE id='current'",
+  );
+  const links = assignmentIssues(q);
+  assert.equal(links.get("foreign"), undefined);
+  assert.equal(links.get(project + "-12-unrelated"), undefined);
+  assert.equal(links.get(project + "-55-explicit"), 56);
+  const row = view(q).find((r) => r.issue === 159)!;
+  assert.equal(row.runs.length, 5);
+  assert.equal(row.category, "Engineering");
+  assert.deepEqual(
+    row.evidence.map((e) => e.id),
+    ["current", "security"],
+  );
+  assert.equal(snapshot(q).deliveryQueue[0]?.issue, 159);
+  q.db.close();
+});
+test("local evidence and handoffs follow the complete set of current jobs, independent of the window", () => {
+  const q = new Queue(":memory:");
+  record(q);
+  const jobs = ["slice-a", "slice-b"];
+  for (const id of jobs) {
+    q.add({ ...job, id });
+    q.db
+      .prepare(
+        "INSERT INTO deliveries(root,project,job,stage,branch,updated) VALUES(?,?,?,'local',?,?)",
+      )
+      .run(id, project, id, id, 1);
+  }
+  q.db.exec("UPDATE jobs SET status='ready'");
+  const note: Handoff = {
+    jobs,
+    stage: "local",
+    category: "Engineering",
+    action: "Test the stack",
+    detail: "Use disposable fixtures.",
+  };
+  const row = issueStatus(
+    q,
+    now,
+    now - 1000,
+    false,
+    true,
+    true,
+    new Map(),
+    assignmentIssues(q),
+    [note],
+    () => true,
+  ).find((r) => r.issue === 36)!;
+  assert.equal(row.action, note.action);
+  assert.equal(row.evidence.length, 2);
+  assert.equal(row.retry, null);
+  assert.equal(
+    guidance("local", "", false, ["slice-a"], [note]).category,
+    "Decision",
+  );
+  assert.notEqual(
+    guidance("held", "", false, jobs, [note]).action,
+    note.action,
+  );
+  assert.notEqual(
+    guidance("local", "", true, jobs, [note]).action,
+    note.action,
+  );
+  assert.equal(
+    guidance(
+      "held",
+      "Specialist changes required. No authorized repair remains.",
+      false,
+      [],
+      [],
+    ).category,
+    "Decision",
+  );
+  assert.equal(
+    guidance("ineligible", "existing pull request", false, [], []).category,
+    "Investigation",
+  );
+  q.db.close();
+});
 function record(q: Queue, closed = false) {
   const rows = boardRows(
     project,

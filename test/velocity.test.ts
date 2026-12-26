@@ -289,6 +289,13 @@ test("dashboard is loopback-only, requires same-origin controls and never leaks 
     assert.equal(data.now - data.since, minutes * 60000);
   }
   assert.equal((await fetch(url + "/state?minutes=-1")).status, 403);
+  for (const path of [
+    "/run-report/unknown",
+    "/run-report/a/tests.log",
+    "/run-report/%2e%2e%2fsecret",
+  ]) {
+    assert.equal((await fetch(url + path)).status, 403);
+  }
   for (const route of [
     "/projects",
     "/state?minutes=60",

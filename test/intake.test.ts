@@ -98,6 +98,26 @@ test("an approved issue binds the objective, never commands or filenames", () =>
   assert.throws(() => checkTask({ ...t, paths: ["../../foo"], create: [] }));
 });
 test("stale approvals, partial data and claimed work are never builds", () => {
+  assert.equal(
+    planIssue(project, base, row, issue, [
+      {
+        number: 88,
+        title: "Dependencies",
+        body: "See #42",
+        headRefName: "deps",
+      },
+    ]),
+    "existing pull request #88 (text reference)",
+  );
+  assert.equal(
+    plan({
+      closedByPullRequestsReferences: {
+        totalCount: 1,
+        nodes: [{ number: 77 }],
+      },
+    }),
+    "existing pull request #77 (closing link)",
+  );
   const denied: Partial<Issue>[] = [
     { state: "CLOSED" },
     { author: null },

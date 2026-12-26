@@ -3,16 +3,18 @@ import type { Queue } from "./state.ts";
 import { projectNames, spec } from "./registry.ts";
 import type { Task } from "./policy.ts";
 import { workLabel } from "./work-label.ts";
+import { guidance, type Handoff } from "./operator-queue.ts";
 
 type Board = ReturnType<typeof boardQueue>;
 type Item = {
   closed?: boolean;
+  outside?: string;
   issue: number;
   title: string;
   dependencies: Board[number]["Dependencies"];
   decision: string;
 };
-type Scan = { items: Item[]; at: number; error?: string };
+type Scan = { items: Item[]; at: number; error?: string; fullBoard?: boolean };
 export function observation(
   board: Board,
   decisions: { issue?: number; decision: string }[],
@@ -21,16 +23,28 @@ export function observation(
 ): Scan {
   const error = decisions.find((d) => !d.issue)?.decision;
   if (error === "unable to confirm board")
-    return { items: prior?.items ?? [], at: prior?.at ?? 0, error };
+    return {
+      items: prior?.items ?? [],
+      at: prior?.at ?? 0,
+      fullBoard: true,
+      error,
+    };
   const byIssue = new Map(decisions.map((d) => [d.issue, d.decision]));
   return {
     at: now,
+    fullBoard: true,
     ...(error ? { error } : {}),
     items: board.map((r) => ({
       issue: r.Issue,
       title: r.Title,
       dependencies: r.Dependencies,
-      decision: byIssue.get(r.Issue) ?? error ?? "Waiting for next intake",
+      ...(r.Outside ? { outside: r.Outside } : {}),
+      decision:
+        r.BlockedBy === "incomplete"
+          ? "incomplete dependencies"
+          : r.Outside
+            ? "Outside the Ready queue"
+            : (byIssue.get(r.Issue) ?? error ?? "Waiting for next intake"),
     })),
   };
 }
@@ -52,15 +66,28 @@ const projects = new Map(projectNames.map((p) => [spec(p).repository, p]));
 // through diamonds or malformed cyclic data. Only open edges affect priority.
 export function dependencyGraph(observations: Map<string, Scan>) {
   const children = new Map<string, Set<string>>();
+  const last = new Map<string, Set<string>>();
   for (const [project, scan] of observations) {
     const repo = spec(project).repository;
-    for (const row of scan.items)
-      for (const ref of row.dependencies) {
-        if (ref.closed || !ref.repository) continue;
+    for (const row of scan.items) {
+      if (row.closed) continue;
+      const open = row.dependencies.filter((r) => !r.closed);
+      for (const ref of open) {
+        if (!ref.repository) continue;
         const id = key(ref.repository, ref.issue);
+        const child = key(repo, row.issue);
         if (!children.has(id)) children.set(id, new Set());
-        children.get(id)!.add(key(repo, row.issue));
+        children.get(id)!.add(child);
+        if (
+          open.length === 1 &&
+          id !== child &&
+          row.decision !== "incomplete dependencies"
+        ) {
+          if (!last.has(id)) last.set(id, new Set());
+          last.get(id)!.add(child);
+        }
       }
+    }
   }
   const descendants = new Map<string, Set<string>>();
   for (const [id, edges] of children) {
@@ -70,7 +97,7 @@ export function dependencyGraph(observations: Map<string, Scan>) {
     seen.delete(id);
     descendants.set(id, seen);
   }
-  return { children, descendants };
+  return { children, descendants, last };
 }
 export function updateImpact(q: Queue) {
   const { descendants } = dependencyGraph(scans(q));
@@ -133,6 +160,7 @@ const retryable = `SELECT d.job,d.updated,d.project FROM deliveries d JOIN jobs 
  AND NOT EXISTS (SELECT 1 FROM paused_projects WHERE project=d.project)
  AND EXISTS (SELECT 1 FROM controls meta, json_each(meta.value,'$.scan.items') item
  WHERE meta.name='intake:'||d.project AND json_extract(item.value,'$.issue')=json_extract(j.task,'$.issue')
+ AND json_extract(item.value,'$.outside') IS NULL AND json_extract(item.value,'$.decision')!='Outside the Ready queue'
  AND json_extract(item.value,'$.closed') IS NULL AND json_extract(item.value,'$.decision') NOT LIKE 'blocked by %'
  AND json_extract(item.value,'$.decision')!='incomplete dependencies')
  AND EXISTS (SELECT 1 FROM events e WHERE e.job=d.job AND e.time>=d.updated AND e.detail IN
@@ -153,13 +181,48 @@ export function retryReconciliation(q: Queue, job: string, updated: number) {
   });
 }
 
-type Entry = {
+// For display only. Follow host-recorded links within one project. Old manual
+// builds predate the issue field and used the same prefix recognized by intake.
+export function assignmentIssues(q: Queue) {
+  const jobs = q.db
+    .prepare(
+      `SELECT j.id,j.project,
+    coalesce(json_extract(j.task,'$.issue'),json_extract(j.task,'$.brief.issue')) issue,
+    json_extract(j.task,'$.manual') manual,json_extract(j.task,'$.kind') kind,
+    coalesce(json_extract(j.task,'$.subject'),json_extract(j.task,'$.parent')) subject,
+    i.previous,d.root FROM jobs j LEFT JOIN integrations i ON i.job=j.id
+    LEFT JOIN deliveries d ON d.job=j.id`,
+    )
+    .all();
+  const byId = new Map(jobs.map((j) => [j.id, j]));
+  const result = new Map<string, number>();
+  for (const job of jobs) {
+    const seen = new Set();
+    const pending = [job];
+    while (pending.length) {
+      const j = pending.pop()!;
+      if (seen.has(j.id) || j.project !== job.project) continue;
+      seen.add(j.id);
+      const prefix = j.project + "-";
+      const legacy =
+        j.manual === 1 && j.kind === "build" && String(j.id).startsWith(prefix)
+          ? /^([1-9]\d*)-/.exec(String(j.id).slice(prefix.length))?.[1]
+          : undefined;
+      const issue = Number(j.issue ?? legacy);
+      if (Number.isSafeInteger(issue) && issue > 0) {
+        result.set(String(job.id), issue);
+        break;
+      }
+      for (const ref of [j.root, j.previous, j.subject]) {
+        const parent = byId.get(ref);
+        if (parent) pending.push(parent);
+      }
+    }
+  }
+  return result;
+}
+type Entry = Item & {
   project: string;
-  issue: number;
-  title: string;
-  decision: string;
-  dependencies: Item["dependencies"];
-  closed?: boolean;
   reference?: boolean;
 };
 const activeStages: Record<string, string> = {
@@ -188,9 +251,12 @@ export function issueStatus(
   intake: boolean,
   delivery: boolean,
   waits: Map<string, string>,
+  links = assignmentIssues(q),
+  notes: Handoff[] = [],
+  hasReport: (id: string) => boolean = () => false,
 ) {
   const observed = scans(q);
-  const { children, descendants } = dependencyGraph(observed);
+  const { children, descendants, last } = dependencyGraph(observed);
   const entries = new Map<string, Entry>();
   const retry = new Set(
     q.db
@@ -222,21 +288,22 @@ export function issueStatus(
   const jobs = q.db
     .prepare(
       `SELECT j.id,j.project,j.status,j.started,j.ended,j.reason,json_extract(j.task,'$.base') base,
- coalesce(json_extract(j.task,'$.issue'),json_extract(j.task,'$.brief.issue'),json_extract(s.task,'$.issue'),json_extract(s.task,'$.brief.issue')) issue,
+ coalesce(json_extract(j.task,'$.parent'),json_extract(j.task,'$.subject')) subject,
+ p.decision AS verdict,
  coalesce(json_extract(j.task,'$.specialist'),json_extract(j.task,'$.kind')) role,
  v.head revision,v.pr linked,(SELECT json_group_array(json_object('id',x.id,'kind',x.kind)) FROM discussion x WHERE x.root=v.root AND x.head=v.head AND x.outcome='published') notes,
  d.stage,d.root,d.pr,d.updated,d.attempt,b.due,b.turns,c.files,e.value AS effort
- FROM jobs j LEFT JOIN jobs s ON s.id=json_extract(j.task,'$.subject')
+ FROM jobs j LEFT JOIN panel_results p ON p.job=j.id
  LEFT JOIN revisions v ON v.job=coalesce(json_extract(j.task,'$.parent'),json_extract(j.task,'$.subject'),j.id)
  LEFT JOIN controls e ON e.name='effort:'||j.id
  LEFT JOIN deliveries d ON d.job=j.id LEFT JOIN refresh_budget b ON b.root=d.root LEFT JOIN refresh_conflicts c ON c.job=j.id
- WHERE issue IS NOT NULL ORDER BY j.rowid DESC`,
+ WHERE j.id IN (SELECT value FROM json_each(?)) ORDER BY j.rowid DESC`,
     )
-    .all();
+    .all(JSON.stringify([...links.keys()]));
   const history = new Map<string, typeof jobs>();
   for (const j of jobs) {
     const project = String(j.project),
-      issue = Number(j.issue);
+      issue = links.get(String(j.id))!;
     const id = key(spec(project).repository, issue);
     if (!history.has(id)) history.set(id, []);
     history.get(id)!.push(j);
@@ -272,19 +339,37 @@ export function issueStatus(
       .all()
       .map((n) => [n.job, n.detail]),
   );
+  const actionable = new Set<string>();
+  for (const [id, item] of entries) {
+    if (!item.outside && !item.reference && !item.closed) actionable.add(id);
+  }
+  // A backlog item by itself is not a request for a decision. Include it
+  // when it is an upstream prerequisite of approved work.
+  for (const id of actionable) {
+    for (const edge of entries.get(id)?.dependencies ?? [])
+      if (!edge.closed) actionable.add(key(edge.repository, edge.issue));
+  }
   return [...entries]
     .map(([id, row]) => {
       const { project, issue, title, decision } = row;
       const scan = observed.get(project);
       const runs = history.get(id) ?? [];
+      const current = runs.filter(
+        (r) =>
+          r.stage &&
+          !["superseded", "closed", "merged"].includes(String(r.stage)),
+      );
       const j =
+        current.find((r) => r.stage !== "local") ??
         runs.find(
-          (j) =>
-            j.stage &&
-            !["superseded", "closed", "merged", "local"].includes(
-              String(j.stage),
+          (r) =>
+            r.role === "build" &&
+            ["queued", "running", "verifying", "waiting", "review"].includes(
+              String(r.status),
             ),
-        ) ?? runs.find((j) => j.role === "build");
+        ) ??
+        current[0] ??
+        runs.find((r) => r.role === "build");
       const blocked = row.dependencies
         .filter((r) => !r.closed)
         .map((r) => key(r.repository, r.issue));
@@ -293,10 +378,30 @@ export function issueStatus(
       let status = stage,
         reason = activeStages[stage] ?? decision,
         action = "Automatic",
+        category = "",
+        detail = "",
         manual = false;
+      const evidence: {
+        id: string;
+        role: string;
+        outcome: string;
+        report: boolean;
+      }[] = [];
+      const notice = String(notices.get(j?.id ?? null) ?? "");
+      const failure = String(j?.reason ?? "").replace(
+        /^See data\/runs\/.*/,
+        "",
+      );
       const stale =
         !!scan?.error ||
         (!!scan && scan.next > 0 && now > scan.next + 4 * 60000);
+      const canRetry =
+        stage === "held" &&
+        !paused &&
+        delivery &&
+        !row.reference &&
+        !row.outside &&
+        retry.has(j?.id ?? null);
       if (row.closed || stage === "merged" || stage === "closed") {
         status = row.closed ? "closed" : stage;
         reason = row.closed ? "Closed on GitHub" : "Delivery " + stage;
@@ -309,32 +414,87 @@ export function issueStatus(
             : blocked.length
               ? "Waiting for dependencies"
               : "Waiting for GitHub";
-        action = "Automatic when clear";
+        action = row.outside
+          ? "Complete prerequisites, then check readiness"
+          : "Automatic when clear";
+        if (decision === "incomplete dependencies") {
+          manual = actionable.has(id);
+          category = "Investigation";
+          action = "Check dependencies on GitHub";
+        }
       } else if (
         stage === "held" ||
         stage === "local" ||
         stage === "image-wait"
       ) {
         manual = true;
-        const hold = notices.get(j!.id);
-        reason = String(
-          hold && !String(hold).startsWith("Worker blocked or failed")
-            ? hold
-            : (j!.reason ?? hold ?? "Inspect run history"),
-        );
-        if (retry.has(j!.id))
+        const builds = current.length ? current : [j!];
+        const ids = builds.map((b) => String(b.id));
+        for (const b of builds) {
+          for (const run of [
+            b,
+            ...runs.filter(
+              (r) =>
+                r.subject === b.id &&
+                (r.role === "review" ||
+                  r.status === "held" ||
+                  r.verdict === "repair"),
+            ),
+          ]) {
+            const report = hasReport(String(run.id));
+            if (run.role === "review" && !report && !run.verdict) continue;
+            evidence.push({
+              id: String(run.id),
+              role: String(run.role),
+              outcome: String(run.verdict ?? run.stage ?? run.status),
+              report,
+            });
+          }
+        }
+        reason =
+          [failure, notice]
+            .filter(
+              (s) =>
+                s && !/^(Worker blocked or failed|Job held\. Inspect)/.test(s),
+            )
+            .join(" · ") || "Inspect run history";
+        if (
+          stage === "local" &&
+          current.length > 1 &&
+          current.every((b) => b.stage === "local")
+        )
+          reason =
+            current.length + " reviewed local patches awaiting integration";
+        if (canRetry) {
           reason =
             "Main moved during review. " +
             (reason.includes("Conflict")
               ? "Patch conflict after " + j!.attempt + " code repairs."
               : reason);
-        action =
-          retry.has(j!.id) &&
-          !row.reference &&
-          decision !== "Outside the Ready queue" &&
-          delivery
-            ? "Retry reconciliation"
-            : "Operator review";
+          category = "Engineering";
+          action = "Retry reconciliation";
+        } else {
+          ({ category, action, detail } = guidance(
+            stage,
+            reason,
+            builds.some((b) => !!b.pr),
+            ids,
+            builds.every((b) => (b.stage ?? b.status) === stage) ? notes : [],
+          ));
+        }
+      } else if (
+        stage === "superseded" &&
+        !row.reference &&
+        !row.outside &&
+        decision !== "Tracked locally"
+      ) {
+        manual = true;
+        category = "Investigation";
+        reason =
+          "Earlier work was superseded. Intake still sees the assignment.";
+        action = "Check replacement work";
+        detail =
+          "Check the replacement branch, remaining requirements and current owner before starting another build.";
       } else if (j) {
         if (j.files && stage === "repairing") {
           status = "resolving";
@@ -353,8 +513,17 @@ export function issueStatus(
           reason = "Waiting for main to settle";
         if (j.stage && !delivery) {
           action = "Delivery paused";
+          category = "Investigation";
           manual = true;
         }
+      } else if (row.outside || row.reference) {
+        status = "outside";
+        manual = actionable.has(id);
+        category = manual ? "Decision" : "";
+        action = manual ? "Decide readiness" : "Outside intake";
+        detail = manual
+          ? "This prerequisite affects approved work. Check its scope and approval on GitHub before changing readiness."
+          : "";
       } else if (
         /^(already tracked|Waiting|queued|eligible|unable)/.test(decision)
       ) {
@@ -362,13 +531,21 @@ export function issueStatus(
       } else {
         status = "ineligible";
         manual = true;
-        action = row.reference ? "Check readiness" : "Operator review";
+        ({ category, action, detail } = guidance(
+          status,
+          reason,
+          false,
+          [],
+          [],
+        ));
       }
       if (
         action !== "Complete" &&
+        (manual || (status !== "outside" && status !== "blocked")) &&
         (paused || q.paused(project) || (!intake && !j))
       ) {
         manual = true;
+        category = "Investigation";
         action = paused
           ? "Supervisor paused"
           : q.paused(project)
@@ -383,6 +560,11 @@ export function issueStatus(
         status,
         reason,
         action,
+        category,
+        detail,
+        evidence,
+        outside: row.outside,
+        last: [...(last.get(id) ?? [])],
         manual,
         blocked,
         dependencies: row.dependencies.map((r) => key(r.repository, r.issue)),
@@ -393,22 +575,15 @@ export function issueStatus(
         stale,
         error: scan?.error,
         pr: j?.pr,
+        matchingPr:
+          Number(/^existing pull request #(\d+)/.exec(decision)?.[1]) || null,
         base: j?.base,
         branch: spec(project).branch,
         repairs: j?.attempt,
         turns: j?.turns,
         due: j?.due,
         updated: j?.updated,
-        retry:
-          status === "held" &&
-          !row.reference &&
-          decision !== "Outside the Ready queue" &&
-          !paused &&
-          delivery &&
-          j &&
-          retry.has(j.id)
-            ? j.id
-            : null,
+        retry: canRetry && status === "held" ? j!.id : null,
         files: j?.files ? JSON.parse(String(j.files)) : [],
         runs: runs.slice(0, 30).map((r) => ({
           id: r.id,

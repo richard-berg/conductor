@@ -370,6 +370,7 @@
     #issues h2 {
       margin: 0 auto 0 0;
     }
+    #issueCategory,
     #issueSearch {
       font: inherit;
       font-size: 14px;
@@ -379,6 +380,28 @@
       border-radius: 6px;
       padding: 8px 10px;
       width: min(310px, 100%);
+    }
+    #issueCategory {
+      width: auto;
+      max-width: 100%;
+    }
+    #issues .engineering {
+      color: #7edac6;
+    }
+    #issues .decision {
+      color: #ffc37e;
+    }
+    #issues .investigation {
+      color: #a9cfff;
+    }
+    .issueBody .guidance {
+      max-width: 95ch;
+      margin: 6px 0 10px;
+    }
+    .issueBody .evidence {
+      list-style: none;
+      padding: 0;
+      margin: 8px 0;
     }
     #issueRows article {
       border-top: 1px solid #2b4150;
@@ -608,6 +631,12 @@
         <button id="needsAttention" aria-pressed="false">
           Needs attention
         </button>
+        <select id="issueCategory" aria-label="Type of attention" hidden>
+          <option value="">All actions</option>
+          <option>Engineering</option>
+          <option>Decision</option>
+          <option>Investigation</option>
+        </select>
         <input
           type="search"
           id="issueSearch"

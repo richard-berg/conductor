@@ -10,10 +10,12 @@ function projectIssues(nonce, repaint, reload) {
     histories = new Set();
   const size = 10;
   let page = 0,
-    attention = false,
+    attention =
+      new URLSearchParams(location.hash.slice(1)).get("attention") === "1",
     rows = [],
     names = [];
   const search = $("issueSearch");
+  const category = $("issueCategory");
   const time = (ms) => (ms ? new Date(ms).toLocaleString() : "pending");
   const show = (p) => !hidden.has(p);
   function change() {
@@ -34,6 +36,11 @@ function projectIssues(nonce, repaint, reload) {
   };
   $("needsAttention").onclick = () => {
     attention = !attention;
+    category.value = "";
+    page = 0;
+    paint();
+  };
+  category.onchange = () => {
     page = 0;
     paint();
   };
@@ -61,7 +68,18 @@ function projectIssues(nonce, repaint, reload) {
         (!(number[1] || number[2]) ||
           [repoFor(r.project), r.project].includes(number[1] || number[2]))
       );
-    const text = [r.id, r.title, r.status, r.reason, r.action, ...r.blocked]
+    const text = [
+      r.id,
+      r.title,
+      r.status,
+      r.reason,
+      r.action,
+      r.category,
+      r.detail,
+      r.outside,
+      ...r.evidence.map((e) => e.id),
+      ...r.blocked,
+    ]
       .join(" ")
       .toLowerCase();
     return q.split(/\s+/).every((word) => text.includes(word));
@@ -93,13 +111,45 @@ function projectIssues(nonce, repaint, reload) {
     };
     line(
       github.link(repo, "Open #" + r.issue, "issues", r.issue),
-      r.pr ? " · " : " · No PR",
+      r.pr || r.matchingPr ? " · " : " · No recorded PR",
       r.pr ? github.link(repo, "PR #" + r.pr, "pull", r.pr) : "",
+      r.matchingPr
+        ? github.link(
+            repo,
+            "Intake match · PR #" + r.matchingPr,
+            "pull",
+            r.matchingPr,
+          )
+        : "",
+      r.outside ? " · " + r.outside + " · Outside intake" : "",
     );
+    if (r.detail) box.append(el("p", r.detail, "guidance"));
+    if (r.evidence.length) {
+      const list = el("ul", null, "evidence");
+      for (const item of r.evidence) {
+        const li = el("li", item.role + " · " + item.outcome + " · ");
+        if (item.report) {
+          const a = el("a", "Read report");
+          a.href = "/run-report/" + encodeURIComponent(item.id);
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+          a.setAttribute(
+            "aria-label",
+            "Read " + item.role + " report for " + item.id,
+          );
+          li.append(a, " · ");
+        }
+        li.append(el("code", "data/runs/" + item.id + "/"));
+        list.append(li);
+      }
+      box.append(list);
+    }
     if (r.dependencies.length)
       line("Depends on ", ...r.dependencies.map((id) => jump(id, r)));
     if (r.unblocks.length)
       line("Directly blocks ", ...r.unblocks.map((id) => jump(id, r)));
+    if (r.last.length)
+      line("Last open dependency for ", ...r.last.map((id) => jump(id, r)));
     if (r.at || r.error)
       line(
         el(
@@ -223,12 +273,17 @@ function projectIssues(nonce, repaint, reload) {
     );
     if (r.blocked.length)
       why.append(" ", ...r.blocked.map((id) => jump(id, r)));
-    action.append(el("small", "Next action"), r.action);
+    action.append(
+      el("small", r.category || "Next action", r.category.toLowerCase()),
+      r.action,
+    );
     const impact = el("div");
     impact.append(
       el("small", "Downstream"),
       r.impact ? String(r.impact) + " affected" : "—",
     );
+    if (r.last.length)
+      impact.append(el("small", "Last blocker for " + r.last.length));
     grid.append(title, why, action, impact);
     box.append(grid);
     if (open) box.append(body(r));
@@ -238,7 +293,13 @@ function projectIssues(nonce, repaint, reload) {
     const count = rows.filter((r) => r.manual).length;
     $("needsAttention").textContent = "Needs attention · " + count;
     $("needsAttention").setAttribute("aria-pressed", String(attention));
-    const filtered = rows.filter((r) => (!attention || r.manual) && matches(r));
+    category.hidden = !attention;
+    const filtered = rows.filter(
+      (r) =>
+        (!attention ||
+          (r.manual && (!category.value || r.category === category.value))) &&
+        matches(r),
+    );
     page = Math.min(page, Math.max(0, Math.ceil(filtered.length / size) - 1));
     const start = page * size,
       items = filtered.slice(start, start + size);
@@ -258,6 +319,11 @@ function projectIssues(nonce, repaint, reload) {
             ),
           ]),
     );
+    if (!items.length && attention && rows.some(matches)) {
+      const reveal = el("button", "Show matches outside this filter");
+      reveal.onclick = () => $("needsAttention").click();
+      $("issueRows").firstChild.append(" ", reveal);
+    }
     $("issuePrev").disabled = page === 0;
     $("issueNext").disabled = start + size >= filtered.length;
     $("issueCount").textContent =

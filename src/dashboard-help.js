@@ -25,6 +25,11 @@ const dashboardHelp = (() => {
       "Changes with a recorded GitHub pull request (PR), newest update first. Unfinished deliveries stay visible regardless of age. Head is the proposed commit. GitHub shows the last observed remote state, marked stale for held requests after two minutes without a check.",
       "Compare local progress with GitHub before reviewing, repairing or merging a branch.",
     ],
+    "Review history": [
+      "Latest 500",
+      "Published revisions and recorded discussion entries, newest revisions first.",
+      "Follow a change to the commit or review finding that prompted a correction.",
+    ],
     "Changes without a recorded PR": [
       "Window + open",
       "Changes with no recorded pull request, including unfinished work of any age and local or superseded results updated in the window.",

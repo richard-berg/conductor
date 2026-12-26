@@ -92,6 +92,10 @@ type BoardItem = {
   };
 };
 export function boardRows(project: Project, items: BoardItem[]) {
+  return observedRows(project, items).filter((r) => !r.Outside);
+}
+// Preserve the entire dependency graph without enlarging the approved queue.
+export function observedRows(project: Project, items: BoardItem[]) {
   const unlocks = new Map<number, number>();
   for (const { content: c, isArchived } of items) {
     if (
@@ -112,8 +116,6 @@ export function boardRows(project: Project, items: BoardItem[]) {
     .flatMap(({ isArchived, status, executor, priority, content }) => {
       if (
         isArchived ||
-        status?.name !== "Ready" ||
-        executor?.name !== "Agent" ||
         content?.state !== "OPEN" ||
         content.repository.nameWithOwner !== "richard-berg/" + project
       )
@@ -122,6 +124,12 @@ export function boardRows(project: Project, items: BoardItem[]) {
       return [
         {
           Issue: content.number,
+          Outside:
+            status?.name === "Ready" && executor?.name === "Agent"
+              ? ""
+              : [status?.name || "No status", executor?.name]
+                  .filter(Boolean)
+                  .join(" · "),
           Title: content.title,
           Priority: priority?.name ?? "",
           Unlocks: unlocks.get(content.number) ?? 0,
@@ -164,6 +172,9 @@ export function boardPriority(row: { Priority: string; Unlocks?: number }) {
   return (row.Unlocks ?? 0) > 0 ? Math.max(1, rank - 1) : rank;
 }
 export function boardQueue(project: Project, board: number) {
+  return boardOverview(project, board).filter((r) => !r.Outside);
+}
+export function boardOverview(project: Project, board: number) {
   if (!board) {
     // A Ready label is the approval signal for repositories without a project board.
     const pages = JSON.parse(
@@ -175,17 +186,31 @@ export function boardQueue(project: Project, board: number) {
         "-F",
         "repo=" + project,
         "-f",
-        'query=query($repo:String!, $endCursor:String){repository(owner:"richard-berg",name:$repo){issues(first:50,after:$endCursor,states:OPEN,labels:["ready"]){pageInfo{hasNextPage endCursor} nodes{number title state repository{nameWithOwner} blockedBy(first:50){totalCount nodes{number title state repository{nameWithOwner}}}}}}}',
+        'query=query($repo:String!, $endCursor:String){repository(owner:"richard-berg",name:$repo){issues(first:50,after:$endCursor,states:OPEN){pageInfo{hasNextPage endCursor} nodes{number title state repository{nameWithOwner} labels(first:100){nodes{name}} blockedBy(first:50){totalCount nodes{number title state repository{nameWithOwner}}}}}}}',
       ]),
     );
-    return boardRows(
+    return observedRows(
       project,
       pages.flatMap(
         (page: {
-          data: { repository: { issues: { nodes: BoardItem["content"][] } } };
+          data: {
+            repository: {
+              issues: {
+                nodes: (BoardItem["content"] & {
+                  labels: { nodes: { name: string }[] };
+                })[];
+              };
+            };
+          };
         }) =>
           page.data.repository.issues.nodes.map((content) => ({
-            status: { name: "Ready" },
+            status: {
+              name: content.labels.nodes.some(
+                (l) => l.name.toLowerCase() === "ready",
+              )
+                ? "Ready"
+                : "Missing Ready label",
+            },
             executor: { name: "Agent" },
             content,
           })),
@@ -204,7 +229,7 @@ export function boardQueue(project: Project, board: number) {
       "number=" + board,
     ]),
   );
-  return boardRows(
+  return observedRows(
     project,
     pages.flatMap(
       (page: {

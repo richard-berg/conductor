@@ -509,10 +509,45 @@ On [Project status](http://127.0.0.1:43127/projects), select the projects to
 show. The browser remembers that choice across reloads. Use the separate
 pause buttons to change dispatch. Search by issue number, URL or title.
 Expand a row to see the last intake, dependencies, recent runs, PR and repair
-counts. Follow a dependency to see its own blockers. **Needs attention**
-shows operator actions first by the number of distinct downstream issues.
-Counts cover known open edges in the latest intake. A failed board read
-keeps the previous snapshot marked stale.
+counts. Follow the dependency buttons through blocked trackers and backlog
+items to the work you can act on. **Last open dependency for** lists issues
+whose final known blocker would clear on completion. Each downstream issue
+counts once, even if several paths reach it. Coverage includes open,
+unarchived board issues and open issues in label-based projects. A failed
+board read keeps the previous snapshot marked stale. Status, executor and
+label requirements for automatic dispatch still apply.
+
+Open [Needs attention](http://127.0.0.1:43127/projects#attention=1) for
+actions ranked by downstream impact. Filter by **Engineering** for repairs
+and verification, **Decision** for approval and scope questions, or
+**Investigation** for unclear failures and competing PRs. A blocked tracker
+normally appears under its actionable prerequisite. Clear the filter to
+search the full board. Expand a hold to read the current build and review
+reports. Reports are untrusted plain text served locally. Check the run
+directory for logs and patch files. The dashboard follows legacy manual
+assignment IDs, replay history and reviewer links within each project.
+
+Record a prior operator decision in the private file
+`data/manifests/operator-queue.json` when generic guidance misses a
+project-specific next step. Use an array of entries like this one.
+
+```json
+[
+  {
+    "stage": "local",
+    "jobs": ["example-bootstrap", "example-stack"],
+    "category": "Engineering",
+    "action": "Verify the combined patches",
+    "detail": "Run the approved disposable integration checks on current main."
+  }
+]
+```
+
+Use the current build IDs for all outstanding patches on the issue and a
+common stage of `local` or `held`. Choose one of the three categories above.
+Keep the action within 100 characters and the detail within 1,200. Notes
+appear only for matching unpublished work and never authorize execution,
+publication or merge. Invalid entries fall back to the default guidance.
 
 Conductor retries a moving base with a delay of up to five minutes. Clean
 and three-way replays repeat verification and review. For unpublished

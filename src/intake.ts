@@ -11,7 +11,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { data, root, run, env } from "./host.ts";
-import { boardQueue, boardPriority } from "./projects.ts";
+import { boardQueue, boardOverview, boardPriority } from "./projects.ts";
 import {
   checkTask,
   creates,
@@ -26,7 +26,7 @@ export const intakeFlag = join(data, "board-builds");
 const owner = "richard-berg";
 type Row = Omit<
   ReturnType<typeof boardQueue>[number],
-  "Unlocks" | "Dependencies"
+  "Unlocks" | "Dependencies" | "Outside"
 > & {
   Unlocks?: number;
 };
@@ -133,16 +133,30 @@ export function planIssue(
     "i",
   );
   const branch = new RegExp("(^|\\D)" + i.number + "(\\D|$)");
-  if (
-    i.closedByPullRequestsReferences.totalCount !== 0 ||
-    prs.some(
-      (p) =>
-        ref.test(p.title + "\n" + p.body) ||
-        branch.test(p.headRefName) ||
-        p.title === i.title,
-    )
-  )
-    return "existing pull request";
+  const linked = i.closedByPullRequestsReferences;
+  if (linked.totalCount !== 0) {
+    const number = linked.nodes?.[0]?.number;
+    return number
+      ? "existing pull request #" + number + " (closing link)"
+      : "existing pull request";
+  }
+  const match = prs.find(
+    (p) =>
+      ref.test(p.title + "\n" + p.body) ||
+      branch.test(p.headRefName) ||
+      p.title === i.title,
+  );
+  if (match) {
+    const why =
+      match.title === i.title
+        ? "same title"
+        : branch.test(match.headRefName)
+          ? "branch name"
+          : "text reference";
+    return match.number
+      ? "existing pull request #" + match.number + " (" + why + ")"
+      : "existing pull request";
+  }
   const labels = i.labels.nodes.map((l) => l.name).sort();
   if (i.labels.totalCount !== labels.length) return "incomplete labels";
   if (
@@ -596,16 +610,17 @@ export function intake(q: Queue, active?: () => boolean) {
       active &&
       q.db
         .prepare(
-          "SELECT 1 FROM controls WHERE name=? AND json_type(value,'$.scan')='object' AND json_extract(value,'$.next')>?",
+          "SELECT 1 FROM controls WHERE name=? AND json_extract(value,'$.scan.fullBoard')=1 AND json_extract(value,'$.next')>?",
         )
         .get("intake:" + project, Date.now())
     )
       continue;
     let stage = "board",
       boardRead = false;
-    let candidates: ReturnType<typeof boardQueue> = [];
+    let observed: ReturnType<typeof boardOverview> = [];
     try {
-      candidates = boardQueue(project, board);
+      observed = boardOverview(project, board);
+      const candidates = observed.filter((r) => !r.Outside);
       boardRead = true;
       for (const r of candidates)
         if (r.BlockedBy)
@@ -673,7 +688,7 @@ export function intake(q: Queue, active?: () => boolean) {
       let historical: ReturnType<typeof heldIssues> = [];
       if (boardRead) {
         try {
-          historical = heldIssues(q, project, candidates);
+          historical = heldIssues(q, project, observed);
         } catch {
           result.push({ project, decision: "unable to confirm held issues" });
         }
@@ -683,7 +698,7 @@ export function intake(q: Queue, active?: () => boolean) {
         project,
         result.filter((r) => r.project === project),
         Date.now(),
-        candidates,
+        observed,
         historical,
       );
     }
