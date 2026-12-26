@@ -1,6 +1,7 @@
 import { isolatedEngine, autonomy, observer } from "./registry.ts";
 import { checkPilot, pilotProject } from "./pilot-scope.ts";
 import { discoveryAllowed, maintenanceBlock } from "./scope.ts";
+import { capacityOrder } from "./capacity.ts";
 import { conflicts } from "./risk.ts";
 import { DatabaseSync } from "node:sqlite";
 import {
@@ -567,8 +568,11 @@ export class Queue {
             j.rowid`,
       )
       .all();
-    for (const row of queued) {
-      const t: Task = JSON.parse(String(row.task));
+    for (const t of capacityOrder(
+      this,
+      queued.map((row) => JSON.parse(String(row.task)) as Task),
+      now,
+    )) {
       if (!preview) checkTask(t);
       if (onlyJob !== undefined && t.id !== onlyJob) continue;
       if (t.kind === "build" && readyBuilds && !readyBuilds.has(t.id)) continue;
@@ -641,12 +645,6 @@ export class Queue {
           ).length >= 2
         )
           return "Project build limit";
-        if (
-          running.filter(
-            (a, i) => a.kind === t.kind && busy[i]?.status === "running",
-          ).length >= (t.kind === "build" ? 3 : 2)
-        )
-          return "Role limit";
         if (full) return "Worker limit";
       };
       const wait = blocked();

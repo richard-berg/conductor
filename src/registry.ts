@@ -31,6 +31,7 @@ export type Entry = {
   mode: "observe" | "active";
   autonomy?: Autonomy;
   maintenance?: Maintenance;
+  maintenanceWeight?: number;
   productGoal?: string;
   board: number;
   minimumTests: number;
@@ -68,7 +69,7 @@ function strings(value: unknown): value is string[] {
   );
 }
 const fields =
-  "repository branch folder adapter verification legacy mode autonomy maintenance productGoal board minimumTests checks watch focus guidance automaticDelivery".split(
+  "repository branch folder adapter verification legacy mode autonomy maintenance maintenanceWeight productGoal board minimumTests checks watch focus guidance automaticDelivery".split(
     " ",
   );
 export function validateConfig(name: string, raw: unknown): Entry {
@@ -105,6 +106,12 @@ export function validateConfig(name: string, raw: unknown): Entry {
       !["directed", "managed", "autonomous"].includes(p.autonomy)) ||
     (p.maintenance !== undefined &&
       !["off", "report", "automatic"].includes(p.maintenance)) ||
+    (p.maintenanceWeight !== undefined &&
+      !(
+        Number.isFinite(p.maintenanceWeight) &&
+        p.maintenanceWeight > 0 &&
+        p.maintenanceWeight < 1
+      )) ||
     (p.productGoal !== undefined && typeof p.productGoal !== "string") ||
     (p.autonomy === "autonomous" && !p.productGoal?.trim()) ||
     typeof p.automaticDelivery !== "boolean" ||
