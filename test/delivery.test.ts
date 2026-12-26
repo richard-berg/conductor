@@ -691,6 +691,11 @@ test("only pre-sync inspection may use the previous recorded PR pin, with an ind
   assert.equal(inspect(next, api, base).head.sha, head);
   assert.throws(() => inspect(next, api));
   assert.throws(() => inspect(next, api, head));
+  const imported = { ...next, recordedBase: base };
+  assert.equal(inspect(imported, api, head).head.sha, head);
+  assert.throws(() => inspect(imported, api));
+  assert.throws(() => inspect(imported, endpoint(remote), head));
+  assert.throws(() => merge(imported, api));
   assert.throws(() => inspect(next, endpoint(remote), base));
   assert.throws(() => inspect({ ...next, head: base }, api, base));
   assert.throws(() => merge(next, api));

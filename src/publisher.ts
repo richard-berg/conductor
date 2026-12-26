@@ -162,6 +162,7 @@ export type Target = {
   initialBase?: string;
   issue?: number;
   reference?: number;
+  recordedBase?: string;
   copy?: Publication;
   legacyOwner?: true;
   draft?: boolean;
@@ -330,7 +331,8 @@ export function inspect(t: Target, api: Endpoint, previousBase?: string) {
   if (
     previousBase &&
     previousBase !== t.base &&
-    p.base.sha === previousBase &&
+    (p.base.sha === previousBase ||
+      (t.recordedBase && p.base.sha === t.recordedBase)) &&
     t.initialBase
   ) {
     if (
@@ -338,7 +340,7 @@ export function inspect(t: Target, api: Endpoint, previousBase?: string) {
         .sha !== t.base
     )
       throw Error("Main advanced during reconciliation");
-    assertPull({ ...t, base: previousBase }, p);
+    assertPull({ ...t, base: p.base.sha }, p);
   } else assertPull(t, p);
   const commit = api<{ tree: { sha: string } }>("git/commits/" + t.head);
   if (

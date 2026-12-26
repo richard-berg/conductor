@@ -142,6 +142,11 @@ export function target(q: Queue, t: Task, f: Flow): Target {
       JSON.stringify([f.project, f.pr, f.branch, operator])
   )
     result.legacyOwner = true;
+  // An imported historical head may have targeted a newer main when
+  // its PR was created. This pin is only valid for this exact revision.
+  const recorded = f.head && control(q, "pr-base:" + f.root + ":" + f.head);
+  if (recorded && /^[a-f0-9]{40}$/.test(recorded))
+    result.recordedBase = recorded;
   const reference = Number(control(q, "reference:" + f.root));
   if (Number.isSafeInteger(reference) && reference > 0 && !result.issue)
     result.reference = reference;
@@ -1357,12 +1362,20 @@ export function poll(q: Queue, t: Task, f: Flow, active: () => boolean) {
     // GitHub keeps the recorded base on a stale or conflicting PR. Pauses
     // and review requests remain valid, but approvals and repairs still
     // require the independently verified current main in ingestFeedback.
-    if (tip !== currentBase && currentBase !== t.base)
+    if (
+      tip !== currentBase &&
+      currentBase !== t.base &&
+      currentBase !== dest.recordedBase
+    )
       throw Error("Unexpected PR base");
     ingestFeedback(q, t, f, dest, tip, Number(rev.created), fresh, active);
   }
   if (control(q, "pr-notice:" + f.root)) {
-    if (currentBase !== t.base && currentBase !== trustedTip(t.project))
+    if (
+      currentBase !== t.base &&
+      currentBase !== dest.recordedBase &&
+      currentBase !== trustedTip(t.project)
+    )
       throw Error("Unexpected PR base");
     sendNotice(q, { ...dest, base: currentBase }, api);
   }
