@@ -214,13 +214,16 @@ export function assertBoardCurrent(
     if (links.totalCount === 1 && links.nodes?.[0]?.number === own.pr)
       links.totalCount = 0;
   }
+  const tip = trustedTip(project);
+  if (task.base !== tip)
+    throw Error("Base changed. Reassess against latest main.");
   assertPlan(
     own
       ? { ...task, id: own.root, ...(task.parent ? { parent: own.root } : {}) }
       : task,
     planIssue(
       project,
-      trustedTip(project),
+      tip,
       row,
       i,
       pulls.filter((p) => !own?.pr || p.number !== own.pr),

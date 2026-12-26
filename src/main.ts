@@ -15,6 +15,12 @@ import {
   wakeRetries,
 } from "./preflight.ts";
 import { prepareRecovery } from "./recovery.ts";
+import {
+  conflictFiles,
+  retryConflict,
+  seedConflict,
+  deferRefresh,
+} from "./replay.ts";
 import { reconcile, adopt } from "./reconcile.ts";
 import { planned, registerGoal, strategize } from "./planner.ts";
 import {
@@ -115,6 +121,7 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
     decision: Decision | undefined;
   let phase = "checkout",
     launched = false;
+  const conflicts = conflictFiles(db, t.id);
   let warm: ReturnType<typeof prewarm> | undefined;
   const beat = () =>
     db.db
@@ -132,7 +139,7 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
       .filter(Boolean)
       .join("\n");
   try {
-    refreshBrief(db, t);
+    if (!conflicts) refreshBrief(db, t);
     if (!t.boardDigest) assertCurrent(t);
     checkout(t);
     const executeModel = async (worker?: string) => {
@@ -179,7 +186,7 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
         throw e;
       }
       if (worker) {
-        if (t.work) {
+        if (t.work && !conflicts) {
           const { edits } = JSON.parse(
             readFileSync(join(reports(t.id), "answer.json"), "utf8"),
           );
@@ -193,10 +200,15 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
           if (updated.changes !== 1) throw Error("Lost build reservation");
           Object.assign(t, bound);
         }
-        exportWorker(t, work(t.id), worker);
+        exportWorker(t, work(t.id), worker, conflicts);
       }
     };
-    if (t.kind === "build") await inWorker(t, executeModel);
+    if (t.kind === "build")
+      await inWorker(
+        t,
+        executeModel,
+        conflicts ? seedConflict(db, t, conflicts) : [],
+      );
     else await executeModel();
     after = await probe(db.home(lane));
     if (!validReading(after, lane, Date.now()))
@@ -241,7 +253,12 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
       after,
       Date.now(),
       () => {
-        if (t.kind === "build") schedulePanel(db, t);
+        const pending =
+          conflicts &&
+          db.db
+            .prepare("SELECT value FROM controls WHERE name=?")
+            .get("correction:" + t.id);
+        if (t.kind === "build" && !pending) schedulePanel(db, t);
         if (t.planning && t.id.startsWith("scope-"))
           finishExtension(
             db,
@@ -258,6 +275,18 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
           decision,
           command !== "once" && deliveryEnabled(),
         );
+        if (pending) {
+          db.db
+            .prepare(
+              "UPDATE deliveries SET stage='repair',feedback=? WHERE job=? AND stage='review'",
+            )
+            .run(pending.value!, t.id);
+          db.db
+            .prepare(
+              "UPDATE jobs SET status='held',reason='Pending correction after conflict resolution' WHERE id=?",
+            )
+            .run(t.id);
+        }
       },
     );
     return t.id + " " + outcome;
@@ -290,6 +319,31 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
       () => {
         if (t.planning && t.id.startsWith("scope-")) finishExtension(db, t, "");
         if (
+          conflicts &&
+          phase === "verification" &&
+          !patch &&
+          command !== "once" &&
+          message.startsWith("Offline verification failed") &&
+          retryConflict(db, t, message)
+        )
+          return;
+        if (conflicts && !launched && message.startsWith("Base changed.")) {
+          const f = flow(db, t);
+          const source = db.db
+            .prepare("SELECT previous,digest FROM integrations WHERE job=?")
+            .get(t.id);
+          if (f && source && f.stage === "repairing" && !f.pr && !f.head) {
+            deferRefresh(db, f.root, Date.now());
+            db.db
+              .prepare(
+                "UPDATE deliveries SET job=?,digest=?,stage='refresh',feedback=NULL,updated=? WHERE job=?",
+              )
+              .run(source.previous!, source.digest!, Date.now(), t.id);
+            return;
+          }
+        }
+        if (
+          !conflicts &&
           !launched &&
           command !== "once" &&
           deferInfrastructure(db, t, message)
@@ -298,6 +352,10 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
         finishPanel(db, t, false);
         if (stale) {
           if (patch) onOutcome(db, t, "review", patch, undefined, true);
+          const owner = db.db
+            .prepare("SELECT root FROM deliveries WHERE job=?")
+            .get(t.subject ?? t.parent ?? t.id);
+          if (owner) deferRefresh(db, String(owner.root), Date.now());
           db.db
             .prepare(
               "UPDATE deliveries SET stage='refresh',updated=? WHERE job=? AND digest IS NOT NULL AND stage IN ('review','held')",

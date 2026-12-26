@@ -189,7 +189,8 @@ test("fresh pins retain scope and task authority but invalidate old identities",
   assert.deepEqual(next.paths, task.paths);
   assert.equal(next.base, tip);
   assert.throws(() => refreshed(next, tip));
-  assert.throws(() => refreshed({ ...next, generation: 3 }, base));
+  assert.equal(refreshed({ ...next, generation: 3 }, base).generation, 4);
+  assert.throws(() => refreshed({ ...next, generation: 12 }, base));
 });
 test("a branch refresh requires the previous PR head, new parent and approved tree", () => {
   const t: Target = {

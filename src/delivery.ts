@@ -1,3 +1,4 @@
+import { conflictFiles, deferRefresh } from "./replay.ts";
 import { spec } from "./registry.ts";
 import { discoveryAllowed } from "./scope.ts";
 import { kind } from "./report.ts";
@@ -132,6 +133,11 @@ export function buildContext(q: Queue, t: Task) {
   const f = flow(q, t);
   if (!f?.feedback) return "";
   if (f.stage !== "repairing") throw Error("Inactive repair");
+  if (conflictFiles(q, t.id))
+    return (
+      "Integration only. The host exports only the conflicting files. " +
+      f.feedback
+    );
   return (
     (f.attempt
       ? "Repair attempt " + f.attempt + " of 2."
@@ -700,6 +706,15 @@ export function advance(
         e instanceof Error
           ? e.message.split("\n")[0]!.slice(0, 140)
           : "Unknown failure";
+      if (
+        !writing &&
+        (live.stage === "publish" || live.stage === "ci") &&
+        /^(Base changed\.|Main advanced$)/.test(detail)
+      ) {
+        deferRefresh(q, live.root, Date.now());
+        stage(q, live, "refresh");
+        continue;
+      }
       stage(
         q,
         live,

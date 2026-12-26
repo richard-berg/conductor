@@ -179,7 +179,7 @@ export function checkTask(t: Task) {
     t.generation !== undefined &&
     (!Number.isSafeInteger(t.generation) ||
       t.generation < 1 ||
-      t.generation > 3 ||
+      t.generation > 12 ||
       !t.lineage ||
       !/^[-a-z0-9]{1,73}$/.test(t.lineage))
   )

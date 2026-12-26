@@ -34,6 +34,8 @@ export class Queue {
  CREATE TABLE IF NOT EXISTS pulses(id TEXT PRIMARY KEY,at INTEGER,phase TEXT,pid INTEGER);
  CREATE TABLE IF NOT EXISTS proposals(id TEXT PRIMARY KEY,project TEXT,base TEXT,plan TEXT,state TEXT,created INTEGER);
  CREATE TABLE IF NOT EXISTS paused_projects(project TEXT PRIMARY KEY);
+ CREATE TABLE IF NOT EXISTS refresh_budget(root TEXT PRIMARY KEY,started INTEGER NOT NULL,tries INTEGER NOT NULL,turns INTEGER NOT NULL,due INTEGER NOT NULL);
+ CREATE TABLE IF NOT EXISTS refresh_conflicts(job TEXT PRIMARY KEY,root TEXT NOT NULL,base TEXT NOT NULL,files TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS integrations(job TEXT PRIMARY KEY,previous TEXT,digest TEXT,mode TEXT);
  CREATE TABLE IF NOT EXISTS panel_results(job TEXT PRIMARY KEY,subject TEXT,role TEXT,decision TEXT,report TEXT);
  CREATE TABLE IF NOT EXISTS history(job TEXT,phase TEXT,at INTEGER);
@@ -721,7 +723,14 @@ export class Queue {
       this.record(t.id, status);
       this.event(t.id, status + " " + reason);
       transition?.();
-      if (status === "review" && t.kind === "build") this.requestReview(t);
+      if (
+        status === "review" &&
+        t.kind === "build" &&
+        !this.db
+          .prepare("SELECT 1 FROM deliveries WHERE job=? AND stage='repair'")
+          .get(t.id)
+      )
+        this.requestReview(t);
       if (t.kind === "review" && t.parent) {
         this.db
           .prepare(

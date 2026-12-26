@@ -109,9 +109,19 @@ export async function inWorker<T>(
   }
 }
 
-export function exportWorker(task: Task, cwd: string, id: string) {
+export function exportWorker(
+  task: Task,
+  cwd: string,
+  id: string,
+  files = task.paths,
+) {
   checkTask(task);
-  if (task.kind !== "build" || !/^[a-f0-9]{64}$/.test(id))
+  if (
+    task.kind !== "build" ||
+    !files.length ||
+    files.some((p) => !task.paths.includes(p)) ||
+    !/^[a-f0-9]{64}$/.test(id)
+  )
     throw Error("Expected a build worker");
   const folder = run("pwsh", [
     "-NoProfile",
@@ -120,7 +130,7 @@ export function exportWorker(task: Task, cwd: string, id: string) {
     "-Container",
     id,
     "-Files",
-    task.paths.join(","),
+    files.join(","),
     ...(task.manual || task.work ? ["-Manual"] : []),
   ]);
   if (
@@ -128,7 +138,7 @@ export function exportWorker(task: Task, cwd: string, id: string) {
     "conductor-" + task.project + ":" + task.base
   )
     throw Error("Worker revision mismatch");
-  const edits = task.paths.map((file) => {
+  const edits = files.map((file) => {
     const dest = sourceDestination(cwd, file, creates(task, file));
     const bytes = readFileSync(join(folder, file));
     return { dest, bytes, create: creates(task, file) };
