@@ -71,18 +71,64 @@ function references(q: Queue, keys: Set<string>, cards: Set<string>) {
     }),
   );
 }
-export function snapshot(q: Queue, now = Date.now()) {
-  const rows = (sql: string) => q.db.prepare(sql).all();
+function subscriptions(q: Queue, now: number) {
+  return q.db
+    .prepare(
+      `SELECT w.lane,w.reading,w.owner,m.verified,m.problem,r.enabled,
+     EXISTS(SELECT 1 FROM jobs WHERE lane=w.lane AND status='running') AS busy
+     FROM workers w LEFT JOIN meter_status m ON w.lane=m.lane LEFT JOIN native_routes r ON w.lane=r.lane ORDER BY w.lane`,
+    )
+    .all()
+    .map((r) => {
+      const lane = r.lane as Lane;
+      const m: Meter = {
+        at: Number(r.verified),
+        owner: String(r.owner),
+        windows: JSON.parse(String(r.reading)),
+      };
+      let status = "inactive";
+      if (r.enabled) {
+        if (r.problem) status = String(r.problem);
+        else if (!r.verified || !validReading(m, lane, now)) status = "stale";
+        else if (r.busy) status = "busy";
+        else {
+          const { budget, ratio } = q.placement(lane, m, now);
+          status = budgetStatus(budget, lane, now, undefined, undefined, ratio);
+        }
+      }
+      return {
+        lane,
+        status,
+        lastKnown: m.windows
+          .map(
+            (w) =>
+              Math.round(100 - w.usedPercent) +
+              "% / " +
+              w.windowDurationMins / 60 +
+              "h",
+          )
+          .join(" · "),
+        lastVerified: timestamp(r.verified),
+      };
+    });
+}
+
+export function snapshot(q: Queue, now = Date.now(), minutes = 1440) {
+  const since = now - minutes * 60000;
+  const rows = (sql: string, ...params: number[]) =>
+    q.db.prepare(sql).all(...params);
   const merges = rows(
-    "SELECT d.root,d.updated-j.started AS ms FROM deliveries d JOIN jobs j ON j.id=d.root WHERE d.stage='merged' AND j.started IS NOT NULL",
+    "SELECT d.root,d.updated-j.started AS ms FROM deliveries d JOIN jobs j ON j.id=d.root WHERE d.stage='merged' AND j.started IS NOT NULL AND d.updated BETWEEN ? AND ?",
+    since,
+    now,
   )
     .map((r) => Number(r.ms))
     .sort((a, b) => a - b);
   const summary = q.db
     .prepare(
-      "SELECT count(*) reviews,sum(status='ready') approved FROM jobs WHERE id LIKE '%-review' AND status IN ('ready','held') AND json_extract(task,'$.generation') IS NULL AND id NOT LIKE '%-fix-%'",
+      "SELECT count(*) reviews,sum(status='ready') approved FROM jobs WHERE id LIKE '%-review' AND status IN ('ready','held') AND json_extract(task,'$.generation') IS NULL AND id NOT LIKE '%-fix-%' AND ended BETWEEN ? AND ?",
     )
-    .get()!;
+    .get(since, now)!;
   const path = join(root, "release.json");
   const paused = existsSync(stopFile);
   const service =
@@ -102,7 +148,10 @@ export function snapshot(q: Queue, now = Date.now()) {
         ? "Release handoff"
         : wait,
   }));
+  const report = morningSummary(q, now, since, -1);
   const view = {
+    now,
+    since,
     repositories,
     activeWork,
     upNext,
@@ -118,8 +167,8 @@ export function snapshot(q: Queue, now = Date.now()) {
     unread: Number(
       q.db.prepare("SELECT count(*) AS n FROM pending_notices").get()!.n,
     ),
-    report: morningSummary(q, now),
-    merged: merges.length,
+    report,
+    merged: report.results.filter((r) => r.status === "merged").length,
     median: merges.length
       ? Math.round(
           (merges[Math.floor(merges.length / 2)]! +
@@ -137,61 +186,20 @@ export function snapshot(q: Queue, now = Date.now()) {
       board: spec(name).board,
       refill: existsSync(intakeFlag) ? (nextReserve(q, name) ?? null) : null,
     })),
-    accounts:
-      rows(`SELECT w.lane,w.reading,w.owner,m.verified,m.problem,r.enabled,
-     EXISTS(SELECT 1 FROM jobs WHERE lane=w.lane AND status='running') AS busy
-     FROM workers w LEFT JOIN meter_status m ON w.lane=m.lane LEFT JOIN native_routes r ON w.lane=r.lane ORDER BY w.lane`).map(
-        (r) => {
-          const lane = r.lane as Lane;
-          const m: Meter = {
-            at: Number(r.verified),
-            owner: String(r.owner),
-            windows: JSON.parse(String(r.reading)),
-          };
-          let status = "inactive";
-          if (r.enabled) {
-            if (r.problem) status = String(r.problem);
-            else if (!r.verified || !validReading(m, lane, now))
-              status = "stale";
-            else if (r.busy) status = "busy";
-            else {
-              const { budget, ratio } = q.placement(lane, m, now);
-              status = budgetStatus(
-                budget,
-                lane,
-                now,
-                undefined,
-                undefined,
-                ratio,
-              );
-            }
-          }
-          return {
-            lane,
-            status,
-            lastKnown: m.windows
-              .map(
-                (w) =>
-                  Math.round(100 - w.usedPercent) +
-                  "% / " +
-                  w.windowDurationMins / 60 +
-                  "h",
-              )
-              .join(" · "),
-            lastVerified: timestamp(r.verified),
-          };
-        },
-      ),
+    accounts: subscriptions(q, now),
     jobs: rows(
-      "SELECT j.id AS job,j.project,coalesce(json_extract(j.task,'$.specialist'),CASE WHEN json_extract(j.task,'$.planning') THEN 'planner' ELSE json_extract(j.task,'$.kind') END) AS role,j.status,CASE WHEN j.status='running' THEN j.lane END AS account,p.phase,round((coalesce(j.ended,unixepoch()*1000)-j.started)/60000.0,1) AS minutes FROM jobs j LEFT JOIN pulses p ON p.id=j.id ORDER BY j.status IN ('running','verifying','queued','review') DESC,j.rowid DESC LIMIT 35",
+      "SELECT j.id AS job,j.project,coalesce(json_extract(j.task,'$.specialist'),CASE WHEN json_extract(j.task,'$.planning') THEN 'planner' ELSE json_extract(j.task,'$.kind') END) AS role,j.status,CASE WHEN j.status='running' THEN j.lane END AS account,p.phase,round((coalesce(j.ended,?)-j.started)/60000.0,1) AS minutes FROM jobs j LEFT JOIN pulses p ON p.id=j.id WHERE j.status IN ('running','verifying','queued','review','waiting') OR j.ended BETWEEN ? AND ? ORDER BY j.status IN ('running','verifying','queued','review','waiting') DESC,j.ended DESC,j.rowid DESC",
+      now,
+      since,
+      now,
     ),
     deliveryQueue: rows(
-      `SELECT change,project,stage,repairs,pr,head,github,verified,checked,base FROM (
-       SELECT d.root AS change,d.project,d.stage,d.attempt AS repairs,d.pr,d.head,
-       s.state github,s.verified,s.checked,json_extract(j.task,'$.base') base,d.updated,
-       row_number() OVER (PARTITION BY d.pr IS NULL ORDER BY d.updated DESC) AS position
+      `SELECT d.root AS change,d.project,d.stage,d.attempt AS repairs,d.pr,d.head,
+       s.state github,s.verified,s.checked,json_extract(j.task,'$.base') base
        FROM deliveries d LEFT JOIN pull_status s ON s.job=d.job LEFT JOIN jobs j ON j.id=d.job
-      ) WHERE position<=25 ORDER BY updated DESC`,
+      WHERE d.stage NOT IN ('merged','closed','superseded','local') OR d.updated BETWEEN ? AND ? ORDER BY d.updated DESC`,
+      since,
+      now,
     ).map(({ verified, checked, github, ...row }) => ({
       ...row,
       change: row.change,
@@ -201,20 +209,40 @@ export function snapshot(q: Queue, now = Date.now()) {
           : github,
       lastVerified: timestamp(verified),
     })),
-    alerts: rows(
-      "SELECT id,job,detail FROM pending_notices ORDER BY id DESC LIMIT 30",
-    ),
+    alerts: rows("SELECT id,job,detail FROM pending_notices ORDER BY id DESC"),
     plans: rows(
-      "SELECT id,project,state,substr(plan,1,300) AS proposal FROM proposals ORDER BY created DESC LIMIT 16",
+      "SELECT id,project,state,substr(plan,1,300) AS proposal FROM proposals WHERE created BETWEEN ? AND ? ORDER BY created DESC",
+      since,
+      now,
     ),
     intake: rows(
-      "SELECT substr(name,8) project, j.value detail, json_extract(c.value,'$.delay') pollMinutes FROM controls c, json_each(CASE WHEN name LIKE 'intake:%' THEN c.value END,'$.details') j ORDER BY name,j.key LIMIT 30",
+      "SELECT substr(name,8) project, j.value detail, json_extract(c.value,'$.delay') pollMinutes FROM controls c, json_each(CASE WHEN name LIKE 'intake:%' THEN c.value END,'$.details') j ORDER BY name,j.key",
     ),
     metrics: rows(
-      "SELECT (SELECT count(*) FROM integrations) AS reconciliations,(SELECT round(avg((j.started-h.at)/60000.0),1) FROM history h JOIN jobs j ON h.job=j.id WHERE phase='queued' AND started>=h.at AND h.at=(SELECT max(at) FROM history h2 WHERE h2.job=j.id AND h2.phase='queued' AND h2.at<=j.started)) AS avgQueueMinutes,count(*) AS reportedMerges,round(avg(json_extract(value,'$.minutes')),1) AS operatorMinutesPerMerge,sum(json_extract(value,'$.defects')) AS reportedDefects FROM controls WHERE name LIKE 'outcome:%'",
+      `WITH waits AS (
+        SELECT j.id, (j.started-max(h.at))/60000.0 AS minutes
+        FROM jobs j JOIN history h ON h.job=j.id AND h.phase='queued' AND h.at<=j.started
+        WHERE j.started BETWEEN ? AND ? GROUP BY j.id
+      )
+      SELECT (SELECT count(*) FROM integrations i WHERE i.job IN (
+        SELECT h.job FROM history h WHERE h.phase='queued' AND h.at BETWEEN ? AND ?
+      )) AS reconciliations,
+      (SELECT round(avg(minutes),1) FROM waits) AS avgQueueMinutes,
+      count(*) AS reportedMerges,round(avg(json_extract(c.value,'$.minutes')),1) AS operatorMinutesPerMerge,
+      sum(json_extract(c.value,'$.defects')) AS reportedDefects
+      FROM deliveries d JOIN controls c ON c.name='outcome:'||d.root
+      WHERE d.stage='merged' AND d.updated BETWEEN ? AND ?`,
+      since,
+      now,
+      since,
+      now,
+      since,
+      now,
     ),
     waiting: rows(
-      "SELECT job,detail FROM events WHERE detail LIKE 'Waiting %' OR detail LIKE 'Reconciled %' ORDER BY rowid DESC LIMIT 10",
+      "SELECT job,detail FROM events WHERE time BETWEEN ? AND ? AND (detail LIKE 'Waiting %' OR detail LIKE 'Reconciled %') ORDER BY rowid DESC",
+      since,
+      now,
     ),
   };
   const keys = new Set<string>();
@@ -305,30 +333,36 @@ export function dashboard(q: Queue, port = 43127) {
       }
       if (
         req.method === "GET" &&
-        (req.url === "/" || req.url === "/activity")
+        (req.url === "/" || req.url === "/projects" || req.url === "/activity")
       ) {
         res.setHeader("Content-Type", "text/html; charset=utf-8");
         res.end(
           readFileSync(
             join(
               root,
-              req.url === "/" ? "src/dashboard.html" : "src/activity.html",
+              req.url === "/activity"
+                ? "src/activity.html"
+                : "src/dashboard.html",
             ),
             "utf8",
           ).replaceAll("NONCE_VALUE", nonce),
         );
         return;
       }
-      if (
-        req.method === "GET" &&
-        (req.url === "/state" || req.url === "/activity.json")
-      ) {
+      const state = /^\/state(?:\?minutes=(60|300|1440|10080|43200))?$/.exec(
+        req.url ?? "",
+      );
+      if (req.method === "GET" && (state || req.url === "/activity.json")) {
         res.setHeader("Content-Type", "application/json");
         res.end(
           JSON.stringify(
-            req.url === "/state"
-              ? snapshot(q)
-              : { ...activity(), repositories },
+            state
+              ? snapshot(q, Date.now(), Number(state[1] ?? 1440))
+              : {
+                  ...activity(),
+                  accounts: subscriptions(q, Date.now()),
+                  repositories,
+                },
           ),
         );
         return;

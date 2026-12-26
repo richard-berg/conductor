@@ -51,7 +51,7 @@ export function sample(q: Queue, now = Date.now()) {
     .prepare(
       "DELETE FROM controls WHERE name LIKE 'sample:%' AND CAST(substr(name,8) AS INTEGER)<?",
     )
-    .run(Math.floor(now / minute) - 1440);
+    .run(Math.floor(now / minute) - 30 * 1440);
 }
 export function kind(paths: string[]) {
   if (!paths.length) return "unknown";
@@ -61,13 +61,17 @@ export function kind(paths: string[]) {
   if (paths.some((p) => /^(deploy|infra|\.github)\//.test(p))) return "infra";
   return "product";
 }
-export function summary(q: Queue, now = Date.now()) {
-  const since = now - 1440 * minute;
+export function summary(
+  q: Queue,
+  now = Date.now(),
+  since = now - 1440 * minute,
+  holdLimit = 25,
+) {
   const sample = q.db
     .prepare(
-      "SELECT round(100*avg(CAST(value AS INTEGER))) pct,count(*) minutes FROM controls WHERE name LIKE 'sample:%' AND CAST(substr(name,8) AS INTEGER)>=?",
+      "SELECT round(100*avg(CAST(value AS INTEGER))) pct,count(*) minutes FROM controls WHERE name LIKE 'sample:%' AND CAST(substr(name,8) AS INTEGER) BETWEEN ? AND ?",
     )
-    .get(Math.floor(since / minute))!;
+    .get(Math.floor(since / minute), Math.floor(now / minute))!;
   const sinceIdle = q.db
     .prepare("SELECT value FROM controls WHERE name='idle-since'")
     .get();
@@ -79,19 +83,19 @@ export function summary(q: Queue, now = Date.now()) {
   OR ((j.tokens>0 OR j.status='running' AND EXISTS(SELECT 1 FROM pulses p WHERE p.id=j.id AND p.phase='build'))
    AND NOT EXISTS(SELECT 1 FROM history n WHERE n.job=h.job AND n.phase='running' AND n.rowid>h.rowid))
   THEN 1 ELSE 0 END) launched
-  FROM history h JOIN jobs j ON j.id=h.job WHERE h.phase='running' AND h.at>=? AND json_extract(j.task,'$.kind')='build'`,
+  FROM history h JOIN jobs j ON j.id=h.job WHERE h.phase='running' AND h.at BETWEEN ? AND ? AND json_extract(j.task,'$.kind')='build'`,
     )
-    .get(since)!;
+    .get(since, now)!;
   const ci = q.db
     .prepare(
-      "SELECT count(*) resolved,sum(green) green FROM (SELECT job,max(detail LIKE 'Merged reviewed patch %' OR detail LIKE 'Green PR requires operator%' OR detail='CI green') green FROM events WHERE time>=? AND (detail LIKE 'Merged reviewed patch %' OR detail LIKE 'Green PR requires operator%' OR detail IN ('CI green','CI repair','CI operator')) GROUP BY job)",
+      "SELECT count(*) resolved,sum(green) green FROM (SELECT job,max(detail LIKE 'Merged reviewed patch %' OR detail LIKE 'Green PR requires operator%' OR detail='CI green') green FROM events WHERE time BETWEEN ? AND ? AND (detail LIKE 'Merged reviewed patch %' OR detail LIKE 'Green PR requires operator%' OR detail IN ('CI green','CI repair','CI operator')) GROUP BY job)",
     )
-    .get(since)!;
+    .get(since, now)!;
   const results = q.db
     .prepare(
-      `SELECT d.root,d.project,d.pr,d.stage,j.task,c.value category,EXISTS(SELECT 1 FROM controls WHERE name='restore:'||d.root) recovered FROM deliveries d JOIN jobs j ON j.id=d.job LEFT JOIN controls c ON c.name='kind:'||d.job WHERE d.updated>=? AND (d.stage IN ('merged','local') OR d.pr IS NOT NULL) ORDER BY d.updated DESC`,
+      `SELECT d.root,d.project,d.pr,d.stage,j.task,c.value category,EXISTS(SELECT 1 FROM controls WHERE name='restore:'||d.root) recovered FROM deliveries d JOIN jobs j ON j.id=d.job LEFT JOIN controls c ON c.name='kind:'||d.job WHERE d.updated BETWEEN ? AND ? AND (d.stage IN ('merged','local') OR d.pr IS NOT NULL) ORDER BY d.updated DESC`,
     )
-    .all(since)
+    .all(since, now)
     .map((x) => ({
       change: x.root,
       project: x.project,
@@ -104,9 +108,9 @@ export function summary(q: Queue, now = Date.now()) {
     .prepare(
       `SELECT d.project,d.root AS change,d.pr,d.job,d.stage,j.reason,s.state AS github,s.checked,
  (SELECT detail FROM events e WHERE e.job=d.job AND detail LIKE 'Green PR requires operator%' LIMIT 1) green
- FROM deliveries d JOIN jobs j ON j.id=d.job LEFT JOIN pull_status s ON s.job=d.job WHERE d.stage IN ('held','image-wait') AND (d.updated>=? OR d.pr IS NOT NULL) ORDER BY d.pr IS NULL,d.updated DESC`,
+ FROM deliveries d JOIN jobs j ON j.id=d.job LEFT JOIN pull_status s ON s.job=d.job WHERE d.stage IN ('held','image-wait') AND (d.updated BETWEEN ? AND ? OR d.pr IS NOT NULL) ORDER BY d.pr IS NULL,d.updated DESC`,
     )
-    .all(since)
+    .all(since, now)
     .map((r) => ({
       project: r.project,
       change: r.change,
@@ -132,14 +136,14 @@ export function summary(q: Queue, now = Date.now()) {
     }));
   const holds = q.db
     .prepare(
-      `SELECT j.project,j.id AS change,CASE WHEN EXISTS(SELECT 1 FROM controls WHERE name='blocked:'||j.id) THEN 'Check validation image' WHEN reason LIKE '%scope%' OR reason LIKE '%source%' THEN 'Reassess source scope' ELSE 'Inspect build' END action,j.id evidence FROM jobs j WHERE json_extract(j.task,'$.kind')='build' AND ((j.status='queued' AND EXISTS(SELECT 1 FROM controls WHERE name='blocked:'||j.id)) OR (j.ended>=? AND j.status='held' AND NOT EXISTS(SELECT 1 FROM controls WHERE name='superseded:'||j.id) AND NOT EXISTS(SELECT 1 FROM deliveries WHERE job=j.id OR root=j.id) AND NOT EXISTS(SELECT 1 FROM events WHERE job=j.id AND detail LIKE 'Infrastructure retry %') AND NOT EXISTS(SELECT 1 FROM integrations WHERE previous=j.id) AND NOT EXISTS(SELECT 1 FROM events WHERE detail='Bounded repair of '||j.id))) ORDER BY j.rowid DESC LIMIT 25`,
+      `SELECT j.project,j.id AS change,CASE WHEN EXISTS(SELECT 1 FROM controls WHERE name='blocked:'||j.id) THEN 'Check validation image' WHEN reason LIKE '%scope%' OR reason LIKE '%source%' THEN 'Reassess source scope' ELSE 'Inspect build' END action,j.id evidence FROM jobs j WHERE json_extract(j.task,'$.kind')='build' AND ((j.status='queued' AND EXISTS(SELECT 1 FROM controls WHERE name='blocked:'||j.id)) OR (j.ended BETWEEN ? AND ? AND j.status='held' AND NOT EXISTS(SELECT 1 FROM controls WHERE name='superseded:'||j.id) AND NOT EXISTS(SELECT 1 FROM deliveries WHERE job=j.id OR root=j.id) AND j.id NOT IN (SELECT job FROM events WHERE job IS NOT NULL AND detail LIKE 'Infrastructure retry %') AND NOT EXISTS(SELECT 1 FROM integrations WHERE previous=j.id) AND 'Bounded repair of '||j.id NOT IN (SELECT detail FROM events WHERE detail LIKE 'Bounded repair of %'))) ORDER BY j.rowid DESC LIMIT ?`,
     )
-    .all(since);
+    .all(since, now, holdLimit);
   const infrastructure = q.db
     .prepare(
-      "SELECT count(*) n FROM events WHERE time>=? AND detail LIKE 'Infrastructure retry %'",
+      "SELECT count(*) n FROM events WHERE time BETWEEN ? AND ? AND detail LIKE 'Infrastructure retry %'",
     )
-    .get(since)!;
+    .get(since, now)!;
   const groups = new Set<string>();
   const activeHolds = holds.filter((h) => {
     if (h.action !== "Check validation image") return true;
@@ -150,9 +154,9 @@ export function summary(q: Queue, now = Date.now()) {
   });
   const plans = q.db
     .prepare(
-      "SELECT project,id AS change,'Review plan' action,id evidence FROM proposals WHERE state='operator' AND created>=?",
+      "SELECT project,id AS change,'Review plan' action,id evidence FROM proposals WHERE state='operator' AND created BETWEEN ? AND ?",
     )
-    .all(since);
+    .all(since, now);
   const portfolio = Object.keys(projects).map((project) => {
     const merged = results.filter(
       (r) => r.project === project && r.status === "merged",
@@ -161,9 +165,9 @@ export function summary(q: Queue, now = Date.now()) {
       .prepare(
         `SELECT count(*) samples, sum(json_extract(c.value,'$.minutes')) minutes,
       sum(json_extract(c.value,'$.defects')) defects FROM deliveries d JOIN controls c ON c.name='outcome:'||d.root
-      WHERE d.project=? AND d.stage='merged' AND d.updated>=?`,
+      WHERE d.project=? AND d.stage='merged' AND d.updated BETWEEN ? AND ?`,
       )
-      .get(project, since)!;
+      .get(project, since, now)!;
     return {
       project,
       merged: merged.length,

@@ -38,6 +38,7 @@ export class Queue {
  CREATE TABLE IF NOT EXISTS panel_results(job TEXT PRIMARY KEY,subject TEXT,role TEXT,decision TEXT,report TEXT);
  CREATE TABLE IF NOT EXISTS history(job TEXT,phase TEXT,at INTEGER);
  CREATE TABLE IF NOT EXISTS controls(name TEXT PRIMARY KEY,value TEXT);
+ CREATE INDEX IF NOT EXISTS job_history ON history(job,phase,at);
  CREATE INDEX IF NOT EXISTS job_status ON jobs(status,priority);
  CREATE INDEX IF NOT EXISTS project_turn ON jobs(project,priority,started);
  CREATE TABLE IF NOT EXISTS deliveries(root TEXT PRIMARY KEY,project TEXT NOT NULL,job TEXT UNIQUE NOT NULL,stage TEXT NOT NULL,attempt INTEGER DEFAULT 0,branch TEXT UNIQUE NOT NULL,pr INTEGER,head TEXT,tree TEXT,digest TEXT,feedback TEXT,updated INTEGER NOT NULL);

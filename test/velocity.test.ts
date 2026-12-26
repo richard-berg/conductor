@@ -269,11 +269,23 @@ test("dashboard is loopback-only, requires same-origin controls and never leaks 
     assert.equal(asset.status, 200);
     assert.ok(asset.headers.get("content-type")?.startsWith(type));
   }
-  assert.deepEqual(
-    (await (await fetch(url + "/activity.json")).json()).jobs,
-    [],
-  );
-  for (const route of ["/activity", "/activity.json", "/sessions.json"]) {
+  const activityData = await (await fetch(url + "/activity.json")).json();
+  assert.deepEqual(activityData.jobs, []);
+  assert.deepEqual(activityData.accounts, snapshot(q).accounts);
+  assert.ok(!JSON.stringify(activityData).includes('"owner"'));
+  assert.equal((await fetch(url + "/projects")).status, 200);
+  for (const minutes of [60, 300, 1440, 10080, 43200]) {
+    const data = await (await fetch(url + "/state?minutes=" + minutes)).json();
+    assert.equal(data.now - data.since, minutes * 60000);
+  }
+  assert.equal((await fetch(url + "/state?minutes=-1")).status, 403);
+  for (const route of [
+    "/projects",
+    "/state?minutes=60",
+    "/activity",
+    "/activity.json",
+    "/sessions.json",
+  ]) {
     assert.equal(
       (await fetch(url + route, { headers: { origin: "https://example.com" } }))
         .status,
@@ -325,7 +337,7 @@ test("specialists inherit the pinned review sources, and recovery cancels depend
   assert.ok(q.status().every((r) => r.status === "held"));
   q.db.close();
 });
-test("dashboard totals include work outside the preview windows", () => {
+test("dashboard returns all live work and unread notices for client-side pagination", () => {
   const q = db();
   for (let i = 0; i < 41; i++) {
     q.add({ ...task, id: "task-" + i });
@@ -334,8 +346,8 @@ test("dashboard totals include work outside the preview windows", () => {
   const s = snapshot(q);
   assert.equal(s.queued, 41);
   assert.equal(s.unread, 41);
-  assert.ok(s.jobs.length < s.queued);
-  assert.ok(s.alerts.length < s.unread);
+  assert.equal(s.jobs.length, s.queued);
+  assert.equal(s.alerts.length, s.unread);
   q.db.close();
 });
 test("a replay reserves capacity through registration and the Linux recheck", async () => {
@@ -473,5 +485,59 @@ test("execution links rechecked changes to the published PR and keeps each job's
   assert.equal(s.jobs.find((j) => j.job === "intermediate")?.pr, 75);
   assert.equal(s.jobs.find((j) => j.job === "intermediate")?.base, tip);
   assert.equal(s.jobs.find((j) => j.job === task.id)?.pr, 75);
+  q.db.close();
+});
+test("dashboard windows use event times and preserve outstanding work", () => {
+  const q = db();
+  for (const [id, age] of [
+    ["recent", 60],
+    ["older", 61],
+  ] as const) {
+    const at = now - age * 60000;
+    q.add({ ...task, id });
+    q.db
+      .prepare("UPDATE jobs SET status='ready', started=?,ended=? WHERE id=?")
+      .run(at - 5000, at, id);
+    q.db
+      .prepare(
+        "INSERT INTO deliveries(root,project,job,stage,branch,updated,pr) VALUES(?,?,?,'merged',?,?,1)",
+      )
+      .run(id, task.project, id, id, at);
+    q.db
+      .prepare("INSERT INTO controls VALUES(?,?)")
+      .run("outcome:" + id, JSON.stringify({ minutes: age, defects: 1 }));
+    q.db
+      .prepare("INSERT INTO events VALUES(?,?,?), (?,?,?)")
+      .run(at, id, "Waiting for capacity", at, id, "CI green");
+    q.db
+      .prepare("INSERT INTO proposals VALUES(?,?,?,'plan','operator',?)")
+      .run(id, task.project, base, at);
+  }
+  q.add(task);
+  q.db
+    .prepare(
+      "INSERT INTO deliveries(root,project,job,stage,branch,updated,pr) VALUES(?,?,?,'held','held',1,2)",
+    )
+    .run(task.id, task.project, task.id);
+  const view = snapshot(q, now, 60);
+  assert.equal(view.merged, 1);
+  assert.equal(view.report.ciGreen, 1);
+  assert.equal(
+    view.report.portfolio.find((r) => r.project === task.project)?.humanMinutes,
+    60,
+  );
+  assert.equal(view.metrics[0]?.reportedMerges, 1);
+  assert.equal(view.waiting.length, 1);
+  assert.equal(view.plans.length, 1);
+  assert.deepEqual(
+    view.jobs.map((j) => j.job),
+    [task.id, "recent"],
+  );
+  assert.deepEqual(
+    view.deliveryQueue.map((d) => d.change),
+    ["recent", task.id],
+  );
+  assert.equal(view.report.decisions.length, 2);
+  assert.equal(snapshot(q, now).merged, 2);
   q.db.close();
 });
