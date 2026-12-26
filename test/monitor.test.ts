@@ -145,7 +145,26 @@ test("changes to identity, branch or head, malformed results and outages never r
   assert.equal(poll(q, () => merged, now + 3).resolved, 1);
   q.db.close();
 });
-test("non-approval holds remain isolated even if a remote PR merged", () => {
+test("a recorded draft can be externally merged without authorizing any writes", () => {
+  for (const hold of ["", "ambiguous:", "freeze:"]) {
+    const q = setup(false);
+    q.db.prepare("UPDATE deliveries SET tree=?").run("f".repeat(40));
+    q.db
+      .prepare(
+        "INSERT INTO revisions SELECT root,job,head,?,tree,pr,updated FROM deliveries",
+      )
+      .run(task.base);
+    if (hold)
+      q.db
+        .prepare("INSERT INTO controls VALUES(?,?)")
+        .run(hold + task.id, "yes");
+    assert.equal(poll(q, () => closed).resolved, 0);
+    assert.equal(poll(q, () => merged, now + 360000).resolved, hold ? 0 : 1);
+    assert.equal(stage(q), hold ? "held" : "merged");
+    q.db.close();
+  }
+});
+test("unrecorded non-approval holds remain isolated even if a remote PR merged", () => {
   const q = setup(false);
   poll(q, () => merged);
   assert.equal(stage(q), "held");

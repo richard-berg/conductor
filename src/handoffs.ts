@@ -13,6 +13,7 @@ type Handoff = {
   stage: "held" | "closed";
   updated: number;
   manual: number;
+  recorded: number;
   legacy: string | null;
 };
 type Remote = {
@@ -113,7 +114,8 @@ export function reconcileHandoffs(
   const rows = q.db
     .prepare(
       `SELECT d.job,d.project,d.pr,d.branch,d.head,d.stage,d.updated,(SELECT value FROM controls WHERE name='legacy-owner:'||d.root) legacy,
- EXISTS(SELECT 1 FROM events e WHERE e.job=d.job AND e.detail='Green PR requires operator approval and merge https://github.com/richard-berg/'||d.project||'/pull/'||d.pr) AS manual
+ EXISTS(SELECT 1 FROM events e WHERE e.job=d.job AND e.detail='Green PR requires operator approval and merge https://github.com/richard-berg/'||d.project||'/pull/'||d.pr) AS manual,
+ EXISTS(SELECT 1 FROM revisions v WHERE v.root=d.root AND v.job=d.job AND v.pr=d.pr AND v.head=d.head AND v.tree=d.tree) AS recorded
  FROM deliveries d LEFT JOIN pull_status s ON d.job=s.job
  WHERE d.pr IS NOT NULL AND d.head IS NOT NULL
  AND (coalesce(s.checked,0)<? OR NOT EXISTS(SELECT 1 FROM revisions v WHERE v.root=d.root))
@@ -173,8 +175,20 @@ export function reconcileHandoffs(
           );
         else q.event(d.job, "GitHub PR #" + d.pr + " " + state);
       }
-      // Other holds (including interrupted writes) retain their safety gate.
-      if (!d.manual || state === "unavailable" || state === "changed") return;
+      // An operator may finish a recorded draft directly on GitHub. Record
+      // that fact without granting approval, replaying writes or unfreezing work.
+      if (state === "unavailable" || state === "changed") return;
+      if (
+        !d.manual &&
+        (state !== "merged" ||
+          !d.recorded ||
+          q.db
+            .prepare(
+              "SELECT 1 FROM deliveries WHERE job=? AND EXISTS (SELECT 1 FROM controls WHERE name IN ('ambiguous:'||job,'freeze:'||root))",
+            )
+            .get(d.job))
+      )
+        return;
       const next = state === "merged" || state === "closed" ? state : "held";
       if (next === d.stage) return;
       q.db
