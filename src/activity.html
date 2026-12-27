@@ -529,6 +529,10 @@
         <summary>Checking local sessions…</summary>
         <div class="row"></div>
       </details>
+      <p class="sub">
+        Local Codex totals include TUI and desktop sessions with recorded usage.
+        Regular ChatGPT chats without local token counts are excluded.
+      </p>
       <section class="timeline">
         <div class="row">
           <h2 id="title">Token volume</h2>
@@ -1296,7 +1300,7 @@
         );
         box.querySelector("summary").textContent = sessionError
           ? "Session refresh failed · Showing last readings"
-          : "Claude Code and Pi · " +
+          : "Codex, Claude Code and Pi · " +
             good.length +
             " of " +
             checks.length +

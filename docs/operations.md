@@ -112,7 +112,7 @@ or **Window + live** also keep outstanding work visible.
 [Token activity](http://127.0.0.1:43127/activity) shows subscription
 headroom and token usage. The provider sets each subscription's quota periods.
 Select a bar in the token chart to inspect the runs
-in that interval. A run is a Conductor job, one model in a Claude Code
+in that interval. A run is a Conductor job, one model in a local Codex, Claude Code
 or Pi session, or an unmatched OpenRouter request. Usage is raw token volume, including cached
 input.
 
@@ -124,6 +124,14 @@ input.
   Docker reader uses the locally pinned Node 24 image with networking off
   and read-only mounts of the session subdirectories. Failed checks retain
   the last readings and display a warning. The global stop pauses collection.
+- The same scan reads Codex TUI and desktop rollouts under
+  `~/.codex/sessions` and `~/.codex/archived_sessions` on Windows. Filter
+  by harness to separate these from Conductor jobs. The label follows the
+  recorded client, which may stay the same when another client resumes a
+  thread. Repeated cumulative readings count once. Conductor uses
+  `codex exec` with separate profiles, so local imports exclude exec sessions.
+  Regular ChatGPT chats without local Codex counters and activity on other
+  devices are outside this feed. Subscription readings remain separate.
 - Only usage metadata and hashed identifiers are kept in
   `data/session-usage.json`. Unknown Windows projects are grouped under
   Other local. Pi's OpenRouter provider and DeepSeek model describe the same

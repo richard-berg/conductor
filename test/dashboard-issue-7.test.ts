@@ -34,6 +34,9 @@ class Element {
   get children() {
     return this.nodes.filter((node) => node instanceof Element);
   }
+  get options() {
+    return this.children;
+  }
   get cells() {
     return this.children;
   }
@@ -112,6 +115,7 @@ class Element {
 }
 
 const dom = {
+  createTextNode: (text: string) => text,
   createElement: (tag: string) => new Element(tag),
   createDocumentFragment: () => new Element("fragment"),
 };
@@ -207,6 +211,7 @@ export async function page(
   pathname: "/" | "/projects" | "/activity" = "/projects",
   data = fixture(),
   setup?: (get: (id: string) => Element) => void,
+  sessions: object[] = [],
 ) {
   const activity = pathname === "/activity";
   const html = source(activity ? "activity.html" : "dashboard.html");
@@ -257,7 +262,7 @@ export async function page(
     },
     fetch: async (url: string) => {
       if (activity && url === "/sessions.json")
-        return { ok: true, json: async () => ({ runs: [], checks: [] }) };
+        return { ok: true, json: async () => ({ runs: sessions, checks: [] }) };
       if (
         activity ? url !== "/activity.json" : !url.startsWith("/state?minutes=")
       )
@@ -564,6 +569,86 @@ test("subscription and activity tables show help when empty and refresh on sched
     subscriptions.querySelector("tbody")!.textContent,
     /Updated profile/,
   );
+});
+
+test("activity totals, chart and log agree for local Codex and jobs under harness and time filters", async (t) => {
+  const data = fixture(),
+    { now } = data;
+  data.jobs.push({
+    job: "job",
+    project: "demo",
+    model: "gpt-test",
+    tokens: 7,
+    at: now - 1000,
+    role: "audit",
+    status: "done",
+    account: "worker",
+  });
+  const common = {
+    project: "demo",
+    provider: "OpenAI",
+    environment: "Windows",
+    job: "thread",
+    model: "gpt-test",
+  };
+  const { get, fiveHours } = await page(
+    t,
+    "/activity",
+    data,
+    (get) => {
+      get("group").value = "source";
+    },
+    [
+      {
+        ...common,
+        source: "Codex TUI",
+        points: [
+          [now - 2000, 10, 2, 1, 0],
+          [now - 7200000, 20, 4, null, null],
+        ],
+      },
+      {
+        ...common,
+        source: "Codex Desktop",
+        points: [[now - 1000, 30, 6, 3, 1]],
+      },
+    ],
+  );
+  function check(tokens: number, runs: number) {
+    assert.match(get("stamp").textContent, /Updated/);
+    assert.ok(get("metrics").textContent.includes(tokens + " recorded"));
+    assert.equal(
+      get("count").textContent,
+      runs + " matching runs · " + tokens + " tokens",
+    );
+    assert.equal(
+      get("log").children.reduce(
+        (sum, r) => sum + Number(r.cells[5]!.textContent),
+        0,
+      ),
+      tokens,
+    );
+    assert.equal(
+      get("plot")
+        .querySelectorAll("button")
+        .reduce(
+          (sum, b) =>
+            sum +
+            Number(b.getAttribute("aria-label")!.match(/(\d+) tokens/)![1]),
+          0,
+        ),
+      tokens,
+    );
+  }
+  check(55, 3);
+  assert.match(get("log").textContent, /Codex Desktop/);
+  get("source").value = "Codex TUI";
+  get("source").dispatch("onchange");
+  check(12, 1);
+  await fiveHours();
+  check(36, 1);
+  get("reset").click();
+  check(79, 3);
 });
 
 test("a grid without registered help still shows its heading and data", () => {
