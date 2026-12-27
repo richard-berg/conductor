@@ -23,6 +23,7 @@ import {
 import type { Queue } from "./state.ts";
 import { targetFor } from "./watch-main.ts";
 import { wakeIntake } from "./issues.ts";
+import { assertReviewAllowed } from "./review-stop.ts";
 
 export type Entry = {
   project: string;
@@ -128,6 +129,7 @@ export function reserveIntegration(q: Queue, e: Entry, allowed: () => boolean) {
     )
       throw Error("Expected protected Conductor handoff");
     requireClear(q, e.project, e.root, "merge");
+    assertReviewAllowed(q, e);
     if (mergeFeedback(q, e.root, e.head))
       throw Error("Inspect outstanding PR feedback before integration");
     const permitted = allowed();
@@ -278,6 +280,7 @@ export function integrate(
     digest,
     at: now,
   };
+  assertReviewAllowed(q, e);
   const p = api<Remote>("pulls/" + e.pr);
   same(e, p);
   const admit = () => {

@@ -8,6 +8,7 @@ import { jobLimit } from "./risk.ts";
 import { cutoff } from "./policy.ts";
 import { Queue } from "./state.ts";
 import { dashboard, supervisorDashboard } from "./dashboard.ts";
+import { pendingWork, workLimitMinutes } from "./new-work.ts";
 import {
   admitWriter,
   boundState,
@@ -93,12 +94,18 @@ function launch(key: string, command: string, period: number, minutes: number) {
     }
     if (!lock) return;
   }
-  const child = spawn(node, ["src/main.ts", command], {
-    env: env(),
-    cwd: root,
-    windowsHide: true,
-    stdio: "ignore",
-  });
+  const child = spawn(
+    node,
+    command === "new-work"
+      ? ["src/new-work-runner.ts"]
+      : ["src/main.ts", command],
+    {
+      env: env(),
+      cwd: root,
+      windowsHide: true,
+      stdio: "ignore",
+    },
+  );
   children.set(key, child);
   clock.set(key, Date.now() + period);
   const watchdog = setTimeout(() => {
@@ -106,7 +113,9 @@ function launch(key: string, command: string, period: number, minutes: number) {
       if (currentRelease())
         q.notice(
           key,
-          "Worker exceeded its time limit. Inspect the job and Docker resources.",
+          command === "new-work"
+            ? "New work checks timed out. Inspect the receipt and validation resources before refreshing the preview."
+            : "Worker exceeded its time limit. Inspect the job and Docker resources.",
         );
       child.kill();
     }
@@ -152,6 +161,8 @@ function step() {
     return;
   }
   if (existsSync(stopFile)) return;
+  if (installed && pendingWork(q))
+    launch("new-work", "new-work", 1000, workLimitMinutes);
   if (now >= nextAlert) {
     nextAlert = now + 30000;
     q.recover(now);

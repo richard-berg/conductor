@@ -81,6 +81,10 @@ function status(q: Queue, n: number, source?: Source) {
 }
 
 export function admit(q: Queue, t: Task, source: Source) {
+  return q.tx(()=>admitPilotInTransaction(q,t,source));
+}
+export function admitPilotInTransaction(q:Queue,t:Task,source:Source){
+  if(!q.db.isTransaction)throw Error("Pilot admission requires a transaction");
   const n = t.brief?.issue;
   if (
     !n ||
@@ -89,7 +93,6 @@ export function admit(q: Queue, t: Task, source: Source) {
     t.id !== "pilot-dashboard-" + n
   )
     throw Error("Invalid pilot assignment");
-  return q.tx(() => {
     const prior = status(q, n, source);
     if (prior) return prior;
     if (q.paused(project)) throw Error("Conductor pilot paused");
@@ -112,7 +115,6 @@ export function admit(q: Queue, t: Task, source: Source) {
     q.add(t);
     q.event(t.id, "Directed dashboard assignment from " + source);
     return status(q, n)!;
-  });
 }
 
 export function requestPilot(q: Queue, n: number, source: Source) {

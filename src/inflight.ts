@@ -111,23 +111,42 @@ export function recordExport(
   checkIntent(q, t);
   const key = "export:" + t.id;
   const evidence = { task: digest(JSON.stringify(t)), patch: digest(patch) };
-  if(t.project==="conductor" && snapshot?.created && snapshot.patch===patch && snapshot.base===t.base)
-    return save(q,"export:"+t.id,JSON.stringify({...evidence,commit:snapshot.commit,tree:snapshot.tree}));
-  if (!control(q, "replacement:" + t.id))
-    return save(q, key, JSON.stringify(evidence));
+  const matched =
+    snapshot && snapshot.base === t.base && snapshot.patch === patch
+      ? snapshot
+      : undefined;
+  const replacement = control(q, "replacement:" + t.id);
   if (
-    !snapshot?.created ||
-    snapshot.base !== t.base ||
-    snapshot.patch !== patch ||
-    ![snapshot.commit, snapshot.tree].every((v) => /^[a-f0-9]{40}$/.test(v))
+    replacement &&
+    (!matched?.created ||
+      ![matched.commit, matched.tree].every((v) => /^[a-f0-9]{40}$/.test(v)))
   )
     throw Error(
       "Expected a new replacement snapshot matching the base and export",
     );
-  const { commit, tree } = snapshot;
-  q.db
-    .prepare("INSERT INTO controls VALUES(?,?)")
-    .run(key, JSON.stringify({ ...evidence, commit, tree }));
+  const value = JSON.stringify(
+    matched?.created && (replacement || t.project === "conductor")
+      ? { ...evidence, commit: matched.commit, tree: matched.tree }
+      : evidence,
+  );
+  const persist = () => {
+    if (replacement)
+      q.db.prepare("INSERT INTO controls VALUES(?,?)").run(key, value);
+    else save(q, key, value);
+    if (matched)
+      save(
+        q,
+        "review-snapshot:" + t.id,
+        JSON.stringify({
+          base: t.base,
+          commit: matched.commit,
+          tree: matched.tree,
+          patch: evidence.patch,
+        }),
+      );
+  };
+  if (q.db.isTransaction) persist();
+  else q.tx(persist);
 }
 // Called from the existing finish transaction. Only a specific stale-base
 // failure can select this path. Failed checks and vetoes stay held.
@@ -137,7 +156,11 @@ export function staleBuild(q: Queue, t: Task, patch: string) {
     String(q.db.prepare("SELECT task FROM jobs WHERE id=?").get(job)?.task),
   );
   const f = flow(q, build);
-  if (directedBuild(build) && !permitsDraftReplay(q, build)) return false;
+  if (
+    (directedBuild(build) || directedBuild(t)) &&
+    !permitsDraftReplay(q, build)
+  )
+    return false;
   if (
     build.project === "conductor" &&
     build.brief &&

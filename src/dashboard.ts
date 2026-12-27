@@ -11,6 +11,8 @@ import {
   receipt,
 } from "./project-control.ts";
 import { selectedRelease } from "./upgrade.ts";
+import { installed } from "./writer.ts";
+import { newWorkApi } from "./new-work-api.ts";
 import { readHandoffs } from "./operator-queue.ts";
 import { productActions } from "./product-actions.ts";
 import { productResponse } from "./product-http.ts";
@@ -532,6 +534,7 @@ function serve(
         req.method === "GET" &&
         (req.url === "/" ||
           req.url === "/projects" ||
+          req.url === "/new-work" ||
           req.url === "/assignments" ||
           req.url === "/inbox" ||
           req.url === "/product" ||
@@ -548,15 +551,17 @@ function serve(
                 ? "src/product.html"
                 : req.url === "/assignments"
                   ? "src/assignments.html"
-                  : req.url === "/denials"
-                    ? "src/denials.html"
-                    : req.url === "/inbox"
-                      ? "src/inbox.html"
-                      : req.url === "/reverify"
-                        ? "src/reverify.html"
-                        : req.url === "/activity"
-                          ? "src/activity.html"
-                          : "src/dashboard.html",
+                  : req.url === "/new-work"
+                    ? "src/new-work.html"
+                    : req.url === "/denials"
+                      ? "src/denials.html"
+                      : req.url === "/inbox"
+                        ? "src/inbox.html"
+                        : req.url === "/reverify"
+                          ? "src/reverify.html"
+                          : req.url === "/activity"
+                            ? "src/activity.html"
+                            : "src/dashboard.html",
             ),
             "utf8",
           ).replaceAll("NONCE_VALUE", nonce),
@@ -614,6 +619,14 @@ function serve(
       // The installed release owns the mapping. A CLI running from a different
       // checkout must not silently drop a stale owner, including on POST.
       let path = req.url ?? "";
+      if (path === "/api/v1/new-work" || path.startsWith("/api/v1/new-work/")) {
+        const result = await newWorkApi(q, req, control, nonce, () =>
+          installed ? selected() : undefined,
+        );
+        res.writeHead(result.status, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(result.body));
+        return;
+      }
       const qualified =
         /^\/api\/v1\/(decisions|reverify|product|assignments|denials)\/([a-z0-9-]{1,39})\/([a-z][a-z0-9-]{0,35})\/(issues|pull)\/([1-9]\d{0,8})$/.exec(
           path,

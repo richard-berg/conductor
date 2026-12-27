@@ -106,6 +106,7 @@ import {
   type Target,
 } from "./publisher.ts";
 
+import { assertReviewAllowed, reviewStop } from "./review-stop.ts";
 export const deliveryFlag = join(data, "delivery");
 export const enabled = () => existsSync(deliveryFlag);
 type Flow = Omit<
@@ -257,18 +258,21 @@ function beginPublication(
 ) {
   api.prepareWrite?.();
   q.tx(() => {
-    if (assignmentBlocked(q, f.root)) throw Error("Assignment restricted");
-    if (
-      f.pr &&
-      (feedbackStopped(q, f.root) ||
-        control(q, "freeze:" + f.root) ||
-        q.paused(f.project) ||
-        (f.stage === "publish" && productFeedback(q, f.root, f.head!).rereview))
-    )
-      throw Error("Publication paused for operator review");
+    assertPublicationAllowed(q, f);
     for (const op of operations) requireClear(q, f.project, f.root, op);
     stage(q, f, "publishing");
   });
+}
+function assertPublicationAllowed(q: Queue, f: Flow) {
+  if (assignmentBlocked(q, f.root)) throw Error("Assignment restricted");
+  if (
+    f.pr &&
+    (feedbackStopped(q, f.root) ||
+      control(q, "freeze:" + f.root) ||
+      q.paused(f.project) ||
+      (f.stage === "publish" && productFeedback(q, f.root, f.head!).rereview))
+  )
+    throw Error("Publication paused for operator review");
 }
 export function stage(q: Queue, f: Flow, next: string, reason?: string) {
   const changed = q.db
@@ -612,6 +616,10 @@ export function onOutcome(
           candidate: f.digest,
           link: f.digest!,
         });
+        return;
+      }
+      if (f.pr && reviewStop(q, f.root)?.blocked) {
+        stage(q, f, "held", "Stop for my review. Inspect the reviewed draft.");
         return;
       }
       if (
@@ -1914,6 +1922,10 @@ function processFlow(
     const change = io.change(t, patch, dest);
     if (io.trustedTip(project) !== t.base) throw Error("Main advanced");
     if (f.stage === "publish" && f.pr && dest.draft) {
+      if (reviewStop(q, f.root)?.blocked) {
+        stage(q, f, "held", "Stop for my review. Inspect the reviewed draft.");
+        return;
+      }
       if (productFeedback(q, f.root, f.head!).rereview) {
         waitForFeedback(
           q,
@@ -1951,10 +1963,28 @@ function processFlow(
           .get(t.id + "-review")
       )
         throw Error("Approval mismatch");
-      beginPublication(q, f, api, "ready");
+      const reviewed = { ...f, base: t.base };
+      const checkReady = () => {
+        assertPublicationAllowed(q, f);
+        assertReviewAllowed(q, reviewed);
+      };
+      api.prepareWrite?.();
+      q.tx(() => {
+        requireClear(q, f.project, f.root, "ready");
+        checkReady();
+        stage(q, f, "publishing");
+      });
       const guarded = guardedWrites(q, f, "ready", api);
-      resolveAddressed(q, dest, guarded);
-      toggle(dest, guarded, false);
+      const readyApi: Endpoint = <T>(
+        path: string,
+        method?: string,
+        body?: unknown,
+      ) => {
+        if (method && method !== "GET") checkReady();
+        return guarded<T>(path, method, body);
+      };
+      resolveAddressed(q, dest, readyApi);
+      toggle(dest, readyApi, false);
       save(q, "draft:" + f.root, "no");
       stage(q, { ...f, stage: "publishing" }, "ci", "Approved for CI");
       return;
@@ -2054,6 +2084,10 @@ function processFlow(
     save(q, "reported:" + t.id, f.head);
     stage(q, { ...f, stage: "publishing" }, "ci");
     repair(q, t, f, result.reason, patch);
+    return;
+  }
+  if (reviewStop(q, f.root)?.blocked) {
+    stage(q, f, "held", "Stop for my review. Inspect the reviewed PR.");
     return;
   }
   if (productFeedback(q, f.root, f.head).blocked) {

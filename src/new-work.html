@@ -1,0 +1,383 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="referrer" content="no-referrer" />
+  <title>New work · Conductor</title>
+  <style>
+    :root {
+      font:
+        16px/1.55 "Segoe UI",
+        sans-serif;
+      color: #1a3544;
+      background: #f4f7fa;
+    }
+    main,
+    nav {
+      max-width: 52rem;
+      margin: auto;
+      padding: 1rem;
+    }
+    a {
+      color: #075ca6;
+      overflow-wrap: anywhere;
+    }
+    nav,
+    footer {
+      display: flex;
+      align-items: center;
+      gap: 1rem;
+      flex-wrap: wrap;
+    }
+    article,
+    form {
+      background: white;
+      padding: 1.25rem;
+      border: 1px solid #cbd9e3;
+      border-radius: 12px;
+      margin-bottom: 1rem;
+    }
+    h1,
+    h2,
+    p {
+      margin: 0 0 0.75rem;
+    }
+    h2 {
+      font-size: 1.16rem;
+    }
+    input[type="url"],
+    textarea {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 0.65rem;
+      font: inherit;
+      border: 1px solid #869eae;
+      border-radius: 5px;
+      margin: 0.25rem 0 0.75rem;
+    }
+    button {
+      border: 1px solid #076071;
+      border-radius: 6px;
+      color: #076071;
+      background: white;
+      padding: 0.5rem 0.85rem;
+      font: inherit;
+      cursor: pointer;
+    }
+    .primary {
+      background: #076071;
+      color: white;
+    }
+    button:disabled {
+      opacity: 0.55;
+      cursor: wait;
+    }
+    #message {
+      color: #9d3708;
+    }
+    #summary,
+    #info,
+    pre {
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    pre {
+      font: inherit;
+      background: #eff4f8;
+      padding: 0.75rem;
+      max-height: 18rem;
+      overflow: auto;
+    }
+    dt {
+      font-weight: bold;
+    }
+    dd {
+      margin: 0 0 0.7rem;
+    }
+    [hidden] {
+      display: none;
+    }
+  </style>
+  <nav>
+    <strong>Conductor</strong><a href="/inbox">Inbox</a
+    ><a href="/projects">Project status</a><a href="/new-work">New work</a>
+  </nav>
+  <main>
+    <h1>New work</h1>
+    <p id="message" role="alert"></p>
+    <form id="entry">
+      <label
+        >GitHub issue or Actions run<input
+          required
+          id="link"
+          type="url"
+          maxlength="300"
+          placeholder="https://github.com/owner/project/issues/123"
+      /></label>
+      <label
+        >Private outcome (optional)<textarea
+          id="outcome"
+          rows="3"
+          maxlength="2000"
+          placeholder="Describe the desired result within the approved scope"
+        ></textarea>
+      </label>
+      <button class="primary">Prepare preview</button>
+      <p>
+        Preview records a request. Start rechecks the source and permissions
+        before commissioning. Changed requirements or permissions require a
+        fresh confirmation.
+      </p>
+    </form>
+    <article id="receipt" hidden>
+      <h2 id="state"></h2>
+      <p id="summary" role="status"></p>
+      <a id="source" target="_blank" rel="noopener">Open source</a>
+      <p>
+        Keep the receipt link to reconnect. You can cancel a pending preview or
+        Start. If checks time out, choose Edit to refresh the waiting proposal.
+        Cancellation leaves existing assignments unchanged.
+      </p>
+      <dl id="info"></dl>
+      <div id="links"></div>
+      <details id="requirements">
+        <summary>Source requirements · untrusted evidence</summary>
+        <pre id="body"></pre>
+      </details>
+      <form id="editor" hidden>
+        <label
+          >Private outcome<textarea
+            id="editText"
+            rows="4"
+            maxlength="2000"
+          ></textarea>
+        </label>
+        <button>Refresh preview</button>
+      </form>
+      <div id="review" hidden>
+        <label><input type="checkbox" id="stop" /> Stop for my review</label>
+        <p>
+          After independent review, stop at a private candidate or an authorized
+          draft. No readiness or merge.
+        </p>
+      </div>
+      <footer>
+        <button id="start" class="primary">Start</button>
+        <button id="edit">Edit</button>
+        <button id="cancel">Cancel proposal</button>
+        <a id="refresh">Refresh receipt</a>
+      </footer>
+    </article>
+    <h2>Recent requests</h2>
+    <ul id="recent"></ul>
+  </main>
+  <script nonce="NONCE_VALUE">
+    const $ = (id) => document.getElementById(id);
+    const base = "/api/v1/new-work",
+      headers = { "x-control": "NONCE_VALUE", "x-protocol": "1" };
+    let current,
+      timer,
+      sequence = 0;
+    function anchor(box, url, label) {
+      const a = document.createElement("a");
+      a.href = url;
+      a.textContent = label;
+      const line = document.createElement("p");
+      line.append(a);
+      box.append(line);
+    }
+    function show(r) {
+      current = r;
+      $("receipt").hidden = false;
+      $("entry").hidden = true;
+      $("state").textContent = (r.plan?.title || "New work") + " · " + r.state;
+      $("summary").textContent = [
+        r.id + " · " + r.release,
+        r.next,
+        r.status &&
+          [r.status.status, r.status.stage, r.status.reason, r.status.head]
+            .filter(Boolean)
+            .join(" · "),
+        r.boundary,
+      ]
+        .filter(Boolean)
+        .join("\n");
+      $("source").href = r.link;
+      $("refresh").href = "/new-work#" + r.id;
+      $("refresh").onclick = (e) => {
+        e.preventDefault();
+        request(r.id);
+      };
+      $("info").replaceChildren();
+      $("links").replaceChildren();
+      function field(name, text) {
+        const dt = document.createElement("dt"),
+          dd = document.createElement("dd");
+        dt.textContent = name;
+        dd.textContent = text;
+        $("info").append(dt, dd);
+      }
+      field(
+        "Private outcome",
+        r.outcome || "Follow the approved requirements.",
+      );
+      const p = r.plan;
+      $("requirements").hidden = !p?.requirements;
+      if (p) {
+        field("Target", p.project + " · " + p.branch + " at " + p.base);
+        $("body").textContent = p.requirements || "";
+        if (p.revision) field("Issue revision", p.revision);
+        if (p.evidence)
+          field(
+            "Run evidence",
+            p.evidence.sha +
+              " · attempt " +
+              p.evidence.attempt +
+              " · " +
+              p.evidence.status +
+              " · " +
+              p.evidence.incident.join(", "),
+          );
+        field("Priority", p.priority);
+        field("Scope", [p.scope, ...(p.paths || [])].join("\n"));
+        field("Verification", p.verification.join(" · "));
+        field(
+          "Competing work",
+          [...p.competing, ...p.assignments].join("\n") ||
+            "No matching writer or PR observed.",
+        );
+        for (const url of [...p.issues, ...p.competing])
+          anchor($("links"), url, url);
+        for (const root of new Set([r.root, ...p.assignments].filter(Boolean)))
+          anchor(
+            $("links"),
+            "/inbox#" + encodeURIComponent(root),
+            "Inspect assignment " + root,
+          );
+        if (p.publicIssue)
+          field(
+            "Public issue preview · no write authorized",
+            p.publicIssue.title + "\n" + p.publicIssue.body,
+          );
+        const labels = {
+          publishIssue: "Publish issue",
+          updateBoard: "Update board",
+          edit: "Implement",
+          verify: "Verify",
+          draft: "Publish draft",
+          ci: "Run CI",
+          ready: "Mark ready",
+          merge: "Automatic merge",
+          external: "External operations",
+          release: "Release",
+        };
+        field(
+          "Permissions at preview",
+          Object.entries(p.permissions)
+            .map(
+              ([k, v]) =>
+                labels[k] +
+                " · " +
+                (v ? "eligible subject to checks" : "withheld"),
+            )
+            .join("\n"),
+        );
+        field("Delivery limits", p.boundary);
+      }
+      $("editor").hidden = true;
+      $("editText").value = r.outcome;
+      $("stop").checked = r.stop;
+      $("start").hidden = $("review").hidden = r.state !== "preview";
+      $("edit").hidden = !["preview", "waiting"].includes(r.state);
+      $("cancel").hidden = ![
+        "recorded",
+        "preview",
+        "waiting",
+        "starting",
+      ].includes(r.state);
+      if (["recorded", "starting"].includes(r.state))
+        timer = setTimeout(() => request(r.id), 1800);
+    }
+    async function request(id = "", input) {
+      clearTimeout(timer);
+      const seq = ++sequence,
+        key = input && crypto.randomUUID();
+      const buttons = document.querySelectorAll("button");
+      buttons.forEach((b) => (b.disabled = true));
+      $("message").textContent = "";
+      try {
+        const res = await fetch(base + (id ? "/" + id : ""), {
+          method: input ? "POST" : "GET",
+          redirect: "error",
+          signal: AbortSignal.timeout(4500),
+          headers: input
+            ? {
+                ...headers,
+                "content-type": "application/json",
+                "x-request": key,
+                "x-source": "dashboard",
+              }
+            : headers,
+          body: input ? JSON.stringify(input) : undefined,
+        });
+        const r = await res.json();
+        if (seq !== sequence) return;
+        if (r.protocol !== 1) throw Error();
+        if (!res.ok) {
+          $("message").textContent = r.error || "Refresh the receipt.";
+          return;
+        }
+        if (r.recent) {
+          $("recent").replaceChildren();
+          for (const row of r.recent) {
+            const li = document.createElement("li");
+            anchor(li, "/new-work#" + row.id, row.state + " · " + row.link);
+            $("recent").append(li);
+          }
+          const hash = location.hash.slice(1);
+          if (/^[a-f0-9-]{36}$/.test(hash)) return request(hash);
+        } else {
+          history.replaceState(null, "", "#" + r.id);
+          show(r);
+        }
+      } catch {
+        if (seq !== sequence) return;
+        $("message").textContent = key
+          ? "Outcome unknown. Look up the request before retrying."
+          : "Supervisor unavailable. Refresh to check the receipt.";
+        if (key) anchor($("message"), "/new-work#" + key, key);
+      } finally {
+        if (seq === sequence) buttons.forEach((b) => (b.disabled = false));
+      }
+    }
+    function act(action, extra = {}) {
+      request("", {
+        action,
+        id: current.id,
+        version: current.version,
+        ...extra,
+      });
+    }
+    $("entry").onsubmit = (e) => {
+      e.preventDefault();
+      request("", {
+        action: "preview",
+        link: $("link").value.trim(),
+        outcome: $("outcome").value,
+      });
+    };
+    $("edit").onclick = () => {
+      $("editor").hidden = false;
+      $("start").hidden = $("review").hidden = true;
+      $("editText").focus();
+    };
+    $("editor").onsubmit = (e) => {
+      e.preventDefault();
+      act("edit", { outcome: $("editText").value });
+    };
+    $("start").onclick = () => act("start", { stop: $("stop").checked });
+    $("cancel").onclick = () => act("cancel");
+    window.onhashchange = () => location.reload();
+    request();
+  </script>
+</html>

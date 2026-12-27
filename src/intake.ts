@@ -290,20 +290,27 @@ export function enqueue(
   t: Task,
   current?: ReturnType<typeof observation>,
 ) {
-  return q.tx(() => {
-    if (!t.boardDigest || !t.issue || t.kind !== "build")
-      throw Error("Expected a board build");
-    if (
-      q.paused(t.project) ||
-      !discoveryAllowed(t.project, t.work) ||
-      trackedIssue(q, t.project, t.issue) ||
-      productHold(q, t) ||
-      q.boardWait(t, intakeReservations(q, t, current))
-    )
-      return false;
-    q.add(t);
-    return true;
-  });
+  return q.tx(() => enqueueInTransaction(q, t, current));
+}
+export function enqueueInTransaction(
+  q: Queue,
+  t: Task,
+  current?: ReturnType<typeof observation>,
+) {
+  if (!q.db.isTransaction)
+    throw Error("Board admission requires a transaction");
+  if (!t.boardDigest || !t.issue || t.kind !== "build")
+    throw Error("Expected a board build");
+  if (
+    q.paused(t.project) ||
+    !discoveryAllowed(t.project, t.work) ||
+    trackedIssue(q, t.project, t.issue) ||
+    productHold(q, t) ||
+    q.boardWait(t, intakeReservations(q, t, current))
+  )
+    return false;
+  q.add(t);
+  return true;
 }
 
 function git(project: Project, ...args: string[]) {

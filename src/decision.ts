@@ -149,6 +149,14 @@ export function projectDecision(
       block("paused", "operator", "Check the supervisor pause.");
     for (const rule of restrictions) {
       switch (rule) {
+        case "review-stop":
+          block(
+            rule,
+            "operator",
+            "Stop for my review. Inspect the reviewed candidate before readiness or merge.",
+            ["ready", "merge"],
+          );
+          break;
         case "assignment-pause":
           block(
             rule,

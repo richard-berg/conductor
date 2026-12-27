@@ -160,6 +160,8 @@ import {
 } from "./inbox-cli.ts";
 import { githubReport } from "./github.ts";
 import { decisionCli } from "./decision-cli.ts";
+import { privateOutcome } from "./new-work.ts";
+import { newWorkCli } from "./new-work-cli.ts";
 import { admitWriter, installed } from "./writer.ts";
 if (process.argv[2] === "assignment" || process.argv[2]?.startsWith("https://"))
   process.exit(
@@ -169,6 +171,8 @@ if (process.argv[2] === "assignment" || process.argv[2]?.startsWith("https://"))
   );
 if (process.argv[2] === "decision")
   process.exit(await decisionCli(process.argv.slice(3)));
+if (process.argv[2] === "new-work")
+  process.exit(await newWorkCli(process.argv.slice(3)));
 const [command = "status", arg] = process.argv.slice(2);
 const marking = command === "inbox" && (arg === "ack" || arg === "ack-through");
 // Only the installed CLI may address the operator dashboard. A checkout
@@ -230,6 +234,7 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
   const evidenceFor = () =>
     [
       readBrief(t),
+      privateOutcome(db, t),
       productContext(db, t),
       t.kind === "build"
         ? String(
