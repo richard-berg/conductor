@@ -47,14 +47,31 @@ function pendingView(db: DatabaseSync) {
   const active = aliases.length
     ? "(CASE d.project " + aliases.join(" ") + " ELSE " + personal + " END)"
     : personal;
-  const url = (repo: string) =>
-    "'" + handoffPrefix + "'||" + repo + "||'/pull/'||d.pr";
+  const url = (repo: string, prefix = handoffPrefix) =>
+    "'" + prefix + "'||" + repo + "||'/pull/'||d.pr";
+  // Match host-generated requests exactly. Other alerts (especially
+  // uncertain writes) remain pending even on the same job and PR.
+  const obsolete = [
+    "Review passed. Waiting for operator approval of this draft",
+    "Draft reviewed. Operator controls readiness and merge.",
+    "Merge conflict with main",
+    "CI or mergeability unresolved after six hours",
+  ].flatMap((detail) =>
+    [personal, active].map((repo) =>
+      url(repo, detail + " https://github.com/"),
+    ),
+  );
   return `CREATE VIEW pending_notices AS
     SELECT n.id,n.job,CASE WHEN d.job IS NULL THEN n.detail ELSE ${url(active)} END AS detail,
            n.time,n.seen,n.notified
     FROM notices n LEFT JOIN deliveries d ON d.job=n.job
-      AND n.detail IN (${url(personal)},${url(active)})
-    WHERE n.seen=0 AND (d.job IS NULL OR d.stage NOT IN ('merged','closed'))`;
+      AND (n.detail IN (${url(personal)},${url(active)})
+        OR (d.stage='superseded' AND n.detail IN (
+          'PR identity or reviewed head changed. Inspect PR #'||d.pr,
+          'PR #'||d.pr||' reopened for manual review',
+          'PR #'||d.pr||' closed without merge',
+          ${obsolete.join(",")})))
+    WHERE n.seen=0 AND (d.job IS NULL OR d.stage NOT IN ('merged','closed','superseded'))`;
 }
 
 export class Queue {
@@ -87,6 +104,7 @@ export class Queue {
     this.db.exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;
  CREATE TABLE IF NOT EXISTS meter_status(lane TEXT PRIMARY KEY, verified INTEGER, checked INTEGER NOT NULL, problem TEXT);
  CREATE TABLE IF NOT EXISTS pull_status(job TEXT PRIMARY KEY, checked INTEGER NOT NULL, state TEXT NOT NULL, verified INTEGER);
+ CREATE TABLE IF NOT EXISTS external_merges(job TEXT PRIMARY KEY, repository TEXT NOT NULL, target TEXT NOT NULL, pr INTEGER NOT NULL, recorded_head TEXT NOT NULL, merged_head TEXT NOT NULL, merge_commit TEXT NOT NULL, merged_at INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS workers(lane TEXT PRIMARY KEY,owner TEXT NOT NULL UNIQUE,reading TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS native_routes(lane TEXT PRIMARY KEY REFERENCES workers(lane), enabled INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS profile_homes(lane TEXT PRIMARY KEY, home TEXT NOT NULL UNIQUE);

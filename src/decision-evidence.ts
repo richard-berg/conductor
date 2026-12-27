@@ -271,6 +271,21 @@ export function evidence(q: Queue, root: string, now: number) {
     q.db
       .prepare("SELECT state,checked,verified FROM pull_status WHERE job=?")
       .get(id) ?? null;
+  const externalMerge =
+    d?.stage === "superseded" && q.hasTable("external_merges")
+      ? q.db
+          .prepare(
+            `SELECT repository,target,merged_head AS head,merge_commit AS sha,merged_at AS at
+        FROM external_merges WHERE job=? AND pr=? AND recorded_head=?`,
+          )
+          .get(id, d.pr, d.head)
+      : undefined;
+  if (
+    externalMerge &&
+    has("ambiguous-notice:" + root) &&
+    !restrictions.includes("ambiguous")
+  )
+    restrictions.push("ambiguous");
   const revision =
     d?.head &&
     d.tree &&
@@ -408,6 +423,7 @@ export function evidence(q: Queue, root: string, now: number) {
     followUps: followUps.length,
     receipts,
     pull,
+    externalMerge,
     restrictions,
     recovery: recovery(q, t, now),
     // Exact worker outcomes from reverify and verify. An export alone

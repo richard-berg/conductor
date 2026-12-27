@@ -1,0 +1,355 @@
+import assert from "node:assert/strict";
+import test, { type TestContext } from "node:test";
+import { decision } from "../src/decision.ts";
+import { advance, control, queueNotice, save } from "../src/delivery.ts";
+import { reconcileHandoffs } from "../src/handoffs.ts";
+import { operator } from "../src/identity.ts";
+import { inbox } from "../src/inbox.ts";
+import type { Task } from "../src/policy.ts";
+import { summary } from "../src/report.ts";
+import { scenario } from "./scenario.ts";
+
+const context = { release: "test", paused: false, delivery: true };
+const root = "original",
+  job = "repair",
+  project = "honest-onions",
+  pr = 678;
+const task: Task = {
+  id: job,
+  project,
+  base: "d".repeat(40),
+  kind: "build",
+  priority: 1,
+  objective: "Check a held delivery",
+  paths: ["packages/engines/src/lint/index.ts"],
+};
+const repo = { full_name: "richard-berg/honest-onions", id: 1414638260 };
+const url = " https://github.com/" + repo.full_name + "/pull/" + pr;
+const request = "Green PR requires operator approval and merge" + url;
+const login = "publisher[bot]",
+  branch = "conductor/" + "1".repeat(24);
+const original = "a".repeat(40),
+  revised = "b".repeat(40);
+const tree = "e".repeat(40),
+  patch = "f".repeat(64);
+const mergedAt = "2026-12-25T23:59:59Z";
+const merged = {
+  number: pr,
+  state: "closed",
+  merged: true,
+  draft: false,
+  user: { login, type: "Bot", id: 123 },
+  head: { ref: branch, repo, sha: revised },
+  base: { ref: "main", repo },
+  merged_at: mergedAt,
+  closed_at: mergedAt,
+  merge_commit_sha: "c".repeat(40),
+  mergeable_state: "unknown",
+};
+const closed = { ...merged, merged: false, merged_at: null };
+const open = { ...closed, state: "open", closed_at: null };
+type Read = NonNullable<Parameters<typeof reconcileHandoffs>[2]>;
+
+function fixture(t: TestContext) {
+  const s = scenario(t);
+  const { q } = s;
+  q.add(task);
+  q.db.exec("UPDATE jobs SET status='held'");
+  q.db
+    .prepare(
+      `INSERT INTO deliveries(root,job,project,stage,branch,pr,head,tree,digest,updated)
+    VALUES(?,?,?,'held',?,?,?,?,?,?)`,
+    )
+    .run(root, job, project, branch, pr, original, tree, patch, s.now - 60000);
+  q.db
+    .prepare("INSERT INTO revisions VALUES(?,?,?,?,?,?,?)")
+    .run(root, job, original, task.base, tree, pr, s.now - 120000);
+  save(q, "draft:" + root, "yes");
+  const poll = (read: Read = () => merged, active = () => true) =>
+    reconcileHandoffs(s.q, active, read, () => s.now, login);
+  const delivery = () => s.q.db.prepare("SELECT * FROM deliveries").get()!;
+  const pending = () =>
+    s.q.db
+      .prepare("SELECT detail FROM pending_notices ORDER BY id")
+      .all()
+      .map((n) => n.detail);
+  return { s, q, poll, delivery, pending };
+}
+
+test("a prior changed observation retires on a confirmed external merge without crediting either head", async (t) => {
+  const { s, q, poll, delivery, pending } = fixture(t);
+  q.notice(job, request);
+  q.notice(
+    job,
+    "Review passed. Waiting for operator approval of this draft" + url,
+  );
+  q.notice(job, "Keep this safety alert" + url);
+  q.notice(job, request + "0");
+  q.notice("another", request);
+  queueNotice(q, root, "approve");
+  save(q, "approved:" + root, [original, task.base, patch].join(":"));
+  q.db
+    .prepare(
+      "INSERT INTO discussion VALUES(?,?,'review',1,1,'hash','history','feedback')",
+    )
+    .run(root, original);
+  const history = () =>
+    ["jobs", "revisions", "discussion"].map((table) =>
+      s.q.db.prepare("SELECT * FROM " + table).all(),
+    );
+  const before = delivery(),
+    prior = history();
+  assert.deepEqual(
+    poll(() => open),
+    { checked: 1, resolved: 0 },
+  );
+  assert.equal(delivery().stage, "held");
+  assert.equal(
+    q.db.prepare("SELECT state FROM pull_status").get()?.state,
+    "changed",
+  );
+  assert.equal(pending().length, 6);
+  s.advance(300001);
+  assert.deepEqual(poll(), { checked: 1, resolved: 1 });
+  assert.deepEqual(
+    { ...delivery() },
+    { ...before, stage: "superseded", updated: Date.parse(mergedAt) },
+  );
+  assert.equal(control(q, "pr-action:" + root), undefined);
+  assert.equal(
+    control(q, "approved:" + root),
+    [original, task.base, patch].join(":"),
+  );
+  assert.deepEqual(pending(), [
+    "Keep this safety alert" + url,
+    request + "0",
+    request,
+  ]);
+  assert.equal(q.db.prepare("SELECT count(*) n FROM notices").get()?.n, 6);
+  const report = summary(q, s.now);
+  assert.equal(report.decisions.length, 0);
+  assert.equal(report.results[0]?.status, "superseded");
+  s.restart();
+  const view = decision(s.q, root, context, s.now)!;
+  assert.ok(view.retired && !view.scheduled);
+  assert.equal(view.candidate.head, original);
+  assert.equal(view.pull?.verified, null);
+  assert.deepEqual(
+    { ...view.externalMerge },
+    {
+      repository: repo.full_name,
+      target: "main",
+      head: revised,
+      sha: merged.merge_commit_sha,
+      at: Date.parse(mergedAt),
+    },
+  );
+  assert.equal(
+    (await inbox(s.q, context, s.now)).find((r) => r.id === root)?.category,
+    "History",
+  );
+  const changes = s.q.db.prepare("SELECT total_changes() n");
+  const count = changes.get()?.n;
+  assert.deepEqual(poll(), { checked: 0, resolved: 0 });
+  advance(s.q, () => true);
+  assert.equal(changes.get()?.n, count);
+  assert.deepEqual(history(), prior);
+});
+
+test("only a complete merged result for the same pinned repository, PR, refs and author can supersede", (t) => {
+  const { s, q, poll, delivery } = fixture(t);
+  const { base, head, user } = merged;
+  for (const result of [
+    closed,
+    open,
+    { ...merged, state: "open" },
+    { ...merged, draft: true },
+    { ...merged, number: pr + 1 },
+    { ...merged, user: { ...user, login: "other[bot]" } },
+    { ...merged, user: { ...user, type: "User" } },
+    { ...merged, base: { ...base, ref: "release" } },
+    { ...merged, head: { ...head, ref: branch + "0" } },
+    { ...merged, base: { ...base, repo: { ...repo, id: 1 } } },
+    { ...merged, head: { ...head, repo: { ...repo, id: 2 } } },
+    { ...merged, head: { ...head, repo: { full_name: repo.full_name } } },
+    {
+      ...merged,
+      base: { ...base, repo: { ...repo, full_name: "other/honest-onions" } },
+    },
+    {
+      ...merged,
+      head: { ...head, repo: { ...repo, full_name: "fork/honest-onions" } },
+    },
+    { ...merged, head: { ...head, sha: "invalid" } },
+    { ...merged, merged_at: null },
+    { ...merged, closed_at: "invalid" },
+    { ...merged, merged_at: "2026-02-30T00:00:00Z" },
+    { ...merged, merged_at: "2030-01-01T00:00:00Z" },
+    { ...merged, merge_commit_sha: null },
+    { ...merged, merge_commit_sha: "0".repeat(40) },
+  ]) {
+    assert.deepEqual(
+      poll(() => result),
+      { checked: 1, resolved: 0 },
+    );
+    assert.equal(delivery().stage, "held");
+    s.advance(300001);
+  }
+  assert.deepEqual(
+    poll(() => {
+      throw Error("outage");
+    }),
+    { checked: 1, resolved: 0 },
+  );
+  assert.equal(
+    q.db.prepare("SELECT state FROM pull_status").get()?.state,
+    "unavailable",
+  );
+  assert.equal(q.db.prepare("SELECT * FROM external_merges").get(), undefined);
+  assert.equal(delivery().stage, "held");
+});
+
+test("unrecorded holds require a manual handoff and legacy ownership must match the operator", (t) => {
+  const { q, poll, delivery, pending } = fixture(t);
+  q.db.exec("DELETE FROM revisions");
+  assert.equal(poll().resolved, 0);
+  q.notice(job, request);
+  save(
+    q,
+    "legacy-owner:" + root,
+    JSON.stringify([project, pr, branch, operator]),
+  );
+  const user = { login: "richard-berg", type: "User", id: operator };
+  assert.equal(poll().resolved, 0);
+  assert.equal(
+    poll(() => ({ ...merged, user: { ...user, id: 1 } })).resolved,
+    0,
+  );
+  assert.equal(poll(() => ({ ...merged, user })).resolved, 1);
+  assert.equal(delivery().stage, "superseded");
+  assert.deepEqual(pending(), []);
+});
+
+test("the original head still follows the manual closure and exact merge path", (t) => {
+  const { s, q, poll, delivery } = fixture(t);
+  const head = { ...merged.head, sha: original };
+  q.notice(job, request);
+  assert.equal(poll(() => ({ ...closed, head })).resolved, 1);
+  assert.equal(delivery().stage, "closed");
+  s.advance(16 * 60000);
+  assert.equal(poll(() => ({ ...merged, head })).resolved, 1);
+  assert.equal(delivery().stage, "merged");
+  assert.equal(q.db.prepare("SELECT * FROM external_merges").get(), undefined);
+});
+
+test("a stale approval request cannot override a conflicting revision", (t) => {
+  const { q, poll, delivery, pending } = fixture(t);
+  q.notice(job, request);
+  q.db.prepare("UPDATE revisions SET base=?").run(revised);
+  assert.equal(poll().resolved, 0);
+  assert.equal(delivery().stage, "held");
+  assert.ok(pending().includes(request));
+});
+
+test("retiring an unsent approval preserves command receipts and an independent veto", async (t) => {
+  const { s, q, poll } = fixture(t);
+  const notice = { head: original, receipts: ["Operator command rejected"] };
+  save(
+    q,
+    "pr-action:" + root,
+    JSON.stringify({ ...notice, action: "approve" }),
+  );
+  save(q, "review-hold:" + job, "veto");
+  assert.equal(poll().resolved, 1);
+  assert.deepEqual(JSON.parse(control(q, "pr-action:" + root)!), notice);
+  assert.equal(control(q, "review-hold:" + job), "veto");
+  const row = (await inbox(q, context, s.now))[0]!;
+  assert.equal(row.category, "Investigate");
+  assert.match(row.next.action, /veto/);
+});
+
+for (const marker of [
+  "ambiguous:" + job,
+  "ambiguous:" + root,
+  "ambiguous-notice:" + root,
+])
+  test(
+    "supersession preserves an uncertain write and investigation across restart · " +
+      marker,
+    async (t) => {
+      const { s, q, poll, pending, delivery } = fixture(t);
+      const warning = "Check GitHub before retrying review publication" + url;
+      q.notice(job, warning);
+      save(q, marker, "reserved");
+      const action = JSON.stringify({
+        head: revised,
+        action: "merge",
+        receipts: [],
+      });
+      save(q, "pr-action:" + root, action);
+      assert.equal(poll().resolved, 1);
+      assert.equal(delivery().stage, "superseded");
+      assert.deepEqual(pending(), [warning]);
+      s.restart();
+      s.q.db.exec("UPDATE notices SET seen=1");
+      const row = (await inbox(s.q, context, s.now))[0]!;
+      assert.equal(row.category, "Investigate");
+      assert.match(row.next.action, /reviews and comments/);
+      assert.match(row.next.action, /Do not replay/);
+      assert.match(JSON.stringify(row.evidence), new RegExp(revised));
+      assert.equal(poll().checked, 0);
+      assert.equal(control(s.q, marker), "reserved");
+      assert.equal(control(s.q, "pr-action:" + root), action);
+    },
+  );
+
+test("pause, stop, freeze, integration ownership and stale snapshots prevent retirement", (t) => {
+  const { q, poll, delivery } = fixture(t);
+  let reads = 0;
+  const pause = () =>
+    q.db.prepare("INSERT INTO paused_projects VALUES(?)").run(project);
+  const resume = () => q.db.exec("DELETE FROM paused_projects");
+  pause();
+  poll(() => {
+    reads++;
+    return merged;
+  });
+  assert.equal(reads, 0);
+  resume();
+  let active = true;
+  poll(
+    () => {
+      active = false;
+      return merged;
+    },
+    () => active,
+  );
+  poll(() => {
+    pause();
+    return merged;
+  });
+  resume();
+  poll(() => {
+    save(q, "freeze:" + root, original);
+    return merged;
+  });
+  assert.equal(control(q, "freeze:" + root), original);
+  q.db.prepare("DELETE FROM controls WHERE name=?").run("freeze:" + root);
+  q.db.exec("CREATE TABLE merge_entries(project,job,payload)");
+  q.db
+    .prepare("INSERT INTO merge_entries VALUES(?,?,?)")
+    .run(project, job, JSON.stringify({ root }));
+  assert.equal(poll().resolved, 0);
+  q.db.exec("DELETE FROM merge_entries");
+  poll(() => {
+    q.db.exec("UPDATE deliveries SET updated=updated+1");
+    return merged;
+  });
+  poll(() => {
+    q.db.exec("DELETE FROM revisions");
+    return merged;
+  });
+  assert.equal(delivery().stage, "held");
+  assert.equal(q.db.prepare("SELECT * FROM pull_status").get(), undefined);
+  assert.equal(q.db.prepare("SELECT * FROM external_merges").get(), undefined);
+});

@@ -1,6 +1,9 @@
+import { isDeepStrictEqual } from "node:util";
 import { run } from "./host.ts";
 import { author, operator } from "./identity.ts";
 import { branch, spec } from "./registry.ts";
+import { identities } from "./repository-identity.ts";
+import { recoveryRestrictions } from "./recovery-restrictions.ts";
 import { projects, type Project } from "./policy.ts";
 import type { Queue } from "./state.ts";
 
@@ -16,11 +19,12 @@ type Handoff = {
   recorded: number;
   legacy: string | null;
 };
+type Repository = { full_name: string; id?: number };
 type Remote = {
   number: number;
   user: { login: string; id?: number; type?: string };
-  head: { ref: string; sha: string; repo: { full_name: string } };
-  base: { ref: string; repo: { full_name: string } };
+  head: { ref: string; sha: string; repo: Repository };
+  base: { ref: string; repo: Repository };
   state: string;
   merged: boolean;
   draft: boolean;
@@ -49,7 +53,37 @@ function fetchPull(project: Project, pr: number): Remote {
     ),
   );
 }
-type Observation = { state: string; at?: number; sha?: string };
+type Supersession = {
+  state: "superseded";
+  head: string;
+  at: number;
+  sha: string;
+};
+type Observation =
+  | Supersession
+  | { state: "merged"; at: number; sha: string }
+  | { state: "closed"; at: number }
+  | {
+      state:
+        "changed" | "unavailable" | "conflict" | "draft" | "open" | "check PR";
+    };
+
+function oid(value: unknown): value is string {
+  return typeof value === "string" && /^(?!0{40}$)[a-f0-9]{40}$/.test(value);
+}
+function mergeTimestamp(value: string | null, now: number) {
+  if (typeof value !== "string") throw Error("Missing PR timestamp");
+  const at = Date.parse(value);
+  if (
+    !Number.isFinite(at) ||
+    at <= 0 ||
+    at > now + 60000 ||
+    new Date(at).toISOString() !==
+      value.replace(/(\d\d:\d\d:\d\d)Z$/, "$1.000Z")
+  )
+    throw Error("Invalid PR timestamp");
+  return at;
+}
 export function observe(
   d: Handoff,
   p: Remote,
@@ -58,7 +92,7 @@ export function observe(
 ): Observation {
   const repo = spec(d.project).repository;
   if (
-    !/^[a-f0-9]{40}$/.test(d.head) ||
+    !oid(d.head) ||
     !/^conductor\/[a-f0-9]{24}$/.test(d.branch) ||
     p.number !== d.pr ||
     (d.legacy === JSON.stringify([d.project, d.pr, d.branch, operator])
@@ -70,9 +104,35 @@ export function observe(
     p.base?.repo?.full_name !== repo ||
     p.base.ref !== branch(d.project) ||
     p.head.ref !== d.branch ||
-    p.head.sha !== d.head
+    !oid(p.head.sha)
   )
     return { state: "changed" };
+  if (p.head.sha !== d.head) {
+    // A changed head is never usable for review or recovery. Only the REST
+    // observer has both immutable repository IDs to prove supersession.
+    const id = identities[d.project]?.[0];
+    if (
+      !id ||
+      p.head.repo.id !== id ||
+      p.base.repo.id !== id ||
+      p.state !== "closed" ||
+      p.merged !== true ||
+      p.draft !== false ||
+      (p.user.login === "richard-berg"
+        ? p.user.type !== "User" || p.user.id !== operator
+        : p.user.type !== "Bot")
+    )
+      return { state: "changed" };
+    if (!oid(p.merge_commit_sha) || p.merge_commit_sha === d.head)
+      throw Error("Incomplete external merge");
+    mergeTimestamp(p.closed_at, now);
+    return {
+      state: "superseded",
+      head: p.head.sha,
+      sha: p.merge_commit_sha,
+      at: mergeTimestamp(p.merged_at, now),
+    };
+  }
   if (
     p.state === "open" &&
     p.merged === false &&
@@ -91,12 +151,9 @@ export function observe(
     };
   if (p.state !== "closed" || typeof p.merged !== "boolean" || !p.closed_at)
     throw Error("Inconsistent PR");
-  // Unmerged PRs can have a synthetic merge_commit_sha. Only merged=true
-  // and a matching reviewed head, merge timestamp and commit prove a merge.
+  // A closed, unmerged PR can still have a synthetic merge_commit_sha.
   if (
-    p.merged
-      ? !p.merged_at || !/^[0-9a-f]{40}$/.test(p.merge_commit_sha ?? "")
-      : p.merged_at !== null
+    p.merged ? !p.merged_at || !oid(p.merge_commit_sha) : p.merged_at !== null
   )
     throw Error("Incomplete PR result");
   const at = Date.parse(p.merged ? p.merged_at! : p.closed_at);
@@ -105,6 +162,85 @@ export function observe(
   return p.merged
     ? { state: "merged", at, sha: p.merge_commit_sha! }
     : { state: "closed", at };
+}
+
+type Delivery = Handoff & {
+  root: string;
+  tree: string | null;
+  digest: string | null;
+  checked: number | null;
+  state: string | null;
+  verified: number | null;
+};
+const selection = `SELECT d.root,d.job,d.project,d.pr,d.branch,d.head,d.tree,d.digest,d.stage,d.updated,
+ s.checked,s.state,s.verified,
+ (SELECT value FROM controls WHERE name='legacy-owner:'||d.root) legacy,
+ EXISTS(SELECT 1 FROM events e WHERE e.job=d.job AND manual_handoff(e.detail,d.project,d.pr)) AS manual,
+ EXISTS(SELECT 1 FROM revisions v WHERE v.root=d.root AND v.job=d.job AND v.pr=d.pr AND v.head=d.head AND v.tree=d.tree) AS recorded
+ FROM deliveries d LEFT JOIN pull_status s ON d.job=s.job`;
+
+function boundCandidate(q: Queue, d: Delivery) {
+  // Legacy manual handoffs predate revision tracking. A historical request
+  // must never override a conflicting revision or a different attempt.
+  if (!d.recorded)
+    return (
+      d.manual &&
+      !q.db.prepare("SELECT 1 FROM revisions WHERE root=?").get(d.root)
+    );
+  return (
+    oid(d.tree) &&
+    q.db
+      .prepare(
+        `SELECT 1 FROM revisions v JOIN jobs j ON j.id=v.job
+    WHERE v.root=? AND v.head=? AND j.project=? AND v.base=json_extract(j.task,'$.base')`,
+      )
+      .get(d.root, d.head, d.project)
+  );
+}
+
+function supersede(q: Queue, d: Delivery, result: Supersession) {
+  const { repository, branch } = spec(d.project);
+  // Keep the published candidate and all review bindings on the original
+  // head. This is evidence of a different outcome, never a new revision.
+  q.db
+    .prepare(
+      `INSERT INTO external_merges
+    (job,repository,target,pr,recorded_head,merged_head,merge_commit,merged_at)
+    VALUES(?,?,?,?,?,?,?,?)`,
+    )
+    .run(
+      d.job,
+      repository,
+      branch,
+      d.pr,
+      d.head,
+      result.head,
+      result.sha,
+      result.at,
+    );
+  q.db
+    .prepare("UPDATE deliveries SET stage='superseded',updated=? WHERE job=?")
+    .run(result.at, d.job);
+  // Only withdraw unsent requests for this head. A reserved write in
+  // ambiguous-notice is independent, as are the command receipts.
+  q.db
+    .prepare(
+      `DELETE FROM controls WHERE name=? AND CASE WHEN json_valid(value) THEN
+    json_extract(value,'$.head')=? AND json_type(value,'$.receipts')='array'
+    AND json_array_length(value,'$.receipts')=0 END`,
+    )
+    .run("pr-action:" + d.root, d.head);
+  q.db
+    .prepare(
+      `UPDATE controls SET value=json_remove(value,'$.action') WHERE name=?
+    AND CASE WHEN json_valid(value) THEN json_extract(value,'$.head')=?
+    AND json_type(value,'$.receipts')='array' END`,
+    )
+    .run("pr-action:" + d.root, d.head);
+  q.event(
+    d.job,
+    `PR #${d.pr} superseded ${d.head}. GitHub merged external head ${result.head} as ${result.sha} at ${new Date(result.at).toISOString()}`,
+  );
 }
 
 export function reconcileHandoffs(
@@ -117,17 +253,19 @@ export function reconcileHandoffs(
   const start = clock();
   const rows = q.db
     .prepare(
-      `SELECT d.job,d.project,d.pr,d.branch,d.head,d.stage,d.updated,(SELECT value FROM controls WHERE name='legacy-owner:'||d.root) legacy,
- EXISTS(SELECT 1 FROM events e WHERE e.job=d.job AND manual_handoff(e.detail,d.project,d.pr)) AS manual,
- EXISTS(SELECT 1 FROM revisions v WHERE v.root=d.root AND v.job=d.job AND v.pr=d.pr AND v.head=d.head AND v.tree=d.tree) AS recorded
- FROM deliveries d LEFT JOIN pull_status s ON d.job=s.job
+      `${selection}
  WHERE d.pr IS NOT NULL AND d.head IS NOT NULL
  AND (coalesce(s.checked,0)<? OR NOT EXISTS(SELECT 1 FROM revisions v WHERE v.root=d.root))
  AND (d.stage='held' OR (d.stage='closed' AND d.updated>? AND coalesce(s.checked,0)<?))
  AND d.project NOT IN (SELECT project FROM paused_projects)
  ORDER BY coalesce(s.checked,0),d.updated`,
     )
-    .all(start - 300000, start - 7 * 86400000, start - 15 * 60000) as Handoff[];
+    .all(
+      start - 300000,
+      start - 7 * 86400000,
+      start - 15 * 60000,
+    ) as Delivery[];
+  const current = q.db.prepare(selection + " WHERE d.job=?");
   let checked = 0,
     resolved = 0;
   for (const d of rows) {
@@ -136,10 +274,10 @@ export function reconcileHandoffs(
       !Object.hasOwn(projects, d.project) ||
       !Number.isSafeInteger(d.pr) ||
       d.pr < 1 ||
+      (d.checked !== null && d.checked > start) ||
       q.paused(d.project)
     )
       continue;
-    const begun = clock();
     let result: Observation;
     try {
       result = observe(d, read(d.project, d.pr), expected, clock());
@@ -148,30 +286,42 @@ export function reconcileHandoffs(
     }
     if (!active()) break;
     q.tx(() => {
+      // Compare the complete binding and prior observation under the write
+      // lock, including changes that don't bump the delivery timestamp.
       if (
+        !active() ||
         q.paused(d.project) ||
-        !q.db
-          .prepare(
-            "SELECT 1 FROM deliveries WHERE job=? AND project=? AND pr=? AND head=? AND branch=? AND stage=? AND updated=?",
-          )
-          .get(d.job, d.project, d.pr, d.head, d.branch, d.stage, d.updated)
+        !isDeepStrictEqual(current.get(d.job), d)
       )
         return;
-      const prior = q.db
-        .prepare("SELECT * FROM pull_status WHERE job=?")
-        .get(d.job);
-      if (prior && Number(prior.checked) > begun) return;
+      if (result.state === "superseded") {
+        const holds = recoveryRestrictions(q.db, d.project, d.root, d.job);
+        if (
+          holds.some((h) =>
+            ["freeze", "integration pending", "unknown integration"].includes(
+              h,
+            ),
+          )
+        )
+          return;
+        if (!boundCandidate(q, d)) result = { state: "changed" };
+      }
       const now = clock(),
         state = result.state;
       const verified =
-        state === "unavailable" || state === "changed"
-          ? (prior?.verified ?? null)
+        state === "unavailable" || state === "changed" || state === "superseded"
+          ? d.verified
           : now;
       q.db
         .prepare("INSERT OR REPLACE INTO pull_status VALUES(?,?,?,?)")
         .run(d.job, now, state, verified);
       checked++;
-      if (state !== prior?.state) {
+      if (result.state === "superseded") {
+        supersede(q, d, result);
+        resolved++;
+        return;
+      }
+      if (state !== d.state) {
         if (state === "changed")
           q.notice(
             d.job,
@@ -197,8 +347,8 @@ export function reconcileHandoffs(
       if (next === d.stage) return;
       q.db
         .prepare("UPDATE deliveries SET stage=?,updated=? WHERE job=?")
-        .run(next, result.at ?? now, d.job);
-      if (state === "merged")
+        .run(next, "at" in result ? result.at : now, d.job);
+      if (result.state === "merged")
         q.event(d.job, "Confirmed external merge on GitHub " + result.sha);
       else
         q.notice(
