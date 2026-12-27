@@ -26,6 +26,7 @@ function incidentId(project: string, i: Incident) {
 type Effort = {
   incident: string;
   reason: string;
+  linkedJobs?: string[];
   root?: string;
   tip?: string;
   grant?: string;
@@ -223,29 +224,45 @@ export function coordinate(
     const e: Effort =
       prior?.incident === incident ? prior : { incident, reason };
     if (!e.root && task) {
-      const previous = q.db
+      // A new push replaces i.last. Keep every job linked to the incident
+      // until it finishes, while checking path overlap against the current grant.
+      const matches = q.db
         .prepare(
-          `SELECT id FROM jobs WHERE project=? AND status NOT IN ('complete','closed')
+          `SELECT id, (instr(task,?) OR instr(task,?) OR
+             id IN (SELECT value FROM json_each(?))) AS linked
+           FROM jobs WHERE project=? AND status NOT IN ('complete','closed')
            AND json_extract(task,'$.kind')='build'
-           AND (instr(task,?) OR instr(task,?) OR EXISTS(
+           AND (linked OR EXISTS(
              SELECT 1 FROM json_each(jobs.task,'$.paths') p
              WHERE p.value COLLATE NOCASE IN (SELECT value FROM json_each(?))
-           )) LIMIT 1`,
+           ))`,
         )
-        .get(project, i.first.link, i.last.link, JSON.stringify(task.paths));
-      if (previous) {
-        reason = "Inspect matching job " + previous.id;
+        .all(
+          i.first.link,
+          i.last.link,
+          JSON.stringify(e.linkedJobs ?? []),
+          project,
+          JSON.stringify(task.paths),
+        );
+      e.linkedJobs = matches.filter((m) => m.linked).map((m) => String(m.id));
+      if (matches[0]) {
+        reason = "Inspect matching job " + matches[0].id;
         task = undefined;
       }
     }
     if (!e.root && task) {
-      // A disjoint queued build can wait behind the repair. Until its scope
-      // is known, or once work starts, keep the existing writer exclusion.
+      // A queued product repair inherits paths as context until bindOutput
+      // fixes its file list. Only a known disjoint scope can wait behind us.
       const conflict = q.db
         .prepare(
           `SELECT 1 FROM jobs WHERE project=? AND json_extract(task,'$.kind')='build'
            AND (status IN ('running','verifying','review')
-             OR (status='queued' AND coalesce(json_array_length(task,'$.paths'),0)=0))`,
+             OR (status='queued' AND (
+               coalesce(json_array_length(task,'$.paths'),0)=0
+               OR (json_extract(task,'$.work') IS NOT NULL
+                 AND EXISTS (SELECT 1 FROM deliveries WHERE job=jobs.id AND stage='repairing')
+                 AND NOT EXISTS (SELECT 1 FROM controls WHERE name='binding:'||jobs.id))
+             )))`,
         )
         .get(project);
       if (!conflict) {

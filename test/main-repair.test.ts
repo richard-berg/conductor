@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { scenario } from "./scenario.ts";
+import { flow, onOutcome, repair } from "../src/delivery.ts";
 import { observe, type Run } from "../src/main-health.ts";
 import { targetFor } from "../src/watch-main.ts";
 import type { Task } from "../src/policy.ts";
@@ -167,6 +168,48 @@ for (const [match, fields] of Object.entries({
     },
   );
 }
+test("a later failing push preserves operator fix matches until the jobs finish", (t) => {
+  const s = scenario(t);
+  const send = confirmFailure(s);
+  for (const id of ["operator-fix", "second-fix"])
+    s.q.add({
+      ...ordinary,
+      id,
+      objective: `Repair https://github.com/${target.repo}/actions/runs/3/attempts/1`,
+    });
+  send();
+  assert.equal(recoveryRoot(s.q, project), undefined);
+  s.restart();
+  s.advance(1);
+  const later = run("f".repeat(40), 4);
+  observe(s.q, target, later.sha, [later], s.now);
+  send();
+  assert.equal(recoveryRoot(s.q, project), undefined);
+  s.q.db.exec("UPDATE jobs SET status='closed' WHERE id='operator-fix'");
+  send();
+  assert.equal(effort(s.q, project)?.reason, "Inspect matching job second-fix");
+  assert.equal(s.q.status().length, 2);
+  s.q.db.exec("UPDATE jobs SET status='complete' WHERE id='second-fix'");
+  send();
+  assert.ok(recoveryRoot(s.q, project));
+});
+test("a queued product repair can expand beyond its inherited paths", (t) => {
+  const s = scenario(t);
+  const send = confirmFailure(s);
+  s.q.add(ordinary);
+  onOutcome(s.q, ordinary, "review", "patch", undefined, true);
+  s.q.db.exec(
+    "UPDATE jobs SET status='complete'; UPDATE deliveries SET stage='repair'",
+  );
+  repair(s.q, ordinary, flow(s.q, ordinary)!, "Add coverage", "patch");
+  send();
+  assert.equal(recoveryRoot(s.q, project), undefined);
+  assert.equal(
+    effort(s.q, project)?.reason,
+    "Check competing project writer before commissioning recovery",
+  );
+  assert.equal(s.q.status().length, 2);
+});
 test("unknown scope and active project writers still defer an approved repair", (t) => {
   const s = scenario(t);
   const send = confirmFailure(s);
