@@ -373,7 +373,7 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
           deferInfrastructure(db, t, message)
         )
           return;
-        finishPanel(db, t, false);
+        const reviewHold = finishPanel(db, t, false);
         if (stale) {
           if (patch) onOutcome(db, t, "review", patch, undefined, true);
           const owner = db.db
@@ -385,7 +385,7 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
               "UPDATE deliveries SET stage='refresh',updated=? WHERE job=? AND digest IS NOT NULL AND stage IN ('review','held')",
             )
             .run(Date.now(), t.subject ?? t.parent ?? t.id);
-        } else onOutcome(db, t, "held", "");
+        } else if (!reviewHold) onOutcome(db, t, "held", "");
       },
     );
     throw Error(t.id + " held: " + message);
