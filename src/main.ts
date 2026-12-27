@@ -1,3 +1,4 @@
+import { mainReport } from "./watch-main.ts";
 import { requestPilot, scanPilots } from "./pilot.ts";
 import { buildImage } from "../adapters/images.ts";
 import { summary } from "./report.ts";
@@ -811,6 +812,12 @@ async function main() {
     await reconcile(db, () => !stopped() && deliveryEnabled());
     return;
   }
+  if (command === "main-health") {
+    console.log(
+      JSON.stringify(mainReport(db, arg === "--poll" && !stopped()), null, 2),
+    );
+    return;
+  }
   if (command === "integrate") {
     advance(db, () => !stopped() && deliveryEnabled(), Date.now() + 45000);
     return;
@@ -818,6 +825,7 @@ async function main() {
   if (command === "cycle" || command === "discover") {
     if (stopped()) return;
     const start = Date.now();
+    mainReport(db, true, start + 20000);
     wakeRetries(db, start);
     db.event("cycle", "started");
     const active = () => deliveryEnabled() && !stopped();
