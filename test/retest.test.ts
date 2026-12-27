@@ -735,7 +735,7 @@ test("native queue arrival during preflight, a local reservation and rule drift 
   const n = native(f);
   record(bad, 1, { test: signal });
   record(tip, 2, {});
-  s.q.db.exec("CREATE TABLE merge_entries(project TEXT,job TEXT,payload TEXT)");
+
   s.q.db
     .prepare("INSERT INTO merge_entries VALUES(?,'j',?)")
     .run(project, JSON.stringify({ mode: "native", pr: 637, root: "a" }));
