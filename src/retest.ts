@@ -145,6 +145,9 @@ export function retest(
         "SELECT * FROM retests WHERE project=? AND pr=? AND tip=? AND status IN ('submitted','pending','managed') ORDER BY updated DESC LIMIT 1",
       )
       .get(project, pr, tip);
+    const fresh = associated.find(({ base }) => base === tip)?.run;
+    const refreshBlocked = () =>
+      unresolved.get(project, pr, head, tip, uncertainRefresh);
     let incident: Incident | undefined;
     if (pending) {
       incident = history.find((i) => pending.incident === i.first.id);
@@ -155,8 +158,22 @@ export function retest(
       if (latest?.run.conclusion !== "failure") continue;
       const candidates = byBase.get(latest.base);
       if (!candidates) continue;
+      const held = (i: Incident) => {
+        const prior = priorStatus.get(project, pr, i.first.id, head, tip);
+        return prior && !String(prior.status).startsWith("Authorize");
+      };
+      if (candidates.every(held) || (!fresh && refreshBlocked())) continue;
       const checks = spec(project).checks;
-      const run = evidence({ ...t, jobs: checks }, api, latest.run);
+      let run;
+      try {
+        run = evidence({ ...t, jobs: checks }, api, latest.run);
+      } catch {
+        q.event(
+          "retest-" + project,
+          "Cannot verify failed checks for PR #" + pr,
+        );
+        continue;
+      }
       const matches = candidates.filter((i) => {
         const signal = run.signals?.[i.job];
         return (
@@ -168,13 +185,7 @@ export function retest(
       });
       // A rerun can record the same failure twice. A hold on either
       // incident still applies to this PR, head and recovered tip.
-      if (
-        matches.some((i) => {
-          const prior = priorStatus.get(project, pr, i.first.id, head, tip);
-          return prior && !String(prior.status).startsWith("Authorize");
-        })
-      )
-        continue;
+      if (matches.some(held)) continue;
       incident = matches[0];
     }
     if (!incident) continue;
@@ -217,7 +228,6 @@ export function retest(
         continue;
       }
     }
-    const fresh = associated.find(({ base }) => base === tip)?.run;
     if (fresh) {
       if (fresh.status !== "completed") {
         save("pending");
@@ -241,8 +251,6 @@ export function retest(
       continue;
     }
     if (writes >= 2) continue;
-    const refreshBlocked = () =>
-      unresolved.get(project, pr, head, tip, uncertainRefresh);
     if (refreshBlocked()) continue;
     const live = api<Pull>("pulls/" + pr);
     if (

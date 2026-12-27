@@ -142,8 +142,14 @@ function fixture(t: TestContext) {
     }
     throw Error(path);
   };
-  const poll = () =>
-    retest(s.q, project, api, { operatorUpdates: true, managed: true }, s.now);
+  const poll = (endpoint: Endpoint = api) =>
+    retest(
+      s.q,
+      project,
+      endpoint,
+      { operatorUpdates: true, managed: true },
+      s.now,
+    );
   s.q.db
     .prepare(
       "INSERT INTO deliveries(root,project,job,stage,pr,head,branch,updated) VALUES('a',?,'j','held',637,?,'pr-1',?)",
@@ -329,6 +335,85 @@ test("a newer success on an intermediate base supersedes both operator and manag
   );
   assert.ok(
     s.q.db.prepare("SELECT 1 FROM controls WHERE name='ci-stop:j'").get(),
+  );
+});
+
+function deny636Annotations(api: Endpoint, requests: string[]): Endpoint {
+  return (path, method, body) => {
+    if (path.startsWith("actions/runs/1/")) requests.push(path);
+    if (/^check-runs\/1\d{2}\/annotations/.test(path)) {
+      requests.push(path);
+      throw Error("Annotations unavailable");
+    }
+    return api(path, method, body);
+  };
+}
+
+test("a conflict hold skips evidence when it covers the only candidate", (t) => {
+  const { s, project, bad, tip, signal, record, poll, pulls, api } = fixture(t);
+  pulls.splice(1);
+  pulls[0]!.mergeable = false;
+  record(bad, 10, { test: signal });
+  record(tip, 11, {});
+  poll();
+  assert.equal(results(s.q, project)[0]?.status, "Resolve conflict separately");
+  const requests: string[] = [];
+  poll(deny636Annotations(api, requests));
+  assert.deepEqual(requests, []);
+});
+
+test("an inspection hold skips evidence while an unfrozen managed PR recovers", (t) => {
+  const { s, project, bad, tip, signal, record, poll, pulls, api } = fixture(t);
+  pulls.splice(2);
+  record(bad, 10, { test: signal });
+  record(tip, 11, {});
+  s.q.db.exec("INSERT INTO controls VALUES('freeze:a','yes')");
+  poll();
+  s.advance(31 * 60000);
+  record(tip, 11, {});
+  poll();
+  const held = results(s.q, project);
+  assert.deepEqual(
+    held.map((r) => [r.pr, r.status]),
+    [[636, "Inspect uncertain refresh or missing checks"]],
+  );
+  s.q.db.exec("DELETE FROM controls WHERE name='freeze:a'");
+  s.restart();
+  const requests: string[] = [];
+  poll(deny636Annotations(api, requests));
+  assert.deepEqual(requests, []);
+  assert.deepEqual(
+    results(s.q, project).filter((r) => r.pr === 636),
+    held,
+  );
+  assert.equal(s.effects.length, 1);
+  assert.equal(
+    s.q.db.prepare("SELECT stage FROM deliveries").get()?.stage,
+    "ci",
+  );
+});
+
+test("unavailable annotations skip only the affected PR until a later poll", (t) => {
+  const { s, project, bad, tip, signal, record, poll, pulls, api } = fixture(t);
+  pulls.splice(2);
+  record(bad, 10, { test: signal });
+  record(tip, 11, {});
+  const requests: string[] = [];
+  poll(deny636Annotations(api, requests));
+  assert.ok(requests.some((path) => path.includes("/annotations")));
+  assert.equal(s.effects.length, 0);
+  assert.deepEqual(
+    results(s.q, project).map((r) => [r.pr, r.status]),
+    [[637, "managed"]],
+  );
+  assert.equal(
+    s.q.db.prepare("SELECT stage FROM deliveries").get()?.stage,
+    "ci",
+  );
+  poll();
+  assert.deepEqual(
+    s.effects.map((e) => e.kind),
+    ["pulls/636/update-branch"],
   );
 });
 
