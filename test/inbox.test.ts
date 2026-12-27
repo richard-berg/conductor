@@ -344,7 +344,8 @@ test("one question, independent failure and denial, then answer and verified clo
   assert.equal((await read()).length, 1);
   let row = (await read())[0]!;
   assert.equal(row.category, "Needs my decision");
-  assert.equal(row.unread, 2);
+  assert.equal(row.unread, 3);
+  assert.match(JSON.stringify(row.history), /External merge denial/);
   assert.equal(row.issue, null);
   assert.equal(row.pr, 46);
   assert.match(JSON.stringify(row), /failed independent test/);
@@ -358,7 +359,9 @@ test("one question, independent failure and denial, then answer and verified clo
   s.advance(130000);
   s.restart();
   row = (await read())[0]!;
-  assert.equal(row.category, "Engineering blocked");
+  assert.equal(row.category, "Investigate");
+  assert.equal(row.next.owner, "external approver");
+  assert.match(JSON.stringify(row), /failed independent test/);
   assert.match(JSON.stringify(row), /overdue/i);
   assert.match(JSON.stringify(row), /resolved/);
   s.q.db

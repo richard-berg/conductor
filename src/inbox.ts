@@ -7,6 +7,7 @@ import { pilotProject } from "./pilot-scope.ts";
 import { projectNames } from "./registry.ts";
 import { targetKey } from "./main-health.ts";
 import { targetFor } from "./watch-main.ts";
+import { denialState, issueObservation, remedy } from "./denials.ts";
 import { DatabaseSync } from "node:sqlite";
 import { setImmediate } from "node:timers/promises";
 
@@ -392,14 +393,38 @@ function assignment(q: Queue, v: DecisionView, t: Task, g: Group, now: number) {
 
 // A recorded hold, open incident or pending write has its own resolution
 // condition. An unread alert can also require inspection during execution.
-function sourceStatus(id: string, g: Group, data: ReturnType<typeof sources>) {
+function sourceStatus(
+  q: Queue,
+  id: string,
+  g: Group,
+  data: ReturnType<typeof sources>,
+) {
   const job = data.jobs.get(id),
     proposal = data.proposals.get(id);
   const incident = !job && !proposal ? data.incidents.get(id) : undefined;
   let category: Category = "Investigate",
     owner = "unknown",
     action = "Inspect the source. Current assignment unconfirmed.";
-  if (proposal?.state === "filing") {
+  const denial =
+    proposal &&
+    pendingStates.has(proposal.state) &&
+    id.startsWith("finding-") &&
+    denialState(q, proposal.project, id).open[0];
+  if (denial) {
+    owner = "external approver";
+    const read = issueObservation(q, id);
+    action =
+      "Issue creation denied. " +
+      remedy(denial.reason) +
+      (read?.incident===denial.id
+        ? " Issue search · " +
+          read.state +
+          " " +
+          read.numbers.map((n) => "#" + n).join(", ")
+        : "");
+    if (proposal.state === "filing")
+      action += " Identify the original issue or keep filing on hold.";
+  } else if (proposal?.state === "filing") {
     owner = "supervisor";
     action = "Reconcile the pending issue creation before any retry.";
   } else if (proposal && pendingStates.has(proposal.state)) {
@@ -516,12 +541,14 @@ async function snapshot(queue: Queue, context: Context, now: number) {
             g,
             now,
           )
-        : sourceStatus(id, g, data);
+        : sourceStatus(q, id, g, data);
       g.history.sort((a, b) => (b.at ?? 0) - (a.at ?? 0));
       rows.push({
         id,
         ...g,
         ...row,
+        denialTarget:
+          !!v || (data.proposals.has(id) && /^finding-[a-f0-9]{30}$/.test(id)),
         since:
           row.since ??
           date(data.jobs.get(id)?.updated) ??

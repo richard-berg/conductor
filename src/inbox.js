@@ -113,6 +113,11 @@ function card(r, expanded) {
 }
 function detail(r) {
   const box = card(r, true);
+  if (r.denialTarget) {
+    const denials = node("a", "External denials and clearance");
+    denials.href = "/denials#" + encodeURIComponent(r.id);
+    box.append(denials);
+  }
   function section(name, records, index, go) {
     box.append(node("h2", name + " (" + records.length + ")"));
     const list = node("ul"),
