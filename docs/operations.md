@@ -559,6 +559,10 @@ Prose goes to the next review or repair as untrusted evidence.
   independent review, CI checks and mandatory human merges still apply.
 
 A ready PR returns to draft before another repair or fresh review.
+If main moved, a single repair command requests fresh verification and
+synchronization first. The repair waits for GitHub to confirm the expected
+head, both parents and the verified tree. A changed patch requires a new
+decision. Synchronization spends no repair attempt and grants no approval.
 Two ordinary repairs cover CI and review combined. Only independent
 review can earn a third or fourth automatic repair. Consecutive verified
 drafts on the same base must have actionable inline findings from the
