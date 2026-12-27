@@ -72,7 +72,7 @@ function status(q: Queue, n: number, source?: Source) {
     FROM controls c JOIN jobs j ON j.project='conductor'
     AND json_extract(j.task,'$.kind')='build' AND json_extract(j.task,'$.brief.issue')=?
     LEFT JOIN deliveries d ON d.job=j.id
-    WHERE c.name=? ORDER BY j.rowid DESC LIMIT 1`,
+    WHERE c.name=? AND j.id NOT LIKE 'draft-dashboard-%' ORDER BY j.rowid DESC LIMIT 1`,
     )
     .get(n, pilotKey(n));
   if (row && source === "operator-tables" && row.source !== source)
@@ -93,6 +93,12 @@ export function admit(q: Queue, t: Task, source: Source) {
     const prior = status(q, n, source);
     if (prior) return prior;
     if (q.paused(project)) throw Error("Conductor pilot paused");
+    if (
+      q.db
+        .prepare("SELECT 1 FROM controls WHERE name=?")
+        .get("draft:dashboard:" + n)
+    )
+      throw Error("Issue already has a directed draft assignment");
     q.db.prepare("INSERT INTO controls VALUES(?,?)").run(
       pilotKey(n),
       JSON.stringify({

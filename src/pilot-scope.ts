@@ -23,7 +23,12 @@ export function dashboardScope(issue: number, tables = false) {
   };
 }
 
-export const pilotKey = (issue: number) => "pilot:dashboard:" + issue;
+export const directedBuild = (task: Task) =>
+  task.project === pilotProject &&
+  (task.parent ?? task.subject ?? task.id).startsWith("draft-dashboard-");
+export const pilotKey = (issue: number, task?: Task) =>
+  (task && directedBuild(task) ? "draft:dashboard:" : "pilot:dashboard:") +
+  issue;
 
 // A directed reporting grant covers one fixed read-only task shape. Keep
 // private pilot briefs, prior reviewer feedback and queue history out of it.
@@ -67,7 +72,7 @@ export function checkPilot(q: Queue, t: Task, retryOf?: string) {
     throw Error("Conductor requires a directed local pilot assignment");
   const row = q.db
     .prepare("SELECT value FROM controls WHERE name=?")
-    .get(pilotKey(n));
+    .get(pilotKey(n, t));
   if (!row) throw Error("Missing directed pilot approval");
   const grant = JSON.parse(String(row.value));
   const tables = grant.source === "operator-tables";

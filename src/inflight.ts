@@ -1,6 +1,6 @@
 import type { Queue } from "./state.ts";
 import { checkTask, type Task } from "./policy.ts";
-import { pilotKey } from "./pilot-scope.ts";
+import { pilotKey, directedBuild } from "./pilot-scope.ts";
 import { digest, sealedPatch } from "./publisher.ts";
 import { control, flow, onOutcome, save } from "./delivery.ts";
 import { bindFiles, discoveryAllowed } from "./scope.ts";
@@ -11,7 +11,7 @@ function authority(q: Queue, t: Task) {
   const root = f?.root ?? t.id;
   const pilot =
     t.project === "conductor" && t.brief
-      ? control(q, pilotKey(t.brief.issue))
+      ? control(q, pilotKey(t.brief.issue, t))
       : undefined;
   if (
     t.kind !== "build" ||
@@ -111,6 +111,7 @@ export function recordExport(q: Queue, t: Task, patch: string) {
 // Called from the existing finish transaction. Only a specific stale-base
 // failure can select this path. Failed checks and vetoes stay held.
 export function staleBuild(q: Queue, t: Task, patch: string) {
+  if (directedBuild(t)) return false;
   const job = t.subject ?? t.parent ?? t.id;
   const build: Task = JSON.parse(
     String(q.db.prepare("SELECT task FROM jobs WHERE id=?").get(job)?.task),

@@ -18,7 +18,7 @@ export function pilotReport(db: DatabaseSync, issue: number) {
  count(DISTINCT json_extract(j.task,'$.base')) bases
  FROM jobs j LEFT JOIN history h ON h.job=j.id
  WHERE j.project='conductor' AND json_extract(j.task,'$.kind')='build'
- AND json_extract(j.task,'$.brief.issue')=? AND
+ AND j.id NOT LIKE 'draft-dashboard-%' AND json_extract(j.task,'$.brief.issue')=? AND
  EXISTS(SELECT 1 FROM jobs first WHERE first.id=? AND first.project=j.project AND
  json_extract(first.task,'$.brief.hash')=json_extract(j.task,'$.brief.hash'))`,
     )
@@ -31,7 +31,7 @@ export function pilotReport(db: DatabaseSync, issue: number) {
       `SELECT d.root,d.stage,d.attempt,d.pr,d.job,d.digest,d.head,
  json_extract(j.task,'$.base') base FROM deliveries d JOIN jobs j ON j.id=d.job
  JOIN jobs first ON first.id=? AND first.project=d.project
- WHERE d.project='conductor' AND j.project=d.project AND json_extract(j.task,'$.brief.issue')=?
+ WHERE d.project='conductor' AND j.project=d.project AND j.id NOT LIKE 'draft-dashboard-%' AND json_extract(j.task,'$.brief.issue')=?
  AND json_extract(j.task,'$.kind')='build'
  AND json_extract(first.task,'$.brief.hash')=json_extract(j.task,'$.brief.hash')`,
     )

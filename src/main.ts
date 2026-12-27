@@ -3,6 +3,8 @@ import { entry as integrationEntry } from "./integration.ts";
 import { results as retestResults } from "./retest.ts";
 import { recoverTargets, blocked, effort, authority } from "./main-repair.ts";
 import { mainReport } from "./watch-main.ts";
+import { requestDraft, verifiedDraft } from "./live-draft.ts";
+import { directedBuild } from "./pilot-scope.ts";
 import { retryPilotExport } from "./pilot-export.ts";
 import { pilotSource, requestPilot, scanPilots } from "./pilot.ts";
 import { buildImage } from "../adapters/images.ts";
@@ -324,6 +326,8 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
             .prepare("SELECT value FROM controls WHERE name=?")
             .get("correction:" + t.id);
         const active = command !== "once" && deliveryEnabled();
+        if (t.kind === "build" && directedBuild(t))
+          return verifiedDraft(db, t, patch);
         if (t.kind === "build" && !pending)
           return registerBuildReview(db, t, patch, active);
         if (t.planning && t.id.startsWith("scope-"))
@@ -498,6 +502,18 @@ async function main() {
   }
   if (command === "approve-pr" && arg && process.argv[4]) {
     approveProposal(db, arg, process.argv[4]);
+    return;
+  }
+  if (command === "dashboard-draft") {
+    console.log(
+      JSON.stringify(
+        requestDraft(
+          db,
+          process.argv.slice(3),
+          () => !stopped() && deliveryEnabled(),
+        ),
+      ),
+    );
     return;
   }
   if (command === "pilot") {

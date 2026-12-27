@@ -36,6 +36,8 @@ export async function reverifySaved(
       .get(id)
   )
     throw Error("Diagnostic only. Inspect the original draft.");
+  if (id.startsWith("draft-dashboard-"))
+    throw Error("Directed drafts require their original draft review path");
   const enabled = active();
   let patch = "";
   let draft = false;

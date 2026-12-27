@@ -527,6 +527,18 @@ command replaces that observation. The dashboard shows the sample count.
 
 ### Directed dashboard pilot
 
+Use the selected release for a fresh, operator-authorized dashboard draft.
+Run `node src/main.ts dashboard-draft ISSUE MAIN_SHA ISSUE_SHA256 --preview`
+with the GitHub main commit and SHA-256 of the trimmed UTF-8 issue body
+after removing carriage returns. Inspect scope and the publisher. Repeat
+with `--draft-ci` only when the operator authorizes the new assignment,
+one draft with CI and at most one correction on that draft. GitHub
+protections, the publisher App, delivery and a reviewed image are required.
+The cycle verifies against that base before opening the draft and starts
+independent review after confirming the revision. Inspect a changed base,
+issue, disputed write or feedback before proceeding. Readiness, merge and
+release remain separate. A previous completed private run stays private.
+
 Use the active release for pilot requests. A private source worktree has
 its own queue. Review the [image and trial](projects.md#conductor-dashboard-pilot)
 first. From the selected release, run `node src/main.ts check-project conductor`

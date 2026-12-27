@@ -53,7 +53,7 @@ import { spec } from "./registry.ts";
 import { risk } from "./risk.ts";
 import type { Queue } from "./state.ts";
 
-// Supervisor input only. A future receipt resolver supplies the same current,
+// Supervisor input only. The receipt resolver supplies the same current,
 // authenticated decision at registration and dispatch. Never read worker copy,
 // task flags, a Reverify success or a legacy pilot grant as this permission.
 export type DraftReceipt = {
@@ -72,7 +72,7 @@ export type DraftReceipt = {
   copy: Publication;
 };
 
-// No live composition. Only the disposable supervisor supplies these I/O ports.
+// The selected supervisor supplies the GitHub transport and local permissions.
 export type DraftHost = {
   // Local lookup only, including inside the write reservation. Return no
   // permission if delivery is disabled or the operator decision is stale.
@@ -410,7 +410,11 @@ export function advanceDirectedDraft(q: Queue, id: string, host: DraftHost) {
   const checkIssue = (pr?: number) => {
     const issue = host.detail(project, reference);
     const fresh = assignment(issue, t.base, !!t.brief!.tables);
-    if (fresh.id !== f.root || fresh.brief!.hash !== receipt.requirements)
+    if (
+      (fresh.id !== f.root && f.root !== "draft-dashboard-" + issue.number) ||
+      fresh.brief!.hash !== receipt.requirements ||
+      (f.root.startsWith("draft-dashboard-") && issue.title !== copy.title)
+    )
       throw Error("Directed issue changed");
     const others = host
       .openPulls(project)
@@ -476,6 +480,15 @@ export function advanceDirectedDraft(q: Queue, id: string, host: DraftHost) {
       if (method === "POST") {
         identity();
         preflight();
+        if (path === "pulls") {
+          const head = control(q, headKey);
+          if (
+            !head ||
+            host.api<{ object: { sha: string } }>("git/ref/heads/" + f.branch)
+              .object.sha !== head
+          )
+            throw Error("Directed branch changed before draft creation");
+        }
         if (!reserved) {
           q.tx(() => stage(q, check("draft"), "publishing"));
           reserved = true;

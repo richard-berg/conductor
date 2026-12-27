@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { type Task } from "./policy.ts";
 import type { Queue } from "./state.ts";
 import { reports, work } from "./projects.ts";
+import { directedBuild } from "./pilot-scope.ts";
 import { repin, trustedTip } from "./intake.ts";
 
 export function resumeUnstarted(q: Queue, id: string) {
@@ -62,7 +63,8 @@ export function resumeUnstarted(q: Queue, id: string) {
 // Inside Queue.finish's transaction. No write or model call has started.
 // Preserve the repair reservation across bounded retries with fresh worktrees.
 export function deferInfrastructure(q: Queue, t: Task, message: string) {
-  if (t.kind !== "build" || q.maintenanceHold(t)) return false;
+  if (t.kind !== "build" || directedBuild(t) || q.maintenanceHold(t))
+    return false;
   const flow = q.db.prepare("SELECT * FROM deliveries WHERE job=?").get(t.id);
   if (
     flow &&

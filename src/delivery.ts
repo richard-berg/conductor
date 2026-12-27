@@ -43,6 +43,8 @@ import { data } from "./host.ts";
 import { author, publisherApp, publisherPin } from "./identity.ts";
 import { detail, assertBoardCurrent, trustedTip } from "./intake.ts";
 import { reports, assertCurrent, reviewContext } from "./projects.ts";
+import { dispatchDraft } from "./live-draft.ts";
+import { directedBuild } from "./pilot-scope.ts";
 import { checkTask, localOnly, type Task } from "./policy.ts";
 import type { Queue } from "./state.ts";
 import {
@@ -449,6 +451,13 @@ export function onOutcome(
           .get("local:" + f.root)
       )
         stage(q, f, "publish");
+      else if (directedBuild(t) && f.pr)
+        stage(
+          q,
+          f,
+          "held",
+          "Draft reviewed. Operator controls readiness and merge.",
+        );
       else stage(q, f, "local", "Verified local patch ready");
       return;
     }
@@ -1800,6 +1809,11 @@ export function advance(
       f.stage === "image-wait"
     )
       continue;
+    // A draft-only grant never enters managed discussion, readiness or integration.
+    if (f.project === "conductor" && f.root.startsWith("draft-dashboard-")) {
+      dispatchDraft(q, JSON.parse(String(row.task)), active);
+      continue;
+    }
     // Even polling a draft can send notices or schedule a repair.
     if (
       maintenanceBlock(JSON.parse(String(row.task)), f.root) &&
