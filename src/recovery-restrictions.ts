@@ -25,7 +25,7 @@ export function recoveryRestrictions(
   const scoped = new Set([job, root, ...lineage.map((r) => String(r.id))]);
   const check = db.prepare("SELECT 1 FROM controls WHERE name=?");
   for (const id of scoped) {
-    for (const name of ["freeze", "ambiguous", "veto", "rejected"]) {
+    for (const name of ["freeze", "ambiguous", "veto", "rejected","assignment-pause","assignment-cancel","assignment-pending"]) {
       if (check.get(name + ":" + id)) reasons.add(name);
     }
   }

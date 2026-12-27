@@ -1,3 +1,4 @@
+import { assignmentBlocked, inspectionRequired } from "./assignment-gates.ts";
 import { queueProblem, type QueueRule } from "./queue-policy.ts";
 import { route, type Route, nativeState, enqueue } from "./native-queue.ts";
 import { activity, operator, untracked } from "./discussion.ts";
@@ -96,6 +97,7 @@ function reserve(q: Queue, e: Entry, allowed: () => boolean) {
       throw Error("Inspect outstanding PR feedback before integration");
     if (
       !allowed() ||
+      assignmentBlocked(q,e.root) || inspectionRequired(q,e.root) ||
       blocked(q, e.project, e.root) ||
       q.paused(e.project) ||
       entry(q, e.project) ||

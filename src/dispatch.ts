@@ -1,3 +1,4 @@
+import { taskBlocked } from "./assignment-gates.ts";
 import type { Lane, Meter, Task } from "./policy.ts";
 import { available } from "./router.ts";
 import type { Queue } from "./state.ts";
@@ -38,7 +39,7 @@ export async function dispatch(db: Queue, options: Options) {
         .prepare("SELECT task FROM jobs WHERE status='queued'")
         .all()
         .map((row) => JSON.parse(String(row.task)) as Task)
-        .filter((t) => !db.paused(t.project))
+        .filter((t) => !db.paused(t.project) && !taskBlocked(db,t))
         .filter(
           (t) =>
             clock() < deadline || (t.kind === "review" && followups.has(t.id)),

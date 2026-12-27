@@ -1,3 +1,6 @@
+import { assignmentCli } from "./assignment-cli.ts";
+import { checkExtraDispatch,processAssignments } from "./assignment-execution.ts";
+import { taskBlocked } from "./assignment-gates.ts";
 import { jobLimit } from "./risk.ts";
 import { configuredRoute } from "./native-queue.ts";
 import { entry as integrationEntry } from "./integration.ts";
@@ -137,6 +140,8 @@ import { notify } from "./notify.ts";
 import { githubReport } from "./github.ts";
 import { decisionCli } from "./decision-cli.ts";
 import { admitWriter, installed } from "./writer.ts";
+if(process.argv[2]==="assignment" || process.argv[2]?.startsWith("https://"))
+  process.exit(await assignmentCli(process.argv.slice(process.argv[2]==="assignment"?3:2)));
 if (process.argv[2] === "decision")
   process.exit(await decisionCli(process.argv.slice(3)));
 const [command = "status", arg] = process.argv.slice(2);
@@ -190,6 +195,7 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
   const evidenceFor = () =>
     [
       readBrief(t),
+      t.kind==="build" ? String(db.db.prepare("SELECT value FROM controls WHERE name=?").get("writer-instruction:"+t.id)?.value??""):"",
       feedbackContext(db, t),
       t.kind === "build"
         ? buildContext(db, t)
@@ -213,6 +219,7 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
     const executeModel = async (worker?: string) => {
       if (t.boardDigest || t.finding) current(db, t);
       if (t.kind === "review") checkEvidence(db, t);
+      checkExtraDispatch(db,t);
       const effort = modelEffort(db, t);
       if (worker && !conflicts) seedReplacement(db, t, worker);
       if (worker && effort === "max" && !conflicts)
@@ -225,7 +232,7 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
         !db.routes()?.includes(lane) ||
         cancel() ||
         db.maintenanceHold(t) ||
-        db.paused(t.project)
+        db.paused(t.project) || taskBlocked(db,t)
       )
         throw Error("Stopped or reading expired before dispatch");
       if (worker && t.regression && !pythonProject(t.project))
@@ -1023,7 +1030,12 @@ async function main() {
     return;
   }
   if (command === "integrate") {
-    advance(db, () => !stopped() && deliveryEnabled(), Date.now() + 45000);
+    const current=()=>{
+      const release=installed?selectedRelease():"development";
+      if(release)return {release,paused:stopped(),delivery:deliveryEnabled()};
+    };
+    processAssignments(db,current,undefined,Date.now()+15000);
+    advance(db, () => !!current() && !stopped() && deliveryEnabled(), Date.now() + 45000);
     return;
   }
   if (command === "cycle" || command === "discover") {

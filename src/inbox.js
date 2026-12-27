@@ -113,6 +113,11 @@ function card(r, expanded) {
 }
 function detail(r) {
   const box = card(r, true);
+  if (r.evidence.some(line=>line.startsWith("Assignment "))) {
+    const controls=node("a","Assignment controls and receipts");
+    controls.href="/assignments#"+encodeURIComponent(r.id);
+    box.append(controls);
+  }
   function section(name, records, index, go) {
     box.append(node("h2", name + " (" + records.length + ")"));
     const list = node("ul"),

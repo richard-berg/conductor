@@ -1,3 +1,4 @@
+import { assignmentBlocked, inspectionRequired } from "./assignment-gates.ts";
 import { route, nativeState } from "./native-queue.ts";
 import type { Queue } from "./state.ts";
 import { health, targetKey, type Incident } from "./main-health.ts";
@@ -294,6 +295,7 @@ export function retest(
       q.tx(() => {
         if (
           q.paused(project) ||
+          assignmentBlocked(q,String(d.root)) || inspectionRequired(q,String(d.root)) ||
           health(q, t)?.status !== "green" ||
           health(q, t)?.tip !== tip
         )

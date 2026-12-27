@@ -27,7 +27,7 @@
     },
     "disposition": {
       "type": "string",
-      "enum": ["operator", "repair", "low-risk", "manual-pr"]
+      "enum": ["operator", "repair", "low-risk", "manual-pr", "budget-only"]
     },
     "edits": {
       "type": "array",

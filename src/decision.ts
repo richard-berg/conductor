@@ -42,6 +42,7 @@ function project(
 ) {
   const { target, stage, jobs, restrictions, externalMerge } = input;
   const retired =
+    restrictions.includes("assignment-cancel") ||
     input.observedClosed ||
     ["closed", "merged", "superseded"].includes(stage) ||
     restrictions.includes("superseded");
@@ -122,6 +123,8 @@ function project(
       "supervisor",
       externalMerge
         ? `GitHub merged external head ${externalMerge.head} as ${externalMerge.sha} on ${new Date(Number(externalMerge.at)).toISOString()}. Conductor did not verify that head. The recorded candidate was superseded.`
+        : restrictions.includes("assignment-cancel")
+          ? "Cancelled. Inspect history and any effects already submitted."
         : input.observedClosed
           ? "The last verified PR observation was closed. Inspect history only."
           : "Inspect history only. This attempt has ended.",
@@ -131,6 +134,15 @@ function project(
       block("paused", "operator", "Check the supervisor pause.");
     for (const rule of restrictions) {
       switch (rule) {
+        case "assignment-pause":
+          block(rule, "operator", "Resume this assignment or cancel remaining work.");
+          break;
+        case "assignment-pending":
+          block(rule, "supervisor", "Check the local request receipt before continuing.");
+          break;
+        case "inspection":
+          block(rule, "operator", "Inspect the reviewed candidate before readiness or merge.", ["ready","merge"]);
+          break;
         case "ambiguous":
         case "integration pending":
         case "unknown integration":
@@ -467,6 +479,8 @@ function recommend(blockers: Blocker[], operations: Assessment[]) {
         "reconcile",
         "retired",
         "paused",
+        "assignment-pause",
+        "assignment-pending",
         "freeze",
         "project-pause",
         "veto",

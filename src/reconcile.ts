@@ -117,10 +117,11 @@ export function recordReplayExport(
   t: Task,
   bytes: string,
   pinned: string | undefined,
+  snapshot?: import("./candidates.ts").SnapshotExport,
 ) {
   if (pinned !== undefined && pinned !== bytes)
     throw Error("Replayed patch changed. Inspect the original export.");
-  recordExport(q, t, bytes);
+  recordExport(q, t, bytes,snapshot);
 }
 export async function reconcile(q: Queue, active: () => boolean) {
   if (!active()) return;
@@ -134,7 +135,7 @@ export async function reconcile(q: Queue, active: () => boolean) {
     .run(Date.now(), Date.now() - 300000);
   const row = q.db
     .prepare(
-      `SELECT d.job,j.task FROM deliveries d JOIN jobs j ON j.id=d.job LEFT JOIN issue_impact x ON x.project=d.project AND x.issue=json_extract(j.task,'$.issue') WHERE stage='refresh' AND NOT EXISTS (SELECT 1 FROM controls WHERE name IN ('freeze:'||d.root,'ambiguous:'||d.job)) AND NOT EXISTS (SELECT 1 FROM refresh_budget b WHERE b.root=d.root AND b.due>?) AND d.project NOT IN (SELECT project FROM paused_projects) AND d.project NOT IN (SELECT project FROM jobs WHERE status IN ('running','verifying'))
+      `SELECT d.job,j.task FROM deliveries d JOIN jobs j ON j.id=d.job LEFT JOIN issue_impact x ON x.project=d.project AND x.issue=json_extract(j.task,'$.issue') WHERE stage='refresh' AND NOT EXISTS (SELECT 1 FROM controls WHERE name IN ('freeze:'||d.root,'assignment-pause:'||d.root,'assignment-cancel:'||d.root,'assignment-pending:'||d.root,'ambiguous:'||d.job)) AND NOT EXISTS (SELECT 1 FROM refresh_budget b WHERE b.root=d.root AND b.due>?) AND d.project NOT IN (SELECT project FROM paused_projects) AND d.project NOT IN (SELECT project FROM jobs WHERE status IN ('running','verifying'))
        ORDER BY CASE WHEN json_extract(j.task,'$.work') IN ('maintenance','initiative') THEN 1 ELSE 0 END, coalesce(x.downstream,0) DESC,updated LIMIT 1`,
     )
     .get(Date.now());
@@ -146,7 +147,7 @@ export async function reconcile(q: Queue, active: () => boolean) {
     !q.db
       .prepare(
         `UPDATE deliveries SET stage='replaying',updated=? WHERE job=? AND stage='refresh' AND digest IS ? AND head IS ? AND updated=?
-         AND NOT EXISTS (SELECT 1 FROM controls WHERE name IN ('freeze:'||deliveries.root,'ambiguous:'||deliveries.job))
+         AND NOT EXISTS (SELECT 1 FROM controls WHERE name IN ('freeze:'||deliveries.root,'assignment-pause:'||deliveries.root,'assignment-cancel:'||deliveries.root,'assignment-pending:'||deliveries.root,'ambiguous:'||deliveries.job))
          AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.project=deliveries.project AND j.status IN ('running','verifying'))
          AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.stage='replaying')
          AND (SELECT count(*) FROM jobs WHERE status IN ('running','verifying')) < ${jobLimit}`,
@@ -343,8 +344,8 @@ export async function reconcile(q: Queue, active: () => boolean) {
           id = t.id;
           current(q, t);
           materialize();
-          actual = await verify(t, undefined, undefined, (bytes) =>
-            recordReplayExport(q, t, bytes, inflight ? original : undefined),
+          actual = await verify(t, undefined, undefined, (bytes,snapshot) =>
+            recordReplayExport(q, t, bytes, inflight ? original : undefined,snapshot),
           );
           if (inflight && actual !== original)
             throw Error("Replayed patch changed. Inspect the original export.");
