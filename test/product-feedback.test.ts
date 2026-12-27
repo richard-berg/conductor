@@ -1,5 +1,6 @@
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
+import { tmpdir } from "node:os";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { Queue } from "../src/state.ts";
@@ -66,7 +67,7 @@ const task: Task = {
 };
 type Comment = Activity["c"];
 function fixture(t: TestContext) {
-  const dir = mkdtempSync(join(import.meta.dirname, "../data/feedback-test-"));
+  const dir = mkdtempSync(join(tmpdir(), "feedback-test-"));
   const open = () => new Queue(join(dir, "queue.db"));
   let q = open();
   t.after(() => {
