@@ -103,6 +103,15 @@ function step() {
     }
     notify(q);
   }
+  if (
+    existsSync(release) &&
+    !q.db
+      .prepare("SELECT 1 FROM controls WHERE name=?")
+      .get(
+        "observed-upgrade:" + JSON.parse(readFileSync(release, "utf8")).version,
+      )
+  )
+    launch("recovery", "observe-upgrade", 300000, 8);
   launch("meters", "meters", 60000, 1);
   launch("sessions", "sessions", 300000, 3);
   launch("openrouter", "openrouter", 300000, 3);

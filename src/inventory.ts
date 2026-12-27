@@ -115,6 +115,7 @@ export function inventory(
   folder: string,
   only?: string,
   now = Date.now(),
+  pinned?: { root: string; artifact: string; savedTree: string | undefined },
 ) {
   const rows = db
     .prepare(
@@ -143,7 +144,9 @@ export function inventory(
   }
   const controls = new Map(
     db
-      .prepare("SELECT name,value FROM controls")
+      .prepare(
+        "SELECT name,value FROM controls WHERE name NOT LIKE 'upgrade:%' AND name NOT LIKE 'sample:%'",
+      )
       .all()
       .map((r) => [String(r.name), String(r.value)]),
   );
@@ -220,6 +223,7 @@ export function inventory(
   );
   const result = [];
   for (const [root, attempts] of groups) {
+    if (pinned && pinned.root !== root) continue;
     const d = deliveries.find((r) => r.root === root);
     const active = d
       ? jobs.get(d.job)
@@ -259,15 +263,29 @@ export function inventory(
       (maintenanceBlock(t, root) || !discoveryAllowed(t.project, t.work))
     )
       restrictions.push("policy");
-    const artifactInfo =
-      t.kind === "build" || d?.pr
+    const artifactInfo = pinned
+      ? { kind: pinned.artifact, tree: pinned.savedTree }
+      : t.kind === "build" || d?.pr
         ? artifact(db, t, d, folder)
         : { kind: "none" };
     const pending = controls.get("replace-wait:" + t.id);
-    let intent = "none";
+    let intent = "none",
+      request: string | undefined,
+      due: number | undefined;
     if (pending)
       try {
-        intent = JSON.parse(pending).until > now ? "pending" : "expired";
+        const r = JSON.parse(pending);
+        if (
+          r.id !== t.id ||
+          !Number.isSafeInteger(r.until) ||
+          !Number.isSafeInteger(r.due) ||
+          !/^[0-9a-f]{64}$/.test(r.receipt)
+        )
+          throw Error("Invalid intent");
+        intent =
+          r.until <= now ? "expired" : r.due <= now ? "pending" : "backoff";
+        request = r.receipt;
+        due = r.due;
       } catch {
         intent = "unknown";
       }
@@ -323,6 +341,8 @@ export function inventory(
       },
       restrictions,
       intent,
+      request,
+      due,
       artifact: artifactInfo.kind,
       savedTree: "tree" in artifactInfo ? artifactInfo.tree : undefined,
       local:

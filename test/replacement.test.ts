@@ -1,3 +1,6 @@
+import { inventory, type Item } from "../src/inventory.ts";
+import { preview } from "../src/recovery-preview.ts";
+import { migrate } from "../src/upgrade.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import type { Task } from "../src/policy.ts";
@@ -192,4 +195,63 @@ test("a deferred benchmark can reuse actual private bytes on a clean tip only", 
   writeFileSync(join(cwd, "seed.ts"), "independent change\n");
   git("commit", "-am", "change");
   assert.throws(apply, /conflicts/);
+});
+test("release reconciliation uses only the previewed existing receipt, even across a crash after scheduling", (ctx) => {
+  const s = fixture(ctx);
+  const plan = recovery.previewReplacement(s.q, prior.id, live);
+  const read = (rows: Item[]) =>
+    new Map(
+      rows.map((r) => [r.root, { state: "no PR", requirements: "revised" }]),
+    );
+  const report = () => preview(inventory(s.q.db, s.root, prior.project), read);
+  assert.equal(report().rows[0]?.after, "decision");
+  recovery.requestReplacement(
+    s.q,
+    prior.id,
+    plan.receipt,
+    Date.now() + 600000,
+    false,
+    live,
+  );
+  const start = report();
+  assert.equal(start.rows[0]?.after, "recheck");
+  let interrupted = true;
+  const go = () =>
+    migrate(
+      s.q,
+      s.root,
+      "release-a",
+      prior.project,
+      start.token,
+      1,
+      () => true,
+      read,
+      () => true,
+      (q, active, _, now, id, receipt) => {
+        const next = recovery.pendingReplacement(
+          q,
+          active,
+          live,
+          now,
+          id,
+          receipt,
+        );
+        if (interrupted) throw Error("Restart");
+        return next;
+      },
+    );
+  assert.throws(go, /Restart/);
+  s.restart();
+  interrupted = false;
+  assert.equal(go().scheduled, 1);
+  assert.equal(go().scheduled, 1);
+  assert.equal(
+    s.q.db.prepare("SELECT count(*) n FROM jobs WHERE status='queued'").get()
+      ?.n,
+    1,
+  );
+  assert.equal(
+    s.q.db.prepare("SELECT attempt FROM deliveries").get()?.attempt,
+    2,
+  );
 });

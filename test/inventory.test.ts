@@ -173,6 +173,9 @@ test("legacy audit drafts keep their PR outcome without becoming build work", (c
   const item = fixture(ctx);
   item.role = "audit";
   item.delivery!.pr = 33;
-  assert.equal(proposal(item, { state: "closed" }).after, "closed");
+  assert.equal(
+    proposal(item, { state: "closed", pr: 33, at: 1000 }).after,
+    "closed",
+  );
   assert.equal(proposal(item, { state: "conflict" }).after, "investigate");
 });

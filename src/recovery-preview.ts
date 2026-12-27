@@ -314,7 +314,13 @@ export function proposal(item: Item, remote: Evidence = { state: "unknown" }) {
       "Inspect interrupted work or review",
       "history",
     );
-  if (item.delivery && ["merged", "closed"].includes(remote.state))
+  if (
+    item.delivery &&
+    remote.at &&
+    remote.pr &&
+    ((remote.state === "merged" && remote.sha) ||
+      (remote.state === "closed" && item.delivery.pr === remote.pr))
+  )
     return plan(
       remote.state,
       "supervisor",
@@ -343,6 +349,19 @@ export function proposal(item: Item, remote: Evidence = { state: "unknown" }) {
       "identity",
     );
   if (
+    item.intent === "pending" &&
+    item.origin === "issue" &&
+    item.request &&
+    !item.delivery?.pr &&
+    !["missing input", "external measurement"].includes(remote.inputs ?? "")
+  )
+    return plan(
+      "recheck",
+      "supervisor",
+      "Validate pending receipt, scope and prerequisites",
+      "revised assignment",
+    );
+  if (
     item.blocker === "prerequisite" ||
     (remote.inputs &&
       remote.inputs !== "unknown" &&
@@ -363,13 +382,7 @@ export function proposal(item: Item, remote: Evidence = { state: "unknown" }) {
         : "Inspect PR checks and reviews",
       "draft repair",
     );
-  if (item.intent === "pending")
-    return plan(
-      "recheck",
-      "supervisor",
-      "Validate pending receipt, scope and prerequisites",
-      "revised assignment",
-    );
+
   if (item.artifact === "failed" || item.artifact === "missing or corrupt")
     return plan(
       "investigate",
@@ -405,6 +418,9 @@ export function proposal(item: Item, remote: Evidence = { state: "unknown" }) {
   );
 }
 
+export function planKey(row: { after: string }) {
+  return ["closed", "merged", "recheck"].includes(row.after);
+}
 export function preview(items: Item[], read = github) {
   const evidence = read(items);
   const counts: Record<string, number> = {};
@@ -415,6 +431,7 @@ export function preview(items: Item[], read = github) {
     return { ...item, remote, ...next };
   });
   return {
+    token: digest(JSON.stringify(rows.filter(planKey))),
     examined: rows.length,
     held: rows.filter((r) => r.before === "held").length,
     counts,

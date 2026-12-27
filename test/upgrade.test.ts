@@ -1,0 +1,218 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { recoveryLines } from "../src/recovery-report.ts";
+import { issueStatus } from "../src/issues.ts";
+import { scenario } from "./scenario.ts";
+import { onOutcome } from "../src/delivery.ts";
+import { inventory, type Item } from "../src/inventory.ts";
+import { preview } from "../src/recovery-preview.ts";
+import { migrate, observeUpgrade } from "../src/upgrade.ts";
+import type { Task } from "../src/policy.ts";
+
+const project = "tactus",
+  release = "release-a",
+  sha = "a".repeat(40);
+const task: Task = {
+  id: "demo",
+  project,
+  base: sha,
+  kind: "build",
+  manual: true,
+  paths: ["packages/db/src/bootstrap.ts"],
+  priority: 1,
+  objective: "Private evidence",
+};
+function fixture(ctx: test.TestContext) {
+  const s = scenario(ctx);
+  for (const id of [
+    "first",
+    "second",
+    "blocked",
+    "changed",
+    "conflict",
+    "waiting",
+    "rejected",
+  ]) {
+    const t = { ...task, id };
+    s.q.add(t);
+    onOutcome(s.q, t, "review", "changes", undefined, true);
+  }
+  s.q.db
+    .exec(`UPDATE jobs SET status='held';UPDATE deliveries SET stage='held',attempt=8,pr=33;
+ INSERT INTO controls VALUES('freeze:rejected','1'),('ambiguous:blocked','yes');
+ INSERT INTO panel_results VALUES('first','first','quality','changes','private details')`);
+  const read = (rows: Item[]) =>
+    new Map(
+      rows.map((r) => [
+        r.root,
+        {
+          state:
+            r.root === "first"
+              ? "merged"
+              : r.root === "changed"
+                ? "changed"
+                : r.root === "conflict"
+                  ? "conflict"
+                  : r.root === "waiting"
+                    ? "no PR"
+                    : "closed",
+          sha,
+          at: 1000,
+          pr: 33,
+        },
+      ]),
+    );
+  const report = () => preview(inventory(s.q.db, s.root, project), read);
+  return { s, read, report };
+}
+test("shadow and bounded rollout preserve vetoes and review history across retries", (ctx) => {
+  const { s, read, report } = fixture(ctx);
+  const start = report();
+  assert.equal(start.examined, 7);
+  observeUpgrade(s.q, s.root, release, () => true, read);
+  assert.deepEqual(report(), start);
+  const run = () =>
+    migrate(s.q, s.root, release, project, start.token, 1, () => true, read);
+  run();
+  s.restart();
+  run();
+  assert.equal(report().examined, 6);
+  assert.equal(
+    s.q.db
+      .prepare("SELECT count(*) n FROM deliveries WHERE stage='merged'")
+      .get()?.n,
+    1,
+  );
+  assert.equal(
+    s.q.db.prepare("SELECT decision FROM panel_results").get()?.decision,
+    "changes",
+  );
+  const next = report();
+  migrate(s.q, s.root, release, project, next.token, 5, () => true, read);
+  assert.equal(report().examined, 5);
+  assert.equal(s.q.db.prepare("SELECT count(*) n FROM jobs").get()?.n, 7);
+  assert.equal(
+    s.q.db
+      .prepare(
+        "SELECT count(*) n FROM controls WHERE name LIKE 'freeze:%' OR name LIKE 'ambiguous:%'",
+      )
+      .get()?.n,
+    2,
+  );
+});
+
+test("release switch between remote read and local commit stops the batch and resumes the same target set", (ctx) => {
+  const { s, read, report } = fixture(ctx);
+  const start = report();
+  let active = true;
+  assert.throws(
+    () =>
+      migrate(
+        s.q,
+        s.root,
+        release,
+        project,
+        start.token,
+        1,
+        () => active,
+        (rows) => {
+          if (rows.length === 1) active = false;
+          return read(rows);
+        },
+      ),
+    /Release changed/,
+  );
+  assert.equal(report().examined, 7);
+  s.restart();
+  assert.throws(
+    () =>
+      migrate(s.q, s.root, release, project, start.token, 2, () => true, read),
+    /original limit/,
+  );
+  migrate(s.q, s.root, release, project, start.token, 1, () => true, read);
+  assert.equal(report().examined, 6);
+});
+test("a veto racing the last GitHub check prevents retirement and preserves unrelated progress", (ctx) => {
+  const { s, read, report } = fixture(ctx);
+  const start = report();
+  const result = migrate(
+    s.q,
+    s.root,
+    release,
+    project,
+    start.token,
+    2,
+    () => true,
+    (rows) => {
+      if (rows.length === 1 && rows[0]?.job === "first")
+        s.q.db.exec("INSERT INTO controls VALUES('freeze:first','operator')");
+      return read(rows);
+    },
+  );
+  assert.equal(result.retired, 1);
+  assert.equal(result.skipped, 1);
+  assert.equal(
+    s.q.db.prepare("SELECT stage FROM deliveries WHERE job='first'").get()
+      ?.stage,
+    "held",
+  );
+  assert.equal(
+    s.q.db.prepare("SELECT stage FROM deliveries WHERE job='second'").get()
+      ?.stage,
+    "closed",
+  );
+  assert.equal(report().examined, 6);
+});
+test("stale preview refuses a different result without starting a batch", (ctx) => {
+  const { s, read, report } = fixture(ctx);
+  const start = report();
+  s.q.db.exec("UPDATE deliveries SET head='other' WHERE job='first'");
+  assert.throws(
+    () =>
+      migrate(s.q, s.root, release, project, start.token, 2, () => true, read),
+    /Preview changed/,
+  );
+  assert.equal(report().examined, 7);
+});
+test("no-PR draft evidence stays private and stale recovery notes expire", (ctx) => {
+  const s = scenario(ctx);
+  const id = "board-tactus-71";
+  const { manual, ...base } = task;
+  s.q.add({
+    ...base,
+    id,
+    paths: [],
+    work: "issue",
+    issue: 71,
+    boardDigest: "b".repeat(64),
+  });
+  s.q.db
+    .exec(`UPDATE jobs SET status='held',ended=100,reason='Original blocker';
+ INSERT INTO controls VALUES('partial:board-tactus-71','{"state":"partial","paths":["secret-path"]}')`);
+  const view = () =>
+    issueStatus(s.q, s.now, 0, false, true, true, new Map()).find(
+      (r) => r.issue === 71,
+    )!;
+  observeUpgrade(
+    s.q,
+    s.root,
+    release,
+    () => true,
+    (items) =>
+      new Map(
+        items.map((i) => [i.root, { state: "no PR", requirements: "revised" }]),
+      ),
+  );
+  const row = view();
+  assert.match(row.detail, /unverified/);
+  assert.match(row.detail, /Last recovery preview/);
+  assert.match(row.reason, /Original blocker/);
+  const report = recoveryLines(s.q).join("\n");
+  assert.match(report, /tactus · examined 1/);
+  assert.doesNotMatch(
+    report + JSON.stringify(row),
+    /Private evidence|secret-path/,
+  );
+  s.q.db.exec("UPDATE jobs SET ended=200");
+  assert.doesNotMatch(view().detail, /Last recovery preview/);
+});
