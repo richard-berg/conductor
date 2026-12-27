@@ -3,9 +3,11 @@ import assert from "node:assert/strict";
 import { scenario } from "./scenario.ts";
 import { observe, type Run } from "../src/main-health.ts";
 import { targetFor } from "../src/watch-main.ts";
+import type { Task } from "../src/policy.ts";
 import {
   coordinate,
   blocked,
+  effort,
   recoveryRoot,
   type Authority,
 } from "../src/main-repair.ts";
@@ -90,10 +92,99 @@ test("one confirmed main repair across restart, a failed fix and external recove
   assert.equal(recoveryRoot(s.q, project), undefined);
   assert.equal(s.q.db.prepare("SELECT count(*) n FROM deliveries").get()?.n, 0);
 });
-test("operator fix or missing authorization never commissions a competing writer", (t) => {
-  const s = scenario(t);
+function confirmFailure(s: ReturnType<typeof scenario>) {
   for (const r of [run(good, 1, "success"), run(bad, 2), run(next, 3)])
     observe(s.q, target, r.sha, [r], s.now);
+  return () =>
+    coordinate(
+      s.q,
+      project,
+      permission,
+      s.now,
+      () => undefined,
+      () => true,
+    );
+}
+const ordinary: Task = {
+  id: "ordinary",
+  project,
+  base: next,
+  kind: "build",
+  work: "goal",
+  priority: 0,
+  paths: ["apps/api/test/search.test.ts"],
+  create: [],
+  objective: "Cover search pagination",
+};
+test("an approved repair dispatches ahead of an unrelated queued build after restart", async (t) => {
+  const s = scenario(t);
+  s.q.add(ordinary);
+  const send = confirmFailure(s);
+  send();
+  const root = recoveryRoot(s.q, project);
+  assert.ok(root);
+  s.restart();
+  send();
+  assert.equal(recoveryRoot(s.q, project), root);
+  assert.equal(s.q.status().length, 2);
+  assert.equal(blocked(s.q, project, ordinary.id, permission, s.now), true);
+  assert.equal(blocked(s.q, project, root, permission, s.now), false);
+  s.reply(root, "held");
+  await s.workers(1);
+  assert.equal(s.q.status().find((j) => j.id === root)?.status, "held");
+  assert.equal(
+    s.q.status().find((j) => j.id === ordinary.id)?.status,
+    "queued",
+  );
+  assert.equal(
+    s.q.db.prepare("SELECT count(*) n FROM refresh_budget").get()?.n,
+    0,
+  );
+});
+for (const [match, fields] of Object.entries({
+  scope: { paths: permission.repair!.paths },
+  "case-insensitive scope": {
+    paths: permission.repair!.paths.map((p) => p.toUpperCase()),
+  },
+  "confirming push": {
+    objective:
+      "Repair https://github.com/" + target.repo + "/actions/runs/3/attempts/1",
+  },
+})) {
+  test(
+    "a queued operator fix matching the " + match + " blocks a second writer",
+    (t) => {
+      const s = scenario(t);
+      const send = confirmFailure(s);
+      s.q.add({ ...ordinary, ...fields, id: "operator-fix" });
+      send();
+      assert.equal(
+        effort(s.q, project)?.reason,
+        "Inspect matching job operator-fix",
+      );
+      assert.equal(recoveryRoot(s.q, project), undefined);
+      assert.equal(s.q.status().length, 1);
+    },
+  );
+}
+test("unknown scope and active project writers still defer an approved repair", (t) => {
+  const s = scenario(t);
+  const send = confirmFailure(s);
+  s.q.add({ ...ordinary, paths: [] });
+  send();
+  assert.equal(recoveryRoot(s.q, project), undefined);
+  for (const status of ["running", "verifying", "review"]) {
+    s.q.db
+      .prepare("UPDATE jobs SET task=?,status=? WHERE id=?")
+      .run(JSON.stringify(ordinary), status, ordinary.id);
+    send();
+    assert.equal(recoveryRoot(s.q, project), undefined, status);
+  }
+  assert.equal(s.q.status().length, 1);
+});
+test("operator fix or missing authorization never commissions a competing writer", (t) => {
+  const s = scenario(t);
+  confirmFailure(s);
   coordinate(
     s.q,
     project,

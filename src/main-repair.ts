@@ -225,18 +225,27 @@ export function coordinate(
     if (!e.root && task) {
       const previous = q.db
         .prepare(
-          "SELECT id FROM jobs WHERE project=? AND status NOT IN ('complete','closed') AND json_extract(task,'$.kind')='build' AND (instr(task,?) OR EXISTS(SELECT 1 FROM json_each(jobs.task,'$.paths') p WHERE p.value IN (SELECT value FROM json_each(?)))) LIMIT 1",
+          `SELECT id FROM jobs WHERE project=? AND status NOT IN ('complete','closed')
+           AND json_extract(task,'$.kind')='build'
+           AND (instr(task,?) OR instr(task,?) OR EXISTS(
+             SELECT 1 FROM json_each(jobs.task,'$.paths') p
+             WHERE p.value COLLATE NOCASE IN (SELECT value FROM json_each(?))
+           )) LIMIT 1`,
         )
-        .get(project, i.first.link, JSON.stringify(task.paths));
+        .get(project, i.first.link, i.last.link, JSON.stringify(task.paths));
       if (previous) {
         reason = "Inspect matching job " + previous.id;
         task = undefined;
       }
     }
     if (!e.root && task) {
+      // A disjoint queued build can wait behind the repair. Until its scope
+      // is known, or once work starts, keep the existing writer exclusion.
       const conflict = q.db
         .prepare(
-          "SELECT 1 FROM jobs WHERE project=? AND status IN ('queued','running','verifying','review') AND json_extract(task,'$.kind')='build'",
+          `SELECT 1 FROM jobs WHERE project=? AND json_extract(task,'$.kind')='build'
+           AND (status IN ('running','verifying','review')
+             OR (status='queued' AND coalesce(json_array_length(task,'$.paths'),0)=0))`,
         )
         .get(project);
       if (!conflict) {
