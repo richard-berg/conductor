@@ -24,13 +24,21 @@ export function pilotReport(db: DatabaseSync, issue: number) {
     )
     .get(root, issue, root)!;
   if (!stats.bases) return null;
-  const delivery = db
+  // An infrastructure retry before first verification creates a new
+  // delivery root. Keep the original admission clock for the same brief.
+  const deliveries = db
     .prepare(
-      `SELECT d.stage,d.attempt,d.pr,d.job,d.digest,d.head,
+      `SELECT d.root,d.stage,d.attempt,d.pr,d.job,d.digest,d.head,
  json_extract(j.task,'$.base') base FROM deliveries d JOIN jobs j ON j.id=d.job
- WHERE d.root=? AND d.project='conductor' AND j.project=d.project AND json_extract(j.task,'$.brief.issue')=?`,
+ JOIN jobs first ON first.id=? AND first.project=d.project
+ WHERE d.project='conductor' AND j.project=d.project AND json_extract(j.task,'$.brief.issue')=?
+ AND json_extract(j.task,'$.kind')='build'
+ AND json_extract(first.task,'$.brief.hash')=json_extract(j.task,'$.brief.hash')`,
     )
-    .get(root, issue);
+    .all(root, issue);
+  if (deliveries.length > 1) throw Error("Ambiguous pilot delivery");
+  const delivery = deliveries[0];
+  const reviewRoot = String(delivery?.root ?? root);
   const rounds = db
     .prepare(
       `SELECT json_extract(value,'$.phase') phase,json_extract(value,'$.at') at,
@@ -40,7 +48,7 @@ export function pilotReport(db: DatabaseSync, issue: number) {
  json_extract(value,'$.pin.attempt') attempt FROM controls
  WHERE name GLOB ? AND json_extract(value,'$.pin.root')=? ORDER BY rowid`,
     )
-    .all("review-round:" + root + ":*", root);
+    .all("review-round:" + reviewRoot + ":*", reviewRoot);
   const last = rounds.at(-1);
   const current =
     delivery &&
@@ -80,7 +88,7 @@ export function pilotReport(db: DatabaseSync, issue: number) {
     followUps: rounds.length
       ? db
           .prepare("SELECT count(*) n FROM controls WHERE name GLOB ?")
-          .get("review-follow-up:" + root + ":*")!.n
+          .get("review-follow-up:" + reviewRoot + ":*")!.n
       : null,
   };
 }

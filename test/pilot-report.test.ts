@@ -4,23 +4,79 @@ import { scenario } from "./scenario.ts";
 import { pilotReport } from "../src/pilot-report.ts";
 import { assignment, admit } from "../src/pilot.ts";
 
+import { deferInfrastructure } from "../src/preflight.ts";
+import { onOutcome } from "../src/delivery.ts";
+import { digest } from "../src/publisher.ts";
+
+const task = assignment(
+  {
+    number: 7,
+    state: "OPEN",
+    author: { login: "richard-berg" },
+    editor: null,
+    lastEditedAt: null,
+    title: "display",
+    body: "private issue text",
+    labels: { nodes: [], totalCount: 0 },
+    assignees: { totalCount: 0 },
+    closedByPullRequestsReferences: { totalCount: 0 },
+  },
+  "a".repeat(40),
+);
+test("a preflight retry can own the approved delivery without resetting the pilot clock", (ctx) => {
+  const s = scenario(ctx),
+    q = s.q;
+  admit(q, task, "operator");
+  const start = s.now;
+  q.db.prepare("UPDATE history SET at=?").run(start);
+  q.db.exec("UPDATE jobs SET status='held'");
+  assert.ok(deferInfrastructure(q, task, "Command failed: docker inspect"));
+  const retry = JSON.parse(
+    String(
+      q.db.prepare("SELECT task FROM jobs WHERE status='waiting'").get()!.task,
+    ),
+  );
+  assert.notEqual(retry.id, task.id);
+  q.db
+    .prepare("UPDATE history SET at=? WHERE job=?")
+    .run(start + 100, retry.id);
+  q.db
+    .prepare("INSERT INTO history VALUES(?,?,?)")
+    .run(retry.id, "review", start + 300);
+  onOutcome(q, retry, "review", "verified", undefined, true);
+  q.db.exec("UPDATE deliveries SET stage='local'");
+  const pin = {
+    root: retry.id,
+    job: retry.id,
+    base: task.base,
+    patch: digest("verified"),
+    attempt: 0,
+    head: null,
+  };
+  const add = q.db.prepare("INSERT INTO controls VALUES(?,?)");
+  add.run(
+    "review-round:" + retry.id + ":" + retry.id + ":review",
+    JSON.stringify({
+      phase: "review",
+      at: start + 400,
+      pin,
+      decision: { action: "final-review" },
+    }),
+  );
+  add.run("review-follow-up:" + retry.id + ":advice", "{}");
+  s.restart();
+  const result = pilotReport(s.q.db, 7)!;
+  assert.equal(result.admittedAt, start);
+  assert.equal(result.firstVerifiedMs, 300);
+  assert.equal(result.finalReviewMs, 400);
+  assert.equal(result.currentApproval, true);
+  assert.equal(result.repairs, 0);
+  assert.equal(result.followUps, 1);
+  assert.equal(result.stage, "local");
+});
+
 test("pilot clock starts once, separates saved replay from work, and keeps legacy holds", (ctx) => {
   const s = scenario(ctx);
-  const task = assignment(
-    {
-      number: 7,
-      state: "OPEN",
-      author: { login: "richard-berg" },
-      editor: null,
-      lastEditedAt: null,
-      title: "display",
-      body: "private issue text",
-      labels: { nodes: [], totalCount: 0 },
-      assignees: { totalCount: 0 },
-      closedByPullRequestsReferences: { totalCount: 0 },
-    },
-    "a".repeat(40),
-  );
   const root = task.id;
   assert.equal(pilotReport(s.q.db, 7), null);
   admit(s.q, task, "operator");

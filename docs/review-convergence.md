@@ -84,7 +84,10 @@ when called from an isolated source checkout. No worker or GitHub access
 is needed. The report excludes briefs, reviewer text and operator notes.
 
 Measure elapsed milliseconds from the first queued event on the original
-build. The first verified result is the first build transition into review.
+build. An infrastructure retry can own the delivery and review history
+while the original admission still starts the clock. Ambiguous deliveries
+stop the report. The first verified result is the first build transition
+into review.
 The final review clock requires a terminal independent review or adjudication
 on the current delivery, with matching build, base, patch, head and repair
 count. The approval field refers only to that review. It grants no rights.
