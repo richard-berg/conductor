@@ -925,10 +925,14 @@ function revisedLifecycle(ctx: test.TestContext) {
         return patch;
       },
     });
-  const step = (confirm = true) =>
+  const step = (confirm = true, offline = false) =>
     advance(s.q, active, Infinity, false, {
       ...remote,
       poll() {},
+      discussion(_q, dest) {
+        assert.equal(dest.pr, 249);
+        if (offline) throw Error("Discussion unavailable");
+      },
       authenticate() {},
       tree: (t) =>
         t.id === id ? tree : t.base === secondBase ? secondTree : syncedTree,
@@ -1006,6 +1010,10 @@ test("a previously granted draft verifies, synchronizes and dispatches exactly o
   assert.equal(control(s.q, "revised-delivery:" + next.id), oldGrant);
   assert.deepEqual(effects, ["verify"]);
   s.restart();
+  step(true, true);
+  step(true, true);
+  assert.equal(flow(s.q, replay)?.stage, "draft");
+  assert.deepEqual(effects, ["verify"]);
   step();
   assert.equal(flow(s.q, replay)?.stage, "sync");
   assert.equal(flow(s.q, replay)?.attempt, 1);
