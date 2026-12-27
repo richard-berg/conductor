@@ -1,3 +1,4 @@
+import { pilotObservationDue } from "./pilot-merge.ts";
 import { consumeWakeups } from "./issues.ts";
 import { trackSupervisorPause } from "./assignment-preflight.ts";
 import { sample, writeReport } from "./report.ts";
@@ -223,7 +224,7 @@ function step() {
       .prepare(
         "SELECT 1 FROM deliveries WHERE stage IN ('held','closed') AND pr IS NOT NULL LIMIT 1",
       )
-      .get()
+      .get() || pilotObservationDue(q)
   )
     launch("handoffs", "handoffs", 60000, 2);
   launch("integration", "integrate", 45000, 12);
