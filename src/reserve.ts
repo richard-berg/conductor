@@ -1,4 +1,5 @@
 import { spec, projectNames, autonomy, maintenance } from "./registry.ts";
+import { benefitPrompt, priorGuidance, recordFinding } from "./benefit.ts";
 import { workLabel } from "./work-label.ts";
 import { issueCopy } from "./publication.ts";
 import { existsSync, readFileSync } from "node:fs";
@@ -96,6 +97,7 @@ export function acceptReserve(
       Object.keys(item).some(
         (k) =>
           ![
+            "benefit",
             "mode",
             "title",
             "acceptance",
@@ -128,22 +130,12 @@ export function acceptReserve(
     )
       continue;
     if (!initiative) {
-      // No executable job or publication grant comes from a planner. Keep
-      // validated evidence private until a GitHub issue is confirmed.
-      if (productOnly || maintenance(project) === "off") continue;
-      if (q.db.prepare("SELECT 1 FROM proposals WHERE id=?").get(id)) continue;
-      q.db
-        .prepare("INSERT INTO proposals VALUES(?,?,?,?,?,?)")
-        .run(
-          id,
-          project,
-          t.base,
-          JSON.stringify(item),
-          "awaiting issue",
-          Date.now(),
-        );
-      q.db.prepare("INSERT INTO controls VALUES(?,?)").run(key, id);
-      used.add(item.source);
+      if (productOnly) continue;
+      const state = recordFinding(q, t, item, "scan");
+      if (state === "awaiting issue") {
+        q.db.prepare("INSERT INTO controls VALUES(?,?)").run(key, id);
+        used.add(item.source);
+      }
       continue;
     }
     const task: Task = {
@@ -278,6 +270,7 @@ export function replenish(q: Queue, now = Date.now()) {
             ? "(initiative)"
             : "(fix, maintenance, test or permitted initiative)") +
           ", title (10 to 120 plain characters), acceptance (40 to 1200 characters describing specific evidence, expected outcome and tests), source (one existing tracked path as evidence), line (positive integer), dependsOn and decision (both null for executable work)." +
+          (productOnly ? "" : benefitPrompt + priorGuidance(project)) +
           "\nBoard " +
           JSON.stringify(board ?? {}).slice(0, 4000) +
           "\nAvoid repeating active and recent assignments " +

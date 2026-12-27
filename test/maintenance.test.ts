@@ -58,6 +58,22 @@ const m = {
 };
 const readings = [{ lane: "premium-1" as const, m }];
 const proposal = {
+  benefit: {
+    behavior: "test-coverage",
+    users: "Users of the product",
+    workflow: "Inspect the selected data.",
+    audience: "intended",
+    observed: "The result loses a selected entry.",
+    contract: "The specification requires every selected entry.",
+    evidence: "Select two entries and inspect the output.",
+    gain: "Retain all selected data.",
+    loss: null,
+    intent: "regression",
+    sensitive: false,
+    risk: "Incorrect results are possible.",
+    alternatives: "Use a different selector.",
+    recommendation: "Restore the documented behavior.",
+  },
   mode: "test",
   title: "Check event list filter",
   source: "index.ts",
