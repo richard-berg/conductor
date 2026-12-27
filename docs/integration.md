@@ -30,6 +30,13 @@ replay can verify local behavior only. Until an installed provider proves
 that guarantee, both managed and native routes hold the reviewed PR for
 operator integration. A local approval cannot override the missing gate.
 
+When the final preflight reaches this gate, Inbox records which queue
+stopped and the reviewed revision. No admission or merge was submitted.
+Open the PR and check the current head, base, required checks, feedback,
+review decisions and permissions. Follow the repository's protected
+operator workflow if authorized. A retry alone cannot enable unattended
+integration. A newer observation or candidate needs a fresh assessment.
+
 On 2026-12-26 the effective checks were strict for Beancount, Cantori
 and Monday. Honest Onions and Tactus need strict checks before deploying
 this path for unattended merges. Otherwise the reviewed PR is held.

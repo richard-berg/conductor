@@ -426,6 +426,13 @@ export function projectDecision(
       block("feedback", "operator", "Reconcile outstanding feedback.", [
         "merge",
       ]);
+    if (input.protectionHold)
+      block(
+        "integration-protection",
+        "operator",
+        `The ${input.protectionHold} queue cannot enforce feedback at merge time. No admission was submitted. Inspect current feedback, checks and permissions on PR #${target.pr} before any manual integration.`,
+        ["merge"],
+      );
     if (input.directed) {
       const receipt = input.directed;
       if (stage === "held" && receipt.reason)
