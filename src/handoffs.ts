@@ -5,6 +5,7 @@ import { branch, spec } from "./registry.ts";
 import { identities } from "./repository-identity.ts";
 import { recoveryRestrictions } from "./recovery-restrictions.ts";
 import { projects, type Project, type Task } from "./policy.ts";
+import { digest } from "./publisher.ts";
 import { refreshed } from "./reconcile.ts";
 import type { Queue } from "./state.ts";
 
@@ -202,22 +203,49 @@ export function publishedRevision(q: Queue, d: Binding) {
     { job: string; base: string; created: number } | undefined;
 }
 
-// An unchanged rereview leaves the published revision on its original job.
-// Require every hop to be the host's refresh of the same head and patch.
+// An absent legacy export differs from a damaged or mismatched receipt.
+export function exportedPatch(q: Queue, task: Task): string | null | undefined {
+  const row = q.db
+    .prepare("SELECT value FROM controls WHERE name=?")
+    .get("export:" + task.id);
+  if (!row) return;
+  try {
+    const pin = JSON.parse(String(row.value));
+    if (
+      pin.task === digest(JSON.stringify(task)) &&
+      typeof pin.patch === "string" &&
+      /^[a-f0-9]{64}$/.test(pin.patch)
+    )
+      return pin.patch;
+  } catch {
+    // Unreadable evidence stays unresolved.
+  }
+  return null;
+}
+
+// The published head and tree stay on the original job. Each integration
+// records its input patch. Its output is the next input or the delivery digest.
 export function unchangedRereview(q: Queue, d: Binding, original: string) {
   if (!d.digest || !/^[0-9a-f]{64}$/.test(d.digest) || d.job === original)
-    return false;
+    return;
   const link = q.db.prepare(`
-    SELECT j.task, p.task AS prior, p.id FROM integrations i
+    SELECT j.task, p.task AS prior, p.id, i.digest FROM integrations i
     JOIN jobs j ON j.id=i.job AND j.project=?
     JOIN jobs p ON p.id=i.previous AND p.project=j.project
     JOIN controls c ON c.name='rereview:'||p.id AND c.value=?
-    WHERE i.job=? AND i.mode='replay' AND i.digest=?`);
+    WHERE i.job=? AND i.mode='replay'`);
+  const predecessors: string[] = [];
   let job = d.job;
+  let patch = d.digest;
   // refreshed requires a strictly increasing, bounded generation.
-  while (job !== original) {
-    const row = link.get(d.project, d.head, job, d.digest);
-    if (!row) return false;
+  while (true) {
+    const row = link.get(d.project, d.head, job);
+    if (
+      !row ||
+      typeof row.digest !== "string" ||
+      !/^[a-f0-9]{64}$/.test(row.digest)
+    )
+      return;
     try {
       const prior: Task = JSON.parse(String(row.prior));
       const next: Task = JSON.parse(String(row.task));
@@ -228,28 +256,56 @@ export function unchangedRereview(q: Queue, d: Binding, original: string) {
         next.id !== job ||
         !isDeepStrictEqual(next, refreshed(prior, next.base, true))
       )
-        return false;
+        return;
+      const input = exportedPatch(q, prior);
+      const output = exportedPatch(q, next);
+      // A new base can absorb part of the change. Require both task-bound
+      // exports to explain a different patch, and reject conflicting pins
+      // even when the digests match.
+      if (
+        (input !== undefined && input !== row.digest) ||
+        (output !== undefined && output !== patch) ||
+        (row.digest !== patch &&
+          (prior.base === next.base || !input || !output))
+      )
+        return;
+      predecessors.push(prior.id);
+      if (prior.id === original)
+        return {
+          predecessors,
+          base: prior.base,
+          patch: row.digest,
+          exported: input ?? null,
+        };
       job = prior.id;
+      patch = row.digest;
     } catch {
-      return false;
+      return;
     }
   }
-  return true;
 }
 
-function boundCandidate(q: Queue, d: Delivery) {
+function candidatePredecessors(q: Queue, d: Delivery) {
   const revision = publishedRevision(q, d);
   if (revision)
-    return revision.job === d.job || unchangedRereview(q, d, revision.job);
+    return revision.job === d.job
+      ? []
+      : unchangedRereview(q, d, revision.job)?.predecessors;
   // Legacy manual handoffs predate revision tracking. A historical request
   // must never override a conflicting revision or a different attempt.
-  return (
+  if (
     d.manual &&
     !q.db.prepare("SELECT 1 FROM revisions WHERE root=?").get(d.root)
-  );
+  )
+    return [];
 }
 
-function supersede(q: Queue, d: Delivery, result: Supersession) {
+function supersede(
+  q: Queue,
+  d: Delivery,
+  result: Supersession,
+  predecessors: string[],
+) {
   const { repository, branch } = spec(d.project);
   // Keep the published candidate and all review bindings on the original
   // head. This is evidence of a different outcome, never a new revision.
@@ -269,6 +325,10 @@ function supersede(q: Queue, d: Delivery, result: Supersession) {
       result.sha,
       result.at,
     );
+  const bind = q.db.prepare(
+    "INSERT INTO superseded_predecessors(job,successor) VALUES(?,?)",
+  );
+  for (const job of predecessors) bind.run(job, d.job);
   q.db
     .prepare("UPDATE deliveries SET stage='superseded',updated=? WHERE job=?")
     .run(result.at, d.job);
@@ -345,6 +405,7 @@ export function reconcileHandoffs(
         !isDeepStrictEqual(current.get(d.job), d)
       )
         return;
+      let predecessors: string[] | undefined;
       if (result.state === "superseded") {
         const holds = recoveryRestrictions(q.db, d.project, d.root, d.job);
         if (
@@ -355,7 +416,8 @@ export function reconcileHandoffs(
           )
         )
           return;
-        if (!boundCandidate(q, d)) result = { state: "changed" };
+        predecessors = candidatePredecessors(q, d);
+        if (!predecessors) result = { state: "changed" };
       }
       const now = clock(),
         state = result.state;
@@ -367,8 +429,8 @@ export function reconcileHandoffs(
         .prepare("INSERT OR REPLACE INTO pull_status VALUES(?,?,?,?)")
         .run(d.job, now, state, verified);
       checked++;
-      if (result.state === "superseded") {
-        supersede(q, d, result);
+      if (result.state === "superseded" && predecessors) {
+        supersede(q, d, result, predecessors);
         resolved++;
         return;
       }

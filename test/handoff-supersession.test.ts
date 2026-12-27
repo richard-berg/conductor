@@ -12,7 +12,9 @@ import {
 import { reconcileHandoffs } from "../src/handoffs.ts";
 import { operator } from "../src/identity.ts";
 import { inbox } from "../src/inbox.ts";
+import { recordExport, rememberBuild } from "../src/inflight.ts";
 import type { Task } from "../src/policy.ts";
+import { digest } from "../src/publisher.ts";
 import { refreshed } from "../src/reconcile.ts";
 import { summary } from "../src/report.ts";
 import { scenario } from "./scenario.ts";
@@ -39,7 +41,8 @@ const login = "publisher[bot]",
 const original = "a".repeat(40),
   revised = "b".repeat(40);
 const tree = "e".repeat(40),
-  patch = "f".repeat(64);
+  edits = "first edit\nsecond edit\nthird edit",
+  patch = digest(edits);
 const mergedAt = "2026-12-25T23:59:59Z";
 const merged = {
   number: pr,
@@ -263,17 +266,112 @@ function rereview(
   q: ReturnType<typeof fixture>["q"],
   previous = task,
   base = previous.base,
+  bytes?: string,
 ) {
   const next = refreshed(previous, base, true);
   save(q, "rereview:" + previous.id, original);
   q.add(next);
   q.db.prepare("UPDATE jobs SET status='held' WHERE id=?").run(next.id);
   q.db
-    .prepare("INSERT INTO integrations VALUES(?,?,?,'replay')")
-    .run(next.id, previous.id, patch);
-  q.db.prepare("UPDATE deliveries SET job=?").run(next.id);
+    .prepare(
+      "INSERT INTO integrations SELECT ?,job,digest,'replay' FROM deliveries WHERE job=?",
+    )
+    .run(next.id, previous.id);
+  q.db
+    .prepare("UPDATE deliveries SET job=? WHERE job=?")
+    .run(next.id, previous.id);
+  if (bytes) {
+    rememberBuild(q, next);
+    recordExport(q, next, bytes);
+    q.db.prepare("UPDATE deliveries SET digest=?").run(digest(bytes));
+  }
   return next;
 }
+
+test("a smaller patch on each new base preserves the published candidate history", (t) => {
+  const { s, q, poll, delivery } = fixture(t);
+  rememberBuild(q, task);
+  recordExport(q, task, edits);
+  const middle = rereview(q, task, "2".repeat(40), "second edit\nthird edit");
+  const last = rereview(q, middle, "3".repeat(40), "third edit");
+  save(
+    q,
+    "approved:" + root,
+    [original, last.base, digest("third edit")].join(":"),
+  );
+  assert.equal(poll().resolved, 1);
+  assert.equal(delivery().digest, digest("third edit"));
+  s.restart();
+  const view = decision(s.q, root, context, s.now)!;
+  assert.equal(view.candidate.base, task.base);
+  assert.equal(view.candidate.head, original);
+  assert.equal(view.candidate.tree, tree);
+  assert.equal(view.candidate.patch, patch);
+  assert.equal(view.candidate.exported, patch);
+  assert.equal(view.replaySource?.patch, patch);
+  assert.equal(view.approval, false);
+});
+
+test("changed patch evidence must match the source, intermediate and final tasks", (t) => {
+  for (const change of [
+    "DELETE FROM controls WHERE name='export:repair'",
+    "UPDATE controls SET value='broken' WHERE name='export:'||(SELECT job FROM integrations WHERE previous='repair')",
+    "UPDATE controls SET value=json_set(value,'$.task','other') WHERE name='export:'||(SELECT job FROM deliveries)",
+    "UPDATE integrations SET digest=lower(hex(zeroblob(32))) WHERE previous='repair'",
+    "UPDATE integrations SET digest=lower(hex(zeroblob(32))) WHERE previous!='repair'",
+    "UPDATE deliveries SET digest=lower(hex(zeroblob(32)))",
+  ]) {
+    const { q, poll, delivery, pending } = fixture(t);
+    rememberBuild(q, task);
+    recordExport(q, task, edits);
+    q.notice(job, request);
+    const middle = rereview(q, task, "2".repeat(40), "second edit\nthird edit");
+    rereview(q, middle, "3".repeat(40), "third edit");
+    assert.equal(q.db.prepare(change).run().changes, 1);
+    assert.equal(poll().resolved, 0, change);
+    assert.equal(delivery().stage, "held");
+    assert.ok(pending().includes(request));
+  }
+});
+
+test("a same-base rereview cannot change the patch or contradict a saved export", (t) => {
+  for (const bytes of [edits, "third edit"]) {
+    const { q, poll, delivery } = fixture(t);
+    rememberBuild(q, task);
+    recordExport(q, task, edits);
+    const next = rereview(q, task, task.base, bytes);
+    if (bytes === edits)
+      save(q, "export:" + next.id, control(q, "export:" + job)!);
+    assert.equal(poll().resolved, 0);
+    assert.equal(delivery().stage, "held");
+  }
+});
+
+test("supersession retires exact requests on verified predecessor jobs only", (t) => {
+  const { s, q, poll, pending } = fixture(t);
+  const warning = "Check GitHub before retrying review publication" + url;
+  q.notice(job, request);
+  q.notice(job, request + "0");
+  const middle = rereview(q);
+  q.notice(
+    middle.id,
+    "Review passed. Waiting for operator approval of this draft" + url,
+  );
+  q.notice(middle.id, warning);
+  save(q, "ambiguous:" + middle.id, "reserved");
+  const last = rereview(q, middle);
+  q.notice(last.id, request);
+  q.notice("another", request);
+  assert.equal(pending().length, 6);
+  assert.equal(poll().resolved, 1);
+  s.restart();
+  assert.deepEqual(pending(), [request + "0", warning, request]);
+  assert.equal(control(s.q, "ambiguous:" + middle.id), "reserved");
+  assert.equal(
+    s.q.db.prepare("SELECT count(*) n FROM notices WHERE seen=0").get()?.n,
+    6,
+  );
+});
 
 test("unchanged rereviews retire the delivery with the original published candidate", (t) => {
   const { s, q, poll, delivery } = fixture(t);

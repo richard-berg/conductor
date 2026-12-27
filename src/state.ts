@@ -72,7 +72,11 @@ function pendingView(db: DatabaseSync) {
   return `CREATE VIEW pending_notices AS
     SELECT n.id,n.job,CASE WHEN d.job IS NULL THEN n.detail ELSE ${url(active)} END AS detail,
            n.time,n.seen,n.notified
-    FROM notices n LEFT JOIN deliveries d ON d.job=n.job
+    FROM notices n
+    LEFT JOIN superseded_predecessors p ON p.job=n.job
+    LEFT JOIN external_merges m ON m.job=p.successor
+    LEFT JOIN deliveries d ON d.job=coalesce(p.successor,n.job)
+      AND (p.job IS NULL OR (d.stage='superseded' AND d.pr=m.pr AND d.head=m.recorded_head))
       AND (n.detail IN (${url(personal)},${url(active)})
         OR (d.stage='superseded' AND (n.detail IN (
           'PR identity or reviewed head changed. Inspect PR #'||d.pr,
@@ -116,6 +120,7 @@ export class Queue {
  CREATE TABLE IF NOT EXISTS meter_status(lane TEXT PRIMARY KEY, verified INTEGER, checked INTEGER NOT NULL, problem TEXT);
  CREATE TABLE IF NOT EXISTS pull_status(job TEXT PRIMARY KEY, checked INTEGER NOT NULL, state TEXT NOT NULL, verified INTEGER);
  CREATE TABLE IF NOT EXISTS external_merges(job TEXT PRIMARY KEY, repository TEXT NOT NULL, target TEXT NOT NULL, pr INTEGER NOT NULL, recorded_head TEXT NOT NULL, merged_head TEXT NOT NULL, merge_commit TEXT NOT NULL, merged_at INTEGER NOT NULL);
+ CREATE TABLE IF NOT EXISTS superseded_predecessors(job TEXT PRIMARY KEY, successor TEXT NOT NULL REFERENCES external_merges(job));
  CREATE TABLE IF NOT EXISTS workers(lane TEXT PRIMARY KEY,owner TEXT NOT NULL UNIQUE,reading TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS native_routes(lane TEXT PRIMARY KEY REFERENCES workers(lane), enabled INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS profile_homes(lane TEXT PRIMARY KEY, home TEXT NOT NULL UNIQUE);

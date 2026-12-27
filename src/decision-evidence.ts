@@ -10,7 +10,12 @@ import { discoveryAllowed } from "./scope.ts";
 import { reviewRecords } from "./review-history.ts";
 import { ceiling } from "./repair-budget.ts";
 import { operator } from "./identity.ts";
-import { oid, publishedRevision, unchangedRereview } from "./handoffs.ts";
+import {
+  exportedPatch,
+  oid,
+  publishedRevision,
+  unchangedRereview,
+} from "./handoffs.ts";
 
 type Delivery = {
   root: string;
@@ -302,8 +307,8 @@ export function evidence(q: Queue, root: string, now: number) {
   // Only show a prior candidate as history after supersession. It cannot
   // establish approval or a verified closure for the rereview job.
   const prior =
-    externalMerge && revision && d && unchangedRereview(q, d, revision.job)
-      ? revision
+    externalMerge && revision && d
+      ? unchangedRereview(q, d, revision.job)
       : undefined;
   const observedClosed = !!(
     recorded &&
@@ -320,7 +325,7 @@ export function evidence(q: Queue, root: string, now: number) {
   // A failed refresh retains the original published head in deliveries.
   // Do not pair that head with the new attempt's base or grant approval.
   const replayPatch = prior
-    ? d?.digest
+    ? prior.patch
     : revision &&
       !recorded &&
       d?.stage === "held" &&
@@ -342,32 +347,20 @@ export function evidence(q: Queue, root: string, now: number) {
           patch: replayPatch,
         }
       : null;
-  let exported: string | null = null;
-  if (has("export:" + id)) {
-    try {
-      const pin = JSON.parse(control(q, "export:" + id)!);
-      if (
-        pin.task === digest(JSON.stringify(t)) &&
-        typeof pin.patch === "string" &&
-        /^[a-f0-9]{64}$/.test(pin.patch)
-      )
-        exported = pin.patch;
-    } catch {
-      /* Unreadable evidence stays unresolved. */
-    }
-    if (!exported || (d?.digest && exported !== d.digest))
-      restrictions.push("export-mismatch");
-  }
+  const exported = exportedPatch(q, t);
+  if (exported === null || (exported && d?.digest && exported !== d.digest))
+    restrictions.push("export-mismatch");
+  const patch = prior?.patch ?? d?.digest;
   const candidate = {
     base: prior?.base ?? base,
     head: recorded || prior ? target.deliveryHead : null,
     tree: recorded || prior ? target.deliveryTree : null,
     patch: restrictions.includes("partial-legacy")
       ? null
-      : d?.digest && /^[0-9a-f]{64}$/.test(d.digest)
-        ? d.digest
-        : exported,
-    exported,
+      : patch && /^[0-9a-f]{64}$/.test(patch)
+        ? patch
+        : (exported ?? null),
+    exported: prior ? prior.exported : (exported ?? null),
     recorded: recorded || !!prior,
     bytes: "not inspected",
   };
