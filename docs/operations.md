@@ -302,6 +302,21 @@ and existing holds. Active turns and uncertain remote writes retain their
 normal completion or recovery path. Legacy unsolicited builds lack confirmed
 issue evidence and stay held even after a later opt-in.
 
+Run `node src/maintenance-rollout.ts` in the proposed release worktree.
+Compare its validated matrix with #26. Pending means there is no recorded
+configuration choice. Confirm each explicit setting against the operator's
+decision and review the registration diff. Directed and observation-only
+projects stay outside this rollout.
+
+After an authorized deployment, run
+`node src/maintenance-rollout.ts --live (git rev-parse HEAD)` in the clean
+published worktree. This read-only check compares the selected release,
+its source commit and the local dashboard's version and project fields.
+A missing field, duplicate project or changed board fails verification.
+Record the result on #26 alongside the rendered Project status check,
+backlog progress and reconciliation of queued maintenance. The policy
+comparison alone cannot prove that workers made progress.
+
 ### Evaluating maintenance
 
 Each proposal names affected users, the intended workflow and audience,
