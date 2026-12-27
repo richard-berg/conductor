@@ -15,10 +15,15 @@ uses the expected head, then needs a new two-parent commit and required
 Actions checks on that head from a PR run against the recovered tip.
 A successful validation confers no delivery or enqueue permission.
 
-Discovery examines up to 100 open PRs, 100 recent PR runs and the latest
-20 recovered incidents. A missing PR association, different annotation,
-fork or incomplete evidence cannot establish inheritance. At most two
-refreshes start per scan. Inspect unknown updates after 30 minutes.
+Discovery pages through open PRs and examines recorded incident history.
+When the recent workflow page is full, discovery narrows the lookup to
+the exact head. A missing PR association, different annotation, fork or
+incomplete evidence cannot establish inheritance. At most two refreshes
+start per scan, with two active reservations per project. After 30 minutes,
+unresolved reservations release capacity and require inspection. Their
+receipts still prevent duplicate updates across target advances. Legacy
+receipts without proof protect their original head while allowing independent
+assessment of a different head.
 The API cannot pin the base atomically. A moving base invalidates the
 result. Verify actual GitHub event delivery, branch permissions and
 acceptance of fresh checks on an authorized canary before rollout.
