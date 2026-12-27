@@ -388,6 +388,17 @@ function assignment(q: Queue, v: DecisionView, t: Task, g: Group, now: number) {
     `Repairs spent ${repairs.spent} · ordinary limit ${repairs.ordinary} · ceiling ${repairs.ceiling} · follow-ups ${v.followUps}`,
   ];
   if (details.summary) evidence.push(details.summary);
+  if(v.directed){
+    const r=v.directed;
+    evidence.unshift(
+      `Directed receipt ${r.receipt} · start, one draft and CI · no readiness, merge or release`,
+      `Stop for my review · ${r.stopForReview ? "yes":"no"} · clean replay · ${r.permissions.cleanReplay ? "yes":"no"}`,
+    );
+    if(r.operatorReviewRequired) evidence.push("Operator re-review required on the corrected revision.");
+    if(r.checks) for(const c of r.checks.checks)
+      evidence.push(`PR checks · ${c.name} · ${c.state} on ${r.checks.head} · ${new Date(r.checks.observed).toISOString()}`);
+    else evidence.push("No required check results recorded for this revision.");
+  }
   for (const f of v.findings)
     evidence.push(`Independent review · ${f.role} · ${f.decision} · ${f.job}`);
   if (v.recovery)
