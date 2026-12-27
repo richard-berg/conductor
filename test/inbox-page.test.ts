@@ -3,6 +3,8 @@ import test from "node:test";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import { setImmediate } from "node:timers/promises";
+import { decisionLink } from "../src/decision-cli.ts";
+import { actions } from "../src/assignment-control.ts";
 
 // Exercise the shipped script and poll callback without a browser dependency.
 class Element {
@@ -253,4 +255,301 @@ test("search reaches older notices and keeps project, page and detail across fai
   expired = true;
   await poll();
   assert.equal(reloads, 1);
+});
+
+test("rendered assignment workflow uses current registered URLs, live effects and historical revision links", async () => {
+  const elements = new Map<string, Element>();
+  const get = (id: string) => {
+    if (!elements.has(id)) elements.set(id, new Element());
+    return elements.get(id)!;
+  };
+  const repo = "richard-berg/cantori-attendance";
+  const head = "b".repeat(40),
+    previous = "c".repeat(40);
+  const row = {
+    id: "maintenance",
+    project: "cantori-attendance",
+    title: "Retain diagnostic",
+    category: "Needs my decision",
+    source: "Maintenance",
+    stage: "held",
+    pr: 46,
+    head,
+    issue: null as number | null,
+    schedule: "No job or delivery scheduled",
+    unread: 0,
+    next: { owner: "operator", action: "Answer the scoped product question." },
+    blockers: [
+      "engineering · Investigate the failed independent test.",
+      "external approver · Merge was denied.",
+    ],
+    evidence: ["Question · Keep diagnostic?", "Assignment maintenance"],
+    history: [
+      { text: "Earlier revision", pr: 45, head: previous, at: 1 },
+      { text: "Private evidence", at: 2 },
+    ],
+    assignment: {
+      revision: "a".repeat(64),
+      issue: null as number | null,
+      inspectOnly: false,
+      limits: [
+        {
+          operation: "merge",
+          reasons: [
+            "Merge was denied.",
+            "Investigate the failed independent test.",
+          ],
+        },
+      ],
+    },
+    denialTarget: true,
+  };
+  const location = { hash: "" };
+  const window = { scrollTo() {}, onhashchange() {} };
+  const calls: string[] = [],
+    copied: string[] = [];
+  let poll!: () => Promise<void>;
+  let revision = row.assignment.revision;
+  let repository = repo;
+  runInNewContext(
+    readFileSync(new URL("../src/inbox.js", import.meta.url), "utf8"),
+    {
+      window,
+      location,
+      AbortSignal,
+      Option: Element,
+      navigator: {
+        clipboard: {
+          writeText: async (value: string) => {
+            copied.push(value);
+          },
+        },
+      },
+      github: {
+        link: (
+          repository: string,
+          label: string,
+          kind: string,
+          id: string | number,
+        ) => {
+          const el = new Element();
+          el.textContent = label;
+          el.href = `https://github.com/${repository}/${kind}/${id}`;
+          return el;
+        },
+      },
+      document: {
+        getElementById: get,
+        currentScript: { nonce: "fixture" },
+        createElement: () => new Element(),
+      },
+      setInterval(fn: typeof poll) {
+        poll = fn;
+      },
+      fetch: async (url: string, init: RequestInit) => {
+        assert.equal(init.method, undefined);
+        assert.equal(
+          (init.headers as Record<string, string>)["x-control"],
+          "fixture",
+        );
+        calls.push(url);
+        if (url === "/api/v1/inbox")
+          return {
+            ok: true,
+            json: async () => ({
+              now: 1000,
+              release: "fixture",
+              repositories: { [row.project]: repository },
+              rows: [structuredClone(row)],
+            }),
+          };
+        assert.equal(url, "/api/v1/assignments/maintenance");
+        return {
+          ok: true,
+          json: async () => ({
+            protocol: 1,
+            selector: row.id,
+            release: "fixture",
+            choices: [
+              {
+                root: row.id,
+                decision: { revision },
+                options: [{ action: "pause", effect: actions.pause }],
+              },
+            ],
+          }),
+        };
+      },
+    },
+  );
+  await setImmediate();
+  const results = get("results"),
+    item = get("item");
+  const url = `https://github.com/${repo}/pull/46`;
+  assert.equal(results.find("PR #46")?.href, url);
+  assert.equal(results.find(row.title)?.href, "#maintenance");
+  assert.match(results.text(), /failed independent test/);
+  assert.match(results.text(), /Merge was denied/);
+  assert.match(results.text(), /Keep diagnostic/);
+  assert.ok(results.find("node src/main.ts assignment " + url));
+  await results.find("Copy command")!.onclick!();
+  assert.deepEqual(copied, ["node src/main.ts inbox current --search " + url]);
+  assert.deepEqual(calls, ["/api/v1/inbox"]);
+  get("search").value = `https://github.com/${repo}/pull/45`;
+  get("search").oninput!();
+  assert.equal(results.children.length, 1);
+  location.hash = "#maintenance";
+  window.onhashchange();
+  await setImmediate();
+  assert.equal(
+    item.find("Assignment controls and receipts")?.href,
+    "/assignments#maintenance",
+  );
+  assert.equal(
+    item.find("Inspect product decisions")?.href,
+    "/product#maintenance",
+  );
+  assert.equal(
+    item.find("External denials and clearance")?.href,
+    "/denials#maintenance",
+  );
+  assert.equal(item.find("PR #45")?.href, `https://github.com/${repo}/pull/45`);
+  assert.equal(
+    item.find(previous.slice(0, 10))?.href,
+    `https://github.com/${repo}/commit/${previous}`,
+  );
+  assert.match(item.text(), /Pause remaining work/);
+  assert.match(item.text(), /Readiness approval requires/);
+  for (const action of Object.keys(actions)) {
+    assert.ok(
+      runInNewContext(
+        `(${
+          readFileSync(new URL("../src/inbox.js", import.meta.url), "utf8")
+            .split("async function showOffers")[1]!
+            .split("function card")[0]!
+            .split("const requirements = ")[1]!
+            .split(";\n    const offered")[0]
+        })`,
+      )[action],
+    );
+  }
+  assert.doesNotMatch(
+    item.text(),
+    /assignment https:\/\/github\.com\/[^ ]+\/pull\/45/,
+  );
+  revision = "d".repeat(64);
+  await poll();
+  await setImmediate();
+  assert.match(item.text(), /preview unavailable or changed/);
+  assert.doesNotMatch(item.text(), /Pause remaining work/);
+  row.category = "History";
+  row.assignment.inspectOnly = true;
+  row.stage = "superseded";
+  row.evidence = ["Assignment maintenance"];
+  const count = calls.length;
+  await poll();
+  assert.equal(calls.length, count + 1);
+  assert.match(item.text(), /Private evidence/);
+  assert.match(item.text(), /Inspection only/);
+  assert.doesNotMatch(item.text(), /node src\/main.ts assignment/);
+  assert.ok(item.find("node src/main.ts inbox history --search " + url));
+  row.category = "Investigate";
+  row.stage = "held";
+  row.assignment.inspectOnly = false;
+  row.assignment.revision = revision;
+  row.issue = 71;
+  await poll();
+  await setImmediate();
+  assert.ok(
+    item.find(
+      `node src/main.ts inbox current --search https://github.com/${repo}/issues/71`,
+    ),
+  );
+  assert.ok(
+    !item.find(
+      `node src/main.ts assignment https://github.com/${repo}/issues/71`,
+    ),
+  );
+  row.assignment.issue = 71;
+  await poll();
+  assert.ok(
+    item.find(
+      `node src/main.ts assignment https://github.com/${repo}/issues/71`,
+    ),
+  );
+  for (const path of ["pull/46", "issues/71"]) {
+    const target = `https://github.com/${repo}/${path}`;
+    assert.ok(item.find("node src/main.ts assignment " + target));
+    const parsed = decisionLink(target);
+    assert.equal(parsed?.path, `${repo}/${path}`);
+    assert.equal(parsed?.selector, `${row.project}/${path}`);
+  }
+  repository = "org/repo;unsafe";
+  await poll();
+  assert.match(item.text(), /URL commands unavailable/);
+  assert.doesNotMatch(item.text(), /node src\/main.ts/);
+});
+
+test("standalone dependency cards expose waiting age and explain unavailable assignment actions", async () => {
+  const elements = new Map<string, Element>();
+  const get = (id: string) => {
+    if (!elements.has(id)) elements.set(id, new Element());
+    return elements.get(id)!;
+  };
+  const now = 10 * 86400000;
+  const row = {
+    id: "dependency:org/one#71",
+    project: "one",
+    issue: 71,
+    category: "Investigate",
+    title: "Missing prerequisite",
+    source: "Board dependency",
+    stage: "Waiting for dependencies",
+    since: now - 3 * 86400000,
+    schedule: "No assignment confirmed for this source",
+    unread: 0,
+    next: { owner: "supervisor", action: "Recheck intake." },
+    evidence: [],
+    history: [],
+  };
+  runInNewContext(
+    readFileSync(new URL("../src/inbox.js", import.meta.url), "utf8"),
+    {
+      window: {},
+      location: { hash: "" },
+      AbortSignal,
+      Option: Element,
+      github: { link: (_repo: string, label: string) => label },
+      document: {
+        getElementById: get,
+        currentScript: { nonce: "fixture" },
+        createElement: () => new Element(),
+      },
+      setInterval() {},
+      fetch: async () => ({
+        ok: true,
+        json: async () => ({
+          now,
+          repositories: { one: "org/one" },
+          rows: [row],
+        }),
+      }),
+    },
+  );
+  await setImmediate();
+  const results = get("results");
+  assert.match(results.text(), /First observed waiting 3d ago/);
+  assert.match(results.text(), /no confirmed assignment/i);
+  assert.ok(
+    results.find(
+      "node src/main.ts inbox current --search https://github.com/org/one/issues/71",
+    ),
+  );
+  assert.doesNotMatch(results.text(), /node src\/main.ts assignment/);
+  get("age").value = "3";
+  get("age").onchange!();
+  assert.equal(results.children.length, 1);
+  get("age").value = "4";
+  get("age").onchange!();
+  assert.equal(results.children.length, 0);
 });

@@ -101,6 +101,19 @@ async function mark(mode, id) {
   }
 }
 function historyEntry(h, r, li) {
+  if (
+    Number.isSafeInteger(h.pr) &&
+    h.pr > 0 &&
+    Object.hasOwn(snapshot.repositories, r.project)
+  ) {
+    const repo = snapshot.repositories[r.project];
+    li.append(" · ", github.link(repo, "PR #" + h.pr, "pull", h.pr));
+    if (typeof h.head === "string" && /^[a-f0-9]{40}$/.test(h.head))
+      li.append(
+        " · ",
+        github.link(repo, h.head.slice(0, 10), "commit", h.head),
+      );
+  }
   if (h.finding)
     li.append(
       " ",
@@ -140,6 +153,207 @@ function historyEntry(h, r, li) {
   }
   return li;
 }
+function commandLine(command) {
+  const line = node("p"),
+    code = node("code", command);
+  const copy = button("Copy command", async () => {
+    try {
+      await navigator.clipboard.writeText(command);
+      copy.textContent = "Copied";
+    } catch {
+      copy.textContent = "Select the command to copy it";
+    }
+  });
+  line.append(code, " ", copy);
+  return line;
+}
+
+function commandPanel(r) {
+  const panel = node("details");
+  panel.append(node("summary", "CLI commands and action limits"));
+  const repo =
+    Object.hasOwn(snapshot.repositories, r.project) &&
+    snapshot.repositories[r.project];
+  const qualified =
+    typeof repo === "string" &&
+    /^[a-z0-9-]{1,39}\/[a-z][a-z0-9-]{0,35}$/.test(repo) &&
+    repo.split("/")[1] === r.project;
+  let linked = false;
+  if (qualified) {
+    for (const [kind, number] of [
+      ["pull", r.pr],
+      ["issues", r.issue],
+    ]) {
+      if (!Number.isSafeInteger(number) || number < 1 || number > 999999999)
+        continue;
+      const url = `https://github.com/${repo}/${kind}/${number}`;
+      linked = true;
+      panel.append(
+        commandLine(
+          `node src/main.ts inbox ${r.category === "History" ? "history" : "current"} --search ${url}`,
+        ),
+      );
+      if (
+        r.assignment &&
+        !r.assignment.inspectOnly &&
+        r.category !== "History" &&
+        (kind === "pull" || r.assignment.issue === number)
+      )
+        panel.append(commandLine(`node src/main.ts assignment ${url}`));
+    }
+  }
+  if (!linked)
+    panel.append(
+      node(
+        "p",
+        "URL commands unavailable. No supported registered issue or PR link is recorded.",
+      ),
+    );
+  if (!r.assignment) {
+    panel.append(
+      node(
+        "p",
+        "Assignment actions unavailable. This source has no confirmed assignment. Inspect its evidence and next step.",
+      ),
+    );
+  } else if (r.category === "History" || r.assignment.inspectOnly) {
+    panel.append(
+      node(
+        "p",
+        "Inspection only. Check the recorded outcome, reconciliation or diagnostic restriction before requesting further work.",
+      ),
+    );
+  } else {
+    if (linked && !r.pr && r.assignment.issue !== r.issue)
+      panel.append(
+        node(
+          "p",
+          "The displayed issue is a reference only. Open assignment controls for the recorded assignment.",
+        ),
+      );
+    panel.append(
+      node(
+        "p",
+        "Assignment opens a live preview. Check the assignment and revision before selecting an effect. Press Enter to leave without a request.",
+      ),
+    );
+  }
+  const labels = {
+    edit: "Editing",
+    verify: "Verification",
+    review: "Independent review",
+    extendBudget: "Extra repair allowance",
+    publishIssue: "Issue publication",
+    publishDraft: "Draft publication",
+    ci: "CI",
+    ready: "Readiness",
+    merge: "Merge",
+    external: "External changes",
+    release: "Release",
+    assessRecovery: "Recovery assessment",
+  };
+  for (const limit of r.assignment?.limits ?? []) {
+    const line = node("p");
+    line.append(
+      node(
+        "strong",
+        (labels[limit.operation] ?? limit.operation) + " blocked · ",
+      ),
+      limit.reasons.join(" "),
+    );
+    panel.append(line);
+  }
+  return panel;
+}
+
+// Use the same authenticated, read-only preview as the assignment client.
+// The queue never constructs an offer or submits an assignment request.
+async function showOffers(r, box) {
+  const release = snapshot.release;
+  const unavailable =
+    "Action preview unavailable or changed. Refresh the item and inspect assignment controls before acting.";
+  box.textContent = "Checking assignment actions…";
+  try {
+    if (!/^[-a-z0-9]{1,80}$/.test(r.id) || !release) throw Error();
+    const response = await fetch("/api/v1/assignments/" + r.id, {
+      headers: { "x-control": token, "x-protocol": "1" },
+      redirect: "error",
+      signal: AbortSignal.timeout(3000),
+    });
+    if (!response.ok) throw Error();
+    const view = await response.json();
+    if (
+      view.protocol !== 1 ||
+      view.release !== release ||
+      view.selector !== r.id ||
+      !Array.isArray(view.choices) ||
+      view.choices.length !== 1
+    )
+      throw Error();
+    const choice = view.choices[0];
+    if (
+      choice.root !== r.id ||
+      choice.decision?.revision !== r.assignment.revision ||
+      !Array.isArray(choice.options)
+    )
+      throw Error();
+    const requirements = {
+      pause:
+        "Pause requires an unfinished assignment outside diagnostic mode without an assignment pause.",
+      resume:
+        "Resume requires an assignment pause and a reconciled external state.",
+      cancel:
+        "Cancel requires an unfinished assignment outside diagnostic mode.",
+      changes:
+        "Request changes requires edit permission, ordinary repair budget and an eligible build or complete candidate.",
+      extra:
+        "An extra repair requires an eligible held candidate below the ceiling with exhausted ordinary repairs and qualifying PR findings or a confirmed budget limit on an eligible private Conductor brief.",
+      approve:
+        "Readiness approval requires the owned draft, a passed review on this revision and no other readiness blockers. Approval can also release Stop for my review on these bytes.",
+      retry:
+        "PR recovery requires an eligible owned, held PR with no unresolved findings or inspection stop.",
+      inspect:
+        "Release of the inspection stop requires that stop on a complete reviewed candidate with no outstanding findings.",
+    };
+    const offered = new Set();
+    for (const option of choice.options) {
+      if (
+        !Object.hasOwn(requirements, option.action) ||
+        typeof option.effect !== "string" ||
+        offered.has(option.action)
+      )
+        throw Error();
+      offered.add(option.action);
+    }
+    box.replaceChildren(
+      node(
+        "strong",
+        offered.size
+          ? "Available in assignment controls"
+          : "No assignment action offered on this revision.",
+      ),
+    );
+    for (const option of choice.options) box.append(node("p", option.effect));
+    const missing = Object.entries(requirements).filter(
+      ([action]) => !offered.has(action),
+    );
+    if (missing.length) {
+      const details = node("details");
+      details.append(node("summary", "Unavailable actions and prerequisites"));
+      for (const [, reason] of missing) details.append(node("p", reason));
+      details.append(
+        node(
+          "p",
+          "The recorded action limits also apply. The supervisor rechecks the current revision and permissions on submission.",
+        ),
+      );
+      box.append(details);
+    }
+  } catch {
+    box.textContent = unavailable;
+  }
+}
+
 function card(r, expanded) {
   const box = node("article"),
     meta = node("div", "", "meta"),
@@ -175,7 +389,11 @@ function card(r, expanded) {
     node(
       "small",
       [
-        r.since ? "Recorded " + time(r.since) : "Age unknown",
+        r.since
+          ? (r.source === "Board dependency"
+              ? "First observed waiting "
+              : "Recorded ") + time(r.since)
+          : "Age unknown",
         r.impact == null
           ? "Impact unknown"
           : r.impact +
@@ -196,6 +414,7 @@ function card(r, expanded) {
   }
   if (r.observation) box.append(node("p", r.observation));
   if (r.receipt) box.append(node("p", r.receipt));
+  box.append(commandPanel(r));
   const pending = r.history.find((h) => h.alert && h.unread);
   if (pending) {
     const link = node(
@@ -221,7 +440,7 @@ function detail(r) {
   const product = node("a", "Inspect product decisions");
   product.href = "/product#" + encodeURIComponent(r.id);
   box.append(product);
-  if (r.evidence.some((line) => line.startsWith("Assignment "))) {
+  if (r.assignment) {
     const controls = node("a", "Assignment controls and receipts");
     controls.href = "/assignments#" + encodeURIComponent(r.id);
     box.append(" · ", controls);
@@ -230,6 +449,11 @@ function detail(r) {
     const denials = node("a", "External denials and clearance");
     denials.href = "/denials#" + encodeURIComponent(r.id);
     box.append(" · ", denials);
+  }
+  if (r.assignment && !r.assignment.inspectOnly && r.category !== "History") {
+    const offers = node("div");
+    box.append(offers);
+    void showOffers(r, offers);
   }
   function evidenceLine(value) {
     const text =
