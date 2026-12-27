@@ -7,6 +7,7 @@ import { spec, projects, maintenance, observer } from "./registry.ts";
 import { snapshots } from "./candidates.ts";
 import { digest } from "./publisher.ts";
 import { replayBytes } from "./failed-replay.ts";
+import { recoveryRestrictions } from "./recovery-restrictions.ts";
 import { inspectPartial } from "./partial.ts";
 import { maintenanceBlock, discoveryAllowed } from "./scope.ts";
 import type { Task } from "./policy.ts";
@@ -189,11 +190,14 @@ export function inventory(
     links.set(String(r.job), String(r.previous));
   for (const [key, id] of controls)
     if (key.startsWith("superseded:")) links.set(key.slice(11), id);
-  const reviews = new Map(
-    db
-      .prepare("SELECT job,decision FROM panel_results")
-      .all()
-      .map((r) => [r.job, r.decision]),
+  const panels = db
+    .prepare("SELECT job,subject,decision FROM panel_results")
+    .all();
+  const reviews = new Map(panels.map((r) => [r.job, r.decision]));
+  const findings = new Set(
+    panels
+      .filter((r) => r.decision === "changes" || r.decision === "repair")
+      .map((r) => r.subject),
   );
   const sorted = deliveries
     .map((d) => d.root)
@@ -272,17 +276,7 @@ export function inventory(
     if (d && d.project !== t.project) restrictions.push("unknown identity");
     if (known && (paused.has(t.project) || observer(t.project)))
       restrictions.push("paused");
-    for (const name of [
-      "freeze",
-      "ambiguous",
-      "veto",
-      "review-hold",
-      "rejected",
-      "single",
-      "superseded",
-    ])
-      if ([t.id, root].some((id) => controls.has(name + ":" + id)))
-        restrictions.push(name);
+    restrictions.push(...recoveryRestrictions(db, t.project, root, t.id));
     if (
       known &&
       (maintenanceBlock(t, root) || !discoveryAllowed(t.project, t.work))
@@ -298,6 +292,14 @@ export function inventory(
         ? artifact(db, t, d, folder)
         : { kind: "none" };
     const pending = controls.get("replace-wait:" + t.id);
+    let authority:
+      | {
+          revision: string;
+          until: number;
+          requested: number;
+          action: "continue-partial" | "rebuild";
+        }
+      | undefined;
     let intent = "none",
       request: string | undefined,
       due: number | undefined;
@@ -313,6 +315,20 @@ export function inventory(
           throw Error("Invalid intent");
         intent =
           r.until <= now ? "expired" : r.due <= now ? "pending" : "backoff";
+        if (
+          r.project === t.project &&
+          r.issue === t.issue &&
+          /^[0-9a-f]{64}$/.test(r.revision) &&
+          Number.isSafeInteger(r.requested) &&
+          r.requested < r.until &&
+          ["continue-partial", "rebuild"].includes(r.action)
+        )
+          authority = {
+            revision: r.revision,
+            until: r.until,
+            requested: r.requested,
+            action: r.action,
+          };
         request = r.receipt;
         due = r.due;
       } catch {
@@ -369,7 +385,12 @@ export function inventory(
         updated: d.updated,
       },
       restrictions,
+      findings: findings.has(t.id),
       intent,
+      authority,
+      policy: known ? digest(JSON.stringify(spec(t.project))) : undefined,
+      repository: known ? spec(t.project).repository : undefined,
+      branch: known ? spec(t.project).branch : undefined,
       request,
       due,
       artifact: artifactInfo.kind,
@@ -390,6 +411,7 @@ export function inventory(
         role: e.task.specialist ?? e.task.kind,
         ended: e.ended,
         review: reviews.get(e.id),
+        supersededBy: controls.get("superseded:" + e.id),
       })),
       competing: attempts.some((e) => busy.includes(e.status) && e.id !== t.id),
       blocker:

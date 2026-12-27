@@ -47,6 +47,7 @@ type Evidence = {
   sha?: string;
   at?: number;
   requirements?: string;
+  revision?: string | undefined;
   inputs?: string;
 };
 const fields = `number state isDraft mergedAt closedAt author{login __typename ... on User{databaseId}} repository{nameWithOwner} headRepository{nameWithOwner} headRefName headRefOid baseRefName baseRefOid mergeable commits(last:1){nodes{commit{oid tree{oid}}}} mergeCommit{oid tree{oid} parents(first:2){nodes{oid}}}`;
@@ -211,6 +212,10 @@ export function evidence(
     state: "no PR",
     tip,
     inputs,
+    revision:
+      labels.length === i.labels.totalCount && item.origin === "issue"
+        ? hash
+        : undefined,
     requirements:
       item.origin !== "issue" || labels.length !== i.labels.totalCount
         ? "unknown"
@@ -285,6 +290,44 @@ export function github(items: Item[], active = () => true, folder = data) {
   return results;
 }
 
+function requestState(item: Item, remote: Evidence) {
+  if (item.intent === "none" || item.intent === "expired") return item.intent;
+  if (!item.authority || !remote.revision) return "unknown";
+  return item.authority.revision === remote.revision
+    ? "current"
+    : "scope changed";
+}
+
+// A request covers only a recheck of its exact scope. Permission to
+// execute still belongs to replaceBoard's live gate and transaction.
+function assessment(
+  item: Item,
+  remote: Evidence,
+  next: ReturnType<typeof proposal>,
+) {
+  const request = requestState(item, remote);
+  const blockers = new Set(item.restrictions);
+  if (remote.inputs && remote.inputs !== "no declared wait")
+    blockers.add(remote.inputs);
+  if (["unknown", "changed", "conflict", "issue closed"].includes(remote.state))
+    blockers.add(remote.state);
+  if (["expired", "unknown", "scope changed"].includes(request))
+    blockers.add("request " + request);
+  if (item.competing) blockers.add("competing work");
+  if (item.blocker !== "unknown") blockers.add(item.blocker);
+  if (item.findings) blockers.add("independent findings");
+  const eligible = planKey(next);
+  return {
+    request,
+    blockers: [...blockers].sort(),
+    needsDecision: next.after === "decision",
+    scheduled: item.scheduled || item.competing,
+    operation: eligible ? next.after : "none",
+    delivery: item.local ? "local" : item.human ? "human gate" : "unchanged",
+    implementation:
+      next.after === "recheck" ? "live checks required" : "no new authority",
+  };
+}
 export function proposal(item: Item, remote: Evidence = { state: "unknown" }) {
   const plan = (
     after: string,
@@ -299,7 +342,12 @@ export function proposal(item: Item, remote: Evidence = { state: "unknown" }) {
       "Observe existing operation",
       "activity",
     );
-  if (item.restrictions.some((reason) => reason !== "policy"))
+  if (
+    item.restrictions.some(
+      (reason) =>
+        !["policy", "review-hold", "maintenance-hold"].includes(reason),
+    )
+  )
     return plan(
       "restricted",
       "operator",
@@ -337,7 +385,9 @@ export function proposal(item: Item, remote: Evidence = { state: "unknown" }) {
     return plan(
       "restricted",
       "operator",
-      "Preserve maintenance policy",
+      item.restrictions.includes("review-hold")
+        ? "Preserve independent review hold"
+        : "Preserve maintenance policy",
       "policy",
     );
   if (["changed", "conflict", "issue closed"].includes(remote.state))
@@ -354,7 +404,32 @@ export function proposal(item: Item, remote: Evidence = { state: "unknown" }) {
       "Refresh remote evidence",
       "identity",
     );
+  if (item.findings && item.request)
+    return plan(
+      "investigate",
+      "engineering",
+      "Preserve independent findings and check review status",
+      "review",
+    );
+  const request = requestState(item, remote);
+  if (request === "scope changed" || request === "expired")
+    return plan(
+      "decision",
+      "operator",
+      request === "expired"
+        ? "Recovery expired. Review current scope before a new request"
+        : "Requirements changed after authorization. Review the new scope",
+      "revised assignment",
+    );
+  if (request === "unknown" && item.request)
+    return plan(
+      "unknown",
+      "engineering",
+      "Confirm the scope of the prior request before recovery",
+      "revised assignment",
+    );
   if (
+    request === "current" &&
     item.intent === "pending" &&
     item.origin === "issue" &&
     item.request &&
@@ -382,6 +457,13 @@ export function proposal(item: Item, remote: Evidence = { state: "unknown" }) {
         : "operator",
       "Recheck " + (remote.inputs ?? "approved inputs and offline image"),
       "prerequisites",
+    );
+  if (request === "current" && item.intent === "backoff")
+    return plan(
+      "observe",
+      "supervisor",
+      "Wait for the next bounded prerequisite check",
+      "revised assignment",
     );
   if (item.artifact === "unverified replay" && remote.state === "draft")
     return plan(
@@ -452,7 +534,12 @@ export function preview(items: Item[], read = github) {
     const remote = evidence.get(item.root) ?? { state: "unknown" };
     const next = proposal(item, remote);
     counts[next.after] = (counts[next.after] ?? 0) + 1;
-    return { ...item, remote, ...next };
+    return {
+      ...item,
+      remote,
+      ...next,
+      assessment: assessment(item, remote, next),
+    };
   });
   return {
     token: digest(JSON.stringify(rows.filter(planKey))),

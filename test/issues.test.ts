@@ -380,3 +380,27 @@ test("transitive impact deduplicates diamonds and stops at cycles and closed or 
   assert.equal(graph.descendants.get(repo + "#1")?.size, 3);
   assert.equal(graph.descendants.get("other/repo#1")?.size, 1);
 });
+test("dashboard and retry both honor review holds and in-flight integration ownership", () => {
+  const q = new Queue(":memory:");
+  held(q);
+  record(q);
+  const retry = () => view(q).find((r) => r.issue === 36)?.retry;
+  assert.equal(retry(), job.id);
+  q.db
+    .prepare("INSERT INTO controls VALUES(?,'veto')")
+    .run("review-hold:" + job.id);
+  assert.equal(retry(), null);
+  assert.equal(retryReconciliation(q, job.id, now), false);
+  q.db
+    .prepare("DELETE FROM controls WHERE name=?")
+    .run("review-hold:" + job.id);
+  q.db.exec(
+    "CREATE TABLE merge_entries(project TEXT PRIMARY KEY,job TEXT UNIQUE NOT NULL,payload TEXT NOT NULL)",
+  );
+  q.db
+    .prepare("INSERT INTO merge_entries VALUES(?,?,?)")
+    .run(project, job.id, JSON.stringify({ root: job.id }));
+  assert.equal(retry(), null);
+  assert.equal(retryReconciliation(q, job.id, now), false);
+  q.db.close();
+});

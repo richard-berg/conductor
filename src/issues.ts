@@ -1,3 +1,4 @@
+import { recoveryRestrictions } from "./recovery-restrictions.ts";
 import { recoveryHint } from "./recovery-report.ts";
 import type { boardQueue } from "./projects.ts";
 import type { Queue } from "./state.ts";
@@ -180,7 +181,7 @@ export function consumeWakeups(q: Queue) {
 }
 // Never reopen a reviewer veto, ambiguous write or changed PR. Only the
 // original unpublished, sealed delivery can enter normal refresh preflight.
-const retryable = `SELECT d.job,d.updated,d.project FROM deliveries d JOIN jobs j ON j.id=d.job
+const retryable = `SELECT d.root,d.job,d.updated,d.project FROM deliveries d JOIN jobs j ON j.id=d.job
  WHERE d.tree IS NULL AND d.stage='held' AND d.pr IS NULL AND d.head IS NULL AND d.digest IS NOT NULL
  AND json_extract(j.task,'$.work')='issue' AND j.status IN ('held','ready')
  AND NOT EXISTS (SELECT 1 FROM paused_projects WHERE project=d.project)
@@ -198,7 +199,13 @@ export function retryReconciliation(q: Queue, job: string, updated: number) {
     const row = q.db
       .prepare(retryable + " AND d.job=? AND d.updated=?")
       .get(job, updated);
-    if (!row || q.paused(String(row.project))) return false;
+    if (
+      !row ||
+      q.paused(String(row.project)) ||
+      recoveryRestrictions(q.db, String(row.project), String(row.root), job)
+        .length
+    )
+      return false;
     q.db
       .prepare("UPDATE deliveries SET stage='refresh',updated=? WHERE job=?")
       .run(Date.now(), job);
@@ -288,6 +295,15 @@ export function issueStatus(
     q.db
       .prepare(retryable)
       .all()
+      .filter(
+        (r) =>
+          !recoveryRestrictions(
+            q.db,
+            String(r.project),
+            String(r.root),
+            String(r.job),
+          ).length,
+      )
       .map((r) => r.job),
   );
   for (const [project, scan] of observed)

@@ -80,6 +80,7 @@ function record(
       "recovery-note:" + job,
       JSON.stringify({
         action,
+        assessment: r.assessment,
         after,
         owner,
         artifact,

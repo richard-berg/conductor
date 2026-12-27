@@ -1,3 +1,4 @@
+import { recoveryRestrictions } from "./recovery-restrictions.ts";
 import { data } from "./host.ts";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -99,18 +100,8 @@ function original(q: Queue, id: string) {
      (json_extract(task,'$.manual')=1 AND id LIKE ?))`,
       )
       .get(t.project, row.rowid!, t.issue, t.project + "-" + t.issue + "-%") ||
-    [id, root].some((job) =>
-      [
-        "freeze",
-        "superseded",
-        "ambiguous",
-        "extra-repair",
-        "review-hold",
-        "rejected",
-        "veto",
-        "single",
-      ].some((key) => control(q, key + ":" + job)),
-    )
+    recoveryRestrictions(q.db, t.project, root, id).length ||
+    [id, root].some((job) => control(q, "extra-repair:" + job))
   )
     throw Error("Hold, competing assignment or review requires investigation");
   return {
@@ -314,6 +305,7 @@ export function seedReplacement(q: Queue, t: Task, worker: string) {
     !f ||
     f.pr ||
     f.head ||
+    recoveryRestrictions(q.db, t.project, f.root, t.id).length ||
     ["freeze", "review-hold", "veto", "ambiguous", "rejected"].some(
       (k) => control(q, k + ":" + f.root) || control(q, k + ":" + plan.id),
     )
@@ -363,12 +355,21 @@ export function requestReplacement(
     throw Error("Recovery inputs changed. Preview again.");
   q.tx(() => {
     original(q, id);
-    q.db
-      .prepare("INSERT INTO controls VALUES(?,?)")
-      .run(
-        "replace-wait:" + id,
-        JSON.stringify({ id, receipt, until, rebuild, due: now }),
-      );
+    q.db.prepare("INSERT INTO controls VALUES(?,?)").run(
+      "replace-wait:" + id,
+      JSON.stringify({
+        id,
+        receipt,
+        until,
+        rebuild,
+        due: now,
+        requested: now,
+        project: preview.project,
+        issue: preview.issue,
+        revision: preview.revision,
+        action: preview.action,
+      }),
+    );
     q.event(
       id,
       "Operator authorized a bounded board recovery pending prerequisites",
@@ -421,6 +422,7 @@ export function pendingReplacement(
     clear();
     return next;
   } catch {
+    if (!active()) return;
     q.db
       .prepare(
         "UPDATE controls SET value=json_set(value,'$.due',?) WHERE name=? AND value=?",

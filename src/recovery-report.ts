@@ -83,8 +83,18 @@ export function recoveryHint(
         (ended ?? null) === (hint.ended ?? null) &&
         typeof hint.action === "string" &&
         hint.action.length < 140
-      )
+      ) {
         messages.push("Last recovery preview · " + hint.action + ".");
+        if (
+          hint.assessment?.request === "current" &&
+          !hint.assessment.scheduled
+        )
+          messages.push(
+            "Recovery requested for this scope. No successor scheduled.",
+          );
+        if (hint.assessment?.blockers?.includes("missing input"))
+          messages.push("Engineering must verify the missing prerequisite.");
+      }
     } catch {
       /* Keep the original blocker visible. */
     }
