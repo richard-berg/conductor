@@ -145,12 +145,15 @@ import {
 } from "./inbox-cli.ts";
 import { githubReport } from "./github.ts";
 import { decisionCli } from "./decision-cli.ts";
-import { admitWriter, boundState, installed } from "./writer.ts";
+import { admitWriter, installed } from "./writer.ts";
 if (process.argv[2] === "decision")
   process.exit(await decisionCli(process.argv.slice(3)));
 const [command = "status", arg] = process.argv.slice(2);
 const marking = command === "inbox" && (arg === "ack" || arg === "ack-through");
-const liveInbox = marking && (installed || boundState(data));
+// Only the installed CLI may address the operator dashboard. A checkout
+// pointed at bound state must fail admission before making a network call.
+const liveInbox = marking && installed;
+if (liveInbox) admitWriter(join(data, "conductor.sqlite"));
 const inspect =
   ["status", "report", "review-history"].includes(command) ||
   (command === "inbox" && (!marking || liveInbox)) ||
