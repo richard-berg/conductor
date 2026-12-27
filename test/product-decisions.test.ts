@@ -1581,3 +1581,27 @@ test("opposite directions conflict only for the same normalized object in append
     );
   }
 });
+
+test("Cantori worker, decision view and dispatch use one policy-bound answer across restart", (t) => {
+  const { s, hold, submit, show } = fixture(t);
+  const build: Task = {
+    ...board(),
+    id: "board-cantori-attendance-71",
+    project: "cantori-attendance",
+    paths: ["diagnostic.py"],
+    create: [],
+  };
+  hold(build);
+  assert.ok(productHold(s.q, build));
+  submit(build.id, "resolve", { change: "Use the audited adapter internally." });
+  s.restart();
+  const view = decision(s.q, build.id, context, s.now)!;
+  assert.equal(view.target.scope, decisionScope(build, build.id).scope);
+  assert.equal(show(build.id).questions?.[0]?.state, "resolved");
+  assert.equal(productHold(s.q, build), undefined);
+  assert.match(productContext(s.q, build), /Use the audited adapter internally/);
+  assert.equal(view.scheduled, false);
+  const changed = { ...build, boardDigest: "f".repeat(64) };
+  assert.ok(productHold(s.q, changed));
+  assert.equal(productHold(s.q, board()), undefined);
+});
