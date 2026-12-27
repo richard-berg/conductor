@@ -2,8 +2,8 @@ import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { Task } from "./policy.ts";
 
-// Only the supervisor supplies these links. They never participate in task
-// validation, budget accounting, routing, eligibility or delivery.
+// Only the supervisor supplies these links. Unambiguous build bindings can
+// deduplicate impact counts. They grant no eligibility, budget or delivery rights.
 export const reference = (id: string) =>
   createHash("sha256").update(id).digest("hex").slice(0, 16);
 export const phases = [
