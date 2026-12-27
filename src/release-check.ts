@@ -17,7 +17,15 @@ export function checkRelease(folder: string, version: string, storage: string) {
   const files = JSON.parse(
     readFileSync(join(folder, "inventory.json"), "utf8"),
   );
-  const root = mkdtempSync(join(tmpdir(), "conductor-check-"));
+  // The Linux worker directs TMPDIR into node_modules/.tmp. Node refuses
+  // to execute TypeScript below node_modules, even in a copied release.
+  // Use the worker's private /tmp mount for that layout.
+  const tempRoot = tmpdir();
+  const parent =
+    process.platform === "linux" && tempRoot.split("/").includes("node_modules")
+      ? "/tmp"
+      : tempRoot;
+  const root = mkdtempSync(join(parent, "conductor-check-"));
   try {
     const cwd = join(root, "release");
     const data = join(root, "data");

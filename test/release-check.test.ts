@@ -74,6 +74,9 @@ test("release checks run against a private copy while the original queue stays p
         .digest("hex");
   }
   writeFileSync(join(folder, "inventory.json"), JSON.stringify(files));
+  // Reproduce validation/typescript/devcontainer.json even on hosted CI.
+  const workerTemp = join(root, "node_modules", ".tmp");
+  mkdirSync(workerTemp, { recursive: true });
   const run = () =>
     spawnSync(
       process.execPath,
@@ -82,12 +85,17 @@ test("release checks run against a private copy while the original queue stays p
         cwd: folder,
         encoding: "utf8",
         windowsHide: true,
-        env: { ...process.env, RELEASE_TEST_SENTINEL: "private" },
+        env: {
+          ...process.env,
+          ...(process.platform === "linux" ? { TMPDIR: workerTemp } : {}),
+          RELEASE_TEST_SENTINEL: "private",
+        },
       },
     );
   const result = run();
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.match(result.stdout, /private probe ran/);
+  assert.deepEqual(readdirSync(workerTemp), []);
   assert.equal(readFileSync(join(folder, "release.json"), "utf8"), manifest);
   assert.equal(readFileSync(join(data, "STOP"), "utf8"), "keep");
   for (const dir of [folder, data])
