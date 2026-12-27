@@ -31,7 +31,7 @@ const first = "20261227-120000-11111111";
 const next = "20261227-120100-22222222";
 const refusal = /Use the selected Conductor release/;
 
-function fixture(t: test.TestContext) {
+function fixture(t: test.TestContext, installedOnly = false) {
   // Like release-check, keep executable TypeScript outside node_modules
   // when TMPDIR points into the Linux worker's dependency directory.
   const temp = realpathSync.native(tmpdir());
@@ -78,7 +78,8 @@ function fixture(t: test.TestContext) {
     );
     return folder;
   }
-  copy(checkout);
+  if (installedOnly) mkdirSync(checkout, { recursive: true });
+  else copy(checkout);
   mkdirSync(data);
   writeFileSync(join(data, "supervisor-home.txt"), home + "\r\n");
   const active = install(first);
@@ -243,7 +244,8 @@ for (const outcome of ["paused", "completion", "timeout"]) {
         : "keeps reads until worker " + outcome),
     { timeout: 10000 },
     async (t) => {
-      const { active, data, file, pointer } = fixture(t);
+      // Exercise the installed release only. Avoid copying an unused checkout.
+      const { active, data, file, pointer } = fixture(t, true);
       const source = (name: string) =>
         pathToFileURL(join(active, "src", name)).href;
       const stop = join(data, "STOP");

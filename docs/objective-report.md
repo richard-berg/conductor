@@ -1,4 +1,4 @@
-# Historical issue and wait report
+# Historical objective, issue and wait report
 
 Use an authorized, consistent, **offline** SQLite backup in a private directory.
 The backup must contain the current Conductor tables in a single
@@ -25,7 +25,77 @@ local lookup keys within a project. Match `ref`, `successor` and delivery
 pseudonyms. Private descriptions, rationale, findings, event text, paths,
 names of workers and revision hashes are omitted.
 
-## Reading the outcomes
+## Reading the outcome journal
+
+Each project has a separate `outcomes` section. It is null without the v1
+journal. The outer `scope`, `unknown`, issue rows and project `totals` describe
+the older issue-linked analysis below. Do not add those totals to the journal.
+
+- `records` groups work by its recorded objective stream. Explicit goal steps,
+  a finding and its implementation, and reserved successors can share a stream.
+  An issue number alone does not join assignments. `objectives` counts admitted
+  streams represented by events, waits or running workers in the window.
+  `admissions` counts first admissions. Inspect `history`, `attempts`, `prs`
+  and `followUps` for the associated evidence and opaque references.
+- `completedObjectives` counts distinct streams with a verified completion in
+  the window. `completions` counts accepted completion transitions, including
+  `repeatCompletions` after explicit reopening. Another admission cannot reopen
+  a completed objective. Further qualifying confirmations while completed are
+  `duplicateCompletions`. `elapsedMs` sums first admission to the last completion
+  for each stream completing in the window. It includes time before the window.
+- A recorded merge alone earns no verified completion. Ordinary verification
+  needs a linked confirmation matching the latest attempt and candidate in a
+  ready, complete or merged state. Incidents require external target-green
+  evidence. The authenticated recorder can attest to ordinary verification,
+  reopening and maintenance rejection against the current journal head and
+  candidate. These observations change metrics only. They do not authorize
+  work or reopen an assignment. No public write route is provided here.
+- `attempts` counts build entries into running. `retries` includes retry and
+  resume admissions and running jobs returned to the queue. Repairs, replacements,
+  supersessions, duplicate submissions and duplicate merge receipts have
+  separate counters. Journal merges count distinct PR numbers per stream.
+- `proposals` counts first observations of finding proposals. Rejections are
+  dated when recorded, including later changes to discarded. `rejectedBefore`
+  requires no admission or implementation evidence. `rejectedAfter` requires
+  candidate evidence. An admission without implementation evidence or an
+  unconfirmed rejection contributes to `rejectionUnknown`. `rejectedProposals`
+  sums the two classified counts. Use all three categories as the denominator
+  for rejection-stage coverage. A proposal can predate its rejection window.
+- `interventions` counts operator facts other than classification. Divide
+  `objectivesWithIntervention` by `objectives` for the observed share of
+  represented admitted objectives with operator input. `escalations` counts
+  distinct human questions and gates opened in the window. `classified` counts
+  those with explicit operator assessments by the cutoff. Divide `avoidable`
+  by `classified` for confirmed avoidability and report `unclassified` alongside
+  it. A quick answer supplies no classification. The authenticated answer can
+  include an explicit assessment when resolving a product question.
+- `recoveries` counts successful recorded recoveries in the window. It is the
+  denominator for `autonomous`, `assisted` and `recoveryUnknown`.
+  `failedRecoveries` is separate. Operator participation is tracked per
+  assignment from the first observed blocker or failure across retries and
+  reporting boundaries. Automatic scheduling after an operator answer can
+  therefore be assisted. Missing or external evidence can prevent attribution.
+- `completedWaits` counts intervals ending in the window. `openWaits` counts
+  those pending just before the cutoff. `ageMs` measures full open age and
+  `inWindowMs` clips elapsed time to the selection. Cancellation closes only
+  explicitly linked waits on that assignment. Human decisions, queue residence,
+  worker availability, external approvals, dependency, engineering, repair,
+  CI and integration are separate causes. `causeMs` unions intervals within
+  each cause and objective. `blockedMs` unions across causes per objective.
+  `overlapMs` is the sum of cause durations less that union. Independent
+  objectives can accrue time concurrently.
+- `previous` contains totals for the preceding equal-length window when its
+  start is nonnegative. Worker time includes running turns through each cutoff,
+  even with no intervening event. See [pipeline timing](timing-report.md).
+- Replay orders by stream sequence and collapses identical event IDs.
+  `invalidStreams` excludes malformed or conflicting streams across the snapshot.
+  `unknownStreams` excludes sequence gaps and time reversals through the cutoff.
+  `unknown` counts unusable observations within retained streams. Unrecorded
+  events cannot be reconstructed. Zero observed events do not establish that
+  none occurred. Earlier installations can lack bindings or confirmation facts.
+  Treat references as private pseudonyms, including evidence and release links.
+
+## Reading the issue-linked analysis
 
 - The closest available grouping for this slice is project plus issue across
   `work=issue` builds with matching job identity and a board digest. Diagnostic
@@ -57,11 +127,12 @@ names of workers and revision hashes are omitted.
   `followUpCount` counts distinct saved private follow-ups at their first
   recorded review round for the root.
 - `findings` counts maintenance finding proposals created in the window.
-  `discardedBeforeBuild` is the subset discarded at intake by the benefit
-  assessment. Other states provide no rejection verdict. Post-implementation
-  rejections and confirmed avoidable escalations remain unknown.
+  The legacy `discardedBeforeBuild` field counts members of that creation
+  cohort currently marked discarded. Mutable state alone cannot establish
+  when rejection occurred. Use the journal for recorded rejection stages
+  and confirmed escalation classifications.
 
-## Reading the waits
+## Reading the issue-linked waits
 
 - Queue residence starts at a queued milestone and ends at the adjacent
   running, verifying or held milestone for that job. This can include retry
@@ -93,4 +164,5 @@ names of workers and revision hashes are omitted.
   CI, worker availability, approval failure, dependency and repair durations
   lack reliable paired endpoints here. They remain unknown.
 
-Run `node --test test/objective-report.test.ts` for the fixed offline replays.
+Run `node --test test/objective-report.test.ts test/outcomes.test.ts` for the
+fixed offline replays and producer fixtures.
