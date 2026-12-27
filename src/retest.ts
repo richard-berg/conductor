@@ -1,3 +1,4 @@
+import { assignmentBlocked, inspectionRequired } from "./assignment-gates.ts";
 import { route, nativeState, type Route } from "./native-queue.ts";
 import type { Queue } from "./state.ts";
 import { health, targetKey, type Incident } from "./main-health.ts";
@@ -110,6 +111,8 @@ function reviewedHold(
     proof.root !== d.root ||
     proof.branch !== p.head.ref ||
     proof.draft !== p.draft ||
+    assignmentBlocked(q, d.root) ||
+    inspectionRequired(q, d.root) ||
     recoveryRestrictions(q.db, project, d.root, d.job).length
   )
     return;
@@ -469,20 +472,20 @@ export function retest(
         save(uncertainRefresh, true);
     };
     const unchanged = () => {
-      const live = api<Pull>("pulls/" + pr);
+      const observed = api<Pull>("pulls/" + pr);
       if (
-        !trusted(live, t) ||
-        live.number !== pr ||
-        live.head.sha !== head ||
-        live.head.ref !== p.head.ref ||
-        live.draft !== p.draft ||
-        live.user.id !== p.user.id ||
-        live.base.sha !== p.base.sha ||
+        !trusted(observed, t) ||
+        observed.number !== pr ||
+        observed.head.sha !== head ||
+        observed.head.ref !== p.head.ref ||
+        observed.draft !== p.draft ||
+        observed.user.id !== p.user.id ||
+        observed.base.sha !== p.base.sha ||
         !liveTip() ||
         !current()
       )
         return;
-      return live;
+      return observed;
     };
     // A lost PUT response remains unresolved on the original head. Draft,
     // ownership, queue and mergeability changes cannot retire that claim.
@@ -709,6 +712,7 @@ export function retest(
       });
       return;
     }
+    if (live.user.id !== operator || live.head.ref === t.branch) return;
     if (live.head.ref.startsWith("conductor/"))
       return save("Inspect reserved Conductor branch ownership", true);
     const tree = combinedTree(api, live, tip);
