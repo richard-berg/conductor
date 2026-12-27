@@ -277,7 +277,9 @@ export function snapshot(
       paused: q.paused(name),
       control: readOnly ? undefined : projectControl(q, name, version),
       board: spec(name).board,
-      refill: existsSync(intakeFlag) ? (nextReserve(q, name) ?? null) : null,
+      refill: existsSync(intakeFlag)
+        ? (nextReserve(q, name, now) ?? null)
+        : null,
     })),
     accounts: subscriptions(q, now),
     jobs: rows(
