@@ -655,7 +655,7 @@ type ReadinessRevision = Pick<
 
 // Bind both the assignment and the published revision. A historical receipt
 // remains history when any pin changes. It cannot establish a new grant.
-function readinessPin(q: Queue, t: Task, f: ReadinessRevision) {
+export function readinessPin(q: Queue, t: Task, f: ReadinessRevision) {
   if (
     t.kind !== "build" ||
     t.id !== f.job ||
