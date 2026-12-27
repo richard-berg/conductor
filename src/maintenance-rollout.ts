@@ -29,7 +29,7 @@ export function policyMatrix() {
 }
 type Release = { version: string; source?: { commit: string; dirty: boolean } };
 export function compareRollout(
-  state: { version: string; projects: unknown[] },
+  state: { version: string; commit?: string; projects: unknown[] },
   selected: string,
   release: Release,
   expected: string,
@@ -39,6 +39,7 @@ export function compareRollout(
     errors.push("Selected and running versions differ");
   if (
     !/^[a-f0-9]{40}$/.test(expected) ||
+    state.commit !== expected ||
     release.source?.commit !== expected ||
     release.source.dirty !== false
   )

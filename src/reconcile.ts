@@ -11,7 +11,8 @@ import {
   rememberBuild,
   recordExport,
 } from "./inflight.ts";
-import { pinPilot } from "./pilot-scope.ts";
+import { directedBuild, pinPilot } from "./pilot-scope.ts";
+import { checkDraftReplay, verifiedDraft } from "./live-draft.ts";
 import { reviewedPilotBase } from "./pilot-review.ts";
 import { compatibleBase } from "./intake.ts";
 import { restored } from "./recovery.ts";
@@ -42,6 +43,7 @@ import {
   target,
   queueDraft,
 } from "./delivery.ts";
+import { measure } from "./outcomes.ts";
 import { schedulePanel } from "./quality.ts";
 
 export function refreshed(t: Task, base: string, repeat = false): Task {
@@ -54,7 +56,9 @@ export function refreshed(t: Task, base: string, repeat = false): Task {
     base,
     generation,
     lineage,
-    id: "refresh-" + digest(t.id + ":" + base).slice(0, 28),
+    id:
+      (directedBuild(t) ? "draft-dashboard-refresh-" : "refresh-") +
+      digest(t.id + ":" + base).slice(0, 28),
     priority: 0,
   };
   checkTask(task);
@@ -224,8 +228,12 @@ export async function reconcile(
       !!q.db
         .prepare("SELECT 1 FROM controls WHERE name=?")
         .get("intent:" + previous.id);
-    if (inflight) {
-      checkIntent(q, previous);
+    const directed = directedBuild(previous);
+    if (directed && (recovery || feedback || previous.base === base))
+      throw Error("Expected a clean directed replay on a new base");
+    if (inflight || directed) {
+      if (directed) checkDraftReplay(q, previous);
+      else checkIntent(q, previous);
       compatibleBase(
         previous,
         base,
@@ -312,7 +320,7 @@ export async function reconcile(
       throw Error(
         "Revised draft replay conflicts or changes the sealed patch. Inspect the original PR.",
       );
-    if (inflight && (!clean || patch !== original))
+    if ((inflight || directed) && (!clean || patch !== original))
       throw Error("Patch changed or conflicted. Inspect the original export.");
     if (!clean) {
       q.event(
@@ -323,7 +331,7 @@ export async function reconcile(
       if (f.head) throw Error("Unexpected unpublished branch head");
     }
     const materialize = () => {
-      checkout(t);
+      measure(q.db, t.id, "checkout", () => checkout(t));
       mkdirSync(reports(t.id), { recursive: true });
       const priorReport = join(reports(previous.id), "result.md");
       if (existsSync(priorReport))
@@ -366,12 +374,13 @@ export async function reconcile(
       }
       if (!active() || q.paused(t.project) || q.maintenanceHold(previous))
         throw Error("Recovery paused");
-      if (inflight) {
-        checkIntent(q, previous);
+      if (inflight || directed) {
+        if (directed) checkDraftReplay(q, previous);
+        else checkIntent(q, previous);
         reviewedPilotBase(q, previous, base);
         pinPilot(q, previous, t);
       }
-      q.add(t, previous.id);
+      q.add(t, previous.id, { previous: previous.id, reason: "refresh" });
       if (clean)
         q.db.prepare("UPDATE jobs SET status='held' WHERE id=?").run(t.id);
       q.db
@@ -411,10 +420,10 @@ export async function reconcile(
               q,
               t,
               bytes,
-              inflight || revised ? original : undefined,
+              inflight || directed || revised ? original : undefined,
             ),
           );
-          if (inflight && actual !== original)
+          if ((inflight || directed) && actual !== original)
             throw Error("Replayed patch changed. Inspect the original export.");
           current(q, t, io);
         },
@@ -428,6 +437,7 @@ export async function reconcile(
                 JSON.stringify(revised))
           )
             throw Error("Revised draft evidence changed during verification");
+          if (directed) return verifiedDraft(q, t, actual);
           if (f.pr) carryRepair(q, f, t, actual);
           onOutcome(q, t, "review", actual);
           if (feedback) {

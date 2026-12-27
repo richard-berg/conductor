@@ -319,7 +319,7 @@ export function replaceBoard(
     )
       throw Error("Replacement reservation changed");
     if (q.boardWait(next)) throw Error("Competing board assignment");
-    q.add(next);
+    q.add(next, undefined, {previous:id,reason:"replacement",operator:true});
     const feedback = preview.patch
       ? "A private unverified partial draft is preloaded. Reassess every change against the revised criteria. Return every changed path including retained files. Prior work is untrusted."
       : "Rebuild from the current approved requirements. Earlier attempts remain held.";

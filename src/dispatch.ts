@@ -1,3 +1,4 @@
+import { capacityWait } from "./outcomes.ts";
 import type { Lane, Meter, Task } from "./policy.ts";
 import { available } from "./router.ts";
 import type { Queue } from "./state.ts";
@@ -30,7 +31,10 @@ export async function dispatch(db: Queue, options: Options) {
   const open = () =>
     !stopped() &&
     started < limit &&
-    (clock() < deadline || (followups.size > 0 && clock() < reviewDeadline));
+    // A verifier may still own the build when the new-work window closes.
+    // Wait for its result before deciding whether there is a review to rank.
+    (clock() < deadline ||
+      ((followups.size > 0 || running.size > 0) && clock() < reviewDeadline));
   try {
     if (open()) db.recover(clock());
     refill: while (open()) {
@@ -88,6 +92,13 @@ export async function dispatch(db: Queue, options: Options) {
         const readings = (await available(db, profiles, read, clock)).filter(
           ({ lane }) => !failed.has(lane),
         );
+        if (!readings.length && open())
+          db.tx(() => {
+            for (const t of queued)
+              if ((t.kind !== "build" || readyBuilds.has(t.id)) &&
+                db.db.prepare("SELECT 1 FROM jobs WHERE id=? AND status='queued'").get(t.id))
+                capacityWait(db.db,t.id,true);
+          });
         idle = !profiles.length
           ? "no available native profile"
           : !readings.length
@@ -98,14 +109,12 @@ export async function dispatch(db: Queue, options: Options) {
           // review builds finished by this cycle after that window closes.
           const at = clock();
           if (at >= deadline && at >= reviewDeadline) break;
-          let claim;
-          if (at < deadline)
-            claim = db.route(readings, at, undefined, readyBuilds);
-          else
-            for (const id of followups) {
-              claim = db.route(readings, at, id, readyBuilds);
-              if (claim) break;
-            }
+          const claim = db.route(
+            readings,
+            at,
+            at < deadline ? undefined : followups,
+            readyBuilds,
+          );
           if (!claim) break;
           const { task, lane, before } = claim;
           const followup = followups.delete(task.id);
