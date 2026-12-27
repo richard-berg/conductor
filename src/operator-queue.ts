@@ -57,7 +57,7 @@ export function guidance(
       category: "Engineering",
       action: "Inspect the PR conflict and confirm branch ownership",
       detail:
-        "Leave the published branch intact while Conductor holds this PR. Inspect the conflicting changes on GitHub. If the original head becomes mergeable again, request /conductor review for fresh verification.",
+        "Leave the published branch intact while Conductor holds this PR. Inspect the conflicting changes on GitHub. If the original head becomes mergeable again, inspect Assignment controls for an eligible retry.",
     };
   if (
     /operator review required|restricted work|no authorized repair|requires operator decision|reserved for operator|approval|veto/i.test(

@@ -17,6 +17,8 @@ import {
   onOutcome,
   requiresHuman,
   readinessApproved,
+  readinessPin,
+  save,
 } from "../src/delivery.ts";
 import {
   risk,
@@ -202,8 +204,14 @@ test("authenticated historical readiness is scoped to one revision and never wai
   assert.deepEqual(read().receipts, []);
   assert.equal(read().approval, false);
   feedback(3, operator, "/conductor approve");
+  assert.equal(read().approval, false);
+  assert.equal(read().receipts.length, 0);
+  // A separately recorded readiness decision stays bound to this candidate.
+  save(s.q, "approved:" + root, readinessPin(s.q, task, flow(s.q, task)!)!);
+  // Preserve an actual logged outcome from before the transition.
+  s.q.db.prepare("INSERT INTO discussion VALUES(?,?,?,?,?,?,?,?)")
+    .run(root, head, "issue", 4, operator, "historical", "/conductor approve", "approval recorded");
   assert.equal(read().approval, true);
-  assert.equal(read().receipts.length, 1);
   assert.equal(JSON.stringify(read()).includes("private prose"), false);
   assert.ok(operation(read(), "merge").reasons.includes("human-merge"));
   const approved = () => readinessApproved(s.q, task, flow(s.q, task)!);

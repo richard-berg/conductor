@@ -233,7 +233,7 @@ test("published conflicts preserve the branch and offer fresh review without req
     assert.equal(advice.category, "Engineering");
     assert.doesNotMatch(advice.detail, /replacement PR/i);
     assert.match(advice.detail, /published branch intact/i);
-    assert.match(advice.detail, /\/conductor review/);
+    assert.match(advice.detail, /Assignment controls/);
   }
 });
 function record(q: Queue, closed = false) {

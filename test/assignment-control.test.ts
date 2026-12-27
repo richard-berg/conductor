@@ -916,3 +916,44 @@ test("#6 shadow compares the adjudicated private #7 offer without consuming its 
     ["approve"],
   );
 });
+
+test("only an explicit release of the recorded operator hold can remove the exact GitHub freeze", (t) => {
+  const s = managed(t);
+  const key = "freeze:" + board.id;
+  const canRelease = () =>
+    assignmentPreview(s.q, pr, context()).choices[0]!.options.some(
+      (o) => o.action === "unfreeze",
+    );
+  save(s.q, key, head);
+  assert.equal(canRelease(), false);
+  s.q.db
+    .prepare("INSERT INTO discussion VALUES(?,?,?,?,?,?,?,?)")
+    .run(
+      board.id,
+      head,
+      "issue",
+      501,
+      23229242,
+      "historical",
+      "/conductor hold",
+      "paused",
+    );
+  save(s.q, "veto:" + board.id, "yes");
+  act(s.q, pr, "pause");
+  s.restart();
+  act(s.q, pr, "resume");
+  assert.equal(control(s.q, key), head);
+  const offer = choose(s.q, pr, "unfreeze");
+  save(s.q, key, base);
+  assert.equal(canRelease(), false);
+  assert.throws(
+    () => submitAssignment(s.q, pr, offer, randomUUID(), "cli", context),
+    /permissions changed/,
+  );
+  save(s.q, key, head);
+  act(s.q, pr, "unfreeze");
+  assert.equal(control(s.q, key), undefined);
+  assert.equal(control(s.q, "veto:" + board.id), "yes");
+  assert.equal(flow(s.q, board)?.stage, "held");
+  assert.equal(canRelease(), false);
+});

@@ -1,3 +1,4 @@
+import { commandOnly } from "./legacy-input.ts";
 import { author, operator } from "./identity.ts";
 import {
   digest,
@@ -171,7 +172,7 @@ export function refreshDiscussion(q: Queue, t: Target, p: Pull, api: Endpoint) {
     const product = items.filter(
       (i) =>
         i.c.user.id === operator &&
-        !command(i) &&
+        !(i.kind === "issue" && commandOnly(i.c.body)) &&
         !known.has(i.kind + ":" + i.c.id),
     );
     const fresh = untracked(

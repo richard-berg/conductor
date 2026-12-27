@@ -197,7 +197,7 @@ test("unrelated registrations remain usable when organization pins collide", (t)
   assert.equal(reportPull("retired", 7), "PR 7");
 });
 
-test("a missing or duplicate installation leaves a status notice pending without reserving a write", (t) => {
+test("local notices require no publisher installation and never reserve a write", (t) => {
   const q = new Queue(":memory:");
   const original = spec(project);
   t.after(() => {
@@ -233,13 +233,13 @@ test("a missing or duplicate installation leaves a status notice pending without
         publisherPin(project, config);
       },
     });
-    assert.throws(() => sendNotice(q, dest, api), /publisher installation/);
+    sendNotice(q, dest, api);
     assert.deepEqual(
       q.db
         .prepare("SELECT name FROM controls")
         .all()
         .map((row) => row.name),
-      ["pr-action:root"],
+      ["local-status:root"],
     );
   }
 });

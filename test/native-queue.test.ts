@@ -431,8 +431,8 @@ for (const outcome of ["ejected", "merged", "changed", "incident"])
           s.restart();
           check();
           send();
-          assert.equal(writes.length, 1);
-          assert.match(writes[0]!, /operator must inspect/);
+          assert.deepEqual(writes, []);
+          assert.ok(control(s.q, "local-status:review"));
           assert.equal(control(s.q, "pr-action:review"), undefined);
           assert.equal(flow(s.q, task)!.stage, "held");
           assert.equal(control(s.q, "ejected:review:" + head), "event");

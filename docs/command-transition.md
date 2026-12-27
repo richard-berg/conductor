@@ -1,6 +1,6 @@
 # Moving operational requests to local controls
 
-**Shadow comparison only.** Existing GitHub handlers remain active. This qualification changes no authority, command behavior, scheduler, delivery gate or installed release.
+Operational commands in issue and PR comments are retired in this revision. The comparison tool below remains read-only. Deployment is a separate operator decision.
 
 Start from **Assignment controls** on the dashboard or give the interactive assignment CLI an issue or PR URL. Choose the intended assignment when several share a source. Inspect its candidate, scope, remaining allowance, independent restrictions and offered effects. A recorded request is separate from queued work and a completed outcome.
 
@@ -12,10 +12,10 @@ Start from **Assignment controls** on the dashboard or give the interactive assi
 | PR `/conductor retry` | Retry an eligible held owned PR. Inspect draft refresh, CI recheck and possible redraft effects first. |
 | PR `/conductor repair` | Request changes with explicit correction text under the ordinary allowance. Choose Stop for my review when needed. Review any draft update or conversion before selecting. |
 | PR `/conductor repair +1` | Allow one more repair only when offered for the exact candidate and findings. No independent verification, publication, merge or release grant. |
-| PR `/conductor hold` and `/conductor resume` | Pause remaining assignment work or resume that saved assignment pause. A legacy freeze remains separate. Resume cannot remove a freeze, veto, project pause or authority restriction. |
+| PR `/conductor hold` and `/conductor resume` | Pause remaining assignment work or resume that saved assignment pause. Resume cannot remove an independent hold. **Release GitHub hold** requires the recorded operator pause on the current PR head. Inspect unmatched freezes separately. |
 | PR `/conductor approve` | Approve readiness for the displayed reviewed draft only. Review any simultaneous release of the inspection stop. Human merge and feedback gates remain. |
-| Issue `/conductor pilot dashboard` | Separate private pilot admission. Existing assignment controls cannot commission a new pilot. Never substitute an edit, extra repair or delivery grant. |
-| Proposed issue retry and existing pre-PR reverify | Reverify remains a gap in the shared assignment menu. A PR retry cannot stand in for verification of saved private bytes. |
+| Issue `/conductor pilot dashboard` | Use New work to preview admission of the private pilot. An existing assignment cannot commission another pilot. |
+| Proposed issue retry and existing pre-PR reverify | Use the separate Reverify action on an eligible saved candidate. A PR retry cannot stand in for verification of saved private bytes. |
 | Private #7 after two ordinary repairs | An independently adjudicated budget-only hold can offer one extra repair. Keep the candidate private. A pending dispute, veto or ceiling prevents the grant. No automatic conversion of a historical request. |
 | Verification-only, diagnostic or dry-run intent | Preserve its original stopping point. Never infer permission to continue into delivery. |
 | Submitted or uncertain write | Reconcile the existing effect. Only stop remaining work where offered. Never replay the write. |
@@ -38,8 +38,8 @@ Review the following together.
 - Pending inputs show recognized legacy verbs, possible local counterparts and differences. Unknown, conflicting, stale and unsupported inputs remain for private inspection. Recorded IDs are excluded. Pilot admission evidence must match the Conductor issue's admission key and comment source. An outside-interval copy cannot consume an in-window ID. Conflicting captures of that ID remain visible as one unknown input regardless of capture order. No pending input is replayed or converted into a request.
 - Any unauthorized escalation requires investigation. Zero detected escalations is necessary but insufficient for cutover. Resolve coverage gaps and prove no duplicate effects, lost edits or repeated settled decisions separately.
 
-## Known gaps before cutover
+## Limits of the comparison
 
 The PR recognizer establishes syntax and operator identity. The comparison cannot prove that a legacy handler would have executed a command under all historical conditions. It compares fresh recognition and authenticated recorded outcomes with current production offers. It cannot establish remote ownership, live policy, candidate bytes, discussion completeness or an unobserved external outcome. The shared preview does not prove client rendering or execution parity.
 
-New-work commissioning, local pilot preview, pre-PR Reverify, reasoned rejection, independent freeze reconciliation and complete feedback clearance need separate qualification. Preserve diagnostic limits and legacy direct-writer isolation. Verify published feedback restrictions at merge time for every integration mode. Exercise private #7 and a separately authorized PR, stale selections, restarts, responsiveness and external-effect accounting before any handler retirement. The operator decides cutover and deployment.
+For deployment, inspect the target installation's unprocessed interval and independent freezes. Preserve diagnostic limits and legacy direct-writer isolation. New work, Reverify, rejection and feedback reconciliation have separate eligibility checks. The [responsiveness trial](assignment-latency.md) covers a disposable supervisor. No live queue migration, change to integration permissions or deployment is implied by these results.

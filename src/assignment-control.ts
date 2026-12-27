@@ -21,6 +21,8 @@ export const actions = {
   pause: "Pause remaining work. An active turn or submitted write may finish.",
   resume:
     "Lift this assignment pause only. Preserve budget, saved instructions and all other holds.",
+  unfreeze:
+    "Release only the recorded GitHub hold on this PR head. Existing work may continue under its existing permissions and other holds.",
   cancel:
     "End remaining work. Keep history, saved edits and any PR. Reconcile submitted writes separately.",
   changes:
@@ -224,6 +226,22 @@ function offers(
     return (uncertain(v) ? ["cancel"] : ["resume", "cancel"]) as Action[];
   list.push("pause", "cancel");
   const d = flow(q, t);
+  if (
+    !uncertain(v) &&
+    !v.retired &&
+    d?.pr &&
+    d.head &&
+    d.head === v.candidate.head &&
+    d.root === root &&
+    control(q, "freeze:" + root) === d.head &&
+    !control(q, "ambiguous-notice:" + root) &&
+    v.receipts.findLast(
+      (r) =>
+        r.head === d.head &&
+        (r.outcome === "paused" || r.outcome === "resumed"),
+    )?.outcome === "paused"
+  )
+    list.push("unfreeze");
   if (
     uncertain(v) ||
     (!replace && control(q, pendingKey(root))) ||
@@ -503,11 +521,23 @@ export function submitAssignment(
       state: "recorded",
       next: "Supervisor will recheck the assignment. No new worker reserved.",
     };
-    const immediate = ["pause", "resume", "cancel"].includes(action);
+    const immediate = ["pause", "resume", "cancel", "unfreeze"].includes(
+      action,
+    );
     if (action === "pause") save(q, pauseKey(root), id);
     else if (action === "resume")
       q.db.prepare("DELETE FROM controls WHERE name=?").run(pauseKey(root));
-    else if (action === "cancel") {
+    else if (action === "unfreeze") {
+      if (
+        !v.candidate.head ||
+        !q.db
+          .prepare("DELETE FROM controls WHERE name=? AND value=?")
+          .run("freeze:" + root, v.candidate.head).changes
+      )
+        throw new AssignmentRefused(
+          "GitHub hold changed. Inspect the revision.",
+        );
+    } else if (action === "cancel") {
       save(q, "assignment-cancel:" + root, id);
       const pending = control(q, pendingKey(root));
       if (pending) {
