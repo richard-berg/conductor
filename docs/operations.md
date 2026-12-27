@@ -877,3 +877,26 @@ Shared waits are grouped in intake history. Rechecks use the ordinary board
 scan, eligibility and duplicate protections. A prior worker hold still needs
 a recovery decision. Free-form mentions and dynamic re-exports may require
 engineering assessment. These checks supplement independent verification.
+
+### Held issue recovery
+
+Use `node src/main.ts recover-board JOB` to preview a held worker's
+assignment against the current approved board. Inspect the old and new
+requirement digests, edits, blockers and repair count. A completed export
+requires verification, and an owned draft uses its PR repair command.
+A changed issue alone cannot start a successor.
+
+After authorizing implementation of that scope, run
+`node src/main.ts recover-board JOB --authorize RECEIPT` with the preview
+receipt. To authorize one continuation while a prerequisite is outstanding,
+use `node src/main.ts recover-board JOB --until ISO_TIME RECEIPT` with an
+explicit expiry including a time zone. The supervisor rechecks waits every
+five minutes. Repeating a successful receipt returns the same successor.
+Use `--rebuild` immediately after JOB in both commands when discarding a
+conflicting draft or starting over. A rebuild has a different receipt.
+
+The receipt covers the previous hold, revised scope, action and saved
+patch. A new trusted tip must still pass board, file, competition and image
+checks. A partial draft goes only to the isolated writer. It must export the
+entire change and pass normal verification and reviews. The historical
+attempt, budget, restrictions and evidence remain linked.

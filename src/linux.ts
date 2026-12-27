@@ -213,7 +213,7 @@ export function copyCandidate(
         id,
         "sh",
         "-ec",
-        'test ! -L "$1"; cat > "$1"; cat "$1"',
+        'case "$1" in */*) mkdir -p -- "${1%/*}" ;; esac; test ! -L "$1"; cat > "$1"; cat "$1"',
         "copy",
         path,
       ],
