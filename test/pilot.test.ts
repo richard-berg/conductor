@@ -8,6 +8,7 @@ import {
   assignment,
   admit,
   commentIssue,
+  pilotSource,
   requestPilot,
   scanPilots,
 } from "../src/pilot.ts";
@@ -149,6 +150,70 @@ test("host rejects unauthorized, expanded, stale or publishable assignments", (t
   ])
     assert.throws(() => q.add({ ...task, ...change }));
   assert.equal(q.db.prepare("SELECT count(*) n FROM jobs").get()?.n, 1);
+});
+
+test("table edits require an explicit first operator grant and survive review", (t) => {
+  const q = new Queue(":memory:");
+  t.after(() => q.db.close());
+  const i = { ...issue, number: 35, body: "--tables src/*.ts" };
+  const standard = assignment(i, base);
+  const extended = assignment(i, base, true);
+  const source = pilotSource(["--tables"]);
+  assert.equal(source, "operator-tables");
+  assert.deepEqual(extended.paths, [
+    "src/dashboard-help.js",
+    "src/dashboard.html",
+    "src/issues.js",
+    "src/table-tools.js",
+    "test/dashboard-issue-7.test.ts",
+    "test/dashboard-issue-35.test.ts",
+  ]);
+  assert.deepEqual(extended.create, ["test/dashboard-issue-35.test.ts"]);
+  assert.throws(() => assignment(issue, base, true));
+  for (const flags of [
+    ["--tables", "--scheduled"],
+    ["--scheduled", "--tables"],
+    ["src/*"],
+  ])
+    assert.throws(() => pilotSource(flags));
+  for (const other of [
+    pilotSource([]),
+    pilotSource(["--scheduled"]),
+    "comment-42",
+  ] as const)
+    assert.throws(() => admit(q, extended, other), /scope/);
+  for (const change of [
+    { paths: [...extended.paths, "src/host.ts"] },
+    { paths: standard.paths },
+    { create: ["test/dashboard-issue-7.test.ts"] },
+    { publish: true as const },
+  ])
+    assert.throws(() => admit(q, { ...extended, ...change }, source));
+  const first = admit(q, extended, source);
+  assert.equal(first.status, "queued");
+  assert.deepEqual(requestPilot(q, 35, source), first);
+  assert.deepEqual(requestPilot(q, 35, "schedule"), first);
+  assert.throws(
+    () => q.add({ ...standard, id: "downgrade" }, extended.id),
+    /scope/,
+  );
+  q.add({
+    ...extended,
+    id: extended.id + "-review",
+    kind: "review",
+    parent: extended.id,
+  });
+  const other = assignment({ ...i, number: 34 }, base);
+  admit(q, other, "operator");
+  assert.throws(() => requestPilot(q, 34, source), /expand/);
+  assert.throws(
+    () =>
+      q.add(
+        { ...assignment({ ...i, number: 34 }, base, true), id: "expand" },
+        other.id,
+      ),
+    /scope/,
+  );
 });
 
 test("a retry requires the matching recorded build, even with a plausible job name", (t) => {
