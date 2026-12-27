@@ -251,7 +251,7 @@ test("a branch refresh requires the previous PR head, new parent and approved tr
 });
 test("dashboard is loopback-only, requires same-origin controls and never leaks profile identity", async (t) => {
   const q = db();
-  const server = dashboard(q, 0);
+  const server = dashboard(q, 0, () => "development");
   await once(server, "listening");
   const address = server.address();
   assert.ok(address && typeof address === "object");
@@ -313,10 +313,11 @@ test("dashboard is loopback-only, requires same-origin controls and never leaks 
     (await fetch(url + "/pause/tactus", { method: "POST" })).status,
     403,
   );
+  const { id } = await (await fetch(url + "/project-control/tactus")).json();
   const post = (origin: string) =>
     fetch(url + "/pause/tactus", {
       method: "POST",
-      headers: { origin, "x-control": token },
+      headers: { origin, "x-control": token, "x-request": id },
     });
   assert.equal((await post("https://example.com")).status, 403);
   assert.equal((await post(url)).status, 200);

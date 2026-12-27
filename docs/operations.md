@@ -1020,3 +1020,25 @@ If a remote read fails or board recovery is disabled, the batch records a skip a
 An older failed verification may have left a held draft with no current digest. The recovery preview identifies an unverified replay only if the failed patch exactly matches the sealed predecessor, its assignment derives from that build, and the recorded PR revision matches the predecessor tree. Inspect the original failure first.
 
 For an authorized offline check, run `node src/main.ts check-replay JOB PR_HEAD PATCH_SHA256 MAIN_SHA`. Use the preview's job, delivery head, replayDigest and remote tip. The host checks the current draft, scope, policy, inputs and image, and tests the same bytes in fresh isolation. It records a private diagnostic and preserves the original hold, repair count and refresh window. A repeat returns the prior pass or requests inspection after a failed or interrupted run. Check the diagnostic job's tests.log before deciding whether to request a separate review. No PR update or delivery approval is included.
+
+### Project pause and resume receipts
+
+On Project status, use the button for the selected project. From an interactive
+terminal, run `node src/project-client.ts PROJECT` and confirm the displayed
+effect. The client contacts the running dashboard on loopback. It never opens
+the queue. A missing or incompatible service prevents submission.
+
+The project pause and its receipt commit together. Active turns may finish.
+Resume removes only this project pause. No assignment, budget, approval,
+publication or release authority changes. Existing holds remain in effect.
+
+A receipt identifies one transition, its project, the handling release and
+completion time. Two clients acting on the same preview get the same receipt.
+Read the current project status separately. Replaying an older receipt after
+a later action cannot change the project again. If the connection drops, use
+the receipt link and refresh project status before making another choice.
+A missing receipt during an outage leaves the outcome unknown.
+
+Only these two project controls use this protocol. Reload older dashboard
+pages after upgrading. Other CLI and assignment operations still use their
+existing paths. No GitHub command handling changes here.
