@@ -13,6 +13,11 @@ The scenario clock advances 127 seconds while a real worker blocks on a
 signal. The loopback timings measure the local requests during that stall.
 They do not establish production percentiles.
 
+The synthetic base commit uses the same timestamp as the production
+archive command. On Git 2.39 the test harness retries an unsupported
+`--mtime` only after checking that exact commit time. Production image
+fingerprints and approval records are unchanged.
+
 ## Wiring in a later PR
 
 1. Require TUI 2.36's exclusive installed writer admission and #37 sanitized
@@ -36,7 +41,8 @@ They do not establish production percentiles.
    reconciling. Never run startup recovery as a periodic poll.
 4. Track outstanding resolver promises through supervisor drain. Fence new
    effects on release change and keep SQLite open until settlement and
-   heartbeat teardown. A lost verifier reply, interrupted reservation or
+   heartbeat teardown. A lost guest launch or stop confirmation, lost
+   verifier reply, interrupted reservation or
    uncommitted completion requires inspection of the original job, saved
    commit, run evidence and remaining guest resources. A stale-job hold
    alone cannot clear this fence. This slice has no automatic retry or
@@ -45,7 +51,10 @@ They do not establish production percentiles.
    review registration in the supervisor. The worker receives one checked
    board task and, by operation, its project image approvals or exact saved
    patch. It uses the host mirror, current approved issue and trusted tip,
-   prerequisite and image checks, and `verify(task, patch)`. Missing image
+   prerequisite and image checks, and the existing verifier. Pass the
+   same task object to `validate` and `verify` in each resolution. The
+   adapter consumes the checked worker and optional engine IDs once.
+   Launches use immutable IDs even if a tag moves. Missing image
    tags require separate preparation. A project image approval change
    invalidates the selection even if another image changed. A successful
    draft reservation is still pending publication. Leave actual delivery

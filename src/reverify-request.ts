@@ -257,10 +257,16 @@ export function reverifyRequests(q: Queue, host: ReverifyHost) {
           const saved = await host.inspect(t);
           assertSnapshot(r, saved);
           assertReserved();
-          const verified = await host.verify(t, saved.patch).catch((error) => {
-            uncertain = error instanceof UncertainVerification;
-            throw error;
-          });
+          // #24 rehydrates the reserved task. Consume the original validation
+          // only for the identical task and the same running receipt.
+          if (hash(t) !== r.taskDigest || hash(task) !== r.taskDigest)
+            throw new Refused("Reserved task changed.");
+          const verified = await host
+            .verify(task, saved.patch)
+            .catch((error) => {
+              uncertain = error instanceof UncertainVerification;
+              throw error;
+            });
           if (verified !== saved.patch)
             throw new Refused("Verifier returned different bytes.");
           assertReserved();

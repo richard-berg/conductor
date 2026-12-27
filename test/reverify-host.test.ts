@@ -6,11 +6,15 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
 import { Worker } from "node:worker_threads";
+import type { WorkerOptions } from "node:worker_threads";
+import type { Reply } from "../src/reverify-host.ts";
+import { sanitizedEnv } from "../src/policy.ts";
 import { scenario } from "./scenario.ts";
 import { planIssue } from "../src/intake.ts";
 import { recordExport, rememberBuild } from "../src/inflight.ts";
 import { flow, save } from "../src/delivery.ts";
 import { digest } from "../src/publisher.ts";
+import { fixtureArchiveTime } from "./reverify-archive.ts";
 
 const project = "honest-onions";
 const selector = project + "/issues/637";
@@ -64,7 +68,7 @@ async function fixture(t: test.TestContext) {
   const { fingerprint, treeAt }: typeof import("../src/intake.ts") =
     await load("intake");
 
-  const repo = s.repo();
+  const repo = s.repo(fixtureArchiveTime);
   repo.git("config", "core.autocrlf", "false");
   mkdirSync(join(repo.cwd, "apps/api/test"), { recursive: true });
   for (const group of ["apps", "packages", "tooling"]) {
@@ -110,39 +114,43 @@ async function fixture(t: test.TestContext) {
   rememberBuild(s.q, task);
   recordExport(s.q, task, patch);
 
-  const gate = new Int32Array(new SharedArrayBuffer(8));
+  const gate = new Int32Array(new SharedArrayBuffer(16));
   function release() {
     Atomics.store(gate, 1, 1);
     Atomics.notify(gate, 1);
   }
   t.after(release);
-  const io = { issue, gate, image, change: "" };
+  const io = {
+    issue,
+    gate,
+    image,
+    engine: "sha256:" + "c".repeat(64),
+    change: "",
+  };
   const context = () => ({
     release: "synthetic",
     paused: false,
     delivery: true,
   });
-  function host() {
-    return reverifyHost(s.q, context, (entry, options) => {
-      assert.equal(s.q.db.isTransaction, false);
-      const { kind } = options.workerData;
-      s.effect(kind, task.id);
-      return new Worker(entry, {
-        ...options,
-        env: {
-          ...(options.env as NodeJS.ProcessEnv),
-          HOME: root,
-          USERPROFILE: root,
-          APPDATA: root,
-          LOCALAPPDATA: root,
-        },
-        execArgv: [
-          "--import",
-          new URL("./reverify-io.ts", import.meta.url).href,
-        ],
-        workerData: { ...options.workerData, fixture: io },
-      });
+  function start(entry: URL, options: WorkerOptions) {
+    assert.equal(s.q.db.isTransaction, false);
+    const { kind } = options.workerData;
+    s.effect(kind, task.id);
+    return new Worker(entry, {
+      ...options,
+      env: {
+        ...(options.env as NodeJS.ProcessEnv),
+        HOME: root,
+        USERPROFILE: root,
+        APPDATA: root,
+        LOCALAPPDATA: root,
+      },
+      execArgv: ["--import", new URL("./reverify-io.ts", import.meta.url).href],
+      workerData: { ...options.workerData, fixture: io },
     });
+  }
+  function host() {
+    return reverifyHost(s.q, context, start);
   }
   const done = Promise.withResolvers<void>();
   const event = s.q.event.bind(s.q);
@@ -161,6 +169,8 @@ async function fixture(t: test.TestContext) {
   return {
     s,
     task,
+    start,
+    root,
     host,
     io,
     release,
@@ -280,20 +290,29 @@ test(
   },
 );
 
-for (const outcome of ["pass", "base", "superseded", "exit"]) {
+for (const outcome of [
+  "pass",
+  "base",
+  "superseded",
+  "exit",
+  "stop",
+  "launch",
+  "failed",
+  "retag",
+]) {
   test(
     "real #24 worker and restart · " + outcome,
     { timeout: 60000 },
     async (t) => {
       const { s, task, io, commit, patch, requests, started, release, done } =
         await fixture(t);
-      if (outcome === "exit") io.change = "exit";
+      io.change = outcome === "base" ? "" : outcome;
       const api = requests();
       const offer = await api.preview(selector);
       assert.equal(offer.commit, commit);
       const id = randomUUID();
       const receipt = api.submit(selector, offer.selection, id, "cli");
-      await started();
+      if (outcome !== "launch") await started();
       if (outcome === "base") io.change = "base";
       if (outcome === "superseded")
         save(s.q, "superseded:" + task.id, "successor");
@@ -307,6 +326,10 @@ for (const outcome of ["pass", "base", "superseded", "exit"]) {
         base: "failed",
         superseded: "superseded",
         exit: "reconciling",
+        stop: "reconciling",
+        launch: "reconciling",
+        failed: "failed",
+        retag: "failed",
       }[outcome];
       assert.equal(resumed.lookup(id)?.state, expected);
       assert.equal(
@@ -326,13 +349,70 @@ for (const outcome of ["pass", "base", "superseded", "exit"]) {
           ["held"],
         );
       }
-      if (outcome === "exit")
+      if (expected === "reconciling")
         await assert.rejects(resumed.preview(selector), /Reconcile/);
-      assert.equal(Atomics.load(io.gate, 0), 1);
+      if (outcome === "retag") {
+        assert.equal(
+          Atomics.load(io.gate, 2),
+          1,
+          "tag moved during board refresh",
+        );
+        assert.equal(
+          Atomics.load(io.gate, 3),
+          1,
+          "launch pinned to the approval",
+        );
+      }
+      assert.equal(Atomics.load(io.gate, 0), outcome === "launch" ? 0 : 1);
       assert.equal(s.effects.filter((e) => e.kind === "verify").length, 1);
     },
   );
 }
+
+test("worker uses immutable Python and engine IDs and reports uncertain guest outcomes", async (t) => {
+  const { task, root, start, io, patch, release } = await fixture(t);
+  release();
+  for (const project of ["cantori-attendance", "tactus"]) {
+    const build = { ...task, project, id: "board-" + project + "-637" };
+    const work = join(root, "data", "work");
+    cpSync(join(work, task.id), join(work, build.id), { recursive: true });
+    mkdirSync(join(root, "data", "runs", build.id));
+    const images = {
+      id: io.image,
+      engine: project === "tactus" ? io.engine : "",
+    };
+    const verify = async (change: string) => {
+      io.change = change;
+      Atomics.store(io.gate, 3, 0);
+      const worker = start(
+        pathToFileURL(join(root, "src", "reverify-worker.ts")),
+        {
+          env: sanitizedEnv(),
+          workerData: { kind: "verify", task: build, patch, images },
+        },
+      );
+      const [[message], [code]] = await Promise.all([
+        once(worker, "message"),
+        once(worker, "exit"),
+      ]);
+      assert.equal(code, 0);
+      return (message as Reply).kind;
+    };
+    if (project === "tactus") {
+      assert.equal(await verify("engine-stop"), "uncertain");
+      // Worker and engine pins reached the launcher and a lost VM stop
+      // did not prevent the separate worker stop.
+      assert.equal(Atomics.load(io.gate, 3), 7);
+      images.engine = "";
+      assert.equal(await verify("missing-engine"), "failed");
+      assert.equal(Atomics.load(io.gate, 3), 0);
+    } else {
+      assert.equal(await verify("python"), "verify");
+      assert.equal(Atomics.load(io.gate, 3), 1);
+      assert.equal(await verify("timeout"), "uncertain");
+    }
+  }
+});
 
 test("trusted validation requires approval, no competing PR and a matching existing image", async (t) => {
   const { host, io, s, key, task } = await fixture(t);

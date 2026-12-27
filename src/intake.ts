@@ -579,7 +579,7 @@ function prepareImage(
   live: boolean,
   observed?: Map<string, string>,
 ) {
-  return checkImage(
+  const result = checkImage(
     t,
     tree,
     live,
@@ -587,6 +587,7 @@ function prepareImage(
       q.db.prepare("SELECT value FROM controls WHERE name=?").get(key)?.value,
     observed,
   );
+  return typeof result === "string" ? result : "eligible";
 }
 
 // Reverify can check the approved image and probe offline dependencies, but
@@ -599,7 +600,8 @@ export function checkSavedImage(
   const invalid = scopeError(t, tree);
   if (invalid) throw Error(invalid);
   const result = checkImage(t, tree, "existing", (key) => approvals.get(key));
-  if (result !== "eligible") throw Error(result);
+  if (typeof result === "string") throw Error(result);
+  return result;
 }
 
 function checkImage(
@@ -636,7 +638,7 @@ function checkImage(
   }
   const row = approval(fingerprint(project, base, tree));
   if (!row) return "needs reviewed validation image";
-  const expected = JSON.parse(String(row));
+  const expected: { id: string; engine: string } = JSON.parse(String(row));
   if (
     engine(project) !== expected.engine ||
     imageId(expected.id) !== expected.id
@@ -661,7 +663,7 @@ function checkImage(
     run("docker", ["image", "tag", expected.id, tag]);
   }
   return imageId(tag) === expected.id
-    ? "eligible"
+    ? { id: expected.id, engine: expected.engine }
     : "image tag differs from approved image";
 }
 // Metadata only. An old local hold may have been closed or replaced outside

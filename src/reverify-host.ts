@@ -2,6 +2,7 @@ import { Worker, type WorkerOptions } from "node:worker_threads";
 import { sanitizedEnv, type Task } from "./policy.ts";
 import type { Queue } from "./state.ts";
 import type { ReverifyHost } from "./reverify-request.ts";
+import type { GuestImages } from "./linux.ts";
 
 export class UncertainVerification extends Error {}
 
@@ -17,12 +18,13 @@ export function imageApprovals(q: Queue, task: Task) {
 export type Check =
   | { kind: "inspect"; task: Task }
   | { kind: "validate"; task: Task; approvals: Map<string, string> }
-  | { kind: "verify"; task: Task; patch: string };
+  | { kind: "verify"; task: Task; patch: string; images: GuestImages };
 
 export type Reply =
   | { kind: "inspect"; saved: Awaited<ReturnType<ReverifyHost["inspect"]>> }
-  | { kind: "validate" }
+  | { kind: "validate"; images: GuestImages }
   | { kind: "verify"; patch: string }
+  | { kind: "uncertain" }
   | { kind: "failed" };
 
 // The supervisor supplies its own queue and release observation. One fixed
@@ -32,6 +34,9 @@ export function reverifyHost(
   context: ReverifyHost["context"],
   start = (entry: URL, options: WorkerOptions) => new Worker(entry, options),
 ): ReverifyHost {
+  // Bind the immutable IDs to one resolver's task object. A concurrent
+  // validation for the same job cannot replace or consume this result.
+  const validated = new WeakMap<Task, GuestImages>();
   function run(check: Check) {
     if (q.db.isTransaction) throw Error("Cannot check inside a transaction");
     return new Promise<Reply>((resolve, reject) => {
@@ -67,6 +72,7 @@ export function reverifyHost(
           broken ||
           code !== 0 ||
           !result ||
+          result.kind === "uncertain" ||
           (result.kind !== check.kind && result.kind !== "failed")
         ) {
           reject(
@@ -86,12 +92,17 @@ export function reverifyHost(
       return reply.saved;
     },
     async validate(task) {
+      validated.delete(task);
       const approvals = new Map(imageApprovals(q, task));
       const reply = await run({ kind: "validate", task, approvals });
       if (reply.kind !== "validate") throw Error("Current checks failed");
+      validated.set(task, reply.images);
     },
     async verify(task, patch) {
-      const reply = await run({ kind: "verify", task, patch });
+      const images = validated.get(task);
+      if (!images) throw Error("Missing checked verification images");
+      validated.delete(task);
+      const reply = await run({ kind: "verify", task, patch, images });
       if (reply.kind !== "verify")
         throw Error("Saved commit verification failed");
       return reply.patch;
