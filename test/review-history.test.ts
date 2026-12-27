@@ -544,6 +544,19 @@ test("directed #31 rehearsal preserves human control across a disputed fix and r
   assert.equal(status.attempt, 1);
   assert.equal(status.stage, "local");
   assert.equal(status.digest, digest(nextPatch));
+  assert.equal(flow(s.q, next)!.pr, null);
+  assert.equal(
+    s.q.db
+      .prepare("SELECT value FROM controls WHERE name=?")
+      .get("human:" + b.id)?.value,
+    "required",
+  );
+  assert.equal(summary(s.q, Date.now(), 0).reviews.followUps, 1);
+  assert.equal(
+    s.q.db.prepare("SELECT count(*) n FROM jobs WHERE status='queued'").get()!
+      .n,
+    0,
+  );
   const evidence = pilotReport(s.q.db, 31)!;
   assert.equal(evidence.currentApproval, true);
   assert.equal(evidence.adjudications, 1);
@@ -562,17 +575,4 @@ test("directed #31 rehearsal preserves human control across a disputed fix and r
   assert.equal(pilotReport(s.q.db, 31)?.currentApproval, false);
   assert.equal(pilotReport(s.q.db, 31)?.finalReviewMs, null);
   s.q.db.exec("ROLLBACK TO changed; RELEASE changed");
-  assert.equal(flow(s.q, next)!.pr, null);
-  assert.equal(
-    s.q.db
-      .prepare("SELECT value FROM controls WHERE name=?")
-      .get("human:" + b.id)?.value,
-    "required",
-  );
-  assert.equal(summary(s.q, Date.now(), 0).reviews.followUps, 1);
-  assert.equal(
-    s.q.db.prepare("SELECT count(*) n FROM jobs WHERE status='queued'").get()!
-      .n,
-    0,
-  );
 });
