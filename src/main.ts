@@ -122,6 +122,9 @@ import { migratePull } from "./migrate.ts";
 import { recheckHeld, openHeld } from "./backfill.ts";
 import { notify } from "./notify.ts";
 import { githubReport } from "./github.ts";
+import { decisionCli } from "./decision-cli.ts";
+if (process.argv[2] === "decision")
+  process.exit(await decisionCli(process.argv.slice(3)));
 mkdirSync(data, { recursive: true });
 const db = new Queue(join(data, "conductor.sqlite"));
 const [command = "status", arg] = process.argv.slice(2);

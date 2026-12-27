@@ -4,6 +4,7 @@ import {
   retryReconciliation,
 } from "./issues.ts";
 import { readHandoffs } from "./operator-queue.ts";
+import { decisionResponse } from "./decision-api.ts";
 import { spec, autonomy, maintenance, projectNames } from "./registry.ts";
 import { workLabel, workDetails } from "./work-label.ts";
 import { nextReserve } from "./reserve.ts";
@@ -455,6 +456,15 @@ export function dashboard(q: Queue, port = 43127) {
         res.end(
           JSON.stringify(sessionReport(undefined, Date.now(), readWorkspace())),
         );
+        return;
+      }
+      const decisions = "/api/v1/decisions/";
+      if (req.url?.startsWith(decisions)) {
+        if (req.method !== "GET" || req.headers["x-control"] !== nonce)
+          return reject();
+        const result = decisionResponse(q, req.url.slice(decisions.length));
+        res.writeHead(result.status, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(result.body));
         return;
       }
       const retry = /^\/retry-reconciliation\/([-a-z0-9]{1,73})\/(\d+)$/.exec(
