@@ -127,7 +127,14 @@ function reserve(q: Queue, e: Entry, allowed: () => boolean) {
     );
   });
 }
-function complete(q: Queue, e: Entry, sha: string) {
+function complete(q: Queue, e: Entry, sha: string, api: Endpoint) {
+  // A squash object can exist without being on the target. Accept a later
+  // tip only if it still contains the result, including after a lost reply.
+  const result = api<{ merge_base_commit: { sha: string } }>(
+    "compare/" + sha + "..." + encodeURIComponent(e.branch),
+  );
+  if (result.merge_base_commit.sha !== sha)
+    throw Error("Queue result missing on target");
   q.tx(() => {
     if (
       !q.db
@@ -254,7 +261,7 @@ export function integrate(
     }
     return api<T>(path, method, body);
   });
-  complete(q, e, sha);
+  complete(q, e, sha, api);
 }
 
 export function reconcileEntry(q: Queue, project: string, api: Endpoint) {
@@ -264,12 +271,7 @@ export function reconcileEntry(q: Queue, project: string, api: Endpoint) {
   same(e, p);
   if (e.mode === "native") {
     if (p.merged && p.state === "closed" && p.merge_commit_sha) {
-      const result = api<{ merge_base_commit: { sha: string } }>(
-        "compare/" + p.merge_commit_sha + "..." + encodeURIComponent(e.branch),
-      );
-      if (result.merge_base_commit.sha !== p.merge_commit_sha)
-        throw Error("Queue result missing on target");
-      complete(q, e, p.merge_commit_sha);
+      complete(q, e, p.merge_commit_sha, api);
       return p.merge_commit_sha;
     }
     const node = nativeState(api, e);
@@ -336,7 +338,7 @@ export function reconcileEntry(q: Queue, project: string, api: Endpoint) {
     commit.parents[0]?.sha !== e.base
   )
     throw Error("Merged result changed. Inspect tree and parent");
-  complete(q, e, p.merge_commit_sha);
+  complete(q, e, p.merge_commit_sha, api);
   return p.merge_commit_sha;
 }
 

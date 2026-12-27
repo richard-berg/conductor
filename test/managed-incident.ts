@@ -3,10 +3,18 @@ import { join } from "node:path";
 import assert from "node:assert/strict";
 import { scenario } from "./scenario.ts";
 import { description, type Target, type Endpoint } from "../src/publisher.ts";
-import { integrate, reconcileEntry, entry } from "../src/integration.ts";
+import {
+  integrate,
+  reconcileEntry,
+  entry,
+  uncertain,
+} from "../src/integration.ts";
 import { spec } from "../src/registry.ts";
 
-export function managedIncident(s: ReturnType<typeof scenario>) {
+export function managedIncident(
+  s: ReturnType<typeof scenario>,
+  reply: "lost" | "acknowledged" = "lost",
+) {
   const { git, cwd } = s.repo();
   const start = s.effects.length;
   function commit(
@@ -58,6 +66,8 @@ export function managedIncident(s: ReturnType<typeof scenario>) {
     combined,
   );
   assert.ok(passes(fixed));
+  const reviewedTree = git("rev-parse", fixed + "^{tree}");
+  const landed = git("commit-tree", reviewedTree, "-p", first, "-m", "squash");
   const project = "honest-onions",
     remote = { full_name: spec(project).repository, id: 1414638260 };
   const d: Target = {
@@ -91,7 +101,7 @@ export function managedIncident(s: ReturnType<typeof scenario>) {
     review_comments: 0,
     mergeable: true,
     mergeable_state: "clean",
-    merge_commit_sha: "landed",
+    merge_commit_sha: landed,
   };
   let strict = false,
     red = false,
@@ -106,8 +116,13 @@ export function managedIncident(s: ReturnType<typeof scenario>) {
       s.effect("merge", body);
       p.merged = true;
       p.state = "closed";
-      throw Error("lost response");
+      if (reply === "lost") throw Error("lost response");
+      return { merged: true, sha: landed } as T;
     }
+    if (path === "compare/" + landed + "...main")
+      return {
+        merge_base_commit: { sha: git("merge-base", landed, tip) },
+      } as T;
     if (path === "compare/" + first + "..." + d.head)
       return {
         merge_base_commit: { sha: git("merge-base", first, d.head!) },
@@ -139,8 +154,8 @@ export function managedIncident(s: ReturnType<typeof scenario>) {
         })),
       },
       "commits/main": { sha: tip },
-      "git/commits/landed": {
-        tree: { sha: d.tree },
+      ["git/commits/" + landed]: {
+        tree: { sha: reviewedTree },
         parents: [{ sha: first }],
       },
     };
@@ -165,7 +180,7 @@ export function managedIncident(s: ReturnType<typeof scenario>) {
   red = !passes(combined);
   assert.throws(send, /checks/);
   d.head = p.head.sha = fixed;
-  d.tree = git("rev-parse", fixed + "^{tree}");
+  d.tree = reviewedTree;
   s.q.db
     .prepare("UPDATE deliveries SET head=?,tree=? WHERE project=?")
     .run(fixed, d.tree, project);
@@ -178,14 +193,28 @@ export function managedIncident(s: ReturnType<typeof scenario>) {
   assert.throws(send, /paused/);
   assert.equal(entry(s.q, project), undefined);
   s.q.db.prepare("DELETE FROM paused_projects WHERE project=?").run(project);
-  assert.throws(send, /lost response/);
+  assert.throws(send, reply === "lost" ? /lost response/ : /target/);
+  uncertain(s.q, "managed-job");
   s.restart();
   assert.ok(entry(s.q, project));
   assert.throws(send);
   p.head.sha = second;
   assert.throws(() => reconcileEntry(s.q, project, api), /changed/);
   p.head.sha = fixed;
-  assert.equal(reconcileEntry(s.q, project, api), "landed");
+  // A closed PR and matching squash object do not prove it reached main.
+  assert.throws(() => reconcileEntry(s.q, project, api), /target/);
+  uncertain(s.q, "managed-job");
+  assert.equal(
+    s.q.db
+      .prepare("SELECT count(*) n FROM notices WHERE job='managed-job'")
+      .get()?.n,
+    1,
+  );
+  assert.ok(entry(s.q, project));
+  assert.throws(send);
+  tip = git("commit-tree", reviewedTree, "-p", landed, "-m", "later push");
+  assert.equal(reconcileEntry(s.q, project, api), landed);
+  assert.equal(reconcileEntry(s.q, project, api), undefined);
   assert.equal(entry(s.q, project), undefined);
   assert.equal(
     s.q.db.prepare("SELECT stage FROM deliveries WHERE project=?").get(project)

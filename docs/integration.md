@@ -24,7 +24,9 @@ transfers are part of this implementation.
 
 The delivery transition and merge_entries reservation commit together
 before the GitHub write. A lost reply leaves the target reserved. The
-next poll reads the PR and verifies identity, head, parent and tree before
-confirming success. An unresolved write stays reserved for investigation.
+next poll reads the PR and verifies identity, head, parent and tree. Both
+an acknowledged squash and a recovered one must be reachable from the
+target before the reservation clears. A later push is fine if the squash
+is still an ancestor. Missing or unavailable proof keeps the reservation.
 Inspect the PR, target history and App activity. Never retry a write on
 the strength of a timeout. A notice is emitted once per uncertain job.
