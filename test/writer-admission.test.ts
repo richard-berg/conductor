@@ -726,7 +726,9 @@ for (const outcome of ["paused", "completion", "timeout"]) {
       (outcome === "paused"
         ? "closes immediately when paused with no children"
         : "keeps reads until worker " + outcome),
-    { timeout: 10000 },
+    // This wall-clock watchdog includes copying and importing the installed
+    // release. The simulated clock below enforces the actual drain deadlines.
+    { timeout: 60000 },
     async (t) => {
       // Exercise the installed release only. Avoid copying an unused checkout.
       const { active, data, file, pointer } = fixture(t, true);
