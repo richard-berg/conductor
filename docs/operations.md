@@ -1141,7 +1141,11 @@ If a remote read fails or board recovery is disabled, the batch records a skip a
 
 An older failed verification may have left a held draft with no current digest. The recovery preview identifies an unverified replay only if the failed patch exactly matches the sealed predecessor, its assignment derives from that build, and the recorded PR revision matches the predecessor tree. Inspect the original failure first.
 
-For an authorized offline check, run `node src/main.ts check-replay JOB PR_HEAD PATCH_SHA256 MAIN_SHA`. Use the preview's job, delivery head, replayDigest and remote tip. The host checks the current draft, scope, policy, inputs and image, and tests the same bytes in fresh isolation. It records a private diagnostic and preserves the original hold, repair count and refresh window. A repeat returns the prior pass or requests inspection after a failed or interrupted run. Check the diagnostic job's tests.log before deciding whether to request a separate review. No PR update or delivery approval is included.
+For an authorized offline check, run `node src/main.ts check-replay JOB PR_HEAD PATCH_SHA256 MAIN_SHA`. Use the preview's job, delivery head, replayDigest and remote tip. The host checks the current draft, scope, policy, inputs and image, and tests the same bytes in fresh isolation. It records a private diagnostic and preserves the original hold, findings, repair count and refresh window.
+
+If an unrelated dependency update changed the installation fingerprint, a manual or board issue draft can use a reviewed image for the current fingerprint. The check pins the worker and any database engine by immutable ID. Verify the image approval and prerequisites before retrying a blocked preflight. Changes to scoped files, registered guidance, workflows or protected configuration still stop the check. Legacy regression runs require unchanged installation inputs.
+
+A repeat returns the prior pass only if its recorded inputs still match the current checks. Inspect the diagnostic job's `tests.log` if the inputs changed, the earlier result lacks an input record or the run failed or was interrupted. The command grants no PR update or delivery approval. Review remains a separate decision.
 
 ### Project pause and resume receipts
 
