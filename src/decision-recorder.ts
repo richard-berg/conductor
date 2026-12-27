@@ -1,3 +1,4 @@
+import { fingerprint as hash } from "./product-policy.ts";
 import type { Queue } from "./state.ts";
 import { decision, type Context } from "./decision.ts";
 import {
@@ -16,22 +17,19 @@ type Request = {
   rationale: string;
 };
 type Observation = Request & { topic: Topic; reason: Outcome["reason"] };
-type Answer = Request & { previous: string; outcome: "resolved" | "reopened" };
+type Answer = Request & { previous: string; outcome: "resolved" | "reopened"; resolution?: Entry["resolution"] };
 
 function valid(value: unknown, max: number) {
   return typeof value === "string" && !!value.trim() && value.length <= max;
 }
 
 // Supervisor-side producer. Keep the trusted observation port separate from
-// operator input. No public command or dashboard write route in this slice.
-export function decisionRecorder(
+// operator input. Worker reports can only open questions.
+function producer(
   q: Queue,
-  controlToken: string,
   context: () => Context,
   clock = Date.now,
 ) {
-  if (!/^[a-f0-9]{48}$/.test(controlToken))
-    throw Error("Missing supervisor credential");
 
   function append(request: Observation | Answer, actor: Outcome["actor"]) {
     if (
@@ -42,7 +40,7 @@ export function decisionRecorder(
     )
       throw Error("Invalid decision request");
     const fingerprint = digest(JSON.stringify([actor, request]));
-    return q.tx(() => {
+    const write = () => {
       q.db.exec(`CREATE TABLE IF NOT EXISTS decision_events_v1(
         project TEXT NOT NULL, root TEXT NOT NULL, sequence INTEGER NOT NULL,
         id TEXT UNIQUE NOT NULL, fingerprint TEXT NOT NULL, record TEXT NOT NULL,
@@ -81,7 +79,9 @@ export function decisionRecorder(
           (request.reason === "merge-denied" && !target.pr)
         )
           throw Error("Invalid decision observation");
-        topic = { key, behavior, audience, assumptions };
+        const {requirement} = request.topic;
+        if (requirement !== undefined && !valid(requirement,1000)) throw Error("Invalid requirement");
+        topic = { key, behavior, audience, assumptions, ...(requirement ? {requirement} : {}) };
         reason = request.reason;
         outcome = "opened";
         supersedes = null;
@@ -112,7 +112,11 @@ export function decisionRecorder(
         occurred: recorded,
         recorded,
       };
-      const entry = {
+      const binding = topic.requirement && view.requirementBindings.find(r=>r.key===hash(topic.requirement))?.binding;
+      if (topic.requirement && !binding && outcome === "opened") throw Error("Requirement is no longer present");
+      const entry:Entry = {
+        ...(binding ? {binding} : {}),
+        ...("resolution" in request && request.resolution ? {resolution:request.resolution} : {}),
         event,
         topic,
         source: request.source,
@@ -130,13 +134,23 @@ export function decisionRecorder(
           JSON.stringify(entry),
         );
       return event;
-    });
+    };
+    return q.db.isTransaction ? write() : q.tx(write);
   }
   return {
     observe: (request: Observation) => append(request, "supervisor"),
-    answer(token: string, request: Answer) {
-      if (token !== controlToken) throw Error("Unauthenticated decision");
-      return append(request, "operator");
-    },
+    answer: (request:Answer)=>append(request,"operator"),
   };
+}
+
+export function decisionRecorder(q:Queue, controlToken:string, context:()=>Context, clock=Date.now){
+  if (!/^[a-f0-9]{48}$/.test(controlToken)) throw Error("Missing supervisor credential");
+  const log = producer(q,context,clock);
+  return {observe:log.observe,answer(token:string,request:Answer){
+    if(token!==controlToken) throw Error("Unauthenticated decision");
+    return log.answer(request);
+  }};
+}
+export function observeDecision(q:Queue,context:Context, request:Observation){
+  return producer(q,()=>context).observe(request);
 }

@@ -15,6 +15,7 @@ import type { Queue } from "./state.ts";
 import { productFile, discoveryAllowed, maintenanceBlock } from "./scope.ts";
 import { intakeFlag, trustedTip, prepare, treeAt } from "./intake.ts";
 import { createHash } from "node:crypto";
+import { priorFinding, productHold } from "./product-policy.ts";
 
 function canPlan(project: Project) {
   return (
@@ -130,7 +131,7 @@ export function acceptReserve(
     const key = "explored:" + project + ":" + blobs.get(item.source);
     const id = (initiative ? "idea-" : "maintenance-") + identity.slice(0, 30);
     if (
-      q.db.prepare("SELECT 1 FROM controls WHERE name=?").get(key) ||
+      (q.db.prepare("SELECT 1 FROM controls WHERE name=?").get(key) && (initiative || !item.benefit || !priorFinding(q,project,item))) ||
       q.db.prepare("SELECT 1 FROM jobs WHERE id=?").get(id)
     )
       continue;
@@ -138,7 +139,7 @@ export function acceptReserve(
       if (productOnly) continue;
       const state = recordFinding(q, t, item, "scan");
       if (state === "awaiting issue") {
-        q.db.prepare("INSERT INTO controls VALUES(?,?)").run(key, id);
+        q.db.prepare("INSERT OR IGNORE INTO controls VALUES(?,?)").run(key, id);
         used.add(item.source);
       }
       continue;
@@ -163,6 +164,11 @@ export function acceptReserve(
     try {
       checkTask(task);
     } catch {
+      continue;
+    }
+    const hold = productHold(q,task);
+    if (hold) {
+      q.db.prepare("INSERT OR IGNORE INTO proposals VALUES(?,?,?,?,?,?)").run(id,project,t.base,JSON.stringify({item,reason:hold}),"suppressed",Date.now());
       continue;
     }
     q.add(task);

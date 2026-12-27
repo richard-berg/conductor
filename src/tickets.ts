@@ -7,6 +7,7 @@ import type { Queue } from "./state.ts";
 import type { Task } from "./policy.ts";
 import { proactive } from "./capacity.ts";
 import { workLabel } from "./work-label.ts";
+import { findingBody, findingMatch } from "./product-policy.ts";
 
 export type Ticket = {
   number: number;
@@ -72,23 +73,9 @@ export function collectIncidental(
   }
 }
 export function publicCopy(item: Finding): Copy {
-  const b = item.benefit;
   return {
     title: item.title,
-    body: [
-      "Observed",
-      b.observed,
-      "Evidence",
-      b.evidence,
-      "Expected behavior",
-      b.contract,
-      "Impact",
-      b.gain,
-      "Verify",
-      item.acceptance,
-    ]
-      .map((s, i) => (i % 2 ? s : "### " + s))
-      .join("\n\n"),
+    body:findingBody(item),
   };
 }
 const titleKey = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
@@ -140,6 +127,7 @@ export function processFindings(
     const { item, origin } = evidence;
     const allowed = () =>
       active() &&
+      (row.state === "filing" || !findingMatch(q,project,item)) &&
       !q.paused(project) &&
       (project !== pilotProject || confirmedReport(q, evidence)) &&
       (origin === "incidental" ||
@@ -189,6 +177,7 @@ export function processFindings(
       }
       if (!allowed()) continue;
       const reserved = q.tx(() => {
+        if (!allowed()) return false;
         const busy = q.db
           .prepare(
             "SELECT task FROM jobs WHERE project=? AND status IN ('queued','running','waiting','review','verifying','ready','held')",

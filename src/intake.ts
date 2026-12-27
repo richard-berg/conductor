@@ -25,6 +25,7 @@ import {
 import type { Queue } from "./state.ts";
 import { offlineLoad, prerequisites, linkedWork } from "./prerequisites.ts";
 import { imageReady } from "./linux.ts";
+import { productHold } from "./product-policy.ts";
 
 export const intakeFlag = join(data, "board-builds");
 const owner = "richard-berg";
@@ -279,6 +280,7 @@ export function enqueue(q: Queue, t: Task) {
       q.paused(t.project) ||
       !discoveryAllowed(t.project, t.work) ||
       trackedIssue(q, t.project, t.issue) ||
+      productHold(q,t) ||
       q.boardWait(t)
     )
       return false;
@@ -853,7 +855,7 @@ export function intake(q: Queue, active?: () => boolean) {
           }
           stage = "source and validation image for #" + issue;
           const waits = new Map<string, string>();
-          let decision = prepare(q, task, !!active, waits);
+          let decision = productHold(q,task) ?? prepare(q, task, !!active, waits);
           stage = "queue for #" + issue;
           if (active && active() && decision === "eligible")
             decision = enqueue(q, task)

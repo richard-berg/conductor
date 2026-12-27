@@ -10,6 +10,8 @@ import {
 } from "./project-control.ts";
 import { selectedRelease } from "./upgrade.ts";
 import { readHandoffs } from "./operator-queue.ts";
+import { productActions } from "./product-actions.ts";
+import { productResponse } from "./product-http.ts";
 import { decisionResponse } from "./decision-api.ts";
 import { inboxReader } from "./inbox.ts";
 import type { Context } from "./decision.ts";
@@ -421,6 +423,11 @@ export function dashboard(
   const activity = activityReader(q, join(data, "runs"));
   const readInbox = inboxReader(q);
   const nonce = randomBytes(24).toString("hex");
+  const products=productActions(q,nonce,()=>{
+    const release=controlRelease();
+    if(!release || q.readOnly) throw Error("Unavailable supervisor");
+    return context()??{release,paused:existsSync(stopFile),delivery:existsSync(join(data,"delivery"))};
+  });
   const server = createServer(async (req, res) => {
     const address = "127.0.0.1:" + (port || req.socket.localPort);
     res.setHeader("Cache-Control", "no-store");
@@ -475,6 +482,7 @@ export function dashboard(
         (req.url === "/" ||
           req.url === "/projects" ||
           req.url === "/inbox" ||
+          req.url === "/product" ||
           req.url === "/activity" ||
           (requests && req.url === "/reverify"))
       ) {
@@ -483,7 +491,7 @@ export function dashboard(
           readFileSync(
             join(
               root,
-              req.url === "/inbox"
+              req.url === "/product" ? "src/product.html" : req.url === "/inbox"
                 ? "src/inbox.html"
                 : req.url === "/reverify"
                   ? "src/reverify.html"
@@ -548,7 +556,7 @@ export function dashboard(
       // checkout must not silently drop a stale owner, including on POST.
       let path = req.url ?? "";
       const qualified =
-        /^\/api\/v1\/(decisions|reverify)\/([a-z0-9-]{1,39})\/([a-z][a-z0-9-]{0,35})\/(issues|pull)\/([1-9]\d{0,8})$/.exec(
+        /^\/api\/v1\/(decisions|reverify|product)\/([a-z0-9-]{1,39})\/([a-z][a-z0-9-]{0,35})\/(issues|pull)\/([1-9]\d{0,8})$/.exec(
           path,
         );
       if (qualified) {
@@ -636,6 +644,12 @@ export function dashboard(
         );
         res.setHeader("Content-Type", "application/json");
         res.end(JSON.stringify({ now, repositories, rows }));
+        return;
+      }
+      if(path==="/api/v1/product" || path.startsWith("/api/v1/product/")){
+        const result=await productResponse(req,path,nonce,control,products);
+        res.writeHead(result.status,{"Content-Type":"application/json"});
+        res.end(JSON.stringify(result.body));
         return;
       }
       const decisions = "/api/v1/decisions/";

@@ -2,6 +2,14 @@
   "type": "object",
   "additionalProperties": false,
   "properties": {
+    "question": {
+      "type":["object","null"],"additionalProperties":false,
+      "properties":{
+        "key":{"type":"string"},"behavior":{"type":"string"},"audience":{"type":"string"},
+        "assumptions":{"type":"string"},"requirement":{"type":"string"},"rule":{"type":"string"}
+      },
+      "required":["key","behavior","audience","assumptions","requirement","rule"]
+    },
     "verdict": {
       "type": "string",
       "enum": ["complete", "blocked", "approve", "changes"]
@@ -92,6 +100,7 @@
               "behavior": {
                 "type": "string"
               },
+              "implementation": { "type": "string" },
               "users": {
                 "type": "string"
               },
@@ -136,6 +145,7 @@
             },
             "required": [
               "behavior",
+              "implementation",
               "users",
               "workflow",
               "observed",
@@ -235,6 +245,7 @@
   },
   "required": [
     "verdict",
+    "question",
     "report",
     "edits",
     "disposition",

@@ -1,3 +1,4 @@
+import { questionApplies } from "./product-policy.ts";
 import type { Queue } from "./state.ts";
 import { evidence, type Evidence } from "./decision-evidence.ts";
 import { decisionHistory } from "./decision-history.ts";
@@ -44,7 +45,7 @@ function project(
   const retired =
     input.observedClosed ||
     ["closed", "merged", "superseded"].includes(stage) ||
-    restrictions.includes("superseded");
+    restrictions.includes("superseded") || restrictions.includes("rejected");
   const active = jobs.filter((j) =>
     ["waiting", "queued", "running", "verifying"].includes(String(j.status)),
   );
@@ -76,13 +77,14 @@ function project(
   }
   const questions = journal.current
     .filter((r) => r.event.reason === "product-question")
-    .map(({ event, topic }) => ({
-      key: topic.key,
-      id: event.id,
+    .map(entry => ({
+      key: entry.topic.key,
+      id: entry.event.id,
+      requirementsChanged:entry.event.scope !== target.scope,
       state:
-        event.scope !== target.scope
+        !questionApplies(entry,target.scope,input.requirementBindings)
           ? "scope changed"
-          : event.outcome === "resolved"
+          : entry.event.outcome === "resolved"
             ? "resolved"
             : "pending",
     }));
@@ -122,11 +124,12 @@ function project(
       "supervisor",
       externalMerge
         ? `GitHub merged external head ${externalMerge.head} as ${externalMerge.sha} on ${new Date(Number(externalMerge.at)).toISOString()}. Conductor did not verify that head. The recorded candidate was superseded.`
-        : input.observedClosed
+        : restrictions.includes("rejected") ? "Rejected by the operator. Inspect the product decision. Reconsideration requires fresh eligibility." : input.observedClosed
           ? "The last verified PR observation was closed. Inspect history only."
           : "Inspect history only. This attempt has ended.",
     );
   else {
+    if (input.product) block("product:"+input.product.id,"operator",input.product.reason+". Inspect the prior product decision.",execution,input.product.id);
     if (context.paused)
       block("paused", "operator", "Check the supervisor pause.");
     for (const rule of restrictions) {

@@ -321,6 +321,7 @@ function assignment(q: Queue, v: DecisionView, t: Task, g: Group, now: number) {
       (h) =>
         `Question · ${h.topic.behavior} · ${h.topic.audience} · ${h.topic.assumptions}`,
     ),
+    ...v.obligations.map(o=>"Deferred requirement · "+o.change+" · from "+o.from),
     ...v.blockers.map(
       (b) =>
         `${b.owner} · ${b.id} · ${b.resolution} Affects ${b.affects.join(", ")} · evidence ${b.evidence}`,
