@@ -118,6 +118,11 @@ function card(r, expanded) {
 }
 function detail(r) {
   const box = card(r, true);
+  if (r.project === "conductor" && Number.isSafeInteger(r.pr) && r.pr > 0) {
+    const link = node("a", "Protected operator handoffs");
+    link.href = "/protected#" + r.pr;
+    box.append(link, node("br"));
+  }
   if (r.denialTarget) {
     const denials = node("a", "External denials and clearance");
     denials.href = "/denials#" + encodeURIComponent(r.id);

@@ -14,6 +14,7 @@ import { denialResponse } from "./denial-api.ts";
 import { decisionResponse } from "./decision-api.ts";
 import { inboxReader } from "./inbox.ts";
 import type { Context } from "./decision.ts";
+import type { ProtectedHandler } from "./protected-control.ts";
 import {
   Refused,
   reverifyRequests,
@@ -406,10 +407,13 @@ export function dashboard(
     ? selectedRelease
     : () => "development",
   simulation?: ReverifyHost,
+  protectedHandler?: ProtectedHandler,
 ) {
   // No installed write protocol while legacy clients still own live queues.
   if (simulation && (port !== 0 || existsSync(join(root, "release.json"))))
     throw Error("Reverification requires an isolated supervisor");
+  if (protectedHandler && (simulation || !release || port !== 43127))
+    throw Error("Protected controls require the installed supervisor");
   const context = () => {
     if (!simulation) return;
     const view = simulation.context();
@@ -459,6 +463,54 @@ export function dashboard(
       // a write transaction, even for a replay of an existing receipt.
       if (readOnly && req.method !== "GET")
         return reject(control && match ? 409 : 403);
+      if (
+        protectedHandler &&
+        !readOnly &&
+        req.method === "GET" &&
+        req.url === "/protected"
+      ) {
+        res.setHeader("Content-Type", "text/html; charset=utf-8");
+        res.setHeader("Referrer-Policy", "no-referrer");
+        res.end(
+          readFileSync(join(root, "src", "protected.html"), "utf8").replaceAll(
+            "NONCE_VALUE",
+            nonce,
+          ),
+        );
+        return;
+      }
+      if (req.url?.startsWith("/api/v1/protected/")) {
+        if (
+          !protectedHandler ||
+          readOnly ||
+          req.headers["x-control"] !== nonce ||
+          (req.method !== "GET" && !control) ||
+          req.headers["transfer-encoding"] !== undefined ||
+          (req.headers["content-length"] ?? "0") !== "0" ||
+          req.headers.expect !== undefined
+        )
+          return reject();
+        try {
+          const value = await protectedHandler(
+            req.method ?? "",
+            req.url,
+            req.headers,
+            nonce,
+          );
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify(value));
+        } catch {
+          res.writeHead(409, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              protocol: 1,
+              error:
+                "Unavailable, stale or unconfirmed. Inspect the receipt and GitHub before acting. No retry was queued.",
+            }),
+          );
+        }
+        return;
+      }
       if (
         req.method === "GET" &&
         (req.url === "/github-links.js" ||

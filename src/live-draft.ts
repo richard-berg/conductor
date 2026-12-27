@@ -375,6 +375,7 @@ export function checkDraftReplay(q: Queue, t: Task) {
   if (
     !f ||
     f.stage !== "replaying" ||
+    control(q, "protected-ready:" + t.id) !== undefined ||
     !permitsDraftReplay(q, t) ||
     !f.digest ||
     saved?.task !== digest(JSON.stringify(t)) ||
@@ -522,7 +523,11 @@ export function dispatchDraft(q: Queue, t: Task, enabled: () => boolean) {
     )
   )
     return;
-  if (control(q, "freeze:" + f.root)) return;
+  if (
+    control(q, "freeze:" + f.root) ||
+    control(q, "protected-ready:" + t.id) !== undefined
+  )
+    return;
   const active = () => !!selectedRelease() && enabled() && !q.paused(project);
   if (!active()) return;
   if (["review", "held"].includes(f.stage)) {
@@ -549,7 +554,13 @@ export function dispatchDraft(q: Queue, t: Task, enabled: () => boolean) {
 
 export function runDraft(q: Queue, t: Task, host: DraftHost) {
   const f = flow(q, t);
-  if (!f || q.paused(project) || control(q, "freeze:" + f.root)) return;
+  if (
+    !f ||
+    q.paused(project) ||
+    control(q, "freeze:" + f.root) ||
+    control(q, "protected-ready:" + t.id) !== undefined
+  )
+    return;
   try {
     if (["review", "held", "repair"].includes(f.stage))
       observeDirected(q, t, host);
