@@ -1,12 +1,14 @@
 import { blocked, checkRepair } from "./main-repair.ts";
 import {
   entry,
+  integrationBusy,
   integrate,
   TargetHold,
   mergeFeedback,
   reconcileEntry,
   uncertain,
 } from "./integration.ts";
+import { configuredRoute } from "./native-queue.ts";
 import { snapshots } from "./candidates.ts";
 import { schedulePanel } from "./quality.ts";
 import { assess, extended, ceiling } from "./repair-budget.ts";
@@ -1275,6 +1277,18 @@ export function nextPublished(q: Queue, project: string) {
     )
     .get(project)?.job;
 }
+// GitHub sequences native peers. Keep the local priority gate for managed
+// targets and preserve serialization while a route is unconfigured.
+export function integrationWait(
+  q: Queue,
+  f: Pick<Flow, "project" | "job" | "pr">,
+  mode = configuredRoute(f.project)?.mode,
+) {
+  return (
+    integrationBusy(q, f.project, f.pr, mode ?? "managed") ||
+    (mode !== "native" && !!f.pr && nextPublished(q, f.project) !== f.job)
+  );
+}
 // Give a blocker in final review up to five minutes to publish first.
 // Never delay an already published PR that must clear the single-PR gate.
 export function mergeWindow(q: Queue, project: string, now: number) {
@@ -1907,11 +1921,10 @@ export function advance(
       ciBlocks(q).some((b) => b.project === f.project)
     )
       continue;
-    // Drain a batch of rechecked PRs one at a time. Main can advance
-    // between them, so each following PR must go through reconciliation.
-    if (f.stage === "ci" && blocked(q, f.project, f.root)) continue;
-    if (f.stage === "ci" && entry(q, f.project)) continue;
-    if (f.stage === "ci" && f.pr && nextPublished(q, f.project) !== f.job)
+    if (
+      f.stage === "ci" &&
+      (blocked(q, f.project, f.root) || integrationWait(q, f))
+    )
       continue;
     if (
       f.stage === "publish" &&
@@ -1919,9 +1932,18 @@ export function advance(
       !f.root.startsWith("main-fix-") &&
       q.db
         .prepare(
-          "SELECT 1 FROM deliveries WHERE project=? AND job!=? AND (stage IN ('publishing','merging','sync') OR (stage='ci' AND NOT EXISTS(SELECT 1 FROM controls WHERE name='freeze:'||deliveries.root)))",
+          `SELECT 1 FROM deliveries WHERE project=? AND job!=? AND
+           (stage IN ('publishing','sync') OR (?=0 AND (stage='merging' OR
+           (stage='ci' AND NOT EXISTS(SELECT 1 FROM controls WHERE name='freeze:'||deliveries.root)))))`,
         )
-        .get(f.project, f.job)
+        .get(
+          f.project,
+          f.job,
+          Number(
+            configuredRoute(f.project)?.mode === "native" &&
+              !integrationBusy(q, f.project, null, "native"),
+          ),
+        )
     )
       continue;
     if (
@@ -1938,27 +1960,39 @@ export function advance(
       f.stage !== "repair"
     )
       continue;
-    if (f.stage === "merging" && entry(q, f.project)?.job === f.job) {
+    if (f.stage === "merging" && entry(q, f.project, f.job)) {
       try {
         if (
-          !reconcileEntry(q, f.project, github(f.project, active)) &&
-          Date.now() - f.updated > 15 * 60000
+          !reconcileEntry(q, f.project, github(f.project, active), f.job) &&
+          Date.now() - f.updated > 15 * 60000 &&
+          entry(q, f.project, f.job)
         )
           uncertain(q, f.job);
       } catch {
-        uncertain(q, f.job);
+        if (entry(q, f.project, f.job)) uncertain(q, f.job);
       }
       continue;
     }
     if (f.stage === "publishing" || f.stage === "merging") {
       if (Date.now() - f.updated > 15 * 60000) {
-        save(q, "ambiguous:" + f.job, "yes");
-        stage(
-          q,
-          f,
-          "held",
-          "Interrupted GitHub write. Inspect branch " + f.branch,
-        );
+        q.tx(() => {
+          if (
+            !q.db
+              .prepare(
+                "SELECT 1 FROM deliveries WHERE job=? AND stage=? AND updated=?",
+              )
+              .get(f.job, f.stage, f.updated) ||
+            (f.stage === "merging" && entry(q, f.project, f.job))
+          )
+            return;
+          save(q, "ambiguous:" + f.job, "yes");
+          stage(
+            q,
+            f,
+            "held",
+            "Interrupted GitHub write. Inspect branch " + f.branch,
+          );
+        });
       }
       continue;
     }
@@ -2003,15 +2037,12 @@ export function advance(
         .get(f.job) as Flow | undefined;
       if (!live || live.stage === "held" || live.stage === "merged") continue;
       if (e instanceof TargetHold && live.stage === "ci") continue;
-      if (e instanceof MergeConflict && live.pr) {
-        holdConflict(q, live);
+      if (live.stage === "merging" && entry(q, live.project, live.job)) {
+        uncertain(q, live.job);
         continue;
       }
-      if (
-        live.stage === "merging" &&
-        entry(q, live.project)?.job === live.job
-      ) {
-        uncertain(q, live.job);
+      if (e instanceof MergeConflict && live.pr) {
+        holdConflict(q, live);
         continue;
       }
       const writing = live.stage === "publishing" || live.stage === "merging";

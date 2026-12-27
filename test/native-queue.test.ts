@@ -1,6 +1,7 @@
 import { author } from "../src/identity.ts";
 import {
   poll,
+  integrationWait,
   save,
   control,
   flow,
@@ -9,15 +10,22 @@ import {
 } from "../src/delivery.ts";
 import type { Task } from "../src/policy.ts";
 import test from "node:test";
-import { managedIncident } from "./managed-incident.ts";
+import { managedCandidate, managedIncident } from "./managed-incident.ts";
 import assert from "node:assert/strict";
 import { scenario } from "./scenario.ts";
-import { description, type Target, type Endpoint } from "../src/publisher.ts";
+import {
+  description,
+  MergeConflict,
+  type Target,
+  type Endpoint,
+} from "../src/publisher.ts";
 import { spec } from "../src/registry.ts";
 import {
   integrate,
   reconcileEntry,
+  entries,
   entry,
+  integrationObservations,
   TargetHold,
 } from "../src/integration.ts";
 import { targetFor, pollMain } from "../src/watch-main.ts";
@@ -152,6 +160,13 @@ for (const outcome of ["ejected", "merged", "changed", "incident"])
       p.mergeable = false;
       assert.throws(send, /conflict/);
       p.mergeable = true;
+      if (outcome === "ejected") {
+        pr.timelineItems.nodes = [{ id: "unknown", reason: "CHECKS_FAILED" }];
+        assert.throws(send, /incomplete native queue removal/);
+        pr.timelineItems.nodes = [];
+        assert.equal(entry(s.q, project), undefined);
+        assert.equal(s.effects.length, 0);
+      }
       if (outcome === "incident") {
         const source = targetFor(project)!;
         let id = 0;
@@ -250,9 +265,33 @@ for (const outcome of ["ejected", "merged", "changed", "incident"])
       pr.isInMergeQueue = false;
       pr.mergeQueueEntry = null;
       if (outcome === "changed") {
+        save(s.q, "approved:review", [head, base, "digest"].join(":"));
         p.head.sha = base;
         assert.throws(() => reconcileEntry(s.q, project, api), /changed/);
         assert.ok(entry(s.q, project));
+        assert.equal(control(s.q, "approved:review"), undefined);
+        pr.headRefOid = base;
+        pr.timelineItems.nodes = [
+          { id: "other", reason: "HEAD_CHANGED", beforeCommit: { oid: base } },
+        ];
+        assert.throws(
+          () => reconcileEntry(s.q, project, api, "job"),
+          /changed/,
+        );
+        assert.equal(entry(s.q, project, "job")?.head, head);
+        pr.timelineItems.nodes = [
+          { id: "old", reason: "HEAD_CHANGED", beforeCommit: { oid: head } },
+        ];
+        s.restart();
+        assert.equal(reconcileEntry(s.q, project, api, "job"), "ejected");
+        assert.equal(control(s.q, "ejected:review:" + head), "old");
+        assert.equal(control(s.q, "ejected:review:" + base), undefined);
+        assert.equal(
+          s.q.db.prepare("SELECT head FROM deliveries WHERE stage='held'").get()
+            ?.head,
+          head,
+        );
+        assert.equal(reconcileEntry(s.q, project, api, "job"), undefined);
       } else {
         if (outcome === "merged") {
           p.merged = true;
@@ -274,6 +313,20 @@ for (const outcome of ["ejected", "merged", "changed", "incident"])
           outcome === "merged" ? "merged" : "held",
         );
         if (outcome === "ejected") {
+          // Even an explicit mode change and CI recheck cannot erase removal.
+          managed = true;
+          s.q.db
+            .prepare("UPDATE deliveries SET stage='ci' WHERE job='job'")
+            .run();
+          assert.throws(
+            () => integrate(s.q, d, api, "job", "digest", () => true, s.now),
+            /ejected/,
+          );
+          assert.equal(entry(s.q, project), undefined);
+          s.q.db
+            .prepare("UPDATE deliveries SET stage='held' WHERE job='job'")
+            .run();
+          managed = false;
           const task: Task = {
             id: "job",
             kind: "build",
@@ -357,3 +410,280 @@ for (const outcome of ["ejected", "merged", "changed", "incident"])
       assert.equal((s.effects[0]!.value as any).expectedHeadOid, head);
     },
   );
+
+test("native peers survive migration, fail together and require a newly reviewed revision", (t) => {
+  const s = scenario(t);
+  // This fixture proves both heads pass separately and their combined tree fails.
+  const pair = managedCandidate(s);
+  const project = "tactus",
+    config = spec(project);
+  const repo = {
+    full_name: config.repository,
+    id: targetFor(project)!.repositoryId,
+  };
+  const policy = { mode: "native" as const, groupChecks: config.checks };
+  const writes: string[] = [];
+  function fixture(pr: number, head: string) {
+    const root = "native-" + pr;
+    const d: Target = {
+      ...pair.d,
+      project,
+      root,
+      pr,
+      head,
+      base: pair.good,
+      tree: "tree-" + head,
+      branch: "topic-" + pr,
+    };
+    let job = root;
+    const p = {
+      ...pair.p,
+      ...description(d),
+      number: pr,
+      node_id: root,
+      head: { ref: d.branch, sha: head, repo },
+      base: { ref: "main", sha: d.base, repo },
+    };
+    const node = {
+      id: root,
+      headRefOid: head,
+      baseRefName: "main",
+      isMergeQueueEnabled: true,
+      isInMergeQueue: false,
+      mergeQueueEntry: null as null | { id: string; state: string },
+      timelineItems: {
+        nodes: [] as {
+          id: string;
+          reason: string;
+          beforeCommit: { oid: string };
+        }[],
+      },
+    };
+    const api: Endpoint = <T>(path: string, method?: string, body?: any): T => {
+      if (path === "graphql") {
+        if (body.query.startsWith("mutation")) {
+          assert.equal(body.variables.input.expectedHeadOid, d.head);
+          assert.equal(body.variables.input.pullRequestId, root);
+          writes.push(job);
+          node.isInMergeQueue = true;
+          node.mergeQueueEntry = { id: root, state: "AWAITING_CHECKS" };
+          return {
+            data: {
+              enqueuePullRequest: { mergeQueueEntry: node.mergeQueueEntry },
+            },
+          } as T;
+        }
+        assert.equal(body.variables.pr, pr);
+        return {
+          data: {
+            repository: {
+              databaseId: repo.id,
+              nameWithOwner: repo.full_name,
+              owner: { __typename: "Organization" },
+              pullRequest: node,
+            },
+          },
+        } as T;
+      }
+      assert.ok(!method || method === "GET");
+      if (path === "pulls/" + pr) return p as T;
+      if (path === "pulls/" + pr + "/reviews") return [] as T;
+      if (
+        path === "issues/" + pr + "/comments?per_page=100" ||
+        path === "pulls/" + pr + "/comments?per_page=100" ||
+        path === "pulls/" + pr + "/reviews?per_page=100"
+      )
+        return [] as T;
+      if (path === "git/commits/" + d.head)
+        return { tree: { sha: d.tree } } as T;
+      if (path === "commits/main") return { sha: d.base } as T;
+      if (path === "rules/branches/main")
+        return [
+          { type: "merge_queue" },
+          {
+            type: "required_status_checks",
+            parameters: {
+              required_status_checks: config.checks.map((context) => ({
+                context,
+                integration_id: 15368,
+              })),
+            },
+          },
+        ] as T;
+      if (path === "commits/" + d.head + "/check-runs?per_page=100")
+        return {
+          total_count: config.checks.length,
+          check_runs: config.checks.map((name) => ({
+            name,
+            head_sha: d.head,
+            app: { id: 15368 },
+            status: "completed",
+            conclusion: "success",
+          })),
+        } as T;
+      if (path === "compare/" + p.merge_commit_sha + "...main")
+        return { merge_base_commit: { sha: p.merge_commit_sha } } as T;
+      throw Error(path);
+    };
+    s.q.db
+      .prepare(
+        `INSERT INTO deliveries(root,job,project,branch,pr,head,tree,digest,stage,updated)
+      VALUES(?,?,?,?,?,?,?,'digest','ci',?)`,
+      )
+      .run(root, job, project, d.branch, pr, head, d.tree, s.now);
+    return {
+      d,
+      p,
+      node,
+      api,
+      root,
+      send: () =>
+        integrate(s.q, d, api, job, "digest", () => true, s.now, policy),
+      poll: () => reconcileEntry(s.q, project, api, job),
+      wait: (mode: "native" | "managed") =>
+        integrationWait(s.q, { project, job, pr }, mode),
+      remove() {
+        node.isInMergeQueue = false;
+        node.mergeQueueEntry = null;
+        node.timelineItems.nodes = [
+          {
+            id: "removed-" + job,
+            reason: "CHECKS_FAILED",
+            beforeCommit: { oid: d.head! },
+          },
+        ];
+      },
+      reviewed(next: string) {
+        const previous = job;
+        job += "-reviewed";
+        d.head = p.head.sha = node.headRefOid = next;
+        d.tree = "tree-" + next;
+        assert.equal(
+          s.q.db
+            .prepare(
+              `UPDATE deliveries SET job=?,head=?,tree=?,stage='ci',updated=?
+          WHERE job=? AND stage='held'`,
+            )
+            .run(job, next, d.tree, s.now, previous).changes,
+          1,
+        );
+      },
+    };
+  }
+  const a = fixture(11, pair.first),
+    b = fixture(12, pair.second);
+  assert.equal(b.wait("managed"), true);
+  assert.equal(b.wait("native"), false);
+  a.send();
+  const original = entry(s.q, project, a.root);
+  // Reproduce an old on-disk reservation without changing its payload.
+  s.q.db.exec(`ALTER TABLE merge_entries RENAME TO fixture_entries;
+    CREATE TABLE merge_entries(project TEXT PRIMARY KEY,job TEXT UNIQUE NOT NULL,payload TEXT NOT NULL);
+    INSERT INTO merge_entries SELECT project,job,payload FROM fixture_entries;
+    DROP TABLE fixture_entries`);
+  s.restart();
+  assert.deepEqual(entry(s.q, project, a.root), original);
+  assert.equal(b.wait("native"), false);
+  assert.equal(b.wait("managed"), true);
+  assert.throws(
+    () => integrate(s.q, b.d, b.api, b.root, "digest", () => true, s.now),
+    /pending writes/,
+  );
+  assert.throws(a.send, /pending writes/);
+  // A conflict or new review after the capability probe must stop this
+  // submission without disturbing the already reserved peer.
+  let probed = false;
+  const late: Endpoint = <T>(path: string, method?: string, body?: any): T => {
+    if (path === "graphql" && body.query.startsWith("query")) probed = true;
+    if (probed && path === "pulls/12/reviews?per_page=100")
+      return [
+        {
+          id: 42,
+          user: b.p.user,
+          body: "Check the mapping",
+          created_at: new Date(s.now).toISOString(),
+        },
+      ] as T;
+    return b.api<T>(path, method, body);
+  };
+  assert.throws(
+    () =>
+      integrate(s.q, b.d, late, b.root, "digest", () => true, s.now, policy),
+    /Unprocessed GitHub feedback/,
+  );
+  b.p.mergeable_state = "dirty";
+  assert.throws(b.send, MergeConflict);
+  b.p.mergeable_state = "clean";
+  assert.deepEqual(writes, [a.root]);
+  assert.deepEqual(entry(s.q, project, a.root), original);
+  assert.equal(entry(s.q, project, b.root), undefined);
+  b.send();
+  assert.deepEqual(
+    entries(s.q, project).map((e) => e.pr),
+    [11, 12],
+  );
+  assert.throws(() => reconcileEntry(s.q, project, a.api), /by job/);
+  assert.throws(pair.send, /lost response/);
+  s.restart();
+  assert.match(
+    integrationObservations(s.q).get(b.root)!,
+    /PR #12.*awaiting confirmation/,
+  );
+  assert.equal(b.poll(), "waiting");
+  assert.equal(a.poll(), "waiting");
+  b.p.mergeable_state = "dirty";
+  assert.equal(b.poll(), "waiting");
+  s.restart();
+  const observations = integrationObservations(s.q);
+  assert.match(observations.get(a.root)!, /PR #11.*last observed waiting/);
+  assert.match(observations.get(b.root)!, /PR #12.*last observed conflicting/);
+  assert.match(observations.get(pair.d.root)!, /managed queue.*PR #624/);
+  b.p.mergeable_state = "clean";
+  for (const peer of [a, b]) {
+    peer.node.mergeQueueEntry!.state = "UNMERGEABLE";
+    assert.equal(peer.poll(), "waiting");
+    assert.equal(peer.poll(), "waiting");
+    save(s.q, "approved:" + peer.root, "old");
+    peer.remove();
+  }
+  assert.equal(
+    s.q.db
+      .prepare(
+        "SELECT count(*) n FROM notices WHERE detail LIKE 'Combined candidate failing%'",
+      )
+      .get()?.n,
+    2,
+  );
+  assert.equal(b.poll(), "ejected");
+  const remaining = integrationObservations(s.q);
+  assert.equal(remaining.has(b.root), false);
+  assert.match(remaining.get(a.root)!, /PR #11.*failing or conflicting/);
+  assert.deepEqual(entry(s.q, project, a.root), original);
+  assert.equal(entry(s.q, project, b.root), undefined);
+  assert.equal(control(s.q, "approved:" + a.root), "old");
+  assert.equal(control(s.q, "approved:" + b.root), undefined);
+  assert.equal(a.poll(), "ejected");
+  s.restart();
+  assert.equal(a.poll(), undefined);
+  assert.equal(b.poll(), undefined);
+  assert.equal(entries(s.q, project).length, 0);
+  assert.ok(entry(s.q, pair.project, "managed-job"));
+  // Simulate an explicit CI reevaluation and a lagging removal timeline.
+  s.q.db.prepare("UPDATE deliveries SET stage='ci' WHERE job=?").run(a.root);
+  a.node.timelineItems.nodes = [];
+  assert.throws(a.send, /ejected/);
+  assert.deepEqual(writes, [a.root, b.root]);
+  // A separately reviewed successor still passes every ordinary admission gate.
+  b.reviewed(pair.fixed);
+  b.send();
+  b.p.merged = true;
+  b.p.state = "closed";
+  assert.equal(b.poll(), pair.landed);
+  assert.equal(b.poll(), undefined);
+  assert.deepEqual(writes, [a.root, b.root, b.root + "-reviewed"]);
+  pair.advance();
+  assert.equal(
+    reconcileEntry(s.q, pair.project, pair.api, "managed-job"),
+    pair.landed,
+  );
+});

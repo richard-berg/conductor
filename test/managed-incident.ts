@@ -202,6 +202,8 @@ export function managedCandidate(
     api,
     project,
     send,
+    good,
+    first,
     second,
     fixed,
     landed,

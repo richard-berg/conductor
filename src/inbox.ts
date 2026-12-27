@@ -3,6 +3,7 @@ import type { Queue } from "./state.ts";
 import type { Task } from "./policy.ts";
 import { workDetails, workLabel } from "./work-label.ts";
 import { initiativeLink } from "./delivery.ts";
+import { integrationObservations } from "./integration.ts";
 import { pilotProject } from "./pilot-scope.ts";
 import { projectNames, spec } from "./registry.ts";
 import {
@@ -586,6 +587,7 @@ async function snapshot(queue: Queue, context: Context, now: number) {
   try {
     q.db.exec("BEGIN");
     const data = sources(q);
+    const integrations = integrationObservations(q);
     const task = q.db.prepare("SELECT task FROM jobs WHERE id=?");
     const impact = q.db.prepare(
       "SELECT downstream FROM issue_impact WHERE project=? AND issue=?",
@@ -640,6 +642,11 @@ async function snapshot(queue: Queue, context: Context, now: number) {
             now,
           )
         : sourceStatus(id, g, data, now);
+      const integration = integrations.get(id);
+      if (integration)
+        row.observation = [row.observation, integration]
+          .filter(Boolean)
+          .join(" · ");
       if (
         "targetHealth" in row &&
         row.targetHealth &&

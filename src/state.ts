@@ -150,6 +150,27 @@ export class Queue {
  CREATE TABLE IF NOT EXISTS notices(id INTEGER PRIMARY KEY,job TEXT,detail TEXT,time INTEGER,seen INTEGER DEFAULT 0,notified INTEGER DEFAULT 0);
  CREATE TABLE IF NOT EXISTS events(time INTEGER,job TEXT,detail TEXT);
 `);
+    // Serialize schema inspection and replacement with admission. Preserve
+    // the original payload bytes, including unconfirmed remote writes.
+    this.tx(() => {
+      const legacy = this.db
+        .prepare(
+          "SELECT 1 FROM pragma_table_info('merge_entries') WHERE name='project' AND pk=1",
+        )
+        .get();
+      if (legacy)
+        this.db.exec(
+          "ALTER TABLE merge_entries RENAME TO merge_entries_legacy",
+        );
+      this.db.exec(`CREATE TABLE IF NOT EXISTS merge_entries(
+        project TEXT NOT NULL, job TEXT PRIMARY KEY NOT NULL, payload TEXT NOT NULL);
+        CREATE UNIQUE INDEX IF NOT EXISTS merge_entry_pr ON merge_entries(
+          project,json_extract(payload,'$.pr'))`);
+      if (legacy)
+        this.db.exec(`INSERT INTO merge_entries(project,job,payload)
+          SELECT project,job,payload FROM merge_entries_legacy;
+          DROP TABLE merge_entries_legacy`);
+    });
     const sql = pendingView(this.db);
     if (
       this.db
