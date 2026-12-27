@@ -216,7 +216,23 @@ test("release reconciliation uses only the previewed existing receipt, even acro
     false,
     live,
   );
+  const initial = report();
+  const disabled = migrate(
+    s.q,
+    s.root,
+    "release-a",
+    prior.project,
+    initial.token,
+    1,
+    () => true,
+    read,
+    () => false,
+    () => assert.fail("Disabled board recovery attempted"),
+  );
+  assert.equal(disabled.skipped, 1);
+  assert.equal(disabled.scheduled, 0);
   const start = report();
+  assert.notEqual(start.token, initial.token);
   assert.equal(start.rows[0]?.after, "recheck");
   let interrupted = true;
   const go = () =>

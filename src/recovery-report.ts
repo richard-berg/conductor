@@ -19,6 +19,11 @@ export function recoveryLines(q: Queue) {
         ["retired", s.retired],
         ["started", s.scheduled],
         ["skipped", s.skipped],
+        ...(s.coverage
+          ? ["before", "remaining", "external", "unaccounted", "added"].map(
+              (k) => [k, s.coverage[k]],
+            )
+          : []),
         ...[
           "restricted",
           "prerequisite",

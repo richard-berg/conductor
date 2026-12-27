@@ -42,6 +42,113 @@ function snapshot(q: Queue, folder: string, project: string, read: Read) {
   return preview(items, read);
 }
 
+// Compare objectives, not counts. A later snapshot can include unrelated
+// arrivals or omit a hold while this batch was reading GitHub.
+function reconcile(
+  q: Queue,
+  project: string,
+  before: Row[],
+  after: Row[],
+  results: Map<string, string>,
+) {
+  const current = new Map(after.map((r) => [r.root, r]));
+  const coverage = {
+    before: before.length,
+    remaining: 0,
+    retired: 0,
+    external: 0,
+    unaccounted: 0,
+    added: 0,
+  };
+  const terminal = q.db.prepare(
+    "SELECT stage FROM deliveries WHERE project=? AND root=? AND stage IN ('merged','closed','superseded')",
+  );
+  const ledger: {
+    root: string;
+    job: string;
+    state: string;
+    outcome?: string | undefined;
+    successor?: string | undefined;
+  }[] = [];
+  for (const row of before) {
+    const { root, job } = row;
+    const next = current.get(root);
+    const outcome = results.get(root);
+    current.delete(root);
+    if (next) {
+      coverage.remaining++;
+      const successor = job !== next.job ? next.job : undefined;
+      ledger.push({
+        root,
+        job,
+        state: successor
+          ? "replaced"
+          : fingerprint(row) === fingerprint(next)
+            ? "unchanged"
+            : "changed",
+        outcome,
+        successor,
+      });
+    } else if (outcome === "merged" || outcome === "closed") {
+      coverage.retired++;
+      ledger.push({ root, job, state: "retired", outcome });
+    } else {
+      const stage = terminal.get(project, root)?.stage;
+      if (stage) coverage.external++;
+      else coverage.unaccounted++;
+      ledger.push({
+        root,
+        job,
+        state: stage ? "observed " + stage : "unaccounted",
+        outcome,
+      });
+    }
+  }
+  for (const { root, job } of current.values()) {
+    coverage.added++;
+    ledger.push({ root, job, state: "added" });
+  }
+  return { coverage, ledger };
+}
+
+function progress(
+  q: Queue,
+  release: string,
+  project: string,
+  batch: string,
+  target: Batch["targets"][number],
+  outcome: string,
+) {
+  const sequence = outcome === "started" ? 1 : 2;
+  const stream = digest(batch + ":" + target.pin);
+  const id = stream + ":" + sequence;
+  const now = Date.now();
+  // Keep identities in the private batch. Only the outcome and opaque
+  // event reference are needed for the supervisor timeline.
+  save(
+    q,
+    batch + ":event:" + id,
+    JSON.stringify({
+      version: 1,
+      id,
+      stream,
+      sequence,
+      occurred: now,
+      recorded: now,
+      project,
+      release,
+      objective: target.root,
+      attempt: target.job,
+      request: target.request,
+      evidence: target.pin,
+      actor: "supervisor",
+      reason: "upgrade",
+      outcome,
+    }),
+  );
+  q.event(target.job, "Recovery v1 " + outcome + " " + id);
+}
+
 function record(
   q: Queue,
   release: string,
@@ -49,6 +156,7 @@ function record(
   report: Report,
   phase: string,
   outcomes: string[] = [],
+  comparison?: ReturnType<typeof reconcile>,
 ) {
   const { examined, held, counts, rows, token } = report;
   const retired = outcomes.filter(
@@ -56,6 +164,7 @@ function record(
   ).length;
   const scheduled = outcomes.filter((o) => o === "scheduled").length;
   const summary = {
+    ...(comparison && { coverage: comparison.coverage }),
     examined,
     held,
     counts,
@@ -68,7 +177,13 @@ function record(
   save(
     q,
     epoch + ":" + phase,
-    JSON.stringify({ token, rows, summary, at: Date.now() }),
+    JSON.stringify({
+      token,
+      rows,
+      summary,
+      ledger: comparison?.ledger,
+      at: Date.now(),
+    }),
   );
   save(q, epoch, JSON.stringify(summary));
   save(q, "recovery-summary:" + project, JSON.stringify(summary));
@@ -129,7 +244,12 @@ export function observeUpgrade(
 
 type Batch = {
   limit: number;
-  targets: { root: string; job: string; pin: string; request?: string }[];
+  targets: {
+    root: string;
+    job: string;
+    pin: string;
+    request?: string | undefined;
+  }[];
 };
 export function migrate(
   q: Queue,
@@ -178,6 +298,8 @@ export function migrate(
       if (control(q, batch)) return;
       save(q, batch, JSON.stringify({ limit, targets }));
       record(q, release, project, before, "before:" + token);
+      for (const target of targets)
+        progress(q, release, project, batch, target, "started");
     });
   }
   const plan: Batch = JSON.parse(control(q, batch)!);
@@ -187,6 +309,14 @@ export function migrate(
     if (!active())
       throw Error("Release changed. Resume on the selected release.");
     const id = batch + ":" + target.pin;
+    const finish = (result: string) => {
+      save(q, id, result);
+      progress(q, release, project, batch, target, result);
+      // Replaying this batch must stay inert. A fresh preview must be
+      // retryable even if a transient read failure left no lasting change.
+      if (["changed", "disabled", "waiting"].includes(result))
+        save(q, "recovery-skip:" + target.job, digest(id));
+    };
     if (!control(q, id)) {
       const local = inventory(q.db, folder, project).filter(
         (i) => i.root === target.root,
@@ -195,16 +325,18 @@ export function migrate(
       let result = "changed";
       if (fresh && fingerprint(fresh) === target.pin && active()) {
         if (fresh.after === "recheck") {
-          if (!canSchedule()) throw Error("Board recovery disabled");
-          const next = resume(
-            q,
-            () => active() && canSchedule(),
-            undefined,
-            Date.now(),
-            fresh.job,
-            fresh.request,
-          );
-          result = next ? "scheduled" : "waiting";
+          if (!canSchedule()) result = "disabled";
+          else {
+            const next = resume(
+              q,
+              () => active() && canSchedule(),
+              undefined,
+              Date.now(),
+              fresh.job,
+              fresh.request,
+            );
+            result = next ? "scheduled" : "waiting";
+          }
         } else {
           // Read Git and GitHub outside the write transaction. Repeat the
           // local comparison under BEGIN IMMEDIATE using that same evidence.
@@ -247,7 +379,7 @@ export function migrate(
                 ? "PR #" + remote.pr + " closed without merge"
                 : "Confirmed external merge on GitHub " + remote.sha,
             );
-            save(q, id, after);
+            finish(after);
           });
         }
       }
@@ -263,7 +395,7 @@ export function migrate(
           control(q, "superseded:" + target.job)
         )
           result = "scheduled";
-        save(q, id, result);
+        finish(result);
       });
     }
     outcomes.push(control(q, id)!);
@@ -272,6 +404,14 @@ export function migrate(
   return q.tx(() => {
     if (!active()) throw Error("Release changed");
     if (control(q, done)) return JSON.parse(control(q, done)!);
+    const before: Report = JSON.parse(control(q, epoch + ":before:" + token)!);
+    const comparison = reconcile(
+      q,
+      project,
+      before.rows,
+      after.rows,
+      new Map(plan.targets.map((t, i) => [t.root, outcomes[i]!])),
+    );
     const summary = record(
       q,
       release,
@@ -279,6 +419,7 @@ export function migrate(
       after,
       "after:" + token,
       outcomes,
+      comparison,
     );
     save(q, done, JSON.stringify(summary));
     return summary;
