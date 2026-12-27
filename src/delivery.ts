@@ -1,3 +1,4 @@
+import { assignmentBlocked, inspectionRequired } from "./assignment-gates.ts";
 import {
   denied,
   guardedWrites,
@@ -227,6 +228,7 @@ function beginPublication(
 ) {
   api.prepareWrite?.();
   q.tx(() => {
+    if (assignmentBlocked(q, f.root)) throw Error("Assignment restricted");
     for (const op of operations) requireClear(q, f.project, f.root, op);
     stage(q, f, "publishing");
   });
@@ -640,7 +642,8 @@ export function repair(
       (f.attempt + 1),
     priority: 0,
   };
-  q.tx(() => {
+  const charge = () => {
+    if (assignmentBlocked(q, f.root)) throw Error("Assignment restricted");
     // A directed supervisor can bind the current correction to this exact
     // successor in the same transaction that charges the repair.
     reserve?.(next);
@@ -692,7 +695,9 @@ export function repair(
       candidate: f.digest,
     });
     q.event(next.id, "Bounded repair of " + f.job);
-  });
+  };
+  if (q.db.isTransaction) charge();
+  else q.tx(charge);
 }
 export function gate(t: Task, f: Flow) {
   checkTask(t);
@@ -955,6 +960,13 @@ export function finishSync(
       );
     if (!changed.changes) throw Error("Sync ownership changed");
     revision(q, t, { ...f, tree, head: sha });
+    if (control(q, "assignment-cancel:" + f.root))
+      return stage(
+        q,
+        f,
+        "held",
+        "Reconciled PR head verified after cancellation. Remaining work stopped",
+      );
     if (!request) return stage(q, f, "review", "Reconciled PR head verified");
     const r = JSON.parse(request);
     if (
@@ -984,6 +996,18 @@ export function finishSync(
       .prepare("DELETE FROM controls WHERE name=?")
       .run("repair-sync:" + t.id);
     stage(q, f, "repair", "Draft synchronized for requested repair");
+  });
+}
+
+function holdUnconfirmedSync(q: Queue, f: Flow) {
+  q.tx(() => {
+    save(q, "ambiguous:" + f.job, "yes");
+    stage(
+      q,
+      f,
+      "held",
+      "Branch update unconfirmed. Inspect the PR head before further action",
+    );
   });
 }
 
@@ -1123,7 +1147,8 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
     if (sha) {
       finishSync(q, t, f, sha, change.tree);
     } else if (Date.now() - f.updated > 600000) {
-      stage(q, f, "held", "Branch update timed out");
+      if (assignmentBlocked(q, f.root)) holdUnconfirmedSync(q, f);
+      else stage(q, f, "held", "Branch update timed out");
       observeExpiry(q.db, f.job, "sync", f.updated);
     }
     return;
@@ -1140,10 +1165,11 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
     if (trustedTip(project) !== t.base) throw Error("Main advanced");
     if (f.stage === "publish" && f.pr && dest.draft) {
       if (
-        (requiresHuman(q, t, f.root) ||
+        inspectionRequired(q, f.root) ||
+        ((requiresHuman(q, t, f.root) ||
           control(q, "feedback:" + f.root) === f.head) &&
-        control(q, "approved:" + f.root) !==
-          [f.head, t.base, f.digest].join(":")
+          control(q, "approved:" + f.root) !==
+            [f.head, t.base, f.digest].join(":"))
       ) {
         q.tx(() => {
           stage(
@@ -1271,7 +1297,11 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
     repair(q, t, f, result.reason, patch);
     return;
   }
-  if (requiresHuman(q, t, f.root) || mergeFeedback(q, f.root, f.head)) {
+  if (
+    inspectionRequired(q, f.root) ||
+    requiresHuman(q, t, f.root) ||
+    mergeFeedback(q, f.root, f.head)
+  ) {
     q.tx(() => {
       stage(q, f, "held", "Green PR requires operator approval and merge");
       recordOutcome(q.db, f.job, {
@@ -1334,6 +1364,8 @@ export function recheckCI(
     t.kind !== "build"
   )
     throw Error("Ineligible CI recovery");
+  if (assignmentBlocked(q, f.root) || inspectionRequired(q, f.root))
+    throw Error("Assignment restricted");
   const patch = sealedPatch(t, f.digest);
   if (candidate(t, patch).tree !== f.tree) throw Error("Reviewed tree changed");
   const dest = target(q, t, f);
@@ -1349,6 +1381,8 @@ export function recheckCI(
       if (
         !active() ||
         q.paused(project) ||
+        assignmentBlocked(q, f.root) ||
+        inspectionRequired(q, f.root) ||
         !q.db
           .prepare(
             "UPDATE deliveries SET stage='ci',updated=? WHERE job=? AND head=? AND stage='held' AND updated=? AND digest=? AND pr=?",
@@ -1377,7 +1411,7 @@ export function nextPublished(q: Queue, project: string) {
       `SELECT d.root,d.job FROM deliveries d LEFT JOIN integrations i ON i.job=d.job LEFT JOIN jobs j ON j.id=d.job
     LEFT JOIN issue_impact x ON x.project=d.project AND x.issue=json_extract(j.task,'$.issue')
     WHERE d.project=? AND d.pr IS NOT NULL AND d.stage='ci'
-    AND NOT EXISTS(SELECT 1 FROM controls WHERE name='freeze:'||d.root)
+    AND NOT EXISTS(SELECT 1 FROM controls WHERE name IN ('freeze:'||d.root,'assignment-pause:'||d.root,'assignment-cancel:'||d.root,'assignment-pending:'||d.root))
     ORDER BY d.root LIKE 'main-fix-%' DESC, coalesce(x.downstream,0) DESC, i.job IS NULL, d.pr`,
     )
     .all(project)
@@ -1912,6 +1946,19 @@ export function advance(
   for (const row of rows) {
     if (!active() || Date.now() >= startBefore) return;
     const f = row as Flow;
+    // A submitted write still needs reconciliation. Never start a new
+    // effect for an obsolete result, even if selection changed during I/O.
+    const epoch = control(q, "assignment-latest:" + f.root);
+    const allowed = () =>
+      active() &&
+      !q.paused(f.project) &&
+      !assignmentBlocked(q, f.root) &&
+      epoch === control(q, "assignment-latest:" + f.root);
+    if (
+      assignmentBlocked(q, f.root) &&
+      !["publishing", "merging", "sync"].includes(f.stage)
+    )
+      continue;
     if (
       q.paused(f.project) ||
       f.stage === "refresh" ||
@@ -1935,7 +1982,8 @@ export function advance(
       continue;
     // A draft-only grant never enters managed discussion, readiness or integration.
     if (f.project === "conductor" && f.root.startsWith("draft-dashboard-")) {
-      dispatchDraft(q, JSON.parse(String(row.task)), active);
+      if (!assignmentBlocked(q, f.root))
+        dispatchDraft(q, JSON.parse(String(row.task)), allowed);
       continue;
     }
     // Even polling a draft can send notices or schedule a repair.
@@ -1959,12 +2007,7 @@ export function advance(
       save(q, key, String(Date.now()));
       try {
         measure(q.db, f.job, "poll", () =>
-          poll(
-            q,
-            JSON.parse(String(row.task)),
-            f,
-            () => active() && !q.paused(f.project),
-          ),
+          poll(q, JSON.parse(String(row.task)), f, allowed),
         );
       } catch (e) {
         const live = flow(q, JSON.parse(String(row.task)));
@@ -2000,6 +2043,14 @@ export function advance(
       }
       if (flow(q, JSON.parse(String(row.task)))?.stage !== f.stage) continue;
     }
+    // Sync only confirms an already submitted branch update. Keep the
+    // ordinary assignment fence on polling, new writes and worker reservations.
+    const canProcess =
+      f.stage === "sync"
+        ? () =>
+            active() && !q.paused(f.project) && !control(q, "freeze:" + f.root)
+        : allowed;
+    if (!["merging", "publishing"].includes(f.stage) && !canProcess()) continue;
     if (f.stage === "held" || control(q, "freeze:" + f.root)) continue;
     if (
       f.stage === "draft" &&
@@ -2062,7 +2113,7 @@ export function advance(
       !f.root.startsWith("main-fix-") &&
       q.db
         .prepare(
-          "SELECT root,stage FROM deliveries WHERE project=? AND job!=? AND (stage IN ('publishing','merging','sync') OR (stage='ci' AND NOT EXISTS(SELECT 1 FROM controls WHERE name='freeze:'||deliveries.root)))",
+          "SELECT root,stage FROM deliveries WHERE project=? AND job!=? AND (stage IN ('publishing','merging','sync') OR (stage='ci' AND NOT EXISTS(SELECT 1 FROM controls WHERE name IN ('freeze:'||deliveries.root,'assignment-pause:'||deliveries.root,'assignment-cancel:'||deliveries.root,'assignment-pending:'||deliveries.root))))",
         )
         .all(f.project, f.job)
         .some(
@@ -2148,12 +2199,7 @@ export function advance(
                 : "ready")
       )
         throw Error("Unexpected delivery state");
-      processFlow(
-        q,
-        JSON.parse(String(row.task)),
-        f,
-        () => active() && !q.paused(f.project),
-      );
+      processFlow(q, JSON.parse(String(row.task)), f, canProcess);
     } catch (e) {
       const live = q.db
         .prepare("SELECT * FROM deliveries WHERE job=?")
@@ -2174,7 +2220,14 @@ export function advance(
       const writing = live.stage === "publishing" || live.stage === "merging";
       if (!writing && e instanceof ExternalDenial) continue;
       if (writing) save(q, "ambiguous:" + f.job, "yes");
-      if (!writing && (!active() || live.stage !== f.stage)) continue;
+      if (!writing && (!canProcess() || live.stage !== f.stage)) continue;
+      if (live.stage === "sync" && assignmentBlocked(q, live.root)) {
+        if (Date.now() - live.updated > 600000) {
+          holdUnconfirmedSync(q, live);
+          observeExpiry(q.db, live.job, "sync", live.updated);
+        }
+        continue;
+      }
       const detail =
         e instanceof Error
           ? e.message.split("\n")[0]!.slice(0, 140)
