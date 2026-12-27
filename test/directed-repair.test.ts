@@ -3,6 +3,13 @@ import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
+import { randomUUID } from "node:crypto";
+import {
+  assignmentPreview,
+  submitAssignment,
+  lookupAssignment,
+} from "../src/assignment-control.ts";
+import { processAssignments } from "../src/assignment-execution.ts";
 import { scenario } from "./scenario.ts";
 import { snapshots } from "../src/candidates.ts";
 import {
@@ -135,7 +142,7 @@ test("both dashboard headings survive a refresh", () => {
 });
 `;
 
-function fixture(ctx: TestContext, exercise = false) {
+function fixture(ctx: TestContext, exercise = false, extra = false) {
   const s = scenario(ctx);
   const repo = s.repo();
   const { cwd, git } = repo;
@@ -177,7 +184,7 @@ function fixture(ctx: TestContext, exercise = false) {
     assert.equal(claim()?.id, b.id);
     rememberBuild(q, b);
     q.record(b.id, "model");
-    if (exercise && n === 2) {
+    if (exercise && n === (extra ? 3 : 2)) {
       writeFileSync(join(cwd, file), regression);
       writeFileSync(join(cwd, "src/dashboard-help.js"), fixedRefresh);
       git("add", file, "src/dashboard-help.js");
@@ -192,8 +199,15 @@ function fixture(ctx: TestContext, exercise = false) {
   }
   function seal(b: Task, patch: string, n: number) {
     q.release(b, "premium-1", s.now);
-    if (n === 2) snapshots(b, false, cwd).save(patch);
-    recordExport(q, b, patch);
+    if (n < 2) return recordExport(q, b, patch);
+    const saved = snapshots(b, false, cwd);
+    saved.save(patch);
+    recordExport(
+      q,
+      b,
+      patch,
+      extra ? { ...saved.inspect(), base: b.base, created: true } : undefined,
+    );
   }
   function complete(b: Task, patch: string, n: number, legacy = false) {
     seal(b, patch, n);
@@ -224,7 +238,69 @@ function fixture(ctx: TestContext, exercise = false) {
     );
     assert.equal(flow(q, build)!.attempt, n + 1);
   }
-  const patch = start(build, 2);
+  let patch = start(build, 2);
+  let receipt: string | undefined;
+  if (extra) {
+    complete(build, patch, 2);
+    const review = claim()!;
+    assert.equal(review.id, build.id + "-review");
+    const decision = {
+      verdict: "changes",
+      disposition: "budget-only",
+      review: { findings: [finding(2)], resolved: [] },
+    };
+    const plan = finalPlan(q, review, decision);
+    q.finish(
+      review,
+      "premium-1",
+      plan.status,
+      "independent adjudication",
+      1,
+      meter,
+      undefined,
+      s.now,
+      () => assert.ok(finishReview(q, review, decision, plan)),
+    );
+    const context = () => ({
+      paused: false,
+      delivery: true,
+      release: "fixture",
+    });
+    const selector = "conductor/issues/7";
+    const choice = assignmentPreview(q, selector, context()).choices[0]!;
+    assert.ok(choice.options.some((o) => o.action === "extra"));
+    const intent = {
+      root,
+      selection: choice.selection,
+      action: "extra" as const,
+      feedback: "",
+      stop: false,
+    };
+    const request = submitAssignment(
+      q,
+      selector,
+      intent,
+      randomUUID(),
+      "dashboard",
+      context,
+    );
+    receipt = request.id;
+    const snapshot = snapshots(build, false, cwd).inspect();
+    processAssignments(q, context, () => ({ issue, tip: base, snapshot }));
+    assert.equal(lookupAssignment(q, receipt)?.state, "applied");
+    assert.equal(
+      submitAssignment(q, selector, intent, randomUUID(), "cli", context).id,
+      receipt,
+    );
+    build = JSON.parse(
+      String(
+        q.db.prepare("SELECT task FROM jobs JOIN deliveries ON id=job").get()!
+          .task,
+      ),
+    );
+    assert.equal(flow(q, build)?.attempt, 3);
+    patch = start(build, 3);
+  }
   return {
     s,
     source,
@@ -234,7 +310,8 @@ function fixture(ctx: TestContext, exercise = false) {
     patch,
     meter,
     claim,
-    seal: () => seal(build, patch, 2),
+    receipt,
+    seal: () => seal(build, patch, extra ? 3 : 2),
     finish: (legacy = false) => complete(build, patch, 2, legacy),
     preview: () => previewDirectedRepair(s.q, source, cwd),
   };
@@ -381,12 +458,19 @@ test("an interrupted second writer with an unknown outcome cannot spend again", 
   }
 });
 
-for (const outcome of ["approved", "blocked", "failed checks"] as const)
+for (const outcome of [
+  "approved",
+  "blocked",
+  "failed checks",
+  "extra repair",
+] as const)
   test(
-    "#7 interrupted second repair automatically replays over #28 with " +
-      outcome,
+    "#7 interrupted repair automatically replays over #28 with " + outcome,
     async (ctx) => {
+      const extra = outcome === "extra repair";
+      const attempt = extra ? 3 : 2;
       const {
+        receipt,
         s,
         source,
         repo: { git, cwd },
@@ -397,12 +481,12 @@ for (const outcome of ["approved", "blocked", "failed checks"] as const)
         preview,
         claim,
         meter,
-      } = fixture(ctx, true);
+      } = fixture(ctx, true, extra);
       const original = flow(s.q, build)!;
       assert.equal(original.stage, "repairing");
-      assert.equal(original.attempt, 2);
+      assert.equal(original.attempt, attempt);
       const oldRounds = history(s.q, root);
-      assert.equal(oldRounds.length, 2);
+      assert.equal(oldRounds.length, extra ? 4 : 2);
       seal();
       const sealed = snapshots(build, false, cwd).inspect();
       assert.equal(sealed.patch, patch);
@@ -579,7 +663,7 @@ for (const outcome of ["approved", "blocked", "failed checks"] as const)
       const delivery = flow(q, next)!;
       assert.equal(delivery.root, root);
       assert.equal(delivery.branch, original.branch);
-      assert.equal(delivery.attempt, 2);
+      assert.equal(delivery.attempt, attempt);
       assert.equal(delivery.pr, null);
       assert.equal(delivery.head, null);
       assert.equal(
@@ -607,9 +691,27 @@ for (const outcome of ["approved", "blocked", "failed checks"] as const)
       assert.equal(
         q.db.prepare("SELECT count(*) n FROM history WHERE phase='model'").get()
           ?.n,
-        3,
+        attempt + 1,
       );
-      assert.equal(control(q, "extra-repair:" + root), undefined);
+      if (extra) {
+        assert.ok(receipt);
+        assert.equal(lookupAssignment(q, receipt)?.state, "applied");
+        const grant = JSON.parse(control(q, "extra-repair:" + root)!);
+        assert.equal(grant.request, receipt);
+        assert.equal(grant.seed.job, grant.job);
+        assert.equal(grant.seed.hash, grant.hash);
+        assert.equal(grant.base, build.base);
+        assert.notEqual(grant.base, next.base);
+        assert.notEqual(grant.hash, digest(patch));
+        assert.equal(
+          q.db
+            .prepare(
+              "SELECT count(*) n FROM controls WHERE name GLOB 'assignment-receipt:*'",
+            )
+            .get()?.n,
+          1,
+        );
+      } else assert.equal(control(q, "extra-repair:" + root), undefined);
       assert.deepEqual(s.effects, []);
       assert.deepEqual(history(q, root), oldRounds);
       if (outcome === "failed checks") {
@@ -647,7 +749,7 @@ for (const outcome of ["approved", "blocked", "failed checks"] as const)
           ?.n,
         3,
       );
-      specialists(q, next, 2, false, outcome === "approved");
+      specialists(q, next, attempt, false, outcome === "approved" || extra);
       const panel = history(q, root).at(-1)!;
       assert.deepEqual(panel.pin, pin);
       assert.equal(panel.phase, "panel");
@@ -662,7 +764,7 @@ for (const outcome of ["approved", "blocked", "failed checks"] as const)
           ),
         ),
       );
-      if (outcome === "approved") {
+      if (outcome === "approved" || extra) {
         assert.equal(panel.decision.action, "final-review");
         const reviewer = claim()!;
         assert.equal(reviewer.kind, "review");
@@ -701,7 +803,19 @@ for (const outcome of ["approved", "blocked", "failed checks"] as const)
         await reconcile(s.q, () => true, io);
         const final = flow(s.q, next)!;
         assert.equal(final.stage, "local");
-        assert.equal(final.attempt, 2);
+        assert.equal(final.attempt, attempt);
+        assert.equal(final.head, null);
+        assert.equal(control(s.q, "approved:" + root), undefined);
+        assert.equal(
+          s.q.db.prepare("SELECT count(*) n FROM discussion").get()?.n,
+          0,
+        );
+        assert.equal(
+          s.q.db
+            .prepare("SELECT count(*) n FROM history WHERE phase='model'")
+            .get()?.n,
+          attempt + 1,
+        );
         assert.equal(final.pr, null);
         assert.equal(final.digest, digest(patch));
         assert.deepEqual(history(s.q, root).at(-1)?.pin, pin);
