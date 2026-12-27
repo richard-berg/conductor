@@ -227,6 +227,114 @@ test("exact host notice keys retain registered projects, including target recove
   assert.equal((await read()).get("main-tactus")?.category, "History");
 });
 
+test("target evidence survives acknowledgement, overdue checks and recovery without another notice", async (t) => {
+  const s = scenario(t);
+  const target = targetFor("honest-onions")!;
+  const key = "main-" + target.project;
+  const record = (id: number, status: string, jobs: string[] = ["test"]) => {
+    s.advance(1000);
+    const sha = id.toString(16).padStart(40, "0");
+    return observe(
+      s.q,
+      target,
+      sha,
+      [
+        {
+          id,
+          sha,
+          attempt: 1,
+          workflow: target.workflow,
+          event: "push",
+          jobs: Object.fromEntries(
+            target.jobs.map((job) => [
+              job,
+              jobs.includes(job) ? status : "success",
+            ]),
+          ),
+          signals: { test: "PRIVATE" },
+        },
+      ],
+      s.now,
+      {
+        project: target.project,
+        missed: [],
+        cursor: id,
+        observed: { [id]: 1 },
+        unfinished: [],
+      },
+    );
+  };
+  const green = record(1, "success");
+  s.q.db
+    .prepare(
+      "INSERT INTO deliveries(root,project,job,stage,branch,pr,updated) VALUES('r',?,'j','ci','topic',636,?)",
+    )
+    .run(target.project, s.now);
+  const first = record(2, "failure");
+  record(3, "failure");
+  const last = record(4, "failure", ["test", "lint"]);
+  const cancelled = record(5, "cancelled");
+  s.q.db.exec("UPDATE notices SET seen=1");
+  s.restart();
+  const read = inboxReader(s.q);
+  const item = async (now: number) => {
+    const rows = (await read(context, now)).filter((r) => r.id === key);
+    assert.equal(rows.length, 1);
+    const row = rows[0]!;
+    assert.ok("targetHealth" in row && row.targetHealth);
+    assert.equal(row.unread, 0);
+    assert.doesNotMatch(JSON.stringify(row), /PRIVATE/);
+    return row;
+  };
+  const row = await item(s.now);
+  assert.equal(row.category, "Investigate");
+  assert.equal(row.since, first.at);
+  assert.equal(row.next.owner, "operator");
+  assert.match(row.next.action, /in-flight/);
+  assert.match(row.observation, /cancelled/);
+  assert.match(row.schedule, /due/);
+  assert.equal(row.targetHealth.hold, true);
+  assert.equal(row.targetHealth.tip, cancelled.tip);
+  assert.equal(row.targetHealth.workflow, target.workflow);
+  assert.equal(row.targetHealth.next, cancelled.next);
+  assert.deepEqual(row.targetHealth.goodEvidence, green.goodEvidence);
+  assert.equal(row.targetHealth.open.length, 2);
+  assert.deepEqual(row.targetHealth.open[0]?.first, first.evidence);
+  assert.deepEqual(row.targetHealth.open[0]?.last, last.evidence);
+  assert.deepEqual(row.targetHealth.open[0]?.affectedPRs, [636]);
+  const evidence = row.evidence.join(" ");
+  for (const text of [
+    target.repo + "/main",
+    cancelled.tip,
+    "test",
+    "lint",
+    "held",
+    "#636",
+    first.evidence!.link,
+    "runs/3/attempts/1",
+    last.evidence!.link,
+    green.evidence!.link,
+  ])
+    assert.ok(evidence.includes(text), text);
+  s.advance(120001);
+  assert.match((await item(s.now)).schedule, /overdue/);
+  const fix = record(6, "success");
+  const closed = await item(s.now);
+  assert.equal(closed.category, "History");
+  assert.equal(closed.targetHealth.hold, false);
+  assert.deepEqual(closed.targetHealth.open, []);
+  assert.deepEqual(closed.targetHealth.goodEvidence, fix.evidence);
+  const history = JSON.stringify(closed.history);
+  for (const text of [
+    first.evidence!.link,
+    last.evidence!.link,
+    fix.evidence!.link,
+    "#636",
+  ])
+    assert.ok(history.includes(text), text);
+  assert.equal(s.q.db.prepare("SELECT count(*) n FROM notices").get()?.n, 2);
+});
+
 test("an initiative's recorded issue supplies the display link and impact only", async (t) => {
   const { q, now } = scenario(t);
   q.add({
@@ -507,4 +615,18 @@ test("authenticated inbox retains old private evidence across hundreds of failed
       .get()!.n,
     511,
   );
+});
+
+test("persistent unavailable target evidence is visible even before any incident", async (t) => {
+  const s = scenario(t);
+  const target = targetFor("honest-onions")!;
+  const tip = "a".repeat(40);
+  observe(s.q, target, tip, null, s.now);
+  s.advance(300000);
+  observe(s.q, target, tip, null, s.now);
+  const items = await inboxReader(s.q)(context, s.now);
+  const row = items.find((r) => r.id === "main-" + target.project);
+  assert.equal(row?.category, "Investigate");
+  assert.match(row?.observation ?? "", /unavailable/);
+  assert.equal(s.q.db.prepare("SELECT count(*) n FROM notices").get()?.n, 0);
 });

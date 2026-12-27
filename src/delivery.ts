@@ -9,6 +9,7 @@ import { blocked, checkRepair } from "./main-repair.ts";
 import {
   entry,
   integrate,
+  TargetHold,
   mergeFeedback,
   reconcileEntry,
   uncertain,
@@ -2053,6 +2054,7 @@ export function advance(
         .prepare("SELECT * FROM deliveries WHERE job=?")
         .get(f.job) as Flow | undefined;
       if (!live || live.stage === "held" || live.stage === "merged") continue;
+      if (e instanceof TargetHold && live.stage === "ci") continue;
       if (e instanceof MergeConflict && live.pr) {
         holdConflict(q, live);
         continue;
