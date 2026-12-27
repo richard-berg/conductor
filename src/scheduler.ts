@@ -17,13 +17,38 @@ import {
 } from "./writer.ts";
 import { DatabaseSync } from "node:sqlite";
 const q = new Queue(join(data, "conductor.sqlite"));
-const server = dashboard(q);
+const server = dashboard(q, undefined, currentRelease);
 const children = new Map<string, ReturnType<typeof spawn>>();
 const clock = new Map<string, number>();
 let draining = false;
 let nextProbe = 0;
 let disconnected = false;
 const pulse = q.db.prepare("INSERT OR REPLACE INTO pulses VALUES(?,?,?,?)");
+function closeDashboard() {
+  clearInterval(interval);
+  server.close(() => {
+    q.db.close();
+    if (disconnected && import.meta.main && process.connected)
+      process.send?.("released");
+  });
+  // A partial HTTP request must not hold the launcher during handoff.
+  setImmediate(() => server.closeAllConnections());
+}
+function currentRelease() {
+  if (disconnected) return;
+  const version = selectedRelease();
+  if (version) return version;
+  if (!installed && !boundState(data)) return "development";
+
+  // Selection loss is terminal, even if the pointer subsequently moves back.
+  // With a waiting launcher we can yield the port now. A standalone
+  // scheduler retains the read-only dashboard until its children finish.
+  disconnected = true;
+  clearInterval(interval);
+  q.db.exec("PRAGMA query_only=ON");
+  if (!children.size || (import.meta.main && process.connected))
+    closeDashboard();
+}
 // A previous scheduler can still be watching a singleton such as integrate.
 // Use a separate empty SQLite file per command so its OS lock never blocks
 // the queue. Closing the handle (including process exit) drops the lock.
@@ -42,14 +67,19 @@ function reserve(key: string) {
   }
 }
 function launch(key: string, command: string, period: number, minutes: number) {
-  if (children.has(key) || (clock.get(key) ?? 0) > Date.now()) return;
+  if (
+    children.has(key) ||
+    (clock.get(key) ?? 0) > Date.now() ||
+    !currentRelease()
+  )
+    return;
   // Work claims already enforce capacity and project limits in SQLite.
   let lock: DatabaseSync | undefined;
   if (installed && command !== "work") {
     try {
       lock = reserve(key);
     } catch {
-      if (selectedRelease()) q.event(key, "Cannot reserve supervisor command");
+      if (currentRelease()) q.event(key, "Cannot reserve supervisor command");
       return;
     }
     if (!lock) return;
@@ -64,7 +94,7 @@ function launch(key: string, command: string, period: number, minutes: number) {
   clock.set(key, Date.now() + period);
   const watchdog = setTimeout(() => {
     if (child.exitCode === null && child.pid) {
-      if (!disconnected)
+      if (currentRelease())
         q.notice(
           key,
           "Worker exceeded its time limit. Inspect the job and Docker resources.",
@@ -73,13 +103,17 @@ function launch(key: string, command: string, period: number, minutes: number) {
     }
   }, minutes * 60000);
   child.on("error", () => {
-    if (!disconnected) q.notice(key, "Cannot launch supervisor child");
+    if (currentRelease()) q.notice(key, "Cannot launch supervisor child");
   });
   child.on("close", (code) => {
     lock?.close();
     clearTimeout(watchdog);
     children.delete(key);
-    if (disconnected) return;
+    if (disconnected) {
+      if (!children.size && server.listening) closeDashboard();
+      return;
+    }
+    if (!currentRelease()) return;
     if (command === "work") {
       if (code === 0) {
         clock.set(key, 0);
@@ -95,19 +129,8 @@ function launch(key: string, command: string, period: number, minutes: number) {
 let nextAlert = 0;
 function step() {
   const now = Date.now();
-  const version = selectedRelease();
-  if (!version && (installed || boundState(data))) {
-    // Give up the port and the queue before releasing the launcher. The
-    // scheduler stays alive only for its existing children and watchdogs.
-    disconnected = true;
-    clearInterval(interval);
-    server.close(() => {
-      q.db.close();
-      if (process.connected) process.send?.("released");
-    });
-    server.closeAllConnections();
-    return;
-  }
+  const version = currentRelease();
+  if (!version) return;
   if (now >= cutoff) draining = true;
   pulse.run(
     "@supervisor",
@@ -116,10 +139,7 @@ function step() {
     process.pid,
   );
   if (draining) {
-    if (!children.size) {
-      clearInterval(interval);
-      server.close(() => q.db.close());
-    }
+    if (!children.size) closeDashboard();
     return;
   }
   if (existsSync(stopFile)) return;
@@ -152,7 +172,7 @@ function step() {
     notify(q);
   }
   if (
-    version &&
+    installed &&
     !q.db
       .prepare("SELECT 1 FROM controls WHERE name=?")
       .get("observed-upgrade:" + version)
@@ -170,6 +190,7 @@ function step() {
   )
     launch("handoffs", "handoffs", 60000, 2);
   launch("integration", "integrate", 45000, 12);
+  if (!currentRelease()) return;
   if (!children.has("discovery") && consumeWakeups(q))
     clock.delete("discovery");
   launch("discovery", "discover", 180000, 12);
@@ -210,7 +231,7 @@ function step() {
 const interval = setInterval(step, 3000);
 server.once("listening", step);
 server.on("error", (e) => {
-  q.event("supervisor", e.message);
+  if (currentRelease()) q.event("supervisor", e.message);
   clearInterval(interval);
   process.exitCode = 1;
 });

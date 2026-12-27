@@ -210,6 +210,16 @@ async function page(t: TestContext, pathname: "/" | "/projects") {
   return { data, get, network, poll, fiveHours, select };
 }
 
+test("release handoff labels an open dashboard and removes controls even while paused", async (t) => {
+  const { data, get, poll } = await page(t, "/projects");
+  assert.match(get("controls").textContent, /pause/);
+  Object.assign(data, { service: "draining", readOnly: true, paused: true });
+  await poll();
+  assert.match(get("status").textContent, /Draining · Read-only · Paused/);
+  assert.doesNotMatch(get("controls").textContent, /pause|resume/);
+  assert.match(get("issueRows").textContent, /First issue/);
+});
+
 for (const [failure, update, changeRange] of [
   ["a null list in the same range", { projects: null }],
   ["a null list on a range change", { projects: null }, true],

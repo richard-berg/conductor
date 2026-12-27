@@ -1235,7 +1235,7 @@
               ].filter(Boolean).join(" · "),
             ),
           );
-          if (p.mode === "observe") return group;
+          if (s.readOnly || p.mode === "observe") return group;
           let a = p.paused ? "resume" : "pause";
           let b = el("button", a, p.paused ? "pause" : "");
           b.onclick = async () => {
@@ -1504,7 +1504,11 @@
         lastWindow = renderSnapshot(s) ? (s.now - s.since) / 60000 : undefined;
         $("status").textContent = [
           s.version,
-          s.paused ? "Paused" : s.service,
+          s.readOnly
+            ? "Draining · Read-only" + (s.paused ? " · Paused" : "")
+            : s.paused
+              ? "Paused"
+              : s.service,
           s.delivery ? "Delivery on" : "Delivery off",
           new Date().toLocaleTimeString(),
         ].join("   ·   ");
