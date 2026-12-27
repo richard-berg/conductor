@@ -7,10 +7,18 @@ import type { Queue } from "./state.ts";
 export const pilotProject = "conductor";
 
 // This is a host policy. Neither issue text nor a candidate selects paths.
-export function dashboardScope(issue: number) {
+export function dashboardScope(issue: number, tables = false) {
+  const existing = "test/dashboard-issue-7.test.ts";
+  if (tables && issue === 7)
+    throw Error("Cannot recreate the existing dashboard test");
   const test = "test/dashboard-issue-" + issue + ".test.ts";
   return {
-    paths: ["src/dashboard-help.js", "src/dashboard.html", test],
+    paths: [
+      "src/dashboard-help.js",
+      "src/dashboard.html",
+      ...(tables ? ["src/issues.js", "src/table-tools.js", existing] : []),
+      test,
+    ],
     create: [test],
   };
 }
@@ -57,17 +65,19 @@ export function checkPilot(q: Queue, t: Task, retryOf?: string) {
     (t.kind === "audit" && !t.specialist)
   )
     throw Error("Conductor requires a directed local pilot assignment");
-  const scope = dashboardScope(n);
-  if (
-    JSON.stringify(t.paths) !== JSON.stringify(scope.paths) ||
-    JSON.stringify(t.create) !== JSON.stringify(scope.create)
-  )
-    throw Error("Outside the approved dashboard scope");
   const row = q.db
     .prepare("SELECT value FROM controls WHERE name=?")
     .get(pilotKey(n));
   if (!row) throw Error("Missing directed pilot approval");
   const grant = JSON.parse(String(row.value));
+  const tables = grant.source === "operator-tables";
+  const scope = dashboardScope(n, tables);
+  if (
+    t.brief!.tables !== (tables ? true : undefined) ||
+    JSON.stringify(t.paths) !== JSON.stringify(scope.paths) ||
+    JSON.stringify(t.create) !== JSON.stringify(scope.create)
+  )
+    throw Error("Outside the approved dashboard scope");
   // Only the host retry and repair paths supply a predecessor. Review
   // tasks inherit the same issue from their recorded build.
   const predecessor = t.kind === "build" ? retryOf : (t.parent ?? t.subject);
@@ -113,6 +123,7 @@ export function pinPilot(q: Queue, prior: Task, next: Task) {
     next.objective !== prior.objective ||
     next.brief?.issue !== n ||
     next.brief?.hash !== prior.brief?.hash ||
+    next.brief?.tables !== prior.brief?.tables ||
     JSON.stringify(next.paths) !== JSON.stringify(prior.paths) ||
     JSON.stringify(next.create) !== JSON.stringify(prior.create)
   )

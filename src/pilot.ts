@@ -10,10 +10,17 @@ import {
 } from "./pilot-scope.ts";
 import type { Queue } from "./state.ts";
 
-type Source = "operator" | "schedule" | `comment-${number}`;
+type Source = "operator-tables" | "operator" | "schedule" | `comment-${number}`;
 const repo = "repos/richard-berg/conductor";
 
-export function assignment(i: Issue, base: string): Task {
+export function pilotSource(args: string[]): Source {
+  if (!args.length) return "operator";
+  if (args.length === 1 && args[0] === "--tables") return "operator-tables";
+  if (args.length === 1 && args[0] === "--scheduled") return "schedule";
+  throw Error("Use pilot ISSUE [--scheduled | --tables]");
+}
+
+export function assignment(i: Issue, base: string, tables = false): Task {
   if (
     !Number.isSafeInteger(i.number) ||
     i.number < 1 ||
@@ -39,16 +46,25 @@ export function assignment(i: Issue, base: string): Task {
     manual: true,
     kind: "build",
     priority: 1,
-    brief: { issue: i.number, hash: briefHash(i.body) },
-    ...dashboardScope(i.number),
+    brief: {
+      issue: i.number,
+      hash: briefHash(i.body),
+      ...(tables ? { tables: true as const } : {}),
+    },
+    ...dashboardScope(i.number, tables),
     objective:
       "Dashboard issue #" +
       i.number +
-      "\nImplement the dashboard change and regression tests described in the approved issue within the three named files only. Demonstrate a baseline failure and a passing fix. The supervisor handles browser verification and post-deploy checks separately. Report those as pending. Do not change controls, authority or data access.",
+      "\nImplement the dashboard change and regression tests described in the approved issue within the " +
+      (tables ? "named files only." : "three named files only.") +
+      " Demonstrate a baseline failure and a passing fix. The supervisor handles browser verification and post-deploy checks separately. Report those as pending." +
+      (tables
+        ? " You may adjust local table controls. Do not change project controls, authority or data access."
+        : " Do not change controls, authority or data access."),
   };
 }
 
-function status(q: Queue, n: number) {
+function status(q: Queue, n: number, source?: Source) {
   const row = q.db
     .prepare(
       `SELECT j.id, j.status, d.stage, d.digest, d.attempt,
@@ -59,6 +75,8 @@ function status(q: Queue, n: number) {
     WHERE c.name=? ORDER BY j.rowid DESC LIMIT 1`,
     )
     .get(n, pilotKey(n));
+  if (row && source === "operator-tables" && row.source !== source)
+    throw Error("Cannot expand an existing pilot assignment");
   return row;
 }
 
@@ -72,7 +90,7 @@ export function admit(q: Queue, t: Task, source: Source) {
   )
     throw Error("Invalid pilot assignment");
   return q.tx(() => {
-    const prior = status(q, n);
+    const prior = status(q, n, source);
     if (prior) return prior;
     if (q.paused(project)) throw Error("Conductor pilot paused");
     q.db.prepare("INSERT INTO controls VALUES(?,?)").run(
@@ -93,12 +111,16 @@ export function admit(q: Queue, t: Task, source: Source) {
 
 export function requestPilot(q: Queue, n: number, source: Source) {
   if (!Number.isSafeInteger(n) || n < 1) throw Error("Expected issue number");
-  const prior = status(q, n);
+  const prior = status(q, n, source);
   if (prior) return prior;
   if (q.paused(project)) throw Error("Conductor pilot paused");
   const issue = detail(project, n);
   if (issue.number !== n) throw Error("Unexpected pilot issue");
-  const t = assignment(issue, trustedTip(project));
+  const t = assignment(
+    issue,
+    trustedTip(project),
+    source === "operator-tables",
+  );
   ensureMirror(project);
   const ready = prepare(q, t, true);
   if (ready !== "eligible") throw Error(ready);
