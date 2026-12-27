@@ -2,7 +2,12 @@ import { control, flow } from "./delivery.ts";
 import { checkIntent } from "./inflight.ts";
 import { detail, openPulls, pullConflict, trustedTip } from "./intake.ts";
 import { assignment } from "./pilot.ts";
-import { checkPilot, pilotKey, pilotProject } from "./pilot-scope.ts";
+import {
+  checkExportPin,
+  checkPilot,
+  pilotKey,
+  pilotProject,
+} from "./pilot-scope.ts";
 import { checkTask, type Task } from "./policy.ts";
 import { digest, sealedPatch } from "./publisher.ts";
 import { recoveryRestrictions } from "./recovery-restrictions.ts";
@@ -114,6 +119,11 @@ export function requestPilotReview(
   return q.tx(() => {
     if (!active()) throw Error("Delivery paused");
     const f = checkPanel(q, t, hash, "held");
+    // Bind the export to this issue, including successor IDs created by
+    // replay or recovery after an interruption. Never replace a prior pin.
+    q.db
+      .prepare("INSERT INTO controls VALUES(?,?)")
+      .run("pilot-export-base:" + t.brief!.issue, base);
     q.db
       .prepare("INSERT INTO controls VALUES(?,?)")
       .run(key(id), JSON.stringify({ base, hash }));
@@ -137,6 +147,7 @@ export function requestPilotReview(
 }
 
 export function reviewedPilotBase(q: Queue, t: Task, base: string) {
+  checkExportPin(q, t, base);
   const value = control(q, key(t.id));
   if (value === undefined) return;
   const pin = JSON.parse(value);

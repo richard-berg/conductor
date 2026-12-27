@@ -2,7 +2,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { Queue } from "../src/state.ts";
 import { assignment, admit } from "../src/pilot.ts";
-import { rememberBuild, recordExport } from "../src/inflight.ts";
+import { pinPilot } from "../src/pilot-scope.ts";
+import { refreshed } from "../src/reconcile.ts";
+import {
+  interruptedExport,
+  rememberBuild,
+  recordExport,
+} from "../src/inflight.ts";
 import { registerBuildReview, flow } from "../src/delivery.ts";
 import { stopPanel } from "../src/quality.ts";
 import { requestPilotReview, reviewedPilotBase } from "../src/pilot-review.ts";
@@ -73,6 +79,27 @@ test("a failed pilot fetch before review can request one exact replay without an
     q.db.prepare("SELECT count(*) n FROM jobs WHERE status='queued'").get()?.n,
     0,
   );
+
+  const next = refreshed(build, base);
+  pinPilot(q, build, next);
+  q.add(next, build.id);
+  q.db
+    .prepare("UPDATE deliveries SET job=?,stage='repairing',digest=NULL")
+    .run(next.id);
+  q.db.prepare("UPDATE jobs SET status='running' WHERE id=?").run(next.id);
+  rememberBuild(q, next);
+  recordExport(q, next, patch);
+  q.db
+    .prepare(
+      "UPDATE jobs SET status='held',reason='Interrupted. Inspect checkout before requeue.' WHERE id=?",
+    )
+    .run(next.id);
+  interruptedExport(q, () => patch);
+  assert.equal(flow(q, next)?.stage, "refresh");
+  const moved = "d".repeat(40);
+  assert.throws(() => reviewedPilotBase(q, next, moved), /moved/);
+  assert.throws(() => pinPilot(q, next, refreshed(next, moved)), /moved/);
+  assert.equal(reviewedPilotBase(q, next, base), undefined);
 });
 
 test("the exact review pin accepts only unrelated supervisor TypeScript churn", () => {
