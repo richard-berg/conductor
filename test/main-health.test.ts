@@ -97,3 +97,41 @@ test("independent failures persist through pending, missed and late observations
   );
   assert.equal(s.q.db.prepare("SELECT count(*) n FROM notices").get()?.n, 0);
 });
+
+test("late unrelated success cannot refresh unavailable evidence", (t) => {
+  const s = scenario(t);
+  const green: Run = {
+    sha: "tip",
+    id: 30,
+    attempt: 1,
+    event: "push",
+    workflow: 12,
+    jobs: { test: "success", lint: "success" },
+  };
+  observe(s.q, target, "tip", [green], s.now);
+  observe(s.q, target, "tip", null, s.now + 1);
+  assert.equal(
+    observe(s.q, target, "tip", [{ ...green, event: "schedule" }], s.now + 2)
+      .status,
+    "missing",
+  );
+  const fail = {
+    ...green,
+    attempt: 2,
+    jobs: { test: "failure", lint: "success" },
+  };
+  assert.equal(
+    observe(s.q, target, "tip", [fail, green], s.now + 3).open.length,
+    1,
+  );
+  assert.equal(
+    observe(
+      s.q,
+      target,
+      "tip",
+      [{ ...fail, attempt: 3, jobs: { ...fail.jobs, test: "pending" } }, green],
+      s.now + 4,
+    ).open.length,
+    1,
+  );
+});

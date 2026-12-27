@@ -28,9 +28,11 @@ export type Incident = {
   job: string;
   first: Evidence;
   last: Evidence;
+  bases?: string[];
 };
 export type Health = {
   cursor?: number;
+  observed?: Record<number, number>;
   tip: string;
   good?: string;
   at: number;
@@ -64,6 +66,7 @@ export function observe(
   runs: Run[] | null,
   now: number,
   cursor?: number,
+  observed?: Record<number, number>,
 ) {
   const save = () => {
     const previous = health(q, t);
@@ -76,8 +79,10 @@ export function observe(
       status: runs ? "missing" : "unavailable",
       open: previous?.open ?? [],
     };
+    if (observed) state.observed = observed;
     if (cursor !== undefined) state.cursor = cursor;
     if (previous?.tip !== sha) delete state.run;
+    let matching = false;
     for (const run of runs ?? []) {
       if (
         run.sha !== sha ||
@@ -85,6 +90,7 @@ export function observe(
         run.event !== "push"
       )
         continue;
+      matching = true;
       const old = state.run;
       if (
         old &&
@@ -98,7 +104,7 @@ export function observe(
       state.run = run;
     }
     const run = state.run;
-    if (run && runs?.length) {
+    if (run && matching) {
       const evidence = {
         sha,
         id: run.id,
@@ -126,8 +132,12 @@ export function observe(
       for (const job of failed) {
         const key = JSON.stringify([job, run.signals?.[job] ?? null]);
         const current = state.open.find((i) => i.key === key);
-        if (current) current.last = evidence;
-        else state.open.push({ key, job, first: evidence, last: evidence });
+        if (current) {
+          current.last = evidence;
+          current.bases = [
+            ...new Set([...(current.bases ?? [current.first.sha]), sha]),
+          ].slice(-100);
+        } else state.open.push({ key, job, first: evidence, last: evidence });
       }
       if (state.status === "green") {
         state.good = sha;
