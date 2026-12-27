@@ -348,7 +348,12 @@ function priorPin(q: Queue, f: Flow) {
 export function current(
   q: Queue,
   t: Task,
-  io = { assertBoardCurrent, inspect, github },
+  io: {
+    assertBoardCurrent: typeof assertBoardCurrent;
+    inspect: typeof inspect;
+    github: typeof github;
+    assertCurrent?: typeof assertCurrent;
+  } = { assertBoardCurrent, inspect, github },
 ) {
   const f = flow(q, t);
   const build: Task = t.subject
@@ -370,7 +375,7 @@ export function current(
       throw Error("Revised implementation authority changed");
   }
   if (build.boardDigest) io.assertBoardCurrent(build, f);
-  else assertCurrent(build);
+  else (io.assertCurrent ?? assertCurrent)(build);
   if (f?.pr) {
     const pull = io.inspect(
       target(q, build, f),
