@@ -92,6 +92,14 @@ export async function recheckHeld(q: Queue, id: string, active: () => boolean) {
           .run(t.id, hash, Date.now(), old.id, f.digest, f.updated).changes
       )
         throw Error("Backfill ownership changed");
+      // Bind only the verified output to this refreshed task. A historical
+      // hold has no new dispatch intent, and existing evidence must survive.
+      q.db
+        .prepare("INSERT INTO controls VALUES(?,?)")
+        .run(
+          "export:" + t.id,
+          JSON.stringify({ task: digest(JSON.stringify(t)), patch: hash }),
+        );
       q.db
         .prepare("INSERT INTO integrations VALUES(?,?,?,?)")
         .run(t.id, old.id, f.digest, "replay");

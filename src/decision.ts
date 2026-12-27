@@ -40,7 +40,7 @@ function project(
   journal: ReturnType<typeof decisionHistory>,
   context: Context,
 ) {
-  const { target, stage, jobs, restrictions } = input;
+  const { target, stage, jobs, restrictions, externalMerge } = input;
   const retired =
     input.observedClosed ||
     ["closed", "merged", "superseded"].includes(stage) ||
@@ -94,19 +94,37 @@ function project(
     (stage === "held" &&
       input.pull?.state === "closed" &&
       !input.observedClosed);
-  if (uncertain)
+  const safetyHolds = externalMerge
+    ? restrictions.filter((r) =>
+        ["veto", "rejected", "review-hold"].includes(r),
+      )
+    : [];
+  const writeHead =
+    input.noticeHead === undefined ? target.deliveryHead : input.noticeHead;
+  if (uncertain || safetyHolds.length)
     block(
       "reconcile",
-      "supervisor",
-      "Reconcile the pending external effect before any retry.",
+      externalMerge ? "operator" : "supervisor",
+      externalMerge
+        ? [
+            uncertain &&
+              `Check GitHub for the pending write on PR #${target.pr}, including reviews and comments${writeHead ? " on " + writeHead : " across revisions because the reserved head is unknown"}. Match the publisher, revision and content or record an explicit operator decision. Do not replay the write.`,
+            safetyHolds.length > 0 &&
+              `Inspect the independent evidence for ${safetyHolds.join(", ")}. The external merge leaves these restrictions in force.`,
+          ]
+            .filter(Boolean)
+            .join(" ")
+        : "Reconcile the pending external effect before any retry.",
     );
   if (retired)
     block(
       "retired",
       "supervisor",
-      input.observedClosed
-        ? "The last verified PR observation was closed. Inspect history only."
-        : "Inspect history only. This attempt has ended.",
+      externalMerge
+        ? `GitHub merged external head ${externalMerge.head} as ${externalMerge.sha} on ${new Date(Number(externalMerge.at)).toISOString()}. Conductor did not verify that head. The recorded candidate was superseded.`
+        : input.observedClosed
+          ? "The last verified PR observation was closed. Inspect history only."
+          : "Inspect history only. This attempt has ended.",
     );
   else {
     if (context.paused)

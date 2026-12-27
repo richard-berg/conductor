@@ -467,9 +467,17 @@ once a minute while the supervisor is enabled, even with an empty queue.
   projects. A manual approval request resolves when GitHub confirms a merge
   or closure of the reviewed head on the expected branch, repository and
   author. The check accepts edits to the description and movement on main.
-  It never publishes or merges. Changed heads and other safety holds stay
-  with the operator. Closed requests are checked every 15 minutes for seven
-  days in case they reopen. An open PR returns to manual review.
+  It never publishes or merges. A changed head stays with the operator
+  unless GitHub confirms a merge on that PR with both repository IDs
+  pinned. Conductor then marks the original delivery superseded and records
+  the external head, merge commit and time separately. It gives neither
+  head credit for a verified delivery. A freeze or pending integration
+  prevents supersession. For an uncertain write, check the original head's
+  reviews and comments in GitHub against the publisher and expected content.
+  Keep the marker until the evidence or an explicit operator decision
+  resolves it. Do not repeat the write. Closed requests are checked every
+  15 minutes for seven days in case they reopen. An open PR returns to
+  manual review.
 
 The global stop switch pauses both checks. The delivery switch controls
 publication separately from observation.
