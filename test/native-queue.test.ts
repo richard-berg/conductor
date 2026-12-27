@@ -687,3 +687,19 @@ test("native peers survive migration, fail together and require a newly reviewed
     pair.landed,
   );
 });
+
+import { recoveryRestrictions } from "../src/recovery-restrictions.ts";
+test("recovery checks every reservation without fencing unrelated work", (t) => {
+  const { q } = scenario(t);
+  const project = "tactus";
+  const add = q.db.prepare(
+    "INSERT INTO merge_entries(project,job,payload) VALUES(?,?,?)",
+  );
+  for (const [i, root] of ["one", "two"].entries())
+    add.run(project, root, JSON.stringify({ root, pr: i + 1 }));
+  for (const id of ["one", "two"])
+    assert.deepEqual(recoveryRestrictions(q.db, project, id, id), [
+      "integration pending",
+    ]);
+  assert.deepEqual(recoveryRestrictions(q.db, project, "other", "other"), []);
+});
