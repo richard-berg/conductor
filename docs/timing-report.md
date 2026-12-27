@@ -95,6 +95,26 @@ They provide no production performance measurements.
 
 
 
+### Compare adjacent windows
+
+Use a single consistent snapshot with both windows present. Set the start
+of the current window to the canary boundary. The report also evaluates
+the preceding window of the same duration at its own cutoff. Within each
+project match `outcomes.previous.pipeline` to `outcomes.pipeline` by
+`work` and `outcome`. Ordering can change. An absent group supplies no
+baseline. Compare elapsed percentiles, checkout sample counts, failures,
+missing attempts, worker occupancy and review paths. A turn still running
+at the boundary contributes occupied time to both windows as applicable.
+Only the window containing its end gets a completed sample.
+
+Check `previous.totals` alongside `totals` for completed objectives, elapsed
+time, worker time, reopenings, failed recoveries and duplicates. Inspect
+each window's unknown streams and the snapshot's invalid streams. An
+empty window cannot establish stability. Reopenings alone cannot prove
+or exclude a regression. Review incident evidence separately. Keep release
+mix, project mix and observation coverage comparable. Only aggregates from
+the earlier window are included.
+
 ## Reading production clocks
 
 Checkout includes the detached worktree and its ownership checks. Preflight
