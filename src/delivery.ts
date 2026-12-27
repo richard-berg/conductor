@@ -451,14 +451,29 @@ export function onOutcome(
           .get("local:" + f.root)
       )
         stage(q, f, "publish");
-      else if (directedBuild(t) && f.pr)
+      else if (directedBuild(t) && f.pr) {
         stage(
           q,
           f,
           "held",
           "Draft reviewed. Operator controls readiness and merge.",
         );
-      else stage(q, f, "local", "Verified local patch ready");
+        // stage() also holds the build. Distinguish this exact handoff from
+        // an arbitrary hold without granting readiness or merge permission.
+        save(
+          q,
+          "directed-reviewed:" + f.job,
+          JSON.stringify([
+            t.id,
+            f.pr,
+            t.base,
+            f.head,
+            f.tree,
+            f.digest,
+            f.attempt,
+          ]),
+        );
+      } else stage(q, f, "local", "Verified local patch ready");
       return;
     }
     if (

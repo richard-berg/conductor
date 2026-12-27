@@ -126,6 +126,11 @@ export function toggle(
   previousBase?: string,
 ) {
   const p = inspect(t, api, previousBase);
+  changeDraft(p, api, draft);
+}
+
+// Call only after inspecting the owned revision and reserving the effect.
+export function changeDraft(p: Pull, api: Endpoint, draft: boolean) {
   if (!p.node_id) throw Error("Missing PR node");
   const action = draft
     ? "convertPullRequestToDraft"
@@ -143,7 +148,7 @@ export function toggle(
     variables: { id: p.node_id },
   });
   const result = response.data[action]?.pullRequest;
-  if (result?.isDraft !== draft || result.headRefOid !== t.head)
+  if (result?.isDraft !== draft || result.headRefOid !== p.head.sha)
     throw Error("PR transition unconfirmed");
 }
 export type Finding = { path: string; line: number; summary: string };

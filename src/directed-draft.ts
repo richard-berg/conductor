@@ -153,19 +153,20 @@ function checkRepairDecision(q: Queue, t: Task, f: Flow) {
 
 // The managed revision row pins the remote bytes. Preserve the public
 // contract and publisher across attempts even if local settings change.
-function revisionPin(
+export function revisionPin(
   q: Queue,
   t: Task,
   f: Flow,
   job: string,
   receipt: DraftReceipt,
+  draft = true,
 ) {
   const dest = target(q, t, f);
   if (
     !f.pr ||
     !f.head ||
     !f.tree ||
-    !dest.draft ||
+    dest.draft !== draft ||
     dest.legacyOwner ||
     dest.issue ||
     dest.reference !== t.brief!.issue ||
@@ -194,6 +195,31 @@ function revisionPin(
       control(q, "intent:" + job),
     ]),
   );
+}
+
+// Only the authenticated draft grant, sealed export and confirmed remote
+// revision together identify a candidate eligible for a later handoff.
+export function confirmedDraft(
+  q: Queue,
+  t: Task,
+  f: Flow,
+  receipt: DraftReceipt,
+  draft: boolean,
+) {
+  const saved = JSON.parse(control(q, "export:" + t.id) ?? "null");
+  if (
+    receipt.job !== t.id ||
+    receipt.requirements !== t.brief?.hash ||
+    receipt.base !== t.base ||
+    receipt.tree !== f.tree ||
+    receipt.patch !== f.digest ||
+    saved?.task !== digest(JSON.stringify(t)) ||
+    saved.patch !== f.digest ||
+    control(q, key(t.id)) !== pin(receipt, f.branch) ||
+    revisionPin(q, t, f, t.id, receipt, draft) !==
+      control(q, "directed-revision:" + t.id)
+  )
+    throw Error("Directed verification or confirmed revision changed");
 }
 
 function checkRevision(

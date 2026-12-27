@@ -1,0 +1,843 @@
+import test, { type TestContext } from "node:test";
+import assert from "node:assert/strict";
+import { configuredRoute } from "../src/native-queue.ts";
+import {
+  control,
+  flow,
+  onOutcome,
+  revision,
+  save,
+  target,
+} from "../src/delivery.ts";
+import {
+  registerDirectedReview,
+  revisionPin,
+  type DraftReceipt,
+} from "../src/directed-draft.ts";
+import { operator } from "../src/identity.ts";
+import { recordExport, rememberBuild } from "../src/inflight.ts";
+import { entry, integrate, reconcileEntry } from "../src/integration.ts";
+import { admitDraft } from "../src/live-draft.ts";
+import { assignment, admit } from "../src/pilot.ts";
+import type { Task } from "../src/policy.ts";
+import {
+  advanceProtected,
+  protectedOffer,
+  type Permission,
+  type ProtectedHost,
+  type ReadyRequest,
+} from "../src/protected-integration.ts";
+import { description, digest, type Pull } from "../src/publisher.ts";
+import { finishReview, resolvePanel } from "../src/quality.ts";
+import { finalPlan, storeInput } from "../src/review-history.ts";
+import { scenario } from "./scenario.ts";
+
+const base = "a".repeat(40),
+  head = "b".repeat(40),
+  tree = "c".repeat(40),
+  commit = "d".repeat(40),
+  landed = "e".repeat(40);
+const repo = { id: 1511736007, full_name: "richard-berg/conductor" };
+const user = { id: operator, type: "User", login: "richard-berg" };
+const publisher = { appId: 1, installationId: 2, slug: "publisher" };
+const project = "conductor";
+
+function fixture(ctx: TestContext) {
+  const s = scenario(ctx);
+  const q = s.q;
+  const issue = {
+    number: 7,
+    title: "Restore dashboard headings",
+    body: "Keep both tables accessible.",
+    state: "OPEN",
+    author: { login: user.login },
+    editor: null,
+    lastEditedAt: null,
+    labels: { nodes: [], totalCount: 0 },
+    assignees: { totalCount: 0 },
+    closedByPullRequestsReferences: { totalCount: 0 },
+  };
+  const job = admitDraft(q, issue, base, publisher, () => true);
+  const t = { ...assignment(issue, base), id: job };
+  const grant = control(q, "draft:dashboard:7")!;
+  const patch = "dashboard edits";
+  const receipt: DraftReceipt = {
+    id: digest(grant),
+    publisher,
+    repository: repo.full_name,
+    job,
+    requirements: t.brief!.hash,
+    base,
+    commit,
+    tree,
+    patch: digest(patch),
+    publishDraft: true,
+    ci: true,
+    copy: JSON.parse(grant).copy,
+  };
+  // Synthetic verified export and GitHub confirmation. No Git, network,
+  // installation, worker process or writable shared queue in this rehearsal.
+  q.db.exec("UPDATE jobs SET status='running',lane='premium-1'");
+  rememberBuild(q, t);
+  recordExport(q, t, patch);
+  const meter = { owner: "premium-1", at: s.now, windows: [] };
+  q.finish(
+    t,
+    "premium-1",
+    "review",
+    "verified",
+    1,
+    meter,
+    undefined,
+    s.now,
+    () => {
+      registerDirectedReview(q, t, patch, receipt);
+      save(q, "draft-proof:" + job, JSON.stringify(receipt));
+    },
+  );
+  q.tx(() => {
+    save(q, "publication:" + job, JSON.stringify(receipt.copy));
+    save(q, "reference:" + job, "7");
+    save(q, "directed-head:" + job, head);
+    q.db
+      .prepare(
+        "UPDATE deliveries SET stage='review',pr=33,head=?,tree=? WHERE job=?",
+      )
+      .run(head, tree, job);
+    const f = flow(q, t)!;
+    revision(q, t, f);
+    save(q, "directed-revision:" + job, revisionPin(q, t, f, job, receipt));
+  });
+  for (const row of q.db
+    .prepare("SELECT task FROM jobs WHERE json_extract(task,'$.subject')=?")
+    .all(job)) {
+    const audit: Task = JSON.parse(String(row.task));
+    q.recordLocal(audit, "scripted specialist");
+    storeInput(q, t, audit, {
+      verdict: "complete",
+      disposition: "operator",
+      review: { findings: [], resolved: [] },
+    });
+    q.db
+      .prepare("INSERT INTO panel_results VALUES(?,?,?,?,?)")
+      .run(audit.id, job, audit.specialist!, "complete", "Reviewed.");
+    resolvePanel(q, job);
+  }
+  const reviewer: Task = JSON.parse(
+    String(
+      q.db.prepare("SELECT task FROM jobs WHERE id=?").get(job + "-review")!
+        .task,
+    ),
+  );
+  const answer = {
+    verdict: "approve",
+    disposition: "manual-pr",
+    report: "Reviewed.",
+    review: { findings: [], resolved: [] },
+  };
+  const plan = finalPlan(q, reviewer, answer);
+  q.db
+    .prepare("UPDATE jobs SET status='running',lane='premium-1' WHERE id=?")
+    .run(reviewer.id);
+  q.finish(
+    reviewer,
+    "premium-1",
+    plan.status,
+    "reviewed",
+    1,
+    meter,
+    undefined,
+    s.now,
+    () => {
+      assert.equal(finishReview(q, reviewer, answer, plan), false);
+      onOutcome(q, reviewer, plan.status, "", answer, true);
+    },
+  );
+  const dest = target(q, t, flow(q, t)!);
+  assert.equal(flow(q, t)!.stage, "held");
+  const p = {
+    ...description(dest),
+    number: 33,
+    node_id: "PR_NODE",
+    user: { login: "publisher[bot]", type: "Bot" },
+    head: { repo, sha: head, ref: dest.branch },
+    base: { repo, sha: base, ref: "main" },
+    draft: true,
+    state: "open",
+    merged: false,
+    labels: [],
+    assignees: [],
+    comments: 0,
+    review_comments: 0,
+    mergeable: true,
+    mergeable_state: "clean",
+    merged_by: user,
+    merge_commit_sha: landed,
+  } satisfies Pull & { merged_by: typeof user; merge_commit_sha: string };
+  const names = ["check (ubuntu-24.04)", "check (windows-2025)"];
+  const rules = {
+    strict_required_status_checks_policy: true,
+    required_status_checks: names.map((context) => ({
+      context,
+      integration_id: 15368,
+    })),
+  };
+  const runs = names.map((name, i) => ({
+    id: i + 1,
+    head_sha: head,
+    name,
+    status: "completed",
+    conclusion: "success",
+    app: { id: 15368 },
+  }));
+  const run = {
+    id: 123,
+    workflow_id: 469590479,
+    run_attempt: 1,
+    repository: repo,
+    head_repository: repo,
+    event: "pull_request",
+    head_sha: head,
+    head_branch: dest.branch,
+    pull_requests: [
+      {
+        number: p.number,
+        head: structuredClone(p.head),
+        base: structuredClone(p.base),
+      },
+    ],
+    status: "completed",
+    conclusion: "success",
+  };
+  const jobs = runs.map((r) => ({
+    ...r,
+    run_id: run.id,
+    run_attempt: run.run_attempt,
+  }));
+  const remote = {
+    p: p as Pull & { merged_by: typeof user; merge_commit_sha: string },
+    rules,
+    runs,
+    run,
+    jobs,
+    lost: false,
+    tip: base,
+    parent: base,
+    resultTree: tree,
+    reachable: true,
+    comments: [] as unknown[],
+    beforeRead: (_path: string) => {},
+    beforeApply: () => {},
+    reject: false,
+  };
+  const cutover: NonNullable<ReturnType<ProtectedHost["cutover"]>> = {
+    operator,
+    repository: repo.id,
+    release: base,
+    branch: "main",
+    mode: "managed",
+    automaticApproval: false,
+    expires: Date.now() + 600000,
+    evidence: {
+      directedPilot: digest("pilot"),
+      otherRepositoryQueue: digest("queue"),
+      privateReplay: digest("private"),
+      extraRepair: digest("repair"),
+      publishedReplay: digest("draft"),
+      concurrency: digest("parallel"),
+      restart: digest("restart"),
+      offlineRecovery: digest("offline"),
+    },
+  };
+  let permission: Permission | undefined;
+  // Model an atomic provider whose terminal records survive supervisor restart.
+  const outcomes = new Map<
+    string,
+    { pin: ReadyRequest; result: "applied" | "not-applied" }
+  >();
+  const host: ProtectedHost = {
+    cutover: () => cutover,
+    current: () => permission,
+    inspect: () => ({ commit, tree, patch }),
+    publisherApp: () => publisher,
+    guards: (name, strict) => {
+      assert.equal(name, project);
+      assert.equal(strict, true);
+    },
+    trustedTip: () => remote.tip,
+    detail: () => issue,
+    openPulls: () => [
+      { number: 33, headRefName: p.head.ref, title: p.title, body: p.body },
+    ],
+    readiness: {
+      settle(pin) {
+        assert.equal(s.q.db.isTransaction, false);
+        const previous = outcomes.get(pin.id);
+        if (previous) {
+          assert.deepEqual(pin, previous.pin);
+          return previous.result;
+        }
+        // Atomically fence an unused request before reporting non-application.
+        outcomes.set(pin.id, { pin, result: "not-applied" });
+        return "not-applied";
+      },
+      dispatch: <T>(pin: ReadyRequest, body: unknown): T => {
+        assert.equal(s.q.db.isTransaction, false);
+        if (outcomes.has(pin.id)) throw Error("Readiness request fenced");
+        const request = body as { query: string; variables: { id: string } };
+        assert.match(request.query, /markPullRequestReadyForReview/);
+        assert.equal(request.variables.id, p.node_id);
+        assert.ok(control(s.q, "protected-ready:" + job));
+        assert.equal(request.variables.id, pin.node);
+        assert.equal(
+          pin.id,
+          JSON.parse(control(s.q, "protected-ready:" + job)!).id,
+        );
+        assert.equal(
+          pin.version,
+          JSON.parse(control(s.q, "protected-decision:" + pin.id)!).decision
+            .version,
+        );
+        remote.beforeApply();
+        if (outcomes.has(pin.id)) throw Error("Readiness request fenced");
+        if (
+          remote.reject ||
+          !remote.p.draft ||
+          remote.p.state !== "open" ||
+          remote.p.number !== pin.pr ||
+          remote.p.node_id !== pin.node ||
+          remote.p.head.repo.id !== pin.repository ||
+          remote.p.base.repo.id !== pin.repository ||
+          remote.p.head.ref !== pin.topic ||
+          remote.p.head.sha !== pin.head ||
+          remote.p.base.ref !== pin.branch ||
+          remote.p.base.sha !== pin.base ||
+          remote.tip !== pin.base
+        ) {
+          outcomes.set(pin.id, { pin, result: "not-applied" });
+          throw Error("Conditional readiness rejected");
+        }
+        outcomes.set(pin.id, { pin, result: "applied" });
+        s.effect("ready", body);
+        remote.p.draft = false;
+        if (remote.lost) throw Error("lost response");
+        return {
+          data: {
+            markPullRequestReadyForReview: {
+              pullRequest: { isDraft: false, headRefOid: head },
+            },
+          },
+        } as T;
+      },
+    },
+    api: Object.assign(
+      <T>(path: string, method = "GET"): T => {
+        assert.equal(s.q.db.isTransaction, false);
+        assert.equal(method, "GET", "ordinary endpoint must remain read-only");
+        remote.beforeRead(path);
+        const data: Record<string, unknown> = {
+          user,
+          "pulls/33": p,
+          ["git/commits/" + head]: { tree: { sha: tree } },
+          "issues/33/comments?per_page=100": remote.comments,
+          "pulls/33/comments?per_page=100": [],
+          "pulls/33/reviews?per_page=100": [],
+          "rules/branches/main": [
+            { type: "required_status_checks", parameters: rules },
+          ],
+          ["compare/" + base + "..." + head]: {
+            merge_base_commit: { sha: base },
+          },
+          ["commits/" + head + "/check-runs?per_page=100"]: {
+            total_count: runs.length,
+            check_runs: runs,
+          },
+          ["actions/workflows/469590479/runs?event=pull_request&head_sha=" +
+          head +
+          "&per_page=100"]: { total_count: 1, workflow_runs: [run] },
+          "actions/runs/123/attempts/1/jobs?per_page=100": {
+            total_count: jobs.length,
+            jobs,
+          },
+          ["git/commits/" + landed]: {
+            tree: { sha: remote.resultTree },
+            parents: [{ sha: remote.parent }],
+          },
+          ["compare/" + landed + "...main"]: {
+            merge_base_commit: { sha: remote.reachable ? landed : base },
+          },
+        };
+        if (!Object.hasOwn(data, path)) throw Error("Unexpected read " + path);
+        return structuredClone(data[path]) as T;
+      },
+      { prepareWrite: () => assert.equal(s.q.db.isTransaction, false) },
+    ),
+  };
+  const offer = () => protectedOffer(s.q, job, host);
+  const grantAction = () => {
+    const { version, action } = offer();
+    permission = {
+      version,
+      id: action + "-receipt",
+      actor: operator,
+      source: "dashboard",
+      action,
+      expires: Date.now() + 60000,
+    };
+    return permission;
+  };
+  const advance = () => advanceProtected(s.q, job, host);
+  const reconcile = () => reconcileEntry(s.q, project, host.api);
+  return {
+    s,
+    t,
+    job,
+    host,
+    dest,
+    issue,
+    remote,
+    cutover,
+    offer,
+    grantAction,
+    advance,
+    reconcile,
+  };
+}
+
+test("exact readiness survives lost response and only the operator's reachable squash completes once", (ctx) => {
+  const { s, t, job, remote, grantAction, advance, reconcile } = fixture(ctx);
+  assert.equal(configuredRoute(project), undefined);
+  assert.throws(advance, /operator decision/);
+  const ready = grantAction();
+  remote.lost = true;
+  assert.throws(advance, /lost response/);
+  s.restart();
+  remote.p.draft = true;
+  assert.throws(advance, /ownership/);
+  remote.p.draft = false;
+  assert.equal(advance(), "ready");
+  assert.equal(flow(s.q, t)?.stage, "held");
+  assert.throws(advance, /unauthorized/);
+  const merge = grantAction();
+  merge.id = ready.id;
+  assert.throws(advance, /reused/);
+  merge.id = "second";
+  merge.source = "cli";
+  assert.equal(advance(), "awaiting-operator");
+  assert.equal(entry(s.q, project)?.handoff?.receipt, merge.id);
+  assert.throws(advance);
+  s.restart();
+  assert.equal(reconcile(), undefined);
+  remote.p.state = "closed";
+  remote.p.merged = true;
+  remote.p.merged_by = { ...user, type: "Bot" };
+  assert.throws(reconcile, /identity/);
+  remote.p.merged_by = user;
+  remote.parent = "f".repeat(40);
+  assert.throws(reconcile, /parent/);
+  remote.parent = base;
+  remote.resultTree = base;
+  assert.throws(reconcile, /tree/);
+  remote.resultTree = tree;
+  remote.reachable = false;
+  assert.throws(reconcile, /missing on target/);
+  assert.equal(flow(s.q, t)?.stage, "merging");
+  remote.reachable = true;
+  s.restart();
+  assert.equal(reconcile(), landed);
+  assert.equal(reconcile(), undefined);
+  assert.equal(flow(s.q, t)?.stage, "merged");
+  assert.equal(
+    JSON.parse(control(s.q, "protected-result:" + job)!).sha,
+    landed,
+  );
+  assert.equal(
+    s.q.db
+      .prepare(
+        "SELECT count(*) n FROM notices WHERE detail LIKE 'Merged reviewed%'",
+      )
+      .get()?.n,
+    1,
+  );
+  assert.deepEqual(
+    s.effects.map((e) => e.kind),
+    ["ready"],
+  );
+});
+
+test("no live route, automatic submission, private upgrade or authority inferred from draft and review", (ctx) => {
+  const { s, host, dest, issue, advance, job, cutover, grantAction } =
+    fixture(ctx);
+  assert.throws(
+    () =>
+      integrate(
+        s.q,
+        { ...dest, draft: false },
+        host.api,
+        job,
+        "digest",
+        () => true,
+        Date.now(),
+        { mode: "managed" },
+      ),
+    /operator squash/,
+  );
+  assert.throws(
+    () => admit(s.q, assignment(issue, base), "operator"),
+    /draft assignment/,
+  );
+  assert.equal(
+    admitDraft(s.q, issue, base, publisher, () => true),
+    job,
+  );
+  assert.equal(
+    s.q.db
+      .prepare(
+        "SELECT count(*) n FROM jobs WHERE json_extract(task,'$.kind')='build'",
+      )
+      .get()?.n,
+    1,
+  );
+  save(
+    s.q,
+    "approved:" + job,
+    [head, base, digest("dashboard edits")].join(":"),
+  );
+  assert.throws(advance, /operator decision/);
+  const permission = grantAction();
+  const valid = { ...permission };
+  for (const change of [
+    { actor: 1 },
+    { source: "github" },
+    { action: "operator-squash" },
+    { version: digest("old") },
+    { expires: 1 },
+  ]) {
+    Object.assign(permission, valid, change);
+    assert.throws(advance, /unauthorized/);
+  }
+  Object.assign(permission, valid);
+  host.cutover = () => undefined;
+  assert.throws(advance, /cutover/);
+  for (const change of [
+    { operator: 0 },
+    { repository: 1 },
+    { branch: "other" },
+    { automaticApproval: true },
+    { mode: "native" },
+    { expires: 1 },
+    ...Object.keys(cutover.evidence).map((k) => ({
+      evidence: { ...cutover.evidence, [k]: "" },
+    })),
+  ]) {
+    host.cutover = () => Object.assign({ ...cutover }, change);
+    assert.throws(advance, /cutover/);
+  }
+  host.cutover = () => ({ ...cutover, release: "f".repeat(40) });
+  assert.throws(advance, /unauthorized/);
+  assert.equal(s.effects.length, 0);
+});
+
+test("strict effective protection, installation and the exact combined Linux and Windows workflow are mandatory", (ctx) => {
+  const { s, remote: r, advance, host, grantAction } = fixture(ctx);
+  grantAction();
+  const guards = host.guards;
+  host.guards = () => {
+    throw Error("protection drift");
+  };
+  assert.throws(advance, /drift/);
+  host.guards = guards;
+  host.publisherApp = () => ({ ...publisher, installationId: 3 });
+  assert.throws(advance, /publisher/);
+  host.publisherApp = () => publisher;
+  const prepare = host.api.prepareWrite!;
+  delete host.api.prepareWrite;
+  assert.throws(advance, /App preflight/);
+  host.api.prepareWrite = prepare;
+  r.rules.strict_required_status_checks_policy = false;
+  assert.throws(advance, /strict/);
+  r.rules.strict_required_status_checks_policy = true;
+  for (const check of r.runs) {
+    check.conclusion = "failure";
+    assert.throws(advance, /combined candidate/);
+    check.conclusion = "success";
+    check.app.id = 1;
+    assert.throws(advance, /combined candidate/);
+    check.app.id = 15368;
+    check.head_sha = base;
+    assert.throws(advance, /combined candidate/);
+    check.head_sha = head;
+    r.runs.push({ ...check });
+    assert.throws(advance, /combined candidate/);
+    r.runs.pop();
+  }
+  r.jobs[0]!.run_attempt = 2;
+  assert.throws(advance, /platform check/);
+  r.jobs[0]!.run_attempt = 1;
+  r.run.workflow_id++;
+  assert.throws(advance, /workflow/);
+  r.run.workflow_id--;
+  r.run.event = "push";
+  assert.throws(advance, /workflow/);
+  r.run.event = "pull_request";
+  const linked = r.run.pull_requests[0]!;
+  for (const change of [
+    { number: 34 },
+    { base: { ...linked.base, ref: "other" } },
+    { base: { ...linked.base, sha: landed } },
+    { base: { ...linked.base, repo: { ...repo, id: 1 } } },
+    { head: { ...linked.head, sha: landed } },
+    { head: { ...linked.head, ref: "other" } },
+    { head: { ...linked.head, repo: { ...repo, id: 1 } } },
+  ]) {
+    r.run.pull_requests = [{ ...linked, ...change }];
+    assert.throws(advance, /workflow/);
+  }
+  r.run.pull_requests = [];
+  assert.throws(advance, /workflow/);
+  r.run.pull_requests = [linked, linked];
+  assert.throws(advance, /workflow/);
+  r.run.pull_requests = [linked];
+  r.jobs[1]!.id = 7;
+  assert.throws(advance, /platform check/);
+  assert.equal(s.effects.length, 0);
+});
+
+test("missing or changed approval, specialist evidence, sealed bytes and verification block promotion", (ctx) => {
+  const { s, job, host, advance, grantAction } = fixture(ctx);
+  grantAction();
+  const inspect = host.inspect;
+  host.inspect = (t) => ({ ...inspect(t), patch: "different" });
+  assert.throws(advance, /candidate changed/);
+  host.inspect = inspect;
+  for (const sql of [
+    "DELETE FROM controls WHERE name GLOB 'directed-reviewed:*'",
+    "DELETE FROM controls WHERE name GLOB 'review-round:*:review'",
+    "DELETE FROM controls WHERE name GLOB 'review-input:*'",
+    "UPDATE controls SET value=json_set(value,'$.pin.base','old') WHERE name GLOB 'review-round:*:panel'",
+    "UPDATE controls SET value=json_set(value,'$.inputs[0].verdict','changes') WHERE name GLOB 'review-round:*:review'",
+    "UPDATE jobs SET status='held' WHERE id LIKE '%-review'",
+    "DELETE FROM revisions",
+    "DELETE FROM controls WHERE name GLOB 'draft-proof:*'",
+    "DELETE FROM controls WHERE name GLOB 'intent:*'",
+    "DELETE FROM controls WHERE name GLOB 'export:*'",
+    "UPDATE deliveries SET tree=head",
+    "INSERT INTO integrations VALUES('" +
+      job +
+      "','previous','digest','diagnostic')",
+  ]) {
+    // The local gate must reject before any simulated remote calls.
+    s.q.db.exec("SAVEPOINT corrupt;" + sql);
+    try {
+      assert.throws(
+        advance,
+        /review|verification|approval|specialist|revision|permission|restricted/i,
+        sql,
+      );
+    } finally {
+      s.q.db.exec("ROLLBACK TO corrupt; RELEASE corrupt");
+    }
+  }
+  assert.equal(s.effects.length, 0);
+});
+
+test("moved base, conflicts, competing PRs, late feedback and superseded evidence preserve the branch and other work", async (ctx) => {
+  const {
+    s,
+    remote: r,
+    issue,
+    host,
+    t,
+    job,
+    grantAction,
+    advance,
+  } = fixture(ctx);
+  grantAction();
+  r.tip = "f".repeat(40);
+  assert.throws(advance, /Main advanced/);
+  r.tip = base;
+  r.p.head.sha = "f".repeat(40);
+  assert.throws(advance, /ownership/);
+  r.p.head.sha = head;
+  issue.body += "changed";
+  assert.throws(advance, /Issue/);
+  issue.body = issue.body.slice(0, -7);
+  const pulls = host.openPulls;
+  host.openPulls = (project) => [
+    ...pulls(project),
+    {
+      number: 55,
+      title: "Another PR",
+      body: "Fixes #7",
+      headRefName: "competing",
+    },
+  ];
+  assert.throws(advance, /competing/);
+  host.openPulls = pulls;
+  let reads = 0;
+  r.beforeRead = (path) => {
+    if (path === "pulls/33" && ++reads === 2) {
+      r.p.comments = 1;
+      r.comments.push({
+        id: 22,
+        user,
+        body: "Please inspect this.",
+        created_at: new Date().toISOString(),
+      });
+    }
+  };
+  assert.throws(advance, /feedback/);
+  r.comments = [];
+  r.p.comments = 0;
+  r.beforeRead = () => {};
+  r.p.mergeable = false;
+  r.p.mergeable_state = "dirty";
+  assert.throws(advance, /mergeability/);
+  assert.equal(flow(s.q, t)?.stage, "held");
+  assert.equal(flow(s.q, t)?.head, head);
+  assert.equal(entry(s.q, project), undefined);
+  s.q.add({
+    id: "unrelated",
+    project: "tactus",
+    base,
+    kind: "audit",
+    priority: 1,
+    paths: [],
+    objective: "Inspect the API contract.",
+  });
+  s.reply("unrelated", "complete");
+  assert.equal(await s.workers(1), "unrelated complete");
+  assert.deepEqual(
+    s.effects.map((e) => e.kind),
+    ["worker"],
+  );
+  assert.equal(control(s.q, "protected-ready:" + job), undefined);
+});
+
+test("recheck restrictions and permissions at reservation, including after readiness", (ctx) => {
+  const { s, job, host, advance, grantAction, remote } = fixture(ctx);
+  const ready = grantAction();
+  for (const key of [
+    "freeze",
+    "ambiguous",
+    "feedback",
+    "veto",
+    "single",
+    "rejected",
+    "local",
+    "review-hold",
+    "ci-stop",
+  ]) {
+    save(s.q, key + ":" + job, JSON.stringify({ head }));
+    assert.throws(advance, /restricted/);
+    s.q.db.prepare("DELETE FROM controls WHERE name=?").run(key + ":" + job);
+  }
+  host.current = () => (s.q.db.isTransaction ? undefined : ready);
+  assert.throws(advance, /unauthorized/);
+  assert.equal(s.effects.length, 0);
+  host.current = () => ready;
+  assert.equal(advance(), "ready");
+  const merge = grantAction();
+  host.current = () => merge;
+  remote.runs[0]!.conclusion = "failure";
+  assert.throws(advance, /combined candidate/);
+  remote.runs[0]!.conclusion = "success";
+  remote.beforeRead = (path) => {
+    if (path === "rules/branches/main") save(s.q, "freeze:" + job, "yes");
+  };
+  assert.throws(advance, /restricted/);
+  assert.equal(entry(s.q, project), undefined);
+  assert.deepEqual(
+    s.effects.map((e) => e.kind),
+    ["ready"],
+  );
+});
+
+test("interrupted readiness requires terminal evidence, fences late dispatch and spends a fresh decision", (ctx) => {
+  const { s, t, job, host, remote, grantAction, advance, offer } = fixture(ctx);
+  const first = grantAction();
+  const { dispatch, settle } = host.readiness;
+  let delayed: (() => unknown) | undefined;
+  host.readiness.dispatch = (pin, body) => {
+    assert.ok(control(s.q, "protected-ready:" + job));
+    delayed = () => dispatch(pin, body);
+    throw Error("crash before dispatch");
+  };
+  assert.throws(advance, /crash before dispatch/);
+  s.restart();
+  host.readiness.dispatch = dispatch;
+  host.readiness.settle = () => "unknown";
+  assert.throws(advance, /unresolved/);
+  assert.throws(offer, /Reconcile/);
+  assert.ok(control(s.q, "protected-ready:" + job));
+  assert.equal(remote.p.draft, true);
+  host.readiness.settle = settle;
+  assert.equal(advance(), "not-applied");
+  assert.equal(control(s.q, "protected-ready:" + job), undefined);
+  assert.ok(control(s.q, "protected-decision:" + first.id));
+  assert.equal(control(s.q, "draft:" + job), "yes");
+  assert.equal(flow(s.q, t)?.stage, "held");
+  assert.throws(() => delayed!(), /fenced/);
+  assert.notEqual(offer().version, first.version);
+  assert.throws(advance, /unauthorized/);
+  first.id = "stale-new-id";
+  assert.throws(advance, /unauthorized/);
+  const next = grantAction();
+  assert.throws(advance, /reused/);
+  assert.equal(s.effects.length, 0);
+  next.id = "fresh-readiness";
+  assert.equal(advance(), "ready");
+  assert.equal(entry(s.q, project), undefined);
+  assert.deepEqual(
+    s.effects.map((e) => e.kind),
+    ["ready"],
+  );
+});
+
+test("definitive readiness rejection permits a separately authorized retry after restart", (ctx) => {
+  const { s, remote, grantAction, advance, offer } = fixture(ctx);
+  const first = grantAction();
+  remote.reject = true;
+  assert.throws(advance, /Conditional readiness rejected/);
+  s.restart();
+  remote.reject = false;
+  assert.equal(advance(), "not-applied");
+  assert.equal(remote.p.draft, true);
+  assert.notEqual(offer().version, first.version);
+  assert.throws(advance, /unauthorized/);
+  assert.equal(s.effects.length, 0);
+  grantAction().id = "after-rejection";
+  assert.equal(advance(), "ready");
+  assert.deepEqual(
+    s.effects.map((e) => e.kind),
+    ["ready"],
+  );
+});
+
+test("conditional readiness rejects head movement at mutation time without changing the replacement revision", (ctx) => {
+  const { s, t, job, remote, grantAction, advance, offer } = fixture(ctx);
+  grantAction();
+  remote.beforeApply = () => {
+    assert.ok(control(s.q, "protected-ready:" + job));
+    remote.p.head.sha = "f".repeat(40);
+  };
+  assert.throws(advance, /Conditional readiness rejected/);
+  assert.equal(remote.p.draft, true);
+  assert.equal(s.effects.length, 0);
+  s.restart();
+  assert.throws(advance, /ownership/);
+  assert.throws(offer, /Reconcile/);
+  assert.equal(flow(s.q, t)?.stage, "held");
+  assert.equal(control(s.q, "draft:" + job), "yes");
+  assert.equal(entry(s.q, project), undefined);
+  assert.equal(s.effects.length, 0);
+});
+
+test("readiness cannot fall back to an ordinary GitHub mutation", (ctx) => {
+  const { s, job, host, grantAction, advance } = fixture(ctx);
+  grantAction();
+  Reflect.deleteProperty(host, "readiness");
+  assert.throws(advance, /conditional readiness provider/);
+  assert.equal(control(s.q, "protected-ready:" + job), undefined);
+  assert.equal(s.effects.length, 0);
+});
