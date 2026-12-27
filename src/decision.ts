@@ -99,6 +99,8 @@ function project(
         ["veto", "rejected", "review-hold"].includes(r),
       )
     : [];
+  const writeHead =
+    input.noticeHead === undefined ? target.deliveryHead : input.noticeHead;
   if (uncertain || safetyHolds.length)
     block(
       "reconcile",
@@ -106,7 +108,7 @@ function project(
       externalMerge
         ? [
             uncertain &&
-              `Check GitHub for the pending write on PR #${target.pr}, including reviews and comments on ${target.deliveryHead}. Match the publisher, revision and content or record an explicit operator decision. Do not replay the write.`,
+              `Check GitHub for the pending write on PR #${target.pr}, including reviews and comments${writeHead ? " on " + writeHead : " across revisions because the reserved head is unknown"}. Match the publisher, revision and content or record an explicit operator decision. Do not replay the write.`,
             safetyHolds.length > 0 &&
               `Inspect the independent evidence for ${safetyHolds.join(", ")}. The external merge leaves these restrictions in force.`,
           ]

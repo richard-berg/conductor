@@ -4,7 +4,8 @@ import { author, operator } from "./identity.ts";
 import { branch, spec } from "./registry.ts";
 import { identities } from "./repository-identity.ts";
 import { recoveryRestrictions } from "./recovery-restrictions.ts";
-import { projects, type Project } from "./policy.ts";
+import { projects, type Project, type Task } from "./policy.ts";
+import { refreshed } from "./reconcile.ts";
 import type { Queue } from "./state.ts";
 
 type Handoff = {
@@ -68,7 +69,7 @@ type Observation =
         "changed" | "unavailable" | "conflict" | "draft" | "open" | "check PR";
     };
 
-function oid(value: unknown): value is string {
+export function oid(value: unknown): value is string {
   return typeof value === "string" && /^(?!0{40}$)[a-f0-9]{40}$/.test(value);
 }
 function mergeTimestamp(value: string | null, now: number) {
@@ -179,22 +180,72 @@ const selection = `SELECT d.root,d.job,d.project,d.pr,d.branch,d.head,d.tree,d.d
  EXISTS(SELECT 1 FROM revisions v WHERE v.root=d.root AND v.job=d.job AND v.pr=d.pr AND v.head=d.head AND v.tree=d.tree) AS recorded
  FROM deliveries d LEFT JOIN pull_status s ON d.job=s.job`;
 
+type Binding = {
+  root: string;
+  project: string;
+  job: string;
+  head: string | null;
+  tree: string | null;
+  pr: number | null;
+  digest: string | null;
+};
+
+export function publishedRevision(q: Queue, d: Binding) {
+  if (!oid(d.head) || !oid(d.tree) || !d.pr) return;
+  return q.db
+    .prepare(
+      `SELECT v.job,v.base,v.created FROM revisions v JOIN jobs j ON j.id=v.job
+       WHERE v.root=? AND v.head=? AND v.tree=? AND v.pr=? AND j.project=?
+       AND v.base=json_extract(j.task,'$.base')`,
+    )
+    .get(d.root, d.head, d.tree, d.pr, d.project) as
+    { job: string; base: string; created: number } | undefined;
+}
+
+// An unchanged rereview leaves the published revision on its original job.
+// Require every hop to be the host's refresh of the same head and patch.
+export function unchangedRereview(q: Queue, d: Binding, original: string) {
+  if (!d.digest || !/^[0-9a-f]{64}$/.test(d.digest) || d.job === original)
+    return false;
+  const link = q.db.prepare(`
+    SELECT j.task, p.task AS prior, p.id FROM integrations i
+    JOIN jobs j ON j.id=i.job AND j.project=?
+    JOIN jobs p ON p.id=i.previous AND p.project=j.project
+    JOIN controls c ON c.name='rereview:'||p.id AND c.value=?
+    WHERE i.job=? AND i.mode='replay' AND i.digest=?`);
+  let job = d.job;
+  // refreshed requires a strictly increasing, bounded generation.
+  while (job !== original) {
+    const row = link.get(d.project, d.head, job, d.digest);
+    if (!row) return false;
+    try {
+      const prior: Task = JSON.parse(String(row.prior));
+      const next: Task = JSON.parse(String(row.task));
+      if (
+        prior.id !== row.id ||
+        !oid(prior.base) ||
+        prior.project !== d.project ||
+        next.id !== job ||
+        !isDeepStrictEqual(next, refreshed(prior, next.base, true))
+      )
+        return false;
+      job = prior.id;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
 function boundCandidate(q: Queue, d: Delivery) {
+  const revision = publishedRevision(q, d);
+  if (revision)
+    return revision.job === d.job || unchangedRereview(q, d, revision.job);
   // Legacy manual handoffs predate revision tracking. A historical request
   // must never override a conflicting revision or a different attempt.
-  if (!d.recorded)
-    return (
-      d.manual &&
-      !q.db.prepare("SELECT 1 FROM revisions WHERE root=?").get(d.root)
-    );
   return (
-    oid(d.tree) &&
-    q.db
-      .prepare(
-        `SELECT 1 FROM revisions v JOIN jobs j ON j.id=v.job
-    WHERE v.root=? AND v.head=? AND j.project=? AND v.base=json_extract(j.task,'$.base')`,
-      )
-      .get(d.root, d.head, d.project)
+    d.manual &&
+    !q.db.prepare("SELECT 1 FROM revisions WHERE root=?").get(d.root)
   );
 }
 

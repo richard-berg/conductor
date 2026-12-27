@@ -61,16 +61,27 @@ function pendingView(db: DatabaseSync) {
       url(repo, detail + " https://github.com/"),
     ),
   );
+  // holdConflict joins scoped paths with ", ". Keep the URL comparison
+  // literal and reject other prose between the prefix and the PR link.
+  const conflict = "Merge conflict with main in ";
+  const link = "instr(n.detail,' https://github.com/')";
+  const files = `substr(n.detail,${conflict.length + 1},${link}-${conflict.length + 1})`;
+  const links = [personal, active].map((repo) =>
+    url(repo, " https://github.com/"),
+  );
   return `CREATE VIEW pending_notices AS
     SELECT n.id,n.job,CASE WHEN d.job IS NULL THEN n.detail ELSE ${url(active)} END AS detail,
            n.time,n.seen,n.notified
     FROM notices n LEFT JOIN deliveries d ON d.job=n.job
       AND (n.detail IN (${url(personal)},${url(active)})
-        OR (d.stage='superseded' AND n.detail IN (
+        OR (d.stage='superseded' AND (n.detail IN (
           'PR identity or reviewed head changed. Inspect PR #'||d.pr,
           'PR #'||d.pr||' reopened for manual review',
           'PR #'||d.pr||' closed without merge',
-          ${obsolete.join(",")})))
+          ${obsolete.join(",")})
+          OR (n.detail GLOB '${conflict}?*' AND ${link}>${conflict.length + 1}
+            AND substr(n.detail,${link}) IN (${links.join(",")})
+            AND replace(${files},', ','/') NOT GLOB '*[^a-zA-Z0-9_./@+-]*'))))
     WHERE n.seen=0 AND (d.job IS NULL OR d.stage NOT IN ('merged','closed','superseded'))`;
 }
 

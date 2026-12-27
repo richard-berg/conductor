@@ -1,11 +1,19 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { decision } from "../src/decision.ts";
-import { advance, control, queueNotice, save } from "../src/delivery.ts";
+import {
+  advance,
+  control,
+  flow,
+  holdConflict,
+  queueNotice,
+  save,
+} from "../src/delivery.ts";
 import { reconcileHandoffs } from "../src/handoffs.ts";
 import { operator } from "../src/identity.ts";
 import { inbox } from "../src/inbox.ts";
 import type { Task } from "../src/policy.ts";
+import { refreshed } from "../src/reconcile.ts";
 import { summary } from "../src/report.ts";
 import { scenario } from "./scenario.ts";
 
@@ -251,6 +259,102 @@ test("a stale approval request cannot override a conflicting revision", (t) => {
   assert.ok(pending().includes(request));
 });
 
+function rereview(
+  q: ReturnType<typeof fixture>["q"],
+  previous = task,
+  base = previous.base,
+) {
+  const next = refreshed(previous, base, true);
+  save(q, "rereview:" + previous.id, original);
+  q.add(next);
+  q.db.prepare("UPDATE jobs SET status='held' WHERE id=?").run(next.id);
+  q.db
+    .prepare("INSERT INTO integrations VALUES(?,?,?,'replay')")
+    .run(next.id, previous.id, patch);
+  q.db.prepare("UPDATE deliveries SET job=?").run(next.id);
+  return next;
+}
+
+test("unchanged rereviews retire the delivery with the original published candidate", (t) => {
+  const { s, q, poll, delivery } = fixture(t);
+  const next = rereview(q, rereview(q), "2".repeat(40));
+  save(q, "approved:" + root, [original, next.base, patch].join(":"));
+  const before = q.db.prepare("SELECT * FROM revisions").all();
+  assert.equal(poll().resolved, 1);
+  assert.equal(delivery().stage, "superseded");
+  assert.equal(delivery().job, next.id);
+  s.restart();
+  assert.deepEqual(s.q.db.prepare("SELECT * FROM revisions").all(), before);
+  const view = decision(s.q, root, context, s.now)!;
+  assert.equal(view.candidate.head, original);
+  assert.equal(view.candidate.tree, tree);
+  assert.equal(view.candidate.base, task.base);
+  assert.equal(view.candidate.patch, patch);
+  assert.equal(view.replaySource?.attempt, job);
+  assert.equal(view.approval, false);
+  assert.equal(view.externalMerge?.head, revised);
+});
+
+test("a failed, unrelated or mismatched replay cannot retire a recorded revision", (t) => {
+  for (const change of [
+    "UPDATE deliveries SET digest=NULL",
+    "UPDATE integrations SET mode='conflict'",
+    "UPDATE integrations SET previous=job",
+    "UPDATE integrations SET digest=lower(hex(zeroblob(32)))",
+    "UPDATE controls SET value='other' WHERE name LIKE 'rereview:%'",
+    "UPDATE revisions SET tree=head",
+    "UPDATE revisions SET pr=pr+1",
+    "UPDATE revisions SET base=head",
+    "UPDATE jobs SET project='tactus' WHERE id='repair'",
+    "UPDATE jobs SET task=json_set(task,'$.objective','unrelated') WHERE id='repair'",
+  ]) {
+    const { q, poll, delivery } = fixture(t);
+    const next = rereview(q);
+    q.notice(next.id, request);
+    q.db.exec(change);
+    assert.equal(poll().resolved, 0, change);
+    assert.equal(delivery().stage, "held");
+  }
+});
+
+test("reconciliation follows the reserved notice head across a repair and supersession", async (t) => {
+  const { s, q, poll } = fixture(t);
+  const prior = "1".repeat(40);
+  const reservation = JSON.stringify({
+    head: prior,
+    action: "approve",
+    receipts: ["private receipt"],
+  });
+  save(q, "ambiguous-notice:" + root, reservation);
+  assert.equal(poll().resolved, 1);
+  s.restart();
+  const row = (await inbox(s.q, context, s.now))[0]!;
+  assert.equal(row.category, "Investigate");
+  assert.ok(row.next.action.includes(prior));
+  assert.ok(!row.next.action.includes(original));
+  assert.ok(!JSON.stringify(row).includes("private receipt"));
+  assert.equal(control(s.q, "ambiguous-notice:" + root), reservation);
+});
+
+test("supersession retires only the exact conflict notices for this PR", (t) => {
+  const { q, poll, pending } = fixture(t);
+  const conflict = "Merge conflict with main in src/a.ts, test/a.test.ts";
+  const alerts = [
+    conflict + url + "0",
+    conflict + " needs investigation" + url,
+    "Check this " + conflict + url,
+    "Merge conflict with main in " + url,
+  ];
+  for (const detail of alerts) q.notice(job, detail);
+  for (const files of [["src/a.ts"], ["src/a.ts", "test/a.test.ts"]]) {
+    q.db.exec("UPDATE deliveries SET stage='replaying'");
+    holdConflict(q, flow(q, task)!, files);
+  }
+  assert.equal(pending().length, alerts.length + 2);
+  assert.equal(poll().resolved, 1);
+  assert.deepEqual(pending(), alerts);
+});
+
 test("retiring an unsent approval preserves command receipts and an independent veto", async (t) => {
   const { s, q, poll } = fixture(t);
   const notice = { head: original, receipts: ["Operator command rejected"] };
@@ -295,6 +399,10 @@ for (const marker of [
       const row = (await inbox(s.q, context, s.now))[0]!;
       assert.equal(row.category, "Investigate");
       assert.match(row.next.action, /reviews and comments/);
+      if (marker === "ambiguous-notice:" + root) {
+        assert.match(row.next.action, /reserved head is unknown/);
+        assert.ok(!row.next.action.includes(original));
+      } else assert.ok(row.next.action.includes(original));
       assert.match(row.next.action, /Do not replay/);
       assert.match(JSON.stringify(row.evidence), new RegExp(revised));
       assert.equal(poll().checked, 0);

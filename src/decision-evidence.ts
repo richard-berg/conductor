@@ -10,6 +10,7 @@ import { discoveryAllowed } from "./scope.ts";
 import { reviewRecords } from "./review-history.ts";
 import { ceiling } from "./repair-budget.ts";
 import { operator } from "./identity.ts";
+import { oid, publishedRevision, unchangedRereview } from "./handoffs.ts";
 
 type Delivery = {
   root: string;
@@ -280,25 +281,30 @@ export function evidence(q: Queue, root: string, now: number) {
           )
           .get(id, d.pr, d.head)
       : undefined;
-  if (
+  // A notice reservation can outlive a repair. Expose only its head, never
+  // the private receipts. A damaged reservation still requires inspection.
+  const notice =
     externalMerge &&
-    has("ambiguous-notice:" + root) &&
-    !restrictions.includes("ambiguous")
-  )
-    restrictions.push("ambiguous");
-  const revision =
-    d?.head &&
-    d.tree &&
-    d.pr &&
-    [d.head, d.tree].every((v) => /^[0-9a-f]{40}$/.test(v)) &&
     q.db
       .prepare(
-        `SELECT v.job,v.base,v.created FROM revisions v JOIN jobs j ON j.id=v.job
-         WHERE v.root=? AND v.head=? AND v.tree=? AND v.pr=? AND j.project=?
-         AND v.base=json_extract(j.task,'$.base')`,
+        "SELECT CASE WHEN json_valid(value) THEN json_extract(value,'$.head') END AS head FROM controls WHERE name=?",
       )
-      .get(root, d.head, d.tree, d.pr, project);
+      .get("ambiguous-notice:" + root);
+  if (notice && !restrictions.includes("ambiguous"))
+    restrictions.push("ambiguous");
+  const noticeHead = !notice
+    ? undefined
+    : oid(notice.head)
+      ? notice.head
+      : null;
+  const revision = d && publishedRevision(q, d);
   const recorded = !!revision && revision.job === id && revision.base === base;
+  // Only show a prior candidate as history after supersession. It cannot
+  // establish approval or a verified closure for the rereview job.
+  const prior =
+    externalMerge && revision && d && unchangedRereview(q, d, revision.job)
+      ? revision
+      : undefined;
   const observedClosed = !!(
     recorded &&
     revision &&
@@ -313,26 +319,27 @@ export function evidence(q: Queue, root: string, now: number) {
   );
   // A failed refresh retains the original published head in deliveries.
   // Do not pair that head with the new attempt's base or grant approval.
-  const replay =
-    revision &&
-    !recorded &&
-    d?.stage === "held" &&
-    !d.digest &&
-    q.db
-      .prepare(
-        "SELECT digest FROM integrations WHERE job=? AND previous=? AND mode='replay'",
-      )
-      .get(id, revision.job!);
+  const replayPatch = prior
+    ? d?.digest
+    : revision &&
+      !recorded &&
+      d?.stage === "held" &&
+      !d.digest &&
+      q.db
+        .prepare(
+          "SELECT digest FROM integrations WHERE job=? AND previous=? AND mode='replay'",
+        )
+        .get(id, revision.job)?.digest;
   const replaySource =
-    replay &&
-    typeof replay.digest === "string" &&
-    /^[0-9a-f]{64}$/.test(replay.digest)
+    revision &&
+    typeof replayPatch === "string" &&
+    /^[0-9a-f]{64}$/.test(replayPatch)
       ? {
           attempt: revision.job,
           base: revision.base,
           head: d?.head,
           tree: d?.tree,
-          patch: replay.digest,
+          patch: replayPatch,
         }
       : null;
   let exported: string | null = null;
@@ -352,16 +359,16 @@ export function evidence(q: Queue, root: string, now: number) {
       restrictions.push("export-mismatch");
   }
   const candidate = {
-    base,
-    head: recorded ? target.deliveryHead : null,
-    tree: recorded ? target.deliveryTree : null,
+    base: prior?.base ?? base,
+    head: recorded || prior ? target.deliveryHead : null,
+    tree: recorded || prior ? target.deliveryTree : null,
     patch: restrictions.includes("partial-legacy")
       ? null
       : d?.digest && /^[0-9a-f]{64}$/.test(d.digest)
         ? d.digest
         : exported,
     exported,
-    recorded,
+    recorded: recorded || !!prior,
     bytes: "not inspected",
   };
   const human = requiresHuman(q, t, root);
@@ -424,6 +431,7 @@ export function evidence(q: Queue, root: string, now: number) {
     receipts,
     pull,
     externalMerge,
+    noticeHead,
     restrictions,
     recovery: recovery(q, t, now),
     // Exact worker outcomes from reverify and verify. An export alone
