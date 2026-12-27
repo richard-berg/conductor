@@ -5,7 +5,7 @@ import { author } from "./identity.ts";
 import { spec, projects } from "./registry.ts";
 import { observe } from "./handoffs.ts";
 import { inventory, type Item } from "./inventory.ts";
-import { prerequisites } from "./prerequisites.ts";
+import { prerequisites, linkedWork } from "./prerequisites.ts";
 import { digest } from "./publisher.ts";
 
 type Pull = {
@@ -189,14 +189,20 @@ export function evidence(
             ? run("git", ["show", tip + ":" + path], repo)
             : undefined,
         () => false,
+        {
+          files: [...files].filter((p): p is string => !!p),
+          linked: linkedWork({ project: item.project, base: tip }, folder),
+        },
       );
       inputs = declared.has("homelab")
         ? "external measurement"
-        : [...declared.values()].some((s) => s.includes("loadable offline"))
-          ? "offline image check required"
-          : declared.size
-            ? "missing input"
-            : "no declared wait";
+        : [...declared.values()].some((s) => /uncertain/i.test(s))
+          ? "uncertain input"
+          : [...declared.values()].some((s) => s.includes("loadable offline"))
+            ? "offline image check required"
+            : declared.size
+              ? "missing input"
+              : "no declared wait";
     } catch {
       /* Never fetch or start an image from a preview. */
     }
@@ -353,7 +359,9 @@ export function proposal(item: Item, remote: Evidence = { state: "unknown" }) {
     item.origin === "issue" &&
     item.request &&
     !item.delivery?.pr &&
-    !["missing input", "external measurement"].includes(remote.inputs ?? "")
+    !["missing input", "uncertain input", "external measurement"].includes(
+      remote.inputs ?? "",
+    )
   )
     return plan(
       "recheck",
@@ -369,7 +377,9 @@ export function proposal(item: Item, remote: Evidence = { state: "unknown" }) {
   )
     return plan(
       "prerequisite",
-      remote.inputs === "missing input" ? "engineering" : "operator",
+      remote.inputs === "missing input" || remote.inputs === "uncertain input"
+        ? "engineering"
+        : "operator",
       "Recheck " + (remote.inputs ?? "approved inputs and offline image"),
       "prerequisites",
     );

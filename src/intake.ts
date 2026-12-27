@@ -23,7 +23,7 @@ import {
   type Task,
 } from "./policy.ts";
 import type { Queue } from "./state.ts";
-import { offlineLoad, prerequisites } from "./prerequisites.ts";
+import { offlineLoad, prerequisites, linkedWork } from "./prerequisites.ts";
 import { imageReady } from "./linux.ts";
 
 export const intakeFlag = join(data, "board-builds");
@@ -413,12 +413,17 @@ export function refreshBrief(q: Queue, t: Task) {
 }
 // Only reuse a reviewed build's image for identical frozen install inputs.
 // The isolated engine also requires an unchanged Testcontainers setup and local database pin.
-export function prepare(q: Queue, t: Task, live: boolean) {
+export function prepare(
+  q: Queue,
+  t: Task,
+  live: boolean,
+  observed?: Map<string, string>,
+) {
   const { project, base } = t;
   const tree = treeAt(project, base);
   const invalid = scopeError(t, tree);
   if (invalid) return invalid;
-  return prepareImage(q, t, tree, live);
+  return prepareImage(q, t, tree, live, observed);
 }
 export function scopeError(t: Task, tree: string) {
   if (!t.work && tree.includes("\tspecs/" + t.issue + "/"))
@@ -548,30 +553,44 @@ export function approveImage(q: Queue, project: Project, base: string) {
   return key;
 }
 export function prerequisiteWait(...args: Parameters<typeof prerequisites>) {
-  const waits = prerequisites(...args);
+  return waitSummary(prerequisites(...args));
+}
+function waitSummary(
+  waits: Map<string, string>,
+  observed?: Map<string, string>,
+) {
+  if (observed) for (const [k, v] of waits) observed.set(k, v);
   if (waits.size)
     return "Prerequisite • " + [...waits.values()].join(" ").slice(0, 600);
 }
-function prepareImage(q: Queue, t: Task, tree: string, live: boolean) {
+function prepareImage(
+  q: Queue,
+  t: Task,
+  tree: string,
+  live: boolean,
+  observed?: Map<string, string>,
+) {
   const { project, base } = t;
   const cache = new Map<string, string>();
+  const paths = new Set(
+    tree
+      .split("\0")
+      .filter((e) => e.startsWith("100644 blob "))
+      .map((e) => e.split("\t")[1]!),
+  );
+  const inputs = { files: [...paths], linked: linkedWork(t) };
   const read = (path: string) => {
     if (!cache.has(path)) {
-      if (
-        !tree
-          .split("\0")
-          .some(
-            (entry) =>
-              entry.startsWith("100644 blob ") && entry.endsWith("\t" + path),
-          )
-      )
-        return;
+      if (!paths.has(path)) return;
       cache.set(path, git(project, "show", base + ":" + path));
     }
     return cache.get(path);
   };
   try {
-    const wait = prerequisiteWait(t, read);
+    const wait = waitSummary(
+      prerequisites(t, read, undefined, inputs),
+      observed,
+    );
     if (wait) return wait;
   } catch {
     return "Prerequisite • Engineering must inspect uncertain dependency inputs.";
@@ -587,8 +606,14 @@ function prepareImage(q: Queue, t: Task, tree: string, live: boolean) {
   )
     return "reviewed image identity changed";
   if (live) {
-    const wait = prerequisiteWait(t, read, (dir, name) =>
-      offlineLoad(expected.id, dir, name),
+    const wait = waitSummary(
+      prerequisites(
+        t,
+        read,
+        (dir, name) => offlineLoad(expected.id, dir, name),
+        inputs,
+      ),
+      observed,
     );
     if (wait) return wait;
   }
@@ -643,7 +668,11 @@ export function heldIssues(
 export function recordIntake(
   q: Queue,
   project: Project,
-  rows: { issue?: number; decision: string }[],
+  rows: {
+    issue?: number;
+    decision: string;
+    prerequisites?: [string, string][];
+  }[],
   now = Date.now(),
   board: ReturnType<typeof boardQueue> = [],
   historical: ReturnType<typeof heldIssues> = [],
@@ -653,20 +682,35 @@ export function recordIntake(
   const prev = old ? JSON.parse(String(old.value)) : undefined;
   // A shared prerequisite has one project-level entry, with every
   // dependent still visible in the issue scan.
-  const waits = new Map<string, number[]>();
+  const waits = new Map<string, { ids: Set<number>; reasons: Set<string> }>();
   const details: string[] = [];
   for (const r of rows) {
     if (r.issue && r.decision.startsWith("Prerequisite • ")) {
-      const ids = waits.get(r.decision) ?? [];
-      ids.push(r.issue);
-      waits.set(r.decision, ids);
+      for (const [key, detail] of r.prerequisites?.length
+        ? r.prerequisites
+        : [[r.decision, r.decision.slice("Prerequisite • ".length)] as const]) {
+        const group = waits.get(key) ?? {
+          ids: new Set<number>(),
+          reasons: new Set<string>(),
+        };
+        group.ids.add(r.issue);
+        group.reasons.add(detail);
+        waits.set(key, group);
+      }
     } else
       details.push(
         "Intake " + (r.issue ? "#" + r.issue + " " : "") + r.decision,
       );
   }
-  for (const [wait, ids] of waits)
-    details.push("Intake #" + ids.join(", #") + " " + wait);
+  for (const [, group] of [...waits].sort(([a], [b]) => a.localeCompare(b))) {
+    const ids = [...group.ids].sort((a, b) => a - b);
+    details.push(
+      "Intake #" +
+        ids.join(", #") +
+        " Prerequisite • " +
+        [...group.reasons].sort().join(" "),
+    );
+  }
   const scan = observation(board, rows, now, prev?.scan);
   for (const item of historical)
     scan.items.push({
@@ -704,6 +748,7 @@ export function intake(q: Queue, active?: () => boolean) {
     issue?: number;
     decision: string;
     paths?: string[];
+    prerequisites?: [string, string][];
     base?: string;
   }[] = [];
   for (const project of Object.keys(projects) as Project[]) {
@@ -767,13 +812,21 @@ export function intake(q: Queue, active?: () => boolean) {
             continue;
           }
           stage = "source and validation image for #" + issue;
-          let decision = prepare(q, task, !!active);
+          const waits = new Map<string, string>();
+          let decision = prepare(q, task, !!active, waits);
           stage = "queue for #" + issue;
           if (active && active() && decision === "eligible")
             decision = enqueue(q, task)
               ? "queued"
               : "already tracked or project busy";
-          result.push({ project, issue, base, decision, paths: task.paths });
+          result.push({
+            project,
+            issue,
+            base,
+            decision,
+            paths: task.paths,
+            ...(waits.size ? { prerequisites: [...waits] } : {}),
+          });
           if (
             result.filter(
               (r) => r.project === project && r.decision === "queued",
