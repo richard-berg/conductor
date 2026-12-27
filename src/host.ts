@@ -240,9 +240,9 @@ export function jobPrompt(t: Task, cwd: string, context: string) {
         : t.project === "conductor"
           ? "Use only worker linux_shell in offline Linux /source. Edit only " +
             t.paths.join(", ") +
-            ". Create only " +
+            ". The host requires a nonempty regression test at this exact path for export. Create it on the initial build and keep it on repairs. Verify it exists with test -s " +
             t.create!.join(", ") +
-            ". Preserve existing tests. Run the targeted regression before and after the fix and run node node_modules/typescript/bin/tsc --noEmit and node --test 'test/*.test.ts'. Return empty edits. The host exports only the approved paths."
+            ". Even if you also edit an existing test, the new file is mandatory. Preserve existing coverage. Run the targeted regression before and after the fix and run node node_modules/typescript/bin/tsc --noEmit and node --test 'test/*.test.ts'. Return empty edits. The host exports only the approved paths."
           : historicalPrompt(t)
       : t.planning ||
           t.specialist ||

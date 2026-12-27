@@ -12,6 +12,7 @@ import {
   requestPilot,
   scanPilots,
 } from "../src/pilot.ts";
+import { retryPilotExport } from "../src/pilot-export.ts";
 import { operator } from "../src/identity.ts";
 import { discoveryAllowed } from "../src/scope.ts";
 import { reverifySaved } from "../src/recovery.ts";
@@ -214,6 +215,89 @@ test("table edits require an explicit first operator grant and survive review", 
       ),
     /scope/,
   );
+});
+
+test("one operator reassessment can retry an initial failed export on reviewed main", (t) => {
+  const q = new Queue(":memory:");
+  t.after(() => q.db.close());
+  const i = { ...issue, number: 35 };
+  const initial = assignment(i, base, true);
+  const id = initial.id;
+  admit(q, initial, "operator-tables");
+  const held = q.db.prepare(
+    "UPDATE jobs SET status='held',reason=? WHERE id=?",
+  );
+  const failure =
+    "Command failed: pwsh -NoProfile -File C:\\release\\validation\\save.ps1 -Container " +
+    "a".repeat(64) +
+    " -Files src/dashboard-he";
+  held.run(failure, id);
+  const tip = "b".repeat(40);
+  const retry = (current = i, active = () => true) =>
+    retryPilotExport(q, 35, tip, active, () => current);
+  assert.throws(() => retry(), /intent/);
+  rememberBuild(q, initial);
+  assert.throws(() => retry({ ...i, body: "different" }));
+  assert.throws(() => retry(i, () => false));
+  let checks = 0;
+  assert.throws(() => retry(i, () => ++checks === 1));
+  held.run("Specialist requested correction", id);
+  assert.throws(() => retry());
+  held.run(failure, id);
+  for (const name of [
+    "export",
+    "partial",
+    "veto",
+    "review-hold",
+    "ambiguous",
+    "freeze",
+    "rejected",
+    "superseded",
+  ]) {
+    const key = name + ":" + id;
+    q.db.prepare("INSERT INTO controls VALUES(?,?)").run(key, "1");
+    assert.throws(() => retry());
+    q.db.prepare("DELETE FROM controls WHERE name=?").run(key);
+  }
+  assert.equal(q.db.prepare("SELECT count(*) n FROM jobs").get()?.n, 1);
+  const moved = { ...initial, base: "c".repeat(40) };
+  pinPilot(q, initial, moved);
+  q.db
+    .prepare("UPDATE jobs SET task=? WHERE id=?")
+    .run(JSON.stringify(moved), id);
+  assert.throws(() => retry(), /scope or permission/);
+  rememberBuild(q, moved);
+  const next = retry();
+  const admitted = { ...initial, id: next.id, base: tip };
+  assert.throws(() => repin(q, admitted, "d".repeat(40)), /export base moved/);
+  assert.throws(
+    () => pinPilot(q, admitted, { ...admitted, base: "d".repeat(40) }),
+    /export base moved/,
+  );
+  assert.deepEqual(
+    JSON.parse(
+      String(
+        q.db
+          .prepare("SELECT task FROM jobs WHERE id=? AND status='queued'")
+          .get(next.id)?.task,
+      ),
+    ),
+    { ...initial, id: next.id, base: tip },
+  );
+  assert.equal(
+    q.db.prepare("SELECT status FROM jobs WHERE id=?").get(id)?.status,
+    "held",
+  );
+  assert.equal(requestPilot(q, 35, "schedule").id, next.id);
+  assert.equal(requestPilot(q, 35, "schedule").base, tip);
+  assert.throws(() => retry());
+  q.add({
+    ...initial,
+    id: next.id + "-review",
+    kind: "review",
+    parent: next.id,
+    base: tip,
+  });
 });
 
 test("a retry requires the matching recorded build, even with a plausible job name", (t) => {

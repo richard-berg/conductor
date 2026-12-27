@@ -494,6 +494,14 @@ result local until the operator authorizes publication. Pilot code cannot
 publish, merge or select a release. The operator publishing procedure
 continues to apply until cutover.
 
+If an operator pilot fails during its initial `validation/save.ps1` export,
+inspect the failure and the exact new main before requesting a fresh build.
+Run `node src/main.ts pilot N --retry-export FULL_MAIN_SHA` once from the
+active release. This explicitly reauthorizes the same issue body and file
+scope on the reviewed tip. The old attempt stays held. No partial export is
+reused. A changed issue, another attempt, existing delivery, recorded export
+or unresolved restriction blocks this route. Never use it for a review hold.
+
 ### Operator-approved work
 
 Use a private JSON array of [tasks](../src/policy.ts) for a reviewed batch.

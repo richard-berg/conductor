@@ -68,7 +68,7 @@ function status(q: Queue, n: number, source?: Source) {
   const row = q.db
     .prepare(
       `SELECT j.id, j.status, d.stage, d.digest, d.attempt,
-    json_extract(c.value,'$.source') AS source, json_extract(c.value,'$.base') AS base
+    json_extract(c.value,'$.source') AS source, json_extract(j.task,'$.base') AS base
     FROM controls c JOIN jobs j ON j.project='conductor'
     AND json_extract(j.task,'$.kind')='build' AND json_extract(j.task,'$.brief.issue')=?
     LEFT JOIN deliveries d ON d.job=j.id

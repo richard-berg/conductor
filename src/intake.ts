@@ -1,4 +1,4 @@
-import { pinPilot } from "./pilot-scope.ts";
+import { checkExportPin, pinPilot } from "./pilot-scope.ts";
 import { checkIntent, rememberBuild } from "./inflight.ts";
 import { observeFinding, verifyFinding } from "./commission.ts";
 import { observation, updateImpact } from "./issues.ts";
@@ -359,6 +359,7 @@ export function repin(q: Queue, t: Task, base: string) {
       .get(t.id)
   )
     throw Error("Published or verified work needs reconciliation");
+  checkExportPin(q, t, base);
   if (t.project === "conductor" && t.base !== base) {
     try {
       checkIntent(q, t);
