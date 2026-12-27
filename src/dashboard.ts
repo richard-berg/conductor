@@ -200,8 +200,10 @@ export function snapshot(
     )
     .get(since, now)!;
   const version = context?.release ?? release?.version ?? "development";
+  // The installed supervisor also supplies a context. Only attribute this
+  // process's startup commit to the version named by its own manifest.
   const commit =
-    !context &&
+    version === release?.version &&
     release?.source?.dirty === false &&
     typeof release.source.commit === "string" &&
     /^[a-f0-9]{40}$/.test(release.source.commit)
