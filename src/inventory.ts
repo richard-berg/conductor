@@ -11,7 +11,11 @@ import { recoveryRestrictions } from "./recovery-restrictions.ts";
 import { inspectPartial } from "./partial.ts";
 import { maintenanceBlock, discoveryAllowed } from "./scope.ts";
 import { checkTask, type Task } from "./policy.ts";
-import { decisionScope, requirementBindings, questionApplies } from "./product-policy.ts";
+import {
+  decisionScope,
+  requirementBindings,
+  questionReview,
+} from "./product-policy.ts";
 import { decisionHistory, type Outcome } from "./decision-history.ts";
 
 type Delivery = {
@@ -61,15 +65,27 @@ function resolvedQuestions(
     return;
   try {
     checkTask(t);
-    const { current, history } = decisionHistory({ db }, t.project, root);
-    const questions = current.filter(
-      ({ event }) => event.reason === "product-question",
+    const journal = decisionHistory({ db }, t.project, root);
+    const { current, history } = journal;
+    const { scope } = decisionScope(t, root);
+    const { questions, applies } = questionReview(
+      scope,
+      requirementBindings(t),
+      { db, journal },
     );
     if (!questions.length) return;
-    const { scope } = decisionScope(t, root);
-    const bindings=requirementBindings(t);
-    const observed=db.prepare("SELECT value FROM controls WHERE name=?").get("product-observed:"+t.id)?.value;
-    const sameQuestion=questions.some(({event})=>observed===JSON.stringify({question:event.id,revision:scope,ended:d?.updated??active.ended}));
+    const observed = db
+      .prepare("SELECT value FROM controls WHERE name=?")
+      .get("product-observed:" + t.id)?.value;
+    const sameQuestion = questions.some(
+      ({ event }) =>
+        observed ===
+        JSON.stringify({
+          question: event.id,
+          revision: scope,
+          ended: d?.updated ?? active.ended,
+        }),
+    );
     // A late answer records the active attempt even for an older question.
     // Match both ends of the transition to this worker report.
     const onHold = (event: Outcome) =>
@@ -86,14 +102,15 @@ function resolvedQuestions(
     );
     if (
       questions.some(
-        entry => !questionApplies(entry,scope,bindings) || entry.event.outcome !== "resolved",
+        (entry) => !applies(entry) || entry.event.outcome !== "resolved",
       ) ||
-      !sameQuestion && !questions.some(
-        ({ event }) =>
-          onHold(event) &&
-          event.supersedes !== null &&
-          openings.has(event.supersedes),
-      )
+      (!sameQuestion &&
+        !questions.some(
+          ({ event }) =>
+            onHold(event) &&
+            event.supersedes !== null &&
+            openings.has(event.supersedes),
+        ))
     )
       return;
     return {

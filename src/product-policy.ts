@@ -4,7 +4,8 @@ import type { Task } from "./policy.ts";
 import { identities } from "./repository-identity.ts";
 import { spec } from "./registry.ts";
 import type { Queue } from "./state.ts";
-import { decisionHistory, type Entry } from "./decision-history.ts";
+import { decisionHistory, type Entry, type Topic } from "./decision-history.ts";
+import { operator } from "./identity.ts";
 
 export const fingerprint = (value: unknown) =>
   createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -26,10 +27,221 @@ export function decisionScope(t: Task, root: string) {
   return { policy, issue, requirements, scope };
 }
 
+export function questionSubject(topic: Omit<Topic, "key">) {
+  return fingerprint([
+    topic.behavior,
+    topic.audience,
+    topic.assumptions,
+    topic.requirement,
+  ]);
+}
+
+// An operator rationale cannot establish the original governing rule.
+export function questionOpening(history: readonly Entry[], entry: Entry) {
+  const openings = history.filter(
+    (e) =>
+      e.event.reason === "product-question" &&
+      e.event.actor === "supervisor" &&
+      e.event.outcome === "opened" &&
+      e.event.project === entry.event.project &&
+      e.event.root === entry.event.root &&
+      e.event.sequence <= entry.event.sequence &&
+      e.topic.key === entry.topic.key,
+  );
+  const opening = openings[0];
+  if (
+    openings.length !== 1 ||
+    !opening?.rationale.trim() ||
+    opening.event.scope !== entry.event.scope ||
+    opening.binding !== entry.binding ||
+    questionSubject(opening.topic) !== questionSubject(entry.topic)
+  )
+    return;
+  return opening;
+}
+
+// A fresh observation of the original question is separate from the
+// opening for an added requirement. Neither observation grants authority.
+export function questionObservation(
+  root: string,
+  answer: string,
+  scope: string,
+  binding: string,
+  topic: Omit<Topic, "key">,
+  rule: string,
+) {
+  return [
+    "product-observation:" + fingerprint([root, answer, scope]),
+    fingerprint([binding, questionSubject(topic), rule]),
+  ] as const;
+}
+
+type QuestionEvidence = {
+  db: Queue["db"];
+  journal: ReturnType<typeof decisionHistory>;
+};
+
+function answerPin(db: Queue["db"], entry: Entry) {
+  const { event, resolution } = entry;
+  if (
+    event.actor !== "operator" ||
+    event.outcome !== "resolved" ||
+    !resolution ||
+    !event.supersedes ||
+    !db
+      .prepare(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='product_records_v1'",
+      )
+      .get()
+  )
+    return;
+  const row = db
+    .prepare(
+      "SELECT record FROM product_records_v1 WHERE id=? AND repository=?",
+    )
+    .get(resolution.receipt, repositoryKey(event.project));
+  if (!row) return;
+  const record: ProductRecord = JSON.parse(String(row.record));
+  if (
+    record.protocol !== 1 ||
+    record.actor !== operator ||
+    record.id !== resolution.receipt ||
+    record.project !== event.project ||
+    record.scope.branch !== spec(event.project).branch ||
+    !record.topic ||
+    !["resolve", "defer"].includes(record.action) ||
+    record.change !== resolution.change ||
+    record.followUp !== resolution.followUp ||
+    event.id !== fingerprint([record.id, event.root]) ||
+    !record.affected.includes(event.root)
+  )
+    return;
+  const pins = record.pins.filter((p) => p.root === event.root);
+  const pin = pins[0];
+  if (
+    pins.length === 1 &&
+    pin?.previous === event.supersedes &&
+    pin.revision === event.revision
+  )
+    return pin;
+}
+
+type Bindings = ReturnType<typeof requirementBindings>;
+
+// Local keys identify journal transitions. Only the original supervisor
+// observations can establish equivalence across different scopes.
+export function earlierEquivalent(
+  history: readonly Entry[],
+  earlier: Entry,
+  later: Entry,
+) {
+  if (
+    earlier.event.project !== later.event.project ||
+    earlier.event.root !== later.event.root ||
+    earlier.event.scope === later.event.scope ||
+    questionSubject(earlier.topic) !== questionSubject(later.topic) ||
+    !!earlier.topic.requirement !== !!earlier.binding ||
+    !!later.topic.requirement !== !!later.binding
+  )
+    return false;
+  const original = questionOpening(history, earlier);
+  const replacement = questionOpening(history, later);
+  return !!(
+    original &&
+    replacement &&
+    replacement.event.sequence > earlier.event.sequence &&
+    original.rationale === replacement.rationale
+  );
+}
+
+function prefixEnd(bindings: Bindings, answer: Entry, bound: Bindings[number]) {
+  const end = bindings.findIndex(
+    (b) => !!b.prefix && fingerprint([b.prefix, bound.key]) === answer.binding,
+  );
+  return end > bindings.indexOf(bound) ? end : -1;
+}
+
+// A fresh opening can represent a repeated paragraph in an append proof.
+// It cannot retire the old hold. That requires the authenticated answer on
+// the replacement's own journal transition. Preserve the full journal.
+export function questionReview(
+  scope: string,
+  bindings: Bindings,
+  evidence: QuestionEvidence,
+) {
+  const { db, journal } = evidence;
+  const all = journal.current.filter(
+    (e) => e.event.reason === "product-question",
+  );
+  const retired = new Set<string>();
+  const represented = new Set<string>();
+  for (const later of all) {
+    const current = later.event.scope === scope;
+    if (!current && later.event.outcome !== "resolved") continue;
+    const earlier = all.filter(
+      (e) =>
+        e.event.scope !== scope && earlierEquivalent(journal.history, e, later),
+    );
+    if (!earlier.length) continue;
+    if (
+      all.some(
+        (e) =>
+          e !== later &&
+          e.event.scope === later.event.scope &&
+          questionSubject(e.topic) === questionSubject(later.topic),
+      )
+    )
+      continue;
+    if (later.topic.requirement) {
+      const key = fingerprint(later.topic.requirement);
+      const matches = bindings.filter((b) => b.key === key);
+      const bound = matches[0];
+      if (
+        matches.length !== 1 ||
+        !bound ||
+        (bound.binding !== later.binding &&
+          (current || prefixEnd(bindings, later, bound) < 1))
+      )
+        continue;
+    } else if (!current) continue;
+    const authenticated = !!answerPin(db, later);
+    if (!authenticated && !(current && later.event.outcome === "opened"))
+      continue;
+    for (const old of earlier) {
+      if (
+        old.event.outcome === "resolved" &&
+        old.binding &&
+        old.binding === later.binding
+      )
+        continue;
+      represented.add(old.event.id);
+      if (authenticated) retired.add(old.event.id);
+    }
+  }
+  const questions = all.filter((e) => !retired.has(e.event.id));
+  const proof = all.filter((e) => !represented.has(e.event.id));
+  const applies = (entry: Entry) =>
+    !retired.has(entry.event.id) &&
+    appliesToScope(entry, scope, bindings, { db, journal, questions: proof });
+  return { questions, applies };
+}
+
 export function questionApplies(
   entry: Entry,
   scope: string,
-  bindings: ReturnType<typeof requirementBindings>,
+  bindings: Bindings,
+  evidence?: QuestionEvidence,
+) {
+  return evidence
+    ? questionReview(scope, bindings, evidence).applies(entry)
+    : appliesToScope(entry, scope, bindings);
+}
+
+function appliesToScope(
+  entry: Entry,
+  scope: string,
+  bindings: Bindings,
+  evidence?: QuestionEvidence & { questions: Entry[] },
 ) {
   if (entry.event.scope === scope) return true;
   if (
@@ -38,12 +250,97 @@ export function questionApplies(
     !entry.topic.requirement
   )
     return false;
-  const key = fingerprint(entry.topic.requirement.trim());
-  return bindings.some(
-    (b) =>
-      b.binding === entry.binding ||
-      (!!b.prefix && fingerprint([b.prefix, key]) === entry.binding),
-  );
+  const key = fingerprint(entry.topic.requirement);
+  const matches = bindings.filter((b) => b.key === key);
+  const bound = matches[0];
+  if (matches.length !== 1 || !bound) return false;
+  if (bound.binding === entry.binding) return true;
+  if (!evidence || entry.event.reason !== "product-question") return false;
+
+  // The old answer must cover the entire unchanged ordered prefix.
+  // Every appended paragraph must be independently accounted for.
+  const { db, journal } = evidence;
+  function observedPrefix(
+    answer: Entry,
+    original: Entry,
+    current: (typeof bindings)[number],
+  ) {
+    const end = prefixEnd(bindings, answer, current);
+    if (end < 1) return -1;
+    const [name, value] = questionObservation(
+      answer.event.root,
+      answer.event.id,
+      scope,
+      current.binding,
+      original.topic,
+      original.rationale,
+    );
+    return db.prepare("SELECT value FROM controls WHERE name=?").get(name)
+      ?.value === value
+      ? end
+      : -1;
+  }
+  const opening = questionOpening(journal.history, entry);
+  if (!opening || !answerPin(db, entry)) return false;
+  const start = observedPrefix(entry, opening, bound);
+  if (start < 1) return false;
+  const { questions } = evidence;
+  if (
+    questions.some(
+      (other) =>
+        other.event.id !== entry.event.id &&
+        (!other.topic.requirement ||
+          other.topic.requirement === opening.topic.requirement ||
+          identifierRelation(other.topic.behavior, opening.topic.behavior)),
+    )
+  )
+    return false;
+  // Each later receipt must retain every answer whose original prefix
+  // ended before its paragraph. Questions introduced together share a boundary.
+  const earlier = [{ id: entry.event.id, end: start }];
+  return bindings.slice(start).every((added, offset) => {
+    const candidates = questions.filter(
+      (other) =>
+        !!other.topic.requirement &&
+        fingerprint(other.topic.requirement) === added.key,
+    );
+    const other = candidates[0];
+    if (
+      candidates.length !== 1 ||
+      !other ||
+      other.event.root !== entry.event.root ||
+      other.event.project !== entry.event.project ||
+      (other.event.scope === scope && other.binding !== added.binding)
+    )
+      return false;
+    const independent = questionOpening(journal.history, other);
+    if (
+      !independent ||
+      independent.event.id === opening.event.id ||
+      independent.topic.audience !== opening.topic.audience ||
+      independent.topic.assumptions !== opening.topic.assumptions ||
+      questions.some(
+        (q) =>
+          q.event.id !== other.event.id &&
+          identifierRelation(q.topic.behavior, independent.topic.behavior),
+      )
+    )
+      return false;
+    if (other.event.outcome === "opened") return other.event.scope === scope;
+    const pin = answerPin(db, other);
+    if (
+      !pin ||
+      earlier.some(
+        ({ id, end }) => end <= start + offset && !pin.retained?.includes(id),
+      )
+    )
+      return false;
+    if (other.event.scope === scope) return true;
+    const end = observedPrefix(other, independent, added);
+    if (end <= start + offset) return false;
+    earlier.push({ id: other.event.id, end });
+    return true;
+  });
 }
 
 export function repositoryKey(project: string) {
@@ -116,12 +413,7 @@ export function requirementText(t: Task) {
   }
   return t.objective;
 }
-// Bind every answer to the complete ordered requirements at recording time.
-// A prefix proof can carry an answer across standalone additive tasks only.
-// Editing, removing or reordering any previously bound paragraph breaks it.
-export function requirementBindings(
-  t: Task,
-): { key: string; binding: string; prefix?: string }[] {
+function orderedRequirements(t: Task) {
   const { repository, ...policy } = spec(t.project);
   let pin = fingerprint([
     "requirements-v2",
@@ -135,15 +427,39 @@ export function requirementBindings(
     .map((s) => s.trim())
     .filter(Boolean);
   const prefixes = paragraphs.map((s) => {
+    const previous = pin;
     pin = fingerprint([pin, s]);
-    return pin;
+    return previous;
   });
-  const lastConstraint = paragraphs.findLastIndex(
-    (s) =>
-      !/^Add [\p{L}\p{N} -]+\.$/u.test(s) ||
-      /\b(?:access|allow|audience|authorization|disclosure|everyone|external|internal|operators?|permissions?|public|recipients?|roles?|sharing|users?|visibility|instead|only|unless|without|except|must|may)\b/i.test(
-        s,
-      ),
+  return { paragraphs, prefixes, pin };
+}
+
+// Distinguish an append from an edit when recording a repeat report.
+// Even an unbindable addition must remain held until independently assessed.
+export function isRequirementAppend(t: Task, answer: Entry) {
+  const requirement = answer.topic.requirement;
+  if (!requirement || !answer.binding) return false;
+  const { paragraphs, prefixes } = orderedRequirements(t);
+  const index = paragraphs.indexOf(requirement);
+  const key = fingerprint(requirement);
+  return (
+    index >= 0 &&
+    prefixes.some(
+      (prefix, i) => i > index && fingerprint([prefix, key]) === answer.binding,
+    )
+  );
+}
+
+// Bind every answer to the complete ordered requirements at recording time.
+// A prefix identifies a possible append boundary, never independence.
+// Unbindable or repeated additions cannot establish a complete proof.
+export function requirementBindings(
+  t: Task,
+): { key: string; binding: string; prefix?: string }[] {
+  const { paragraphs, prefixes, pin } = orderedRequirements(t);
+  const unique = new Set(paragraphs).size === paragraphs.length;
+  const lastUnbound = paragraphs.findLastIndex(
+    (s) => s.length < 10 || s.length > 1000,
   );
   return paragraphs.flatMap((s, i) => {
     if (s.length < 10 || s.length > 1000) return [];
@@ -152,9 +468,7 @@ export function requirementBindings(
       {
         key,
         binding: fingerprint([pin, key]),
-        ...(i >= lastConstraint && i < paragraphs.length - 1
-          ? { prefix: prefixes[i]! }
-          : {}),
+        ...(unique && i > 0 && i > lastUnbound ? { prefix: prefixes[i]! } : {}),
       },
     ];
   });
@@ -198,7 +512,12 @@ export type ProductRecord = {
   change?: string;
   followUp?: number;
   affected: string[];
-  pins: { root: string; revision: string; previous?: string }[];
+  pins: {
+    root: string;
+    revision: string;
+    previous?: string;
+    retained?: string[];
+  }[];
   next: string;
 };
 
@@ -253,17 +572,24 @@ function behaviorKey(value: string) {
       "-selection",
     );
 }
+function identifierRelation(left: string, right: string) {
+  if (left === right) return "same";
+  const a = behaviorKey(left.trim()),
+    b = behaviorKey(right.trim());
+  if (a === b) return "alias";
+  const opposite = (keep: string, remove: string) =>
+    keep.startsWith("preserve-") &&
+    keep.length > "preserve-".length &&
+    remove === "remove-" + keep.slice("preserve-".length);
+  if (opposite(a, b) || opposite(b, a)) return "conflict";
+}
 function behaviorRelation(before: Scope, scope: Scope) {
   if (before.behavior === scope.behavior) return "same";
   if (!before.publicBody || !scope.publicBody) return;
-  const a = behaviorKey(before.behavior),
-    b = behaviorKey(scope.behavior);
-  if (a === b) return "alias";
-  if (
-    (a.startsWith("preserve-") && b.startsWith("remove-")) ||
-    (b.startsWith("preserve-") && a.startsWith("remove-"))
-  )
-    return;
+  const relation = identifierRelation(before.behavior, scope.behavior);
+  // Opposite directions are neither aliases nor ambiguous duplicates.
+  if (relation === "conflict") return;
+  if (relation === "alias") return relation;
   if (
     before.requirements === scope.requirements &&
     before.evidence === scope.evidence &&
@@ -349,7 +675,7 @@ export function productMatch(q: Queue, project: string, scope: Scope) {
     if (
       r.action === "resolve" &&
       !r.topic &&
-      r.scope.behavior === scope.behavior
+      !!behaviorRelation(r.scope, scope)
     ) {
       const equivalent = compareScope({ ...r, action: "reject" }, scope);
       return equivalent?.state === "suppressed"
@@ -409,10 +735,9 @@ export function productHold(q: Queue, t: Task, root = productRoot(q, t)) {
     );
     if (match) return "Product decision " + match.id + " · " + match.reason;
   }
-  const questions = decisionHistory(q, t.project, root).current.filter(
-    (e) => e.event.reason === "product-question",
-  );
-  if (!questions.length) return;
+  const journal = decisionHistory(q, t.project, root);
+  if (!journal.current.some((e) => e.event.reason === "product-question"))
+    return;
   const job = t.subject ?? t.parent;
   const build: Task = job
     ? JSON.parse(
@@ -425,12 +750,14 @@ export function productHold(q: Queue, t: Task, root = productRoot(q, t)) {
     : t;
   if (!build) return "Unconfirmed product scope";
   const { scope } = decisionScope(build, root);
-  const bindings = requirementBindings(build);
-  if (
-    questions.some(
-      (e) =>
-        e.event.outcome !== "resolved" || !questionApplies(e, scope, bindings),
-    )
-  )
+  const { questions, applies } = questionReview(
+    scope,
+    requirementBindings(build),
+    {
+      db: q.db,
+      journal,
+    },
+  );
+  if (questions.some((e) => e.event.outcome !== "resolved" || !applies(e)))
     return "Pending or changed product question";
 }

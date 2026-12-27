@@ -1,4 +1,4 @@
-import { questionApplies } from "./product-policy.ts";
+import { questionReview } from "./product-policy.ts";
 import { denialState, effects, remedy } from "./denials.ts";
 import type { Queue } from "./state.ts";
 import { evidence, type Evidence } from "./decision-evidence.ts";
@@ -42,6 +42,7 @@ export function projectDecision(
   journal: ReturnType<typeof decisionHistory>,
   denials: ReturnType<typeof denialState>,
   context: Context,
+  db: Queue["db"],
 ) {
   const { target, stage, jobs, restrictions, externalMerge } = input;
   const ended =
@@ -79,18 +80,20 @@ export function projectDecision(
   ) {
     blockers.push({ id, owner, affects, resolution, evidence: evidenceId });
   }
-  const questions = journal.current
-    .filter((r) => r.event.reason === "product-question")
-    .map((entry) => ({
-      key: entry.topic.key,
-      id: entry.event.id,
-      requirementsChanged: entry.event.scope !== target.scope,
-      state: !questionApplies(entry, target.scope, input.requirementBindings)
-        ? "scope changed"
-        : entry.event.outcome === "resolved"
-          ? "resolved"
-          : "pending",
-    }));
+  const review = questionReview(target.scope, input.requirementBindings, {
+    db,
+    journal,
+  });
+  const questions = review.questions.map((entry) => ({
+    key: entry.topic.key,
+    id: entry.event.id,
+    requirementsChanged: entry.event.scope !== target.scope,
+    state: !review.applies(entry)
+      ? "scope changed"
+      : entry.event.outcome === "resolved"
+        ? "resolved"
+        : "pending",
+  }));
   const uncertain =
     restrictions.some((r) =>
       ["ambiguous", "integration pending", "unknown integration"].includes(r),
@@ -605,6 +608,7 @@ export function decision(
       journal,
       denialState(q, input.target.project, root, journal),
       context,
+      q.db,
     );
     return { ...view, revision: digest(JSON.stringify(view)) };
   } finally {

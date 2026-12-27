@@ -76,6 +76,36 @@ report and clearance receipts in `denials.history`. Open incidents and
 trusted merge observations feed the corresponding operation gates.
 Product answers cannot settle an external denial.
 
+A changed issue retains an earlier answer across appended requirements only
+when the complete original paragraph sequence remains intact, the supervisor
+records the same question and governing rule against the current requirements,
+and every addition has one independently bound question with matching audience
+and assumptions. Ambiguous or conflicting evidence requires reassessment.
+The added questions remain pending. Answering or deferring them explicitly
+confirms the retained answers shown in the local selection. A later worker
+report cannot supply that confirmation retroactively. Across successive
+additions, each earlier answer needs a fresh observation against the current
+requirements. Each subsequent answer must explicitly retain the applicable
+earlier answers. A repeated unanswered question after a scope change, or a
+repeat after a material edit, opens a fresh pending question. The earlier
+hold remains until an authenticated answer or deferral pins the fresh
+transition with the same behavior, audience, assumptions, requirement and
+original governing rule. The prior evidence stays in private history.
+A fresh opening can account for a repeated paragraph when assessing an
+append, but cannot settle the earlier hold or confirm retained answers.
+Opposite preservation and removal decisions conflict on the same normalized
+object. Each unrelated addition still needs independent evidence.
+No wording in an issue establishes independence or grants permission.
+
+Equivalent pending questions on the same issue may share an answer when their
+host requirements, policy, semantic fields and original governing rules agree.
+An older equivalent opening on a changed scope does not count as a second
+current peer. Ambiguous current openings and different governing rules
+prevent sharing. Each assignment retains its own event identity.
+Inspect retained answers on
+their own assignment before confirming them. Reopening one assignment leaves
+other assignments and their remaining follow-up obligations intact.
+
 `questionWait` consumes one complete assignment stream over an unchanged
 scope. Supply an observation cutoff no later than retirement or a scope
 change. It returns milliseconds of human wait and overlap plus the open
