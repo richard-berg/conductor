@@ -173,8 +173,14 @@ managed, fast-forward GitHub main with an ordinary push. Never force an
 update. Fetch and reverify if main advances. Use a clean worktree at the
 published SHA to run `./deploy.ps1`. The script takes an exclusive release
 lock, archives the GitHub main commit, adds only hash-pinned local guides,
-runs checks and rechecks GitHub main immediately before activation. A busy
-lock or stale SHA leaves the selected release unchanged. Wait for the old
+runs checks and rechecks GitHub main immediately before activation. Release
+tests and the dashboard smoke check use a temporary copy of the inventoried
+files with private data, home and temporary directories. A paused supervisor
+can stay paused during validation. The separate SQLite integrity check opens
+the configured database read-only. These checks still run under the operator's
+account, so only run reviewed code.
+
+A busy lock or stale SHA leaves the selected release unchanged. Wait for the old
 supervisor to drain. Verify the selected version against the dashboard
 at `http://127.0.0.1:43127/state`.
 `./deploy.ps1 -StageOnly` validates without activation. Only the operator
