@@ -5,7 +5,16 @@ import { randomUUID } from "node:crypto";
 import { runInNewContext } from "node:vm";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
-import { mkdirSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { pathToFileURL } from "node:url";
 import { snapshots } from "../src/candidates.ts";
 import { recordIntake } from "../src/intake.ts";
 import { decisionCli } from "../src/decision-cli.ts";
@@ -16,10 +25,33 @@ import { decisionRecorder } from "../src/decision-recorder.ts";
 import { reverifyRequests } from "../src/reverify-request.ts";
 import { Queue } from "../src/state.ts";
 import { scenario } from "./scenario.ts";
-import { dashboard } from "../src/dashboard.ts";
+import { dashboard as packagedDashboard } from "../src/dashboard.ts";
 import { rememberBuild, recordExport } from "../src/inflight.ts";
 import { flow, save } from "../src/delivery.ts";
 import type { Task } from "../src/policy.ts";
+
+// Deployment runs this suite beside a release manifest. Keep the installed
+// dashboard's refusal intact and run simulations in a disposable source tree.
+const source = join(import.meta.dirname, "..");
+const packaged = existsSync(join(source, "release.json"));
+async function simulationDashboard(): Promise<typeof packagedDashboard> {
+  if (!packaged) return packagedDashboard;
+  const dir = mkdtempSync(join(tmpdir(), "reverify-source-"));
+  test.after(() =>
+    rmSync(dir, { recursive: true, force: true, maxRetries: 3 }),
+  );
+  for (const name of [
+    "src",
+    "adapters",
+    "projects",
+    "package.json",
+    "result.schema.json",
+  ])
+    cpSync(join(source, name), join(dir, name), { recursive: true });
+  return (await import(pathToFileURL(join(dir, "src", "dashboard.ts")).href))
+    .dashboard;
+}
+const dashboard = await simulationDashboard();
 
 const build: Task = {
   id: "board-honest-onions-637",
@@ -114,6 +146,11 @@ function fixture(t: test.TestContext) {
 }
 test("an ordinary supervisor never advertises, serves or resumes the new protocol", async (t) => {
   const { s, host } = fixture(t);
+  if (packaged)
+    assert.throws(
+      () => packagedDashboard(s.q, 0, () => host.context().release, host),
+      /requires an isolated supervisor/,
+    );
   const other = new Queue(join(s.root, "other.sqlite"));
   try {
     assert.throws(
@@ -123,7 +160,7 @@ test("an ordinary supervisor never advertises, serves or resumes the new protoco
   } finally {
     other.db.close();
   }
-  const server = dashboard(s.q, 0);
+  const server = packagedDashboard(s.q, 0);
   t.after(() => server.close());
   await once(server, "listening");
   const address = server.address();
