@@ -1,12 +1,19 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { scenario } from "./scenario.ts";
-import { flow, onOutcome, repair } from "../src/delivery.ts";
+import { flow, onOutcome, repair, nextPublished } from "../src/delivery.ts";
+import { regressionPair } from "../src/quality.ts";
+import { panel } from "../src/risk.ts";
 import { observe, type Run } from "../src/main-health.ts";
 import { targetFor } from "../src/watch-main.ts";
 import type { Task } from "../src/policy.ts";
 import {
   coordinate,
+  changesCoverage,
+  classify,
+  recordIntegration,
+  requireRepairProof,
+  settleRecovery,
   blocked,
   effort,
   recoveryRoot,
@@ -303,4 +310,624 @@ test("operator fix or missing authorization never commissions a competing writer
   );
   assert.equal(s.q.db.prepare("SELECT count(*) n FROM jobs").get()?.n, 0);
   assert.equal(s.q.db.prepare("SELECT count(*) n FROM notices").get()?.n, 1);
+});
+
+function repairInCI(s: ReturnType<typeof scenario>) {
+  const send = confirmFailure(s);
+  send();
+  const root = recoveryRoot(s.q, project)!;
+  assert.ok(root);
+  const task: Task = JSON.parse(
+    String(s.q.db.prepare("SELECT task FROM jobs WHERE id=?").get(root)!.task),
+  );
+  assert.ok(panel(task).includes("challenge"));
+  onOutcome(s.q, task, "review", "fixture patch", undefined, true);
+  s.q.db.prepare("UPDATE jobs SET status='ready' WHERE id=?").run(root);
+  s.q.db
+    .prepare(
+      "UPDATE deliveries SET stage='ci',head=?,tree=?,pr=636,updated=? WHERE root=?",
+    )
+    .run("1".repeat(40), "2".repeat(40), s.now, root);
+  s.q.add(ordinary);
+  onOutcome(s.q, ordinary, "review", "ordinary patch", undefined, true);
+  s.q.db
+    .prepare("UPDATE deliveries SET stage='ci',pr=637 WHERE root=?")
+    .run(ordinary.id);
+  return { root, task, send };
+}
+
+test("verified external recovery retires only the obsolete CI reservation across restart", (t) => {
+  const s = scenario(t);
+  const { root, task, send } = repairInCI(s);
+  assert.equal(nextPublished(s.q, project), root);
+  assert.equal(blocked(s.q, project, ordinary.id, permission, s.now), true);
+  assert.equal(blocked(s.q, "tactus", ordinary.id), false);
+  assert.throws(
+    () =>
+      requireRepairProof(
+        s.q,
+        project,
+        root,
+        root,
+        next,
+        flow(s.q, task)!.digest!,
+      ),
+    /before\/after/,
+  );
+  s.advance(1);
+  observe(s.q, target, fixed, [run(fixed, 4, "pending")], s.now);
+  send();
+  assert.equal(flow(s.q, task)?.stage, "ci");
+  s.restart();
+  s.advance(1);
+  observe(s.q, target, fixed, [run(fixed, 4, "success")], s.now);
+  send();
+  assert.equal(flow(s.q, task)?.stage, "held");
+  assert.equal(flow(s.q, task)?.pr, 636);
+  assert.equal(flow(s.q, ordinary)?.stage, "ci");
+  assert.equal(nextPublished(s.q, project), ordinary.id);
+  assert.equal(blocked(s.q, project, ordinary.id, permission, s.now), false);
+  assert.equal(effort(s.q, project)?.recovery?.kind, "external");
+  s.restart();
+  send();
+  assert.equal(
+    s.q.db.prepare("SELECT count(*) n FROM notices WHERE job=?").get(root)?.n,
+    1,
+  );
+  assert.equal(
+    s.q.db
+      .prepare(
+        "SELECT count(*) n FROM controls WHERE name GLOB 'main-recovery:*'",
+      )
+      .get()?.n,
+    1,
+  );
+  assert.equal(
+    s.q.db.prepare("SELECT count(*) n FROM refresh_budget").get()?.n,
+    0,
+  );
+  assert.equal(s.q.status().length, 2);
+});
+
+for (const protection of [
+  "freeze",
+  "ambiguous",
+  "integration-investigate",
+  "paused",
+  "merging",
+  "history",
+  "stale",
+]) {
+  test(
+    "recovery preserves " +
+      protection +
+      " evidence and never guesses ownership",
+    (t) => {
+      const s = scenario(t);
+      const { root, task } = repairInCI(s);
+      s.advance(1);
+      observe(s.q, target, fixed, [run(fixed, 4, "success")], s.now);
+      if (protection === "paused")
+        s.q.db.prepare("INSERT INTO paused_projects VALUES(?)").run(project);
+      else if (protection === "merging")
+        s.q.db
+          .prepare("UPDATE deliveries SET stage='merging' WHERE root=?")
+          .run(root);
+      else if (protection === "history")
+        s.q.db.exec("DELETE FROM incident_history");
+      else if (protection === "stale") s.advance(120001);
+      else
+        s.q.db
+          .prepare("INSERT INTO controls VALUES(?,?)")
+          .run(protection + ":" + root, "yes");
+      s.restart();
+      settleRecovery(s.q, project, s.now);
+      assert.equal(
+        flow(s.q, task)?.stage,
+        protection === "merging" ? "merging" : "ci",
+      );
+      assert.equal(flow(s.q, ordinary)?.stage, "ci");
+      if (["history", "stale", "paused"].includes(protection))
+        assert.equal(effort(s.q, project)?.recovery, undefined);
+      if (protection === "ambiguous" || protection === "merging")
+        assert.equal(effort(s.q, project)?.recovery?.kind, "unresolved");
+    },
+  );
+}
+
+test("a newer verified rerun on the original SHA also retires obsolete CI", (t) => {
+  const s = scenario(t);
+  const { task, send } = repairInCI(s);
+  s.advance(1);
+  observe(
+    s.q,
+    target,
+    next,
+    [{ ...run(next, 3, "success"), attempt: 2 }],
+    s.now,
+  );
+  send();
+  assert.equal(flow(s.q, task)?.stage, "held");
+  assert.equal(effort(s.q, project)?.recovery?.evidence.attempt, 2);
+});
+
+for (const failedAfterMerge of [false, true]) {
+  test(
+    "managed merge requires exact green target evidence, post-merge failure=" +
+      failedAfterMerge,
+    (t) => {
+      const s = scenario(t);
+      const { root, task, send } = repairInCI(s);
+      const d = flow(s.q, task)!;
+      s.q.db
+        .prepare("UPDATE deliveries SET stage='merged' WHERE root=?")
+        .run(root);
+      recordIntegration(
+        s.q,
+        {
+          project,
+          root,
+          job: root,
+          base: next,
+          head: d.head!,
+          digest: d.digest!,
+          pr: 636,
+        },
+        fixed,
+      );
+      assert.equal(blocked(s.q, project, ordinary.id, permission, s.now), true);
+      assert.equal(effort(s.q, project)?.recovery, undefined);
+      s.advance(1);
+      observe(
+        s.q,
+        target,
+        fixed,
+        [run(fixed, 4, failedAfterMerge ? "failure" : "success")],
+        s.now,
+      );
+      send();
+      s.restart();
+      send();
+      if (failedAfterMerge) {
+        assert.equal(effort(s.q, project)?.recovery, undefined);
+        assert.match(
+          effort(s.q, project)!.reason,
+          /Post-merge target still failing/,
+        );
+        assert.equal(
+          blocked(s.q, project, ordinary.id, permission, s.now),
+          true,
+        );
+        assert.equal(recoveryRoot(s.q, project), undefined);
+        s.advance(1);
+        const external = "f".repeat(40);
+        observe(s.q, target, external, [run(external, 5, "success")], s.now);
+        send();
+      }
+      assert.equal(
+        effort(s.q, project)?.recovery?.kind,
+        failedAfterMerge ? "external" : "automatic",
+      );
+      assert.equal(flow(s.q, task)?.stage, "merged");
+      assert.equal(s.q.status().length, 2);
+      assert.equal(
+        s.q.db.prepare("SELECT count(*) n FROM refresh_budget").get()?.n,
+        0,
+      );
+    },
+  );
+}
+
+test("operator association is durable without a grant and cannot grant incident admission", (t) => {
+  const s = scenario(t);
+  confirmFailure(s);
+  const task = {
+    ...ordinary,
+    id: "operator-fix",
+    objective: `Repair https://github.com/${target.repo}/actions/runs/3/attempts/1`,
+  };
+  s.q.add(task);
+  const send = () =>
+    coordinate(
+      s.q,
+      project,
+      { protect: true },
+      s.now,
+      () => undefined,
+      () => false,
+    );
+  send();
+  s.restart();
+  assert.deepEqual(effort(s.q, project)?.operatorRoots, [task.id]);
+  assert.equal(recoveryRoot(s.q, project), undefined);
+  assert.equal(blocked(s.q, project, task.id, permission, s.now), true);
+  onOutcome(s.q, task, "review", "operator patch", undefined, true);
+  s.q.db
+    .prepare("UPDATE deliveries SET stage='merged',head=?,pr=636 WHERE root=?")
+    .run("1".repeat(40), task.id);
+  const d = flow(s.q, task)!;
+  recordIntegration(
+    s.q,
+    {
+      project,
+      root: task.id,
+      job: task.id,
+      head: d.head!,
+      base: task.base,
+      digest: d.digest!,
+      pr: 636,
+    },
+    fixed,
+  );
+  s.advance(1);
+  observe(s.q, target, fixed, [run(fixed, 4, "success")], s.now);
+  send();
+  assert.equal(effort(s.q, project)?.recovery?.kind, "operator-assisted");
+  assert.equal(flow(s.q, task)?.stage, "merged");
+  assert.equal(s.q.status().length, 1);
+});
+
+for (const barrier of ["infrastructure", "prerequisites", "flaky"] as const) {
+  test(
+    "a repeated source annotation cannot override " + barrier + " evidence",
+    (t) => {
+      const s = scenario(t);
+      observe(s.q, target, good, [run(good, 1, "success")], s.now);
+      observe(
+        s.q,
+        target,
+        bad,
+        [{ ...run(bad, 2), barriers: { test: barrier } }],
+        s.now,
+      );
+      s.restart();
+      const h = observe(s.q, target, next, [run(next, 3)], s.now);
+      assert.equal(classify(h).kind, barrier);
+      coordinate(
+        s.q,
+        project,
+        permission,
+        s.now,
+        () => {
+          throw Error("Unexpected inventory");
+        },
+        () => true,
+      );
+      assert.equal(s.q.status().length, 0);
+      assert.equal(blocked(s.q, project, ordinary.id, permission, s.now), true);
+    },
+  );
+}
+
+test("a passing and failing attempt on unchanged code veto later speculative repair", (t) => {
+  const s = scenario(t);
+  observe(s.q, target, good, [run(good, 1, "success")], s.now);
+  observe(s.q, target, good, [{ ...run(good, 1), attempt: 2 }], s.now);
+  const h = observe(s.q, target, next, [run(next, 3)], s.now);
+  assert.equal(classify(h).kind, "flaky");
+  coordinate(
+    s.q,
+    project,
+    permission,
+    s.now,
+    () => undefined,
+    () => true,
+  );
+  assert.equal(s.q.status().length, 0);
+});
+
+test("missing source evidence leaves intent ambiguous", (t) => {
+  const s = scenario(t);
+  observe(s.q, target, good, [run(good, 1, "success")], s.now);
+  const h = observe(s.q, target, bad, [{ ...run(bad, 2), signals: {} }], s.now);
+  assert.equal(classify(h).kind, "ambiguous");
+});
+
+test("fixture proof requires an executed failure and an executed passing candidate", () => {
+  const before = {
+    status: 1,
+    log: "AssertionError: expected a declared port output\nTests 1 failed",
+  };
+  const after = { status: 0, log: "Tests 1 passed" };
+  assert.equal(regressionPair(before, after), true);
+  assert.equal(regressionPair(after, after), false);
+  assert.equal(regressionPair({ ...before, status: 124 }, after), false);
+  assert.equal(
+    regressionPair(
+      { ...before, log: "Cannot find module\nTests 1 failed" },
+      after,
+    ),
+    false,
+  );
+  assert.equal(
+    regressionPair(before, { ...after, log: "Tests 1 skipped" }),
+    false,
+  );
+  assert.equal(
+    regressionPair(before, { ...after, log: "Tests 1 passed 1 skipped" }),
+    false,
+  );
+  assert.equal(regressionPair(before, { ...after, status: 1 }), false);
+});
+
+for (const missingHistory of [false, true]) {
+  test(`a green boundary between two regressions survives restart, missing history=${missingHistory}`, (t) => {
+    const s = scenario(t);
+    const { root, task, send } = repairInCI(s);
+    const old = effort(s.q, project)!;
+    for (const r of [
+      run(fixed, 4, "success"),
+      run("5".repeat(40), 5),
+      run("6".repeat(40), 6),
+    ]) {
+      s.advance(1);
+      observe(s.q, target, r.sha, [r], s.now);
+    }
+    if (missingHistory) s.q.db.exec("DELETE FROM incident_history");
+    s.restart();
+    send();
+    send();
+    assert.equal(blocked(s.q, project, ordinary.id, permission, s.now), true);
+    assert.equal(blocked(s.q, project, root, permission, s.now), true);
+    assert.equal(flow(s.q, ordinary)?.stage, "ci");
+    if (missingHistory) {
+      assert.equal(effort(s.q, project)?.incident, old.incident);
+      assert.equal(flow(s.q, task)?.stage, "ci");
+      assert.equal(s.q.status().length, 2);
+      return;
+    }
+    const successor = recoveryRoot(s.q, project);
+    assert.ok(successor && successor !== root);
+    assert.equal(blocked(s.q, project, successor, permission, s.now), false);
+    assert.equal(flow(s.q, task)?.stage, "held");
+    const receipt = s.q.db
+      .prepare("SELECT value FROM controls WHERE name=?")
+      .get("main-recovery:" + project + ":" + old.incident);
+    assert.equal(
+      JSON.parse(String(receipt?.value)).recovery.evidence.sha,
+      fixed,
+    );
+    assert.equal(s.q.status().length, 3);
+    assert.equal(
+      s.q.db.prepare("SELECT count(*) n FROM refresh_budget").get()?.n,
+      0,
+    );
+  });
+}
+
+test("only a separately selected and eligible queued operator assignment gets repair precedence", (t) => {
+  const s = scenario(t);
+  const send = confirmFailure(s);
+  const task: Task = {
+    ...ordinary,
+    id: "operator-fix",
+    publish: true,
+    paths: permission.repair!.paths,
+    objective: `Repair https://github.com/${target.repo}/actions/runs/3/attempts/1`,
+  };
+  s.q.add(ordinary);
+  s.q.add(task);
+  send();
+  assert.equal(recoveryRoot(s.q, project), undefined);
+  const selected: Authority = {
+    protect: true,
+    repair: { ...permission.repair!, assignment: task.id },
+  };
+  const nominate = (eligible: boolean) =>
+    coordinate(
+      s.q,
+      project,
+      selected,
+      s.now,
+      () => undefined,
+      (candidate) => eligible && candidate.id === task.id,
+    );
+  nominate(false);
+  assert.equal(recoveryRoot(s.q, project), undefined);
+  nominate(true);
+  s.restart();
+  nominate(true);
+  assert.equal(recoveryRoot(s.q, project), task.id);
+  assert.equal(blocked(s.q, project, task.id, permission, s.now), true);
+  assert.equal(blocked(s.q, project, task.id, selected, s.now), false);
+  assert.equal(blocked(s.q, project, ordinary.id, selected, s.now), true);
+  assert.equal(s.q.status().length, 2);
+  assert.deepEqual(
+    JSON.parse(
+      String(
+        s.q.db.prepare("SELECT task FROM jobs WHERE id=?").get(task.id)?.task,
+      ),
+    ),
+    task,
+  );
+  assert.throws(
+    () => requireRepairProof(s.q, project, task.id, task.id, next, signal),
+    /before\/after/,
+  );
+  assert.equal(
+    s.q.db.prepare("SELECT count(*) n FROM refresh_budget").get()?.n,
+    0,
+  );
+});
+
+test("a selected assignment cannot fall back to a new writer or inherit publication permission", (t) => {
+  const s = scenario(t);
+  confirmFailure(s);
+  const selected: Authority = {
+    protect: true,
+    repair: { ...permission.repair!, assignment: "operator-fix" },
+  };
+  const send = () =>
+    coordinate(
+      s.q,
+      project,
+      selected,
+      s.now,
+      () => undefined,
+      () => true,
+    );
+  send();
+  assert.equal(s.q.status().length, 0);
+  s.q.add({
+    ...ordinary,
+    id: "operator-fix",
+    paths: permission.repair!.paths,
+    objective: `Repair https://github.com/${target.repo}/actions/runs/3`,
+  });
+  send();
+  assert.equal(recoveryRoot(s.q, project), undefined);
+  assert.equal(s.q.status().length, 1);
+});
+
+test("fixture headers permit an output correction while hunk coverage changes remain forbidden", () => {
+  const paths = permission.repair!.paths,
+    path = paths[0]!;
+  const patch = `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -22,1 +22,1 @@\n-  ports: [port],\n+  ports: [port], outputs: [output],`;
+  assert.equal(changesCoverage(paths, patch), false);
+  for (const change of [
+    "-  expect(result).toBe(true)",
+    "+  it.skip('concurrent', run)",
+    "+  return;",
+    "+  if (true) return;",
+    "+  if (false) {",
+    "+  /*",
+    "+  */",
+    "+  false && runAssertions();",
+    "-  if (shouldRun) {",
+    `+++ b/${path}`,
+  ])
+    assert.equal(changesCoverage(paths, patch + "\n" + change), true);
+  const source = "apps/api/src/draft.ts";
+  const implementation = `diff --git a/${source} b/${source}\n--- a/${source}\n+++ b/${source}\n@@ -1 +1 @@\n-  return draft;\n+  return validatedDraft;`;
+  assert.equal(changesCoverage([source], implementation), false);
+  assert.equal(
+    changesCoverage([...paths, source], patch + "\n" + implementation),
+    false,
+  );
+  assert.equal(
+    changesCoverage(
+      [...paths, source],
+      implementation + "\n" + patch + "\n+  return;",
+    ),
+    true,
+  );
+});
+
+test("Vitest setup validation requires full suite recovery and excludes prerequisites", () => {
+  const after = { status: 0, log: "Tests 2 passed (2)" };
+  for (const error of [
+    "AssertionError: expected output",
+    "Error: declared port requires an output",
+  ]) {
+    const before = {
+      status: 1,
+      log: `${error}\nTests 1 failed | 1 passed (2)`,
+    };
+    assert.equal(regressionPair(before, after), true);
+    assert.equal(
+      regressionPair(before, { status: 0, log: "Tests 1 passed" }),
+      false,
+    );
+    assert.equal(
+      regressionPair(before, { status: 0, log: "Tests 2 passed | 1 skipped" }),
+      false,
+    );
+    assert.equal(
+      regressionPair(
+        { ...before, log: "Cannot find module\n" + before.log },
+        after,
+      ),
+      false,
+    );
+  }
+  assert.equal(
+    regressionPair(
+      { status: 1, log: "Error: unexpected runner failure\nTests 2 failed" },
+      after,
+    ),
+    false,
+  );
+});
+
+test("tracked fixture proof retains the exact failing case through validation and concurrent assertions", async () => {
+  const path = permission.repair!.paths[0]!;
+  let completedAssertions = 0;
+  const execute = async (
+    output: boolean,
+    name = "concurrent drafts",
+    mode: "normal" | "runner" | "early" = "normal",
+  ) => {
+    const results = [
+      {
+        fullName: "unrelated case",
+        status: "passed",
+        failureMessages: [] as string[],
+      },
+    ];
+    const exercise = async () => {
+      if (mode === "early") return;
+      if (mode === "runner") throw Error("unexpected runner failure");
+      const fixture = { ports: ["draft"], outputs: output ? ["draft"] : [] };
+      if (fixture.ports.some((port) => !fixture.outputs.includes(port)))
+        throw Error("declared port requires an output");
+      const drafts = await Promise.all([
+        Promise.resolve("first"),
+        Promise.resolve("second"),
+      ]);
+      assert.deepEqual(drafts, ["first", "second"]);
+      completedAssertions++;
+    };
+    try {
+      await exercise();
+      results.push({ fullName: name, status: "passed", failureMessages: [] });
+    } catch (error) {
+      results.push({
+        fullName: name,
+        status: "failed",
+        failureMessages: [String(error)],
+      });
+    }
+    const failed = results.filter((r) => r.status === "failed").length;
+    return {
+      status: failed,
+      log: JSON.stringify({
+        success: failed === 0,
+        numTotalTests: results.length,
+        numFailedTests: failed,
+        numPassedTests: results.length - failed,
+        numPendingTests: 0,
+        numTodoTests: 0,
+        testResults: [{ name: "/source/" + path, assertionResults: results }],
+      }),
+    };
+  };
+  const before = await execute(false);
+  assert.equal(before.status, 1);
+  assert.equal(completedAssertions, 0);
+  const after = await execute(true);
+  assert.equal(after.status, 0);
+  assert.equal(completedAssertions, 1);
+  assert.equal(regressionPair(before, after, path), true);
+  const runner = await execute(false, "concurrent drafts", "runner");
+  assert.equal(runner.status, 1);
+  assert.equal(regressionPair(runner, after, path), false);
+  const early = await execute(false, "concurrent drafts", "early");
+  assert.equal(early.status, 0);
+  assert.equal(early.log, after.log);
+  assert.equal(completedAssertions, 1);
+  const bypass = `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -67,2 +67,3 @@\n it('concurrent drafts', async () => {\n+  return;\n   const fixture = setup();`;
+  assert.equal(changesCoverage([path], bypass), true);
+  assert.equal(
+    regressionPair(before, await execute(true, "replacement case"), path),
+    false,
+  );
+  assert.equal(
+    regressionPair(before, await execute(true, "unrelated case"), path),
+    false,
+  );
+  assert.equal(regressionPair(before, after, "other.test.ts"), false);
+  assert.equal(
+    regressionPair(before, { status: 0, log: "Tests 2 passed" }, path),
+    false,
+  );
 });

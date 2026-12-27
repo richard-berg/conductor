@@ -38,7 +38,28 @@ ownership from a title or select the newest job.
   replay can retain a separate `replaySource` for the earlier draft.
   The endpoint runs no Git, GitHub,
   image or verifier checks. `approval` describes a recorded exact readiness
-  approval. Merge permissions and manual requirements remain separate.
+  approval. The current grant binds the registered policy, assignment scope,
+  attempt, PR, branch, base, head, tree, patch and publication record. Older
+  head-only or three-part grants remain historical evidence. They cannot
+  authorize readiness. Merge permissions and manual requirements remain
+  separate.
+- Cantori independent reviews distinguish an unchanged internal diagnostic,
+  synthetic tests, unrelated engineering work, expanded visibility and
+  uncertainty. Routine qualification requires a matching exported change,
+  an added-line reference, a verified unchanged audience and destination,
+  and the exact successful supervisor suite summary. The independent reviewer
+  records before and after audiences, boundary changes and check outcomes.
+  Missing or contradictory evidence holds delivery. Automatic screening
+  retains signals from additions and removals. For mandatory human review,
+  a removed destination or Python safety comment alone does not establish
+  new exposure. A verified reduction from broader visibility to internal
+  operators uses `narrowed`. Both narrowed and expanded visibility require
+  `manual-pr`. Newly introduced restricted use still blocks approval.
+  Cantori policy v4 invalidates earlier qualification and readiness grants
+  while retaining their history.
+  Missing qualification on a historical draft retains human review. A failed
+  challenge, explicit veto and external merge refusal remain separate blockers.
+  No qualification permits real member data, public disclosure or live actions.
 - Treat the response as private. `receipts` reports accepted historical
   operator outcomes without reading bodies as commands. `history` contains
   private rationale and sources. Use only its `event` fields for metrics.

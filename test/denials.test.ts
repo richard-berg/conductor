@@ -17,7 +17,7 @@ import {
   issueObservation,
   type Effect,
 } from "../src/denials.ts";
-import { nextPublished } from "../src/delivery.ts";
+import { nextPublished, readinessPin } from "../src/delivery.ts";
 import { integrate } from "../src/integration.ts";
 import { inbox } from "../src/inbox.ts";
 import { notify } from "../src/notify.ts";
@@ -274,6 +274,21 @@ test("a clearance cannot follow a moved head, an unrelated clearance or an appro
   s.q.db
     .prepare("INSERT INTO controls VALUES('approved:work',?)")
     .run([next, build.base, patch].join(":"));
+  assert.equal(view().approval, false);
+  const pin = readinessPin(s.q, build, {
+    project,
+    root,
+    job: root,
+    attempt: 2,
+    pr: 71,
+    head: next,
+    tree,
+    digest: patch,
+  });
+  assert.ok(pin);
+  s.q.db
+    .prepare("UPDATE controls SET value=? WHERE name='approved:work'")
+    .run(pin);
   assert.ok(view().approval);
   assert.equal(denied(s.q, project, root, "merge"), true);
   assert.equal(post(request("ready")).status, 200);

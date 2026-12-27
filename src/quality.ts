@@ -6,7 +6,8 @@ import {
   finalPlan,
   type Answer,
 } from "./review-history.ts";
-import { isDeepStrictEqual } from "node:util";
+import { isDeepStrictEqual, stripVTControlCharacters } from "node:util";
+import { changesCoverage, managedRepair } from "./main-repair.ts";
 import { checkHarness, harnessRecord, type Run } from "./harness.ts";
 import { snapshots } from "./candidates.ts";
 import { assess } from "./repair-budget.ts";
@@ -44,8 +45,17 @@ const questions: Record<Role, string> = {
   performance:
     "Verify complexity, scale assumptions and measurement quality. Request evidence for unsupported improvement claims.",
 };
+function requiredPanel(q: Queue, t: Task) {
+  const root = q.db
+    .prepare("SELECT root FROM deliveries WHERE project=? AND job=?")
+    .get(t.project, t.id)?.root;
+  return panel(
+    t,
+    typeof root === "string" && managedRepair(q, t.project, root),
+  );
+}
 export function schedulePanel(q: Queue, t: Task) {
-  for (const role of panel(t)) {
+  for (const role of requiredPanel(q, t)) {
     const id = "panel-" + digest(t.id).slice(0, 24) + "-" + role;
     const objective =
       questions[role] +
@@ -210,7 +220,7 @@ export function resolvePanel(q: Queue, id: string) {
       "SELECT role,decision,report FROM panel_results WHERE subject=? ORDER BY role",
     )
     .all(id);
-  const required = panel(build);
+  const required = requiredPanel(q, build);
   if (!required.every((role) => results.some((r) => r.role === role))) return;
   const decision = panelDecision(q, build, required);
   if (decision?.action === "held") return holdReview(q, id, decision.reason);
@@ -283,13 +293,134 @@ export function testCode(report: string) {
     throw Error("Missing standalone challenge test");
   return code;
 }
+const negativeControl =
+  /\b(?:AssertionError\b|expected |assertion failed\b|(?:Error|ValidationError):\s*declared port requires an output\b)/i;
+
+// Tracked Vitest fixtures must retain every named case, including the case
+// that failed during setup. Reject incomplete, duplicate or skipped results.
+function vitestCases(log: string, fixture: string, failing: boolean) {
+  try {
+    const report = JSON.parse(log);
+    if (report.success !== !failing || report.testResults?.length !== 1) return;
+    const suite = report.testResults[0];
+    if (suite.name !== "/source/" + fixture && suite.name !== fixture) return;
+    const cases = new Set<string>();
+    let failures = 0;
+    if (!Array.isArray(suite.assertionResults)) return;
+    for (const result of suite.assertionResults) {
+      const name = result.fullName;
+      if (typeof name !== "string" || !name.trim() || cases.has(name)) return;
+      cases.add(name);
+      if (result.status === "failed") {
+        if (
+          !failing ||
+          !Array.isArray(result.failureMessages) ||
+          !result.failureMessages.length ||
+          !result.failureMessages.every(
+            (message: unknown) =>
+              typeof message === "string" && negativeControl.test(message),
+          )
+        )
+          return;
+        failures++;
+      } else if (result.status !== "passed") return;
+    }
+    if (
+      !cases.size ||
+      failing !== failures > 0 ||
+      report.numTotalTests !== cases.size ||
+      report.numFailedTests !== failures ||
+      report.numPassedTests !== cases.size - failures ||
+      report.numPendingTests !== 0 ||
+      report.numTodoTests !== 0
+    )
+      return;
+    return cases;
+  } catch {
+    return;
+  }
+}
+
+export function regressionPair(
+  before: Run,
+  after: Run,
+  vitestFixture?: string,
+) {
+  if (before.status !== 1 || after.status !== 0) return false;
+  const failed = stripVTControlCharacters(before.log);
+  const passed = stripVTControlCharacters(after.log);
+  if (
+    /ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND|SyntaxError|ImportError|ModuleNotFoundError|cannot find (?:module|package)|command not found|No test files found|failed to load|ECONNRESET|ENOTFOUND|service unavailable|no space left on device|\b(?:timed out|timeout exceeded|passed on retry)\b/i.test(
+      failed + "\n" + passed,
+    )
+  )
+    return false;
+  if (vitestFixture !== undefined) {
+    const prior = vitestCases(failed, vitestFixture, true);
+    const current = vitestCases(passed, vitestFixture, false);
+    return !!prior && !!current && isDeepStrictEqual(prior, current);
+  }
+  if (/^not ok \d+\b/m.test(failed))
+    return (
+      Number(/^# pass (\d+)$/m.exec(failed)?.[1]) +
+        Number(/^# fail (\d+)$/m.exec(failed)?.[1]) ===
+        Number(/^# pass (\d+)$/m.exec(passed)?.[1]) &&
+      !/^# (?:skipped|todo|cancelled) [1-9]/m.test(failed) &&
+      /^# fail [1-9]\d*$/m.test(failed) &&
+      /ERR_ASSERTION|AssertionError|failureType: ['"]testCodeFailure['"]/.test(
+        failed,
+      ) &&
+      /^# pass [1-9]\d*$/m.test(passed) &&
+      /^# fail 0$/m.test(passed) &&
+      !/^# (?:skipped|todo|cancelled) [1-9]/m.test(passed)
+    );
+  if (/Tests\s+[1-9]\d* failed/.test(failed)) {
+    const summaries = (log: string) =>
+      log
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => /^Tests\s/.test(line));
+    const a = summaries(failed),
+      b = summaries(passed);
+    if (a.length !== 1 || b.length !== 1) return false;
+    const prior =
+      /^Tests\s+([1-9]\d*) failed(?:\s*\|\s*([1-9]\d*) passed)?(?:\s+\((\d+)\))?$/.exec(
+        a[0]!,
+      );
+    const current = /^Tests\s+([1-9]\d*) passed(?:\s+\((\d+)\))?$/.exec(b[0]!);
+    if (!prior || !current) return false;
+    const total = Number(prior[1]) + Number(prior[2] ?? 0);
+    return (
+      Number.isSafeInteger(total) &&
+      total === Number(current[1]) &&
+      (!prior[3] || Number(prior[3]) === total) &&
+      (!current[2] || Number(current[2]) === total) &&
+      negativeControl.test(failed) &&
+      !/\d+ (?:failed|skipped|todo)/.test(passed)
+    );
+  }
+  return (
+    /^FAIL: test/m.test(failed) &&
+    /Ran ([1-9]\d*) tests?/.exec(failed)?.[1] ===
+      /Ran ([1-9]\d*) tests?/.exec(passed)?.[1] &&
+    /AssertionError/.test(failed) &&
+    /FAILED \(failures=[1-9]\d*\)/.test(failed) &&
+    /Ran [1-9]\d* tests?/.test(passed) &&
+    /^OK\s*$/m.test(passed)
+  );
+}
+
 export async function challenge(q: Queue, t: Task) {
   const b = subject(q, t),
     file = challengePath(b);
   const paths = assertScope(b);
   const code = testCode(readFileSync(join(reports(t.id), "result.md"), "utf8"));
   const python = file.endsWith(".py");
-  const execute = (side: "base" | "candidate", source: string): Promise<Run> =>
+  const execute = (
+    side: "base" | "candidate",
+    source: string,
+    tracked?: string,
+  ): Promise<Run> =>
     inWorker(
       b,
       async (id) => {
@@ -305,7 +436,13 @@ export async function challenge(q: Queue, t: Task) {
             stdio: "pipe",
             maxBuffer: 1000000,
           });
-        docker(["sh", "-ec", 'set -C; cat > "$1"', "challenge", file], source);
+        const testFile = tracked ?? file;
+        const structured = !!tracked && !python && spec(b.project).legacy;
+        if (!tracked)
+          docker(
+            ["sh", "-ec", 'set -C; cat > "$1"', "challenge", file],
+            source,
+          );
         let log = "";
 
         try {
@@ -316,18 +453,39 @@ export async function challenge(q: Queue, t: Task) {
               "node",
               "--test",
               "--test-reporter=tap",
-              file,
+              testFile,
             ]);
-          else if (!python) log = docker(workspaceChallenge(b, file));
-          if (python) log = docker(pythonChallenge(spec(b.project), file));
+          else if (!python) {
+            const args = workspaceChallenge(b, testFile);
+            log = docker(structured ? [...args, "--reporter=json"] : args);
+          }
+          if (python) log = docker(pythonChallenge(spec(b.project), testFile));
         } catch (e) {
-          const r = e as { stdout?: string; stderr?: string; status?: number };
+          const r = e as {
+            stdout?: string;
+            stderr?: string;
+            status?: number;
+            code?: string;
+            signal?: string;
+          };
+          if (structured) {
+            if (
+              r.code ||
+              r.signal ||
+              !r.stdout ||
+              /cannot find (?:module|package)|timed out|command not found|failed to load|ECONNRESET|ENOTFOUND/i.test(
+                r.stderr ?? "",
+              )
+            )
+              return { status: null, log: "" };
+            return { status: r.status ?? null, log: r.stdout };
+          }
           return {
             status: r.status ?? null,
             log: ((r.stdout ?? "") + (r.stderr ?? "")).slice(-32000),
           };
         }
-        return { status: 0, log: log.slice(-32000) };
+        return { status: 0, log: structured ? log : log.slice(-32000) };
       },
       side === "base" ? [] : paths,
     );
@@ -339,7 +497,12 @@ export async function challenge(q: Queue, t: Task) {
       parent: live.id,
       id: live.id + "-review",
     });
-    const patch = digest(snapshots(live).read());
+    const candidate = snapshots(live).read();
+    if (managed && changesCoverage(live.paths, candidate))
+      throw Error(
+        "Managed repair changes test execution or coverage. Inspect the fixture",
+      );
+    const patch = digest(candidate);
     const flow = q.db
       .prepare("SELECT digest,stage FROM deliveries WHERE job=?")
       .get(live.id);
@@ -348,13 +511,55 @@ export async function challenge(q: Queue, t: Task) {
     return { job: t.id, subject: live.id, base: live.base, patch };
   };
   const supported = python && spec(b.project).verification === "unittest";
-  const pin = supported ? binding() : undefined;
+  const delivery = q.db
+    .prepare("SELECT root FROM deliveries WHERE project=? AND job=?")
+    .get(b.project, b.id);
+  const managed =
+    typeof delivery?.root === "string" &&
+    managedRepair(q, b.project, delivery.root);
+  const pin = supported || managed ? binding() : undefined;
   const saved = harnessRecord(q, t.id);
+  let pair:
+    | { before: Run; after?: Run; source: string; vitestFixture?: string }
+    | undefined;
+  if (managed) {
+    if (saved || !pin)
+      throw Error("Managed repair needs a fresh independent reproduction");
+    // A tracked fixture must execute from each checkout. Injecting the
+    // candidate test into the base would erase the failure being measured.
+    const fixtures = b.paths.filter((p) =>
+      python
+        ? /(?:^|\/)test_[^/]+\.py$/.test(p)
+        : /\.(?:test|spec)\.tsx?$/.test(p),
+    );
+    if (fixtures.length > 1)
+      throw Error("Ambiguous failing fixture. Inspect repair scope");
+    const fixture = fixtures[0];
+    const reservation = "main-probe:" + t.id;
+    if (
+      !q.db
+        .prepare("INSERT OR IGNORE INTO controls VALUES(?,?)")
+        .run(reservation, JSON.stringify(pin)).changes
+    )
+      throw Error(
+        "Managed reproduction already attempted. Inspect evidence before retry",
+      );
+    const before = await execute("base", code, fixture);
+    if (before.status !== 1 || !isDeepStrictEqual(pin, binding()))
+      throw Error(
+        "Failure not reproduced on pinned base. Inspect prerequisites and intent",
+      );
+    pair = { before, source: fixture ?? digest(code) };
+    if (fixture) {
+      if (!python && spec(b.project).legacy) pair.vitestFixture = fixture;
+      pair.after = await execute("candidate", code, fixture);
+    }
+  }
   const original = saved?.original ?? (await execute("candidate", code));
   writeFileSync(join(reports(t.id), "challenge.log"), original.log);
   const { log, status } = original;
   if (status !== 0) {
-    if (pin) {
+    if (pin && !managed) {
       const result = await checkHarness(
         q,
         pin,
@@ -376,6 +581,38 @@ export async function challenge(q: Queue, t: Task) {
         : /Tests\s+[1-9]\d* passed/.test(log))
   )
     throw Error("Independent test did not prove execution");
+  if (managed && pair && pin) {
+    const after = pair.after ?? original;
+    if (!regressionPair(pair.before, after, pair.vitestFixture))
+      throw Error(
+        "Missing executed failing-before and passing-after evidence. Inspect fixture and assertions",
+      );
+    q.tx(() => {
+      if (
+        !isDeepStrictEqual(pin, binding()) ||
+        !q.db
+          .prepare(
+            "SELECT 1 FROM deliveries WHERE project=? AND root=? AND job=? AND stage='review' AND digest=?",
+          )
+          .get(b.project, delivery!.root!, b.id, pin.patch)
+      )
+        throw Error("Managed reproduction candidate changed");
+      q.db.prepare("INSERT INTO controls VALUES(?,?)").run(
+        "main-proof:" + b.id,
+        JSON.stringify({
+          ...pin,
+          version: 2,
+          root: delivery!.root,
+          project: b.project,
+          source: pair.source,
+          before: digest(pair.before.log),
+          after: digest(after.log),
+          beforeStatus: pair.before.status,
+          afterStatus: after.status,
+        }),
+      );
+    });
+  }
 }
 export function holdReview(q: Queue, id: string, reason: string) {
   const message =

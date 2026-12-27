@@ -1,10 +1,15 @@
 import { assignmentBlocked, inspectionRequired } from "./assignment-gates.ts";
 import { requireClear } from "./denials.ts";
+import { recordOutcome } from "./outcomes.ts";
 import { queueProblem, type QueueRule } from "./queue-policy.ts";
 import { route, type Route, nativeState, enqueue } from "./native-queue.ts";
 import { operator, refreshDiscussion } from "./discussion.ts";
 import { productFeedback } from "./product-feedback.ts";
-import { blocked } from "./main-repair.ts";
+import {
+  blocked,
+  recordIntegration,
+  requireRepairProof,
+} from "./main-repair.ts";
 import { spec } from "./registry.ts";
 import {
   assertPull,
@@ -246,6 +251,7 @@ export function reserveIntegration(q: Queue, e: Entry, allowed: () => boolean) {
     // A route change cannot clear an ejection of this exact revision.
     if (ejected(q, e))
       throw Error("Queue ejected this revision. Inspect before a new review");
+    requireRepairProof(q, e.project, e.root, e.job, e.base, e.digest);
     if (
       !permitted ||
       assignmentBlocked(q, e.root) ||
@@ -273,6 +279,13 @@ export function reserveIntegration(q: Queue, e: Entry, allowed: () => boolean) {
     q.db
       .prepare("INSERT INTO merge_entries VALUES(?,?,?)")
       .run(e.project, e.job, JSON.stringify(e));
+    if (e.handoff)
+      recordOutcome(q.db, e.job, {
+        kind: "gate",
+        code: "merge",
+        candidate: e.digest,
+        link: e.handoff.receipt,
+      });
     q.event(
       e.job,
       (e.handoff ? "Awaiting operator squash of" : "Admitted " + e.mode) +
@@ -299,6 +312,7 @@ function complete(
     throw Error("Queue result missing on target");
   q.tx(() => {
     release(q, e, payload, "merged");
+    recordIntegration(q, e, sha);
     if (e.handoff)
       q.db
         .prepare("INSERT INTO controls VALUES(?,?)")
