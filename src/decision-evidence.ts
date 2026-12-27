@@ -1,3 +1,10 @@
+import {
+  decisionScope as productDecisionScope,
+  requirementBindings,
+  activeProducts,
+  productMatch,
+  taskScope,
+} from "./product-policy.ts";
 import type { Queue } from "./state.ts";
 import { inspectionRequired } from "./assignment-gates.ts";
 import { spec } from "./registry.ts";
@@ -5,6 +12,7 @@ import { digest } from "./publisher.ts";
 import { checkTask, localOnly, type Task } from "./policy.ts";
 import { control, readinessApproved, requiresHuman } from "./delivery.ts";
 import { mergeFeedback } from "./integration.ts";
+import { productFeedback } from "./product-feedback.ts";
 import { cantoriPolicy, cantoriWork, panel, risk } from "./risk.ts";
 import { recoveryRestrictions } from "./recovery-restrictions.ts";
 import { discoveryAllowed } from "./scope.ts";
@@ -126,28 +134,21 @@ function recovery(q: Queue, t: Task, now: number) {
 
 // Keep the journal and read-only recovery preview on the same scope pin.
 export function decisionScope(t: Task, root: string) {
+  const pin = productDecisionScope(t, root);
+  if (!cantoriWork(t)) return pin;
   const registration = spec(t.project);
-  const policy = digest(
-    JSON.stringify(
-      cantoriWork(t) ? [registration, cantoriPolicy] : registration,
-    ),
-  );
-  const issue = t.issue ?? t.brief?.issue ?? null;
-  const requirements =
-    t.boardDigest ??
-    t.brief?.hash ??
-    digest(JSON.stringify([t.objective, t.paths]));
+  const policy = digest(JSON.stringify([registration, cantoriPolicy]));
   const scope = digest(
     JSON.stringify([
       registration.repository,
       registration.branch,
       root,
-      issue,
-      requirements,
+      pin.issue,
+      pin.requirements,
       policy,
     ]),
   );
-  return { policy, issue, requirements, scope };
+  return { ...pin, policy, scope };
 }
 
 // Require an exact root. A former job, another assignment on the same issue
@@ -208,7 +209,7 @@ export function evidence(q: Queue, root: string, now: number) {
     restrictions.push("incomplete-delivery");
   if (!valid) restrictions.push("invalid-assignment");
   if (q.paused(project)) restrictions.push("project-pause");
-  if (q.maintenanceHold(t) || !discoveryAllowed(project, t.work))
+  if (q.sourceHold(t) || !discoveryAllowed(project, t.work))
     restrictions.push("policy");
   const partial = control(q, "partial:" + id);
   if (partial !== undefined)
@@ -401,10 +402,10 @@ export function evidence(q: Queue, root: string, now: number) {
     !!d?.head && control(q, "feedback:" + root) === d.head;
   const feedback = mergeFeedback(q, root, d?.head ?? "");
   let draft: ReturnType<typeof directedReceipt>;
-  if(directedBuild(t)){
+  if (directedBuild(t)) {
     try {
-      draft=directedReceipt(q,root);
-      if(!draft) restrictions.push("invalid-assignment");
+      draft = directedReceipt(q, root);
+      if (!draft) restrictions.push("invalid-assignment");
     } catch {
       restrictions.push("invalid-assignment");
     }
@@ -432,6 +433,20 @@ export function evidence(q: Queue, root: string, now: number) {
 
   return {
     target,
+    product: q.hasTable("product_records_v1")
+      ? productMatch(q, project, taskScope(q, t, candidate.patch))
+      : undefined,
+    requirementBindings: valid ? requirementBindings(t) : [],
+    obligations: issue
+      ? activeProducts(q, project)
+          .filter((r) => r.action === "defer" && r.followUp === issue)
+          .map((r) => ({
+            id: r.id,
+            from: r.target,
+            topic: r.topic,
+            change: r.change,
+          }))
+      : [],
     candidate,
     replaySource,
     observedClosed,
@@ -446,11 +461,16 @@ export function evidence(q: Queue, root: string, now: number) {
     approval,
     readinessFeedback,
     feedback,
-    ...(draft ? {directed:draft} : {}),
+    productFeedback: productFeedback(q, root, d?.head ?? ""),
+    ...(draft ? { directed: draft } : {}),
     local,
     stage: d?.stage ?? String(row.status),
     updated: d?.updated ?? row.ended ?? null,
-    repairs: { spent: d?.attempt ?? 0, ordinary: draft?.permissions.repairs ?? 2, ceiling: draft?.permissions.repairs ?? ceiling },
+    repairs: {
+      spent: d?.attempt ?? 0,
+      ordinary: draft?.permissions.repairs ?? 2,
+      ceiling: draft?.permissions.repairs ?? ceiling,
+    },
     jobs,
     findings,
     reviews,

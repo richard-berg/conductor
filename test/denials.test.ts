@@ -178,11 +178,23 @@ test("duplicate incidents and restart fence both integration modes without block
   assert.equal(nextPublished(s.q, project), "sibling");
   const alert: number[] = [];
   for (let i = 0; i < 2; i++)
-    notify(s.q, (n) => {
-      alert.push(n);
-      return true;
+    await notify(s.q, context, {
+      now: s.now,
+      policy: {
+        windows: "urgent",
+        showProject: true,
+        link: true,
+        reminderHours: 0,
+        summaryHour: null,
+      },
+      send: (message) => {
+        assert.equal(message.kind, "restriction");
+        alert.push(message.notice);
+        return true;
+      },
     });
-  assert.deepEqual(alert, [1]);
+  assert.equal(alert.length, 1);
+  assert.ok(alert[0]! > 0);
   const v = view();
   assert.equal(v.denials.history.length, 1);
   assert.equal(v.denials.history[0]?.head, head);

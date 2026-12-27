@@ -1,5 +1,9 @@
 import { decision, type Context, type DecisionView } from "./decision.ts";
 import type { Queue } from "./state.ts";
+import { assignmentIssues } from "./issues.ts";
+import { digest } from "./publisher.ts";
+import { operator } from "./identity.ts";
+import { history as reviewHistory } from "./review-history.ts";
 import type { Task } from "./policy.ts";
 import { workDetails, workLabel } from "./work-label.ts";
 import { initiativeLink } from "./delivery.ts";
@@ -20,13 +24,23 @@ import { denialState, issueObservation, remedy } from "./denials.ts";
 import { DatabaseSync } from "node:sqlite";
 import { setImmediate } from "node:timers/promises";
 
-type Category =
+export type Category =
   | "Needs my decision"
   | "Agents working"
   | "Engineering blocked"
   | "Investigate"
   | "History";
-type Evidence = { at: number | null; text: string };
+type Evidence = {
+  at: number | null;
+  text: string;
+  job?: string;
+  notice?: number;
+  unread?: boolean;
+  alert?: string;
+  delivery?: string;
+  pr?: number;
+  finding?: { kind: string; id: number };
+};
 type Job = {
   id: string;
   project: string;
@@ -58,7 +72,8 @@ const pendingStates = new Set([
 const mainKeys = new Map(
   projectNames.map((project) => ["main-" + project, project]),
 );
-const observationInterval = 300000;
+export const observationInterval = 300000;
+export const dailySummary = "@daily";
 
 // health() initializes storage. Read only recorded observations for the
 // registered target, including an open incident after its notice was seen.
@@ -170,6 +185,7 @@ function sources(q: Queue) {
     if (!roots.has(job)) roots.set(job, root);
     g.history.push({
       at: date(v.created),
+      pr: Number(v.pr),
       text: `Revision · ${job} · PR #${v.pr} · ${v.head}`,
     });
   }
@@ -264,6 +280,7 @@ function sources(q: Queue) {
     ) {
       const g = group(root);
       g.history.push({
+        job: j.id,
         at: date(j.updated),
         text: [j.kind, j.id, j.status, j.reason].filter(Boolean).join(" · "),
       });
@@ -271,11 +288,19 @@ function sources(q: Queue) {
   }
   const proposals = new Map<
     string,
-    { state: string; title: string; at: number | null; project: string }
+    {
+      state: string;
+      title: string;
+      at: number | null;
+      project: string;
+      signature: string;
+      summary: string;
+    }
   >();
   for (const r of q.db
     .prepare(
-      `SELECT id,project,state,created,
+      `SELECT id,project,state,created,base,plan,
+    CASE WHEN json_valid(plan) THEN json_extract(plan,'$.item.acceptance') END summary,
     CASE WHEN json_valid(plan) THEN json_extract(plan,'$.item.title') END title
     FROM proposals`,
     )
@@ -284,18 +309,26 @@ function sources(q: Queue) {
     proposals.set(id, {
       state: String(r.state),
       title: String(r.title ?? id),
+      summary: String(r.summary ?? "").slice(0, 1200),
+      signature: proposalSignature(r),
       at: date(r.created),
       project: String(r.project),
     });
-    if (pendingStates.has(String(r.state))) group(id, String(r.project));
+    group(id, String(r.project));
   }
+  // Alert rows have no job in the raw log. They must never become an input
+  // to a workflow that inspects host job notices. Support older read-only DBs.
+  const alerts = q.hasTable("inbox_alerts");
   for (const n of q.db
     .prepare(
-      `SELECT n.id,n.job,n.time,coalesce(p.detail,n.detail) detail,p.id pending
-    FROM notices n LEFT JOIN pending_notices p ON p.id=n.id ORDER BY n.id DESC`,
+      `SELECT n.id,n.job,n.time,n.detail,p.detail display,p.id pending,n.notified
+    ${alerts ? ",a.item,a.signature,a.retry" : ""}
+    FROM notices n LEFT JOIN pending_notices p ON p.id=n.id
+    ${alerts ? "LEFT JOIN inbox_alerts a ON a.notice=n.id" : ""} ORDER BY n.id DESC`,
     )
     .iterate()) {
-    const id = n.job ? resolve(String(n.job)) : "notice-" + n.id;
+    const key = n.item ?? n.job;
+    const id = key ? resolve(String(key)) : "notice-" + n.id;
     const g = group(
       id,
       jobs.get(id)?.project ??
@@ -306,7 +339,23 @@ function sources(q: Queue) {
     if (n.pending) g.unread++;
     g.history.push({
       at: date(n.time),
-      text: `Notice ${n.id} · ${n.job ?? "Unassigned"} · ${n.detail}`,
+      notice: Number(n.id),
+      unread: !!n.pending,
+      ...(n.item && n.item !== dailySummary
+        ? {
+            alert: String(n.signature),
+            delivery: n.notified
+              ? "Submitted to Windows"
+              : n.retry
+                ? "Windows delivery unconfirmed"
+                : "Inbox only",
+          }
+        : {}),
+      text:
+        `Notice ${n.id} · ${key ?? "Unassigned"} · ${n.display ?? n.detail}` +
+        (n.display && n.display !== n.detail
+          ? " · Original · " + n.detail
+          : ""),
     });
   }
   for (const r of q.db
@@ -330,31 +379,182 @@ function sources(q: Queue) {
       text: `Reverify receipt ${receipt.id} · ${receipt.state} · ${receipt.next} · commit ${receipt.commit} · release ${receipt.release}`,
     });
   }
+  for (const row of q.db
+    .prepare(
+      `SELECT c.root,c.head,c.kind,c.id,c.outcome,v.pr
+    FROM discussion c LEFT JOIN revisions v ON v.root=c.root AND v.head=c.head`,
+    )
+    .iterate()) {
+    const g = groups.get(String(row.root));
+    if (!g || !["inline", "review", "issue"].includes(String(row.kind)))
+      continue;
+    g.history.push({
+      at: null,
+      text: `PR discussion · ${row.kind} ${row.id} · ${row.outcome} · ${row.head}`,
+      ...(row.pr
+        ? {
+            pr: Number(row.pr),
+            finding: { kind: String(row.kind), id: Number(row.id) },
+          }
+        : {}),
+    });
+  }
   return {
     groups,
     jobs,
     proposals,
     assignments,
     incidents: mainIncidents(q, group),
+    links: assignmentIssues(q),
   };
 }
 
+// Project only an actionable handoff. A pause, policy limit or manual
+// merge requirement on future work is not itself a request for input.
+function handoff(
+  v: DecisionView,
+): "question" | "feedback" | "review" | "restriction" | undefined {
+  if (
+    v.retired ||
+    v.restrictions.includes("rejected") ||
+    v.blockers.some((b) => b.id === "reconcile")
+  )
+    return;
+  if (v.needsDecision) return "question";
+  if (v.next.owner === "external approver" && v.denials.open.length)
+    return "restriction";
+  if (
+    v.stage !== "held" ||
+    v.scheduled ||
+    v.context.paused ||
+    v.restrictions.some((r) => ["freeze", "project-pause"].includes(r))
+  )
+    return;
+  if (
+    v.feedback &&
+    v.blockers.some(
+      (b) => b.id === "feedback" && b.resolution === v.next.action,
+    )
+  )
+    return "feedback";
+  if (
+    v.target.pr &&
+    v.candidate.recorded &&
+    v.next.owner === "operator" &&
+    v.blockers.some(
+      (b) =>
+        ["approval", "human-merge"].includes(b.id) &&
+        b.resolution === v.next.action,
+    )
+  )
+    return "review";
+}
 function category(v: DecisionView): Category {
   if (v.blockers.some((b) => b.id === "reconcile")) return "Investigate";
-  if (v.retired) return "History";
-  if (v.needsDecision) return "Needs my decision";
+  if (v.retired || v.restrictions.includes("rejected")) return "History";
+  if (v.next.owner === "external approver") return "Investigate";
+  if (handoff(v)) return "Needs my decision";
   if (v.next.owner === "engineering" || v.next.owner === "image maintainer")
     return "Engineering blocked";
   if (v.scheduled && v.next.owner === "supervisor") return "Agents working";
   return "Investigate";
 }
 
-function assignment(q: Queue, v: DecisionView, t: Task, g: Group, now: number) {
+function proposalSignature(r: Record<string, unknown>) {
+  return digest(JSON.stringify([r.project, r.base, r.plan, r.created]));
+}
+
+// Re-read just the selected decision when a long scan overlaps a write or
+// while sending a batch. A heartbeat alone must never starve delivery.
+export function currentAlert(
+  q: Queue,
+  item: string,
+  context: Context,
+  now: number,
+) {
+  const v = decision(q, item, context, now);
+  if (v) {
+    const alert = decisionAlert(q, v);
+    if (!alert) return;
+    if (
+      q.db
+        .prepare(
+          `SELECT 1 FROM controls WHERE name GLOB 'reverify-receipt:*'
+      AND json_extract(value,'$.root')=? AND json_extract(value,'$.state')='reconciling'`,
+        )
+        .get(item)
+    )
+      return;
+    return alert.signature;
+  }
+  const proposal = q.db
+    .prepare(
+      "SELECT project,base,plan,created FROM proposals WHERE id=? AND state='operator'",
+    )
+    .get(item);
+  return proposal ? proposalSignature(proposal) : undefined;
+}
+
+function decisionAlert(q: Queue, v: DecisionView) {
+  const { target, candidate } = v;
+  const kind = handoff(v);
+  const feedback =
+    kind && v.feedback
+      ? q.db
+          .prepare(
+            `SELECT kind,id,hash FROM discussion
+    WHERE root=? AND outcome='feedback' AND (kind='review' OR actor=?) ORDER BY kind,id`,
+          )
+          .all(target.root, operator)
+      : [];
+  // Observation time, release, retry counters and raw notices are deliberately
+  // absent. Only the scope, current bytes and the open decision can re-alert.
+  return kind
+    ? {
+        kind,
+        signature: digest(
+          JSON.stringify([
+            kind,
+            target.scope,
+            candidate.base,
+            target.pr,
+            target.deliveryHead,
+            candidate.patch,
+            feedback,
+            v.questions.filter((q) => q.state === "pending").map((q) => q.id),
+            v.blockers
+              .filter(
+                (b) =>
+                  b.id.includes("-denied:") ||
+                  ["veto", "feedback", "approval", "human-merge"].includes(
+                    b.id,
+                  ),
+              )
+              .map((b) => b.id),
+          ]),
+        ),
+      }
+    : null;
+}
+
+function assignment(
+  q: Queue,
+  v: DecisionView,
+  t: Task,
+  g: Group,
+  now: number,
+  linked?: number,
+) {
   const { target, candidate, pull, repairs } = v;
   const details = workDetails(t);
   // The initiative issue is bound to the root, even across attempts.
-  const issue = target.issue ?? initiativeLink(q, target.root).issue;
+  const issue = target.issue ?? initiativeLink(q, target.root).issue ?? linked;
   const checked = date(pull?.checked);
+  const rejected =
+    !v.retired &&
+    v.restrictions.includes("rejected") &&
+    !v.blockers.some((b) => b.id === "reconcile");
+  const alert = g.reconciling ? null : decisionAlert(q, v);
   // Held PRs become due for observation after five minutes (handoffs.ts).
   // This says nothing about branch movement, CI results or a reserved job.
   const due =
@@ -363,6 +563,7 @@ function assignment(q: Queue, v: DecisionView, t: Task, g: Group, now: number) {
     target.deliveryHead &&
     v.stage === "held" &&
     !v.retired &&
+    !rejected &&
     !v.context.paused &&
     !v.restrictions.includes("project-pause")
       ? checked + observationInterval
@@ -370,7 +571,8 @@ function assignment(q: Queue, v: DecisionView, t: Task, g: Group, now: number) {
   const questions = v.history.filter(
     (h) =>
       v.questions.some((q) => q.state === "pending" && q.id === h.event.id) &&
-      v.needsDecision,
+      v.needsDecision &&
+      !rejected,
   );
   const phases = [
     ...new Set(v.active.map((j) => `${j.specialist ?? j.kind} ${j.status}`)),
@@ -381,6 +583,7 @@ function assignment(q: Queue, v: DecisionView, t: Task, g: Group, now: number) {
       (h) =>
         `Question · ${h.topic.behavior} · ${h.topic.audience} · ${h.topic.assumptions}`,
     ),
+    ...v.obligations.map(o=>"Deferred requirement · "+o.change+" · from "+o.from),
     ...v.blockers.map(
       (b) =>
         `${b.owner} · ${b.id} · ${b.resolution} Affects ${b.affects.join(", ")} · evidence ${b.evidence}`,
@@ -391,20 +594,52 @@ function assignment(q: Queue, v: DecisionView, t: Task, g: Group, now: number) {
     `Repairs spent ${repairs.spent} · ordinary limit ${repairs.ordinary} · ceiling ${repairs.ceiling} · follow-ups ${v.followUps}`,
   ];
   if (details.summary) evidence.push(details.summary);
-  if (v.directed) {
-    const r = v.directed;
-    evidence.unshift(
-      `Directed receipt ${r.receipt} · start, one draft and CI · no readiness, merge or release`,
-      `Stop for my review · ${r.stopForReview ? "yes" : "no"} · clean replay · ${r.permissions.cleanReplay ? "yes" : "no"}`,
+  let saved: string | null = null;
+  if (
+    !target.pr &&
+    candidate.exported &&
+    candidate.exported === candidate.patch
+  ) {
+    // exportedPatch checked the task and patch binding. No Git access here.
+    const pin = JSON.parse(
+      String(
+        q.db
+          .prepare("SELECT value FROM controls WHERE name=?")
+          .get("export:" + t.id)!.value,
+      ),
     );
-    if (r.operatorReviewRequired)
+    if (
+      [pin.commit, pin.tree].every(
+        (x) => typeof x === "string" && /^(?!0{40}$)[a-f0-9]{40}$/.test(x),
+      )
+    ) {
+      saved = String(pin.commit);
+      evidence.push(
+        `Saved commit ${saved} · tree ${pin.tree} · bytes not inspected`,
+      );
+    }
+  }
+  if (!target.pr && v.stage === "held")
+    evidence.push(
+      candidate.patch
+        ? "Reverify requires an eligible saved commit after verification failure. A patch record alone cannot confirm eligibility."
+        : "No complete candidate recorded. Reverify cannot use a report, file list or partial edits.",
+    );
+  if (v.directed) {
+    const directed = v.directed;
+    evidence.unshift(
+      `Directed receipt ${directed.receipt} · start, one draft and CI · no readiness, merge or release`,
+      `Stop for my review · ${directed.stopForReview ? "yes" : "no"} · clean replay · ${directed.permissions.cleanReplay ? "yes" : "no"}`,
+    );
+    if (directed.operatorReviewRequired)
       evidence.push("Operator re-review required on the corrected revision.");
-    if (r.checks)
-      for (const c of r.checks.checks)
+    if (directed.checks) {
+      for (const check of directed.checks.checks)
         evidence.push(
-          `PR checks · ${c.name} · ${c.state} on ${r.checks.head} · ${new Date(r.checks.observed).toISOString()}`,
+          `PR checks · ${check.name} · ${check.state} on ${directed.checks.head} · ${new Date(directed.checks.observed).toISOString()}`,
         );
-    else evidence.push("No required check results recorded for this revision.");
+    } else
+      evidence.push("No required check results recorded for this revision.");
   }
   for (const f of v.findings)
     evidence.push(`Independent review · ${f.role} · ${f.decision} · ${f.job}`);
@@ -432,18 +667,44 @@ function assignment(q: Queue, v: DecisionView, t: Task, g: Group, now: number) {
       at: null,
       text: `Receipt ${r.id} · ${r.outcome} · ${r.head}`,
     });
-  for (const r of v.reviews)
+  const rounds = v.reviews.length ? reviewHistory(q, target.root) : [];
+  for (const [i, r] of v.reviews.entries())
     g.history.push({
-      at: null,
+      at: date(rounds[i]?.at),
       text: `Review · ${r.attempt} · ${r.phase} · ${r.action} · ${r.reason} · ${r.blockers} blockers · ${r.revision}`,
     });
+  const observed =
+    pull?.state === "changed"
+      ? "identity or head changed"
+      : pull?.state === "conflict"
+        ? "merge conflict"
+        : pull?.state === "unavailable"
+          ? "check unavailable"
+          : pull?.state;
   const observation = pull
-    ? `PR observation · ${pull.state} · ${checked ? new Date(checked).toISOString() : "time unknown"}` +
+    ? `PR observation · ${observed} · ${checked ? new Date(checked).toISOString() : "time unknown"}` +
+      (pull.verified && pull.verified !== checked && date(pull.verified)
+        ? " · last verified " + new Date(Number(pull.verified)).toISOString()
+        : "") +
       (due
         ? ` · ${now > due ? "overdue since" : "due"} ${new Date(due).toISOString()}`
         : "")
-    : "";
+    : target.pr
+      ? "PR observation · no check recorded"
+      : "";
   return {
+    alert,
+    saved,
+    summary: details.summary,
+    blockers: v.blockers
+      .filter(
+        (b) =>
+          b.id !== "in-flight" &&
+          b.id !== "retired" &&
+          !["private", "delivery-off", "policy", "single"].includes(b.id) &&
+          !b.id.startsWith("question:"),
+      )
+      .map((b) => b.owner + " · " + b.resolution),
     category: g.reconciling ? "Investigate" : category(v),
     title: workLabel(t),
     source: details.kind,
@@ -454,11 +715,22 @@ function assignment(q: Queue, v: DecisionView, t: Task, g: Group, now: number) {
     patch: candidate.patch,
     citation: details.source,
     line: details.line,
-    stage: v.observedClosed ? "verified closed" : v.stage,
-    schedule: phases.join(", ") || "No job or delivery scheduled",
+    stage: v.retired
+      ? v.observedClosed
+        ? "verified closed"
+        : v.stage
+      : rejected
+        ? "rejected"
+        : v.stage,
+    schedule:
+      v.retired || rejected
+        ? "No further work scheduled"
+        : phases.join(", ") || "No job or delivery scheduled",
     next: g.reconciling
       ? { owner: "supervisor", action: g.reconciling }
-      : v.next,
+      : rejected
+        ? { owner: "supervisor", action: "Rejected. Inspect history only." }
+        : v.next,
     observation,
     evidence,
     since: date(questions[0]?.event.occurred) ?? date(v.updated),
@@ -502,6 +774,10 @@ function sourceStatus(
         : "History") as Category,
       title: `${repo}/${branch} · ${open.length ? "Failed push jobs · " + open.map((i) => i.job).join(", ") : persistentUncertainty(state) ? "Check target evidence" : "Target history"}`,
       source: "Target health",
+      alert: null,
+      saved: null,
+      summary: "",
+      blockers: [] as string[],
       issue: null,
       pr: null,
       stage: open.length ? "Open incident" : "No open incident",
@@ -555,7 +831,14 @@ function sourceStatus(
     pendingStates.has(proposal.state) &&
     id.startsWith("finding-") &&
     denialState(q, proposal.project, id).open[0];
-  if (denial) {
+  if (id === dailySummary) {
+    category = "History";
+    owner = "supervisor";
+    action = "Open Current for the latest outstanding work.";
+  } else if (id === "delivery" && !job && !proposal) {
+    category = "History";
+    action = "Inspect delivery setting changes.";
+  } else if (denial) {
     owner = "external approver";
     const read = issueObservation(q, id);
     action =
@@ -567,7 +850,7 @@ function sourceStatus(
           " " +
           read.numbers.map((n) => "#" + n).join(", ")
         : "");
-    if (proposal.state === "filing")
+    if (proposal?.state === "filing")
       action += " Identify the original issue or keep filing on hold.";
   } else if (proposal?.state === "filing") {
     owner = "supervisor";
@@ -592,24 +875,40 @@ function sourceStatus(
   }
   return {
     category,
-    title: proposal?.title ?? id,
-    source: proposal
-      ? "Proposal"
-      : job
-        ? "Job"
-        : mainKeys.has(id)
-          ? "Target health"
-          : id === pilotProject
-            ? "Dashboard pilot"
-            : "Unlinked evidence",
-    issue: null,
+    title: id === dailySummary ? "Daily summaries" : (proposal?.title ?? id),
+    summary: proposal?.summary ?? job?.reason ?? "",
+    saved: null,
+    blockers: [] as string[],
+    alert:
+      proposal?.state === "operator"
+        ? { kind: "proposal" as const, signature: proposal.signature }
+        : null,
+    source:
+      id === dailySummary
+        ? "Inbox"
+        : proposal
+          ? "Proposal"
+          : job
+            ? "Job"
+            : mainKeys.has(id)
+              ? "Target health"
+              : id === pilotProject
+                ? "Dashboard pilot"
+                : "Unlinked evidence",
+    issue: data.links.get(id) ?? null,
     pr: null,
-    stage: proposal?.state ?? job?.status ?? "Unknown",
-    schedule: "Schedule unknown",
+    stage:
+      id === dailySummary
+        ? "Daily summary"
+        : (proposal?.state ?? job?.status ?? "Unknown"),
+    schedule:
+      proposal?.state === "operator"
+        ? "No implementation scheduled by this proposal"
+        : "Schedule unknown",
     next: { owner, action },
     observation: "",
     evidence: [],
-    since: proposal?.at ?? null,
+    since: id === dailySummary ? g.history[0]?.at : (proposal?.at ?? null),
   };
 }
 
@@ -772,19 +1071,19 @@ async function snapshot(queue: Queue, context: Context, now: number) {
       // scope audit appears in a delivery's decision only after validation
       // of its control, attempt, base and patch. Fold in its notices too.
       for (const job of v?.jobs ?? []) {
-        const key = String(job.id);
+        const auditId = String(job.id);
         if (
           job.kind !== "audit" ||
-          !key.startsWith("scope-") ||
-          data.jobs.get(key)?.parent ||
-          data.assignments.has(key)
+          !auditId.startsWith("scope-") ||
+          data.jobs.get(auditId)?.parent ||
+          data.assignments.has(auditId)
         )
           continue;
-        const audit = data.groups.get(key);
+        const audit = data.groups.get(auditId);
         if (!audit) continue;
         g.history = g.history.concat(audit.history);
         g.unread += audit.unread;
-        data.groups.delete(key);
+        data.groups.delete(auditId);
       }
       // PR freshness, verified closure and recovery eligibility can change
       // with time alone. Unknown recovery evidence must be reread.
@@ -803,7 +1102,7 @@ async function snapshot(queue: Queue, context: Context, now: number) {
         : undefined;
       const row =
         v && build
-          ? assignment(q, v, build, g, now)
+          ? assignment(q, v, build, g, now, data.links.get(id))
           : sourceStatus(q, id, g, data, now);
       const key = row.issue ? spec(g.project).repository + "#" + row.issue : "";
       // Leaf dependents have no standalone blocker source. Their queued
@@ -832,7 +1131,7 @@ async function snapshot(queue: Queue, context: Context, now: number) {
         blocker &&
         !graph.stale.has(key) &&
         issueRestricted(
-          graph.entries.get(key),
+          item,
           build?.work === "issue" ? graph.observed.get(g.project) : undefined,
         ) &&
         v &&
@@ -845,6 +1144,12 @@ async function snapshot(queue: Queue, context: Context, now: number) {
         row.targetHealth.next >= now
       )
         expires = Math.min(expires, row.targetHealth.next + 1);
+      for (const h of g.history) {
+        if (h.alert && h.unread && h.alert !== row.alert?.signature) {
+          h.unread = false;
+          g.unread--;
+        }
+      }
       g.history.sort((a, b) => (b.at ?? 0) - (a.at ?? 0));
       rows.push({
         id,
@@ -861,7 +1166,7 @@ async function snapshot(queue: Queue, context: Context, now: number) {
         since:
           row.since ??
           date(data.jobs.get(id)?.updated) ??
-          g.history.at(-1)?.at ??
+          g.history.findLast((h) => h.at)?.at ??
           null,
         immediate: linked ? impactCounts.immediate : null,
         staleImpact: graph.stale.has(key),
@@ -882,6 +1187,11 @@ async function snapshot(queue: Queue, context: Context, now: number) {
         issue: item.issue,
         title: item.title || "Prerequisite #" + item.issue,
         source: "Board dependency",
+        summary: "",
+        saved: null,
+        alert: null,
+        blockers: [] as string[],
+        denialTarget: false,
         ...source,
         schedule: "No assignment confirmed for this source",
         evidence: [

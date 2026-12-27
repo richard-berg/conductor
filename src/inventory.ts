@@ -11,7 +11,7 @@ import { recoveryRestrictions } from "./recovery-restrictions.ts";
 import { inspectPartial } from "./partial.ts";
 import { maintenanceBlock, discoveryAllowed } from "./scope.ts";
 import { checkTask, type Task } from "./policy.ts";
-import { decisionScope } from "./decision-evidence.ts";
+import { decisionScope, requirementBindings, questionApplies } from "./product-policy.ts";
 import { decisionHistory, type Outcome } from "./decision-history.ts";
 
 type Delivery = {
@@ -67,6 +67,9 @@ function resolvedQuestions(
     );
     if (!questions.length) return;
     const { scope } = decisionScope(t, root);
+    const bindings=requirementBindings(t);
+    const observed=db.prepare("SELECT value FROM controls WHERE name=?").get("product-observed:"+t.id)?.value;
+    const sameQuestion=questions.some(({event})=>observed===JSON.stringify({question:event.id,revision:scope,ended:d?.updated??active.ended}));
     // A late answer records the active attempt even for an older question.
     // Match both ends of the transition to this worker report.
     const onHold = (event: Outcome) =>
@@ -83,9 +86,9 @@ function resolvedQuestions(
     );
     if (
       questions.some(
-        ({ event }) => event.scope !== scope || event.outcome !== "resolved",
+        entry => !questionApplies(entry,scope,bindings) || entry.event.outcome !== "resolved",
       ) ||
-      !questions.some(
+      !sameQuestion && !questions.some(
         ({ event }) =>
           onHold(event) &&
           event.supersedes !== null &&

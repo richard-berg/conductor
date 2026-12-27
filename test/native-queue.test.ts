@@ -143,10 +143,20 @@ for (const outcome of ["ejected", "merged", "changed", "incident"])
         .run(project, head, s.now);
       assert.equal(route(project).mode, "managed");
       const send = () =>
-        integrate(s.q, d, api, "job", "digest", () => true, s.now, {
-          mode: "native",
-          groupChecks: config.checks,
-        });
+        integrate(
+          s.q,
+          d,
+          api,
+          "job",
+          "digest",
+          () => true,
+          s.now,
+          {
+            mode: "native",
+            groupChecks: config.checks,
+          },
+          () => true,
+        );
       assert.throws(send, /organization/);
       remote.owner.__typename = "Organization";
       p.mergeable = false;
@@ -196,7 +206,18 @@ for (const outcome of ["ejected", "merged", "changed", "incident"])
         };
         for (managed of [true, false]) {
           const submit = managed
-            ? () => integrate(s.q, d, api, "job", "digest", () => true, s.now)
+            ? () =>
+                integrate(
+                  s.q,
+                  d,
+                  api,
+                  "job",
+                  "digest",
+                  () => true,
+                  s.now,
+                  undefined,
+                  () => true,
+                )
             : send;
           // Health changes after all remote preflight reads, just before reservation.
           api.prepareWrite = () => {
@@ -224,6 +245,7 @@ for (const outcome of ["ejected", "merged", "changed", "incident"])
         assert.throws(send, TargetHold);
         assert.deepEqual(entry(s.q, project), reserved);
         assert.equal(s.effects.length, 1);
+        assert.equal(reserved.feedbackEnforced, true);
         assert.equal(
           s.q.db.prepare("SELECT count(*) n FROM notices").get()?.n,
           3,

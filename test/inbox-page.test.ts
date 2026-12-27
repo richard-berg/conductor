@@ -14,6 +14,14 @@ class Element {
   onclick?: () => void;
   oninput?: () => void;
   onchange?: () => void;
+  find(text: string): Element | undefined {
+    if (this.textContent === text) return this;
+    for (const e of this.children)
+      if (typeof e !== "string") {
+        const found = e.find(text);
+        if (found) return found;
+      }
+  }
   setAttribute() {}
   append(...children: (Element | string)[]) {
     this.children.push(...children);
@@ -102,6 +110,7 @@ test("search reaches older notices and keeps project, page and detail across fai
   const rows = Array.from({ length: 125 }, (_, i) => ({
     id: "build-" + i,
     issue: i + 1,
+    pr: i === 124 ? 73 : null,
     project: i ? "one" : "two",
     category: "Investigate",
     title: "Assignment " + i,
@@ -113,7 +122,13 @@ test("search reaches older notices and keeps project, page and detail across fai
     evidence: [],
     since: i + 1,
     history: [
-      { text: i === 124 ? "Old private notice" : "Other symptom", at: 1 },
+      {
+        text: i === 124 ? "Old private notice" : "Other symptom",
+        at: 1,
+        notice: i + 1,
+        unread: true,
+      },
+      ...(i === 124 ? [{ text: "Old PR", pr: 72, at: 1 }] : []),
     ],
   }));
   let broken = false;
@@ -121,7 +136,16 @@ test("search reaches older notices and keeps project, page and detail across fai
   let expired = false;
   let reloads = 0;
   const location = { hash: "", reload: () => reloads++ };
-  const window = { scrollTo() {}, onhashchange() {} };
+  let confirmed = false;
+  const calls: string[] = [];
+  const window = {
+    scrollTo() {},
+    onhashchange() {},
+    confirm(text: string) {
+      assert.match(text, /ALL projects/);
+      return confirmed;
+    },
+  };
   runInNewContext(
     readFileSync(new URL("../src/inbox.js", import.meta.url), "utf8"),
     {
@@ -138,15 +162,34 @@ test("search reaches older notices and keeps project, page and detail across fai
       setInterval(fn: typeof poll) {
         poll = fn;
       },
-      fetch: async () => ({
-        ok: !expired,
-        status: expired ? 403 : 200,
-        json: async () => ({
-          now: 1000,
-          repositories: { one: "org/one", two: "org/two" },
-          rows: broken ? [null] : structuredClone(rows),
-        }),
-      }),
+      fetch: async (url: string, init: RequestInit) => {
+        if (init.method === "POST") {
+          calls.push(url);
+          assert.deepEqual(
+            { ...init.headers },
+            { "x-control": "fixture", "x-protocol": "1" },
+          );
+          return {
+            ok: true,
+            json: async () => ({
+              id: 125,
+              mode: url.split("/")[4],
+              protocol: 1,
+              marked: 1,
+              release: "fixture",
+            }),
+          };
+        }
+        return {
+          ok: !expired,
+          status: expired ? 403 : 200,
+          json: async () => ({
+            now: 1000,
+            repositories: { one: "org/one", two: "org/two" },
+            rows: broken ? [null] : structuredClone(rows),
+          }),
+        };
+      },
     },
   );
   await setImmediate();
@@ -166,6 +209,16 @@ test("search reaches older notices and keeps project, page and detail across fai
   get("search").oninput!();
   assert.equal(get("results").children.length, 1);
   assert.match(get("results").text(), /Assignment 11/);
+  get("search").value = "";
+  get("issue").value = "125";
+  get("issue").oninput!();
+  assert.equal(get("results").children.length, 1);
+  for (const pr of ["72", "73", "74"]) {
+    get("pr").value = pr;
+    get("pr").oninput!();
+    assert.equal(get("results").children.length, pr === "74" ? 0 : 1);
+  }
+  get("clear").onclick!();
   get("search").value = "PRIVATE NOTICE";
   get("search").oninput!();
   assert.equal(get("results").children.length, 1);
@@ -179,6 +232,23 @@ test("search reaches older notices and keeps project, page and detail across fai
   broken = false;
   await poll();
   assert.match(get("item").text(), /Old private notice/);
+  location.hash = "#notice=125";
+  window.onhashchange();
+  const item = get("item");
+  assert.match(item.text(), /Selected notice/);
+  assert.deepEqual(calls, []);
+  await item.find("Mark 125 read")!.onclick!();
+  assert.match(get("receipt").text(), /Notice 125/);
+  const bulk = "Mark all through 125 read";
+  await item.find(bulk)!.onclick!();
+  assert.deepEqual(calls, ["/api/v1/inbox/ack/125"]);
+  confirmed = true;
+  await item.find(bulk)!.onclick!();
+  assert.deepEqual(calls, [
+    "/api/v1/inbox/ack/125",
+    "/api/v1/inbox/ack-through/125",
+  ]);
+  assert.match(get("receipt").text(), /All projects through 125/);
   assert.equal(reloads, 0);
   expired = true;
   await poll();

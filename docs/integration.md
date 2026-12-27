@@ -26,7 +26,9 @@ These reads cannot exclude feedback published between the last read and
 GitHub accepting the squash. Strict status checks and thread resolution
 alone do not cover ordinary PR comments. Before unattended rollout,
 demonstrate an enforced merge-time gate for that interval. A disposable
-replay can verify local behavior only.
+replay can verify local behavior only. Until an installed provider proves
+that guarantee, both managed and native routes hold the reviewed PR for
+operator integration. A local approval cannot override the missing gate.
 
 On 2026-12-26 the effective checks were strict for Beancount, Cantori
 and Monday. Honest Onions and Tactus need strict checks before deploying
