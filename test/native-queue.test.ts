@@ -1,4 +1,5 @@
 import test from "node:test";
+import { managedIncident } from "./managed-incident.ts";
 import assert from "node:assert/strict";
 import { scenario } from "./scenario.ts";
 import { description, type Target, type Endpoint } from "../src/publisher.ts";
@@ -140,6 +141,10 @@ for (const outcome of ["ejected", "merged", "changed"])
           1,
         );
       }
+      if (outcome === "merged") {
+        managedIncident(s);
+        assert.equal(reconcileEntry(s.q, project, api), "waiting");
+      }
       pr.isInMergeQueue = false;
       pr.mergeQueueEntry = null;
       if (outcome === "changed") {
@@ -161,12 +166,14 @@ for (const outcome of ["ejected", "merged", "changed"])
           outcome === "merged" ? "landed" : "ejected",
         );
         assert.equal(
-          s.q.db.prepare("SELECT stage FROM deliveries").get()?.stage,
+          s.q.db
+            .prepare("SELECT stage FROM deliveries WHERE project=?")
+            .get(project)?.stage,
           outcome === "merged" ? "merged" : "held",
         );
         assert.equal(entry(s.q, project), undefined);
       }
-      assert.equal(s.effects.length, 1);
+      assert.equal(s.effects.filter((e) => e.kind === "enqueue").length, 1);
       assert.equal((s.effects[0]!.value as any).expectedHeadOid, head);
     },
   );
