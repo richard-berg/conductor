@@ -68,7 +68,7 @@ export type Task = {
   manual?: true;
   create?: string[];
   fixture?: "cursor" | "response";
-  brief?: { issue: number; hash: string };
+  brief?: { issue: number; hash: string; tables?: true };
   planning?: true;
   specialist?: Role;
   subject?: string;
@@ -113,7 +113,8 @@ export function checkTask(t: Task) {
     throw Error("Invalid finding binding");
   const manualPath = (p: string) =>
     t.project === pilotProject
-      ? !!t.brief && dashboardScope(t.brief.issue).paths.includes(p)
+      ? !!t.brief &&
+        dashboardScope(t.brief.issue, t.brief.tables === true).paths.includes(p)
       : manualSource(t.project, p);
   if (t.work !== undefined) {
     if (
