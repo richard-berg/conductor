@@ -855,19 +855,22 @@ whether a worker can run. A blocked item keeps its wait reason. The issue
 view shows downstream impact even for work awaiting investigation or an
 operator, with links to affected issues and the next action.
 
-Impact scheduling puts a confirmed incident's authorized repair first, followed by
-explicit board P0 and priority-zero directed requests. After 24 hours in
-queue, other approved turns compete oldest first behind those two groups.
+Impact scheduling puts a confirmed incident's authorized repair first.
+Board P0 and priority-zero directed requests get a 24-hour head start.
+After 24 hours of waiting, eligible product work goes ahead of later
+urgent arrivals. Urgent requests win an exact tie.
 Next come issues affecting at least three distinct downstream objectives,
 reviews and first repairs, then other product work. For equal substantial
 impact, more immediate unlocks win. Repeat repairs follow other routine
 product work until they age or qualify independently for higher priority.
-Remaining ties preserve capacity order.
+For routine work at equal priority, intake and dispatch both prefer
+more downstream issues. Remaining ties preserve capacity order.
 Proactive maintenance always uses spare capacity under the existing policy
 and weights. Queue age uses the first recorded enqueue of this job. Missing
-history adds no age. A failed or overdue intake scan cannot supply P0 or
-dependency boosts. A known open dependency remains a wait until intake
-observes it clear. The issue view flags cycles for investigation.
+history adds no age. Only fresh intake scans can supply P0 or dependency
+boosts or block a review because the issue left Ready. Open dependencies
+and incomplete dependency lists still block work until intake confirms
+they have cleared. The issue view flags cycles for investigation.
 
 Before applying its per-project limit, intake orders unblocked Ready
 items using the current board and recent observations from other projects.

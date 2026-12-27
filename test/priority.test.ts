@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { scenario } from "./scenario.ts";
 import { Queue } from "../src/state.ts";
 import { projects, lanes, type Task } from "../src/policy.ts";
-import { recordIntake } from "../src/intake.ts";
+import { enqueue, recordIntake } from "../src/intake.ts";
+import { boardPriority } from "../src/projects.ts";
 import { intakeOrder, priority } from "../src/ranking.ts";
 import { snapshot } from "../src/dashboard.ts";
 import { summary } from "../src/report.ts";
@@ -395,6 +396,39 @@ test("a newly blocked P0 loses its proposed slot without blocking independent wo
   }
 });
 
+test("a stale departure from Ready cannot strand a reverified review or clear dependencies", async (t) => {
+  const s = scenario(t);
+  const { q } = s;
+  q.setImpactScheduling(true);
+  const build = job(1, { paths: ["doc.md"], create: [] });
+  assert.ok(enqueue(q, build));
+  recordIntake(q, project, [], s.now, [
+    { ...board(1), Outside: "Backlog" },
+    { ...board(2, [1]), Outside: "Backlog" },
+    { ...board(3), BlockedBy: "incomplete" },
+  ]);
+  const { lane, m } = profile(s.now);
+  q.connect(lane, m, s.now);
+  assert.equal(q.preview(s.now)[0]?.proposed, null);
+  assert.equal(q.route([{ lane, m }], s.now), undefined);
+
+  q.db.prepare("UPDATE jobs SET status='held' WHERE id=?").run(build.id);
+  s.advance(3600000);
+  // Simulate successful live checks after Ready is restored, without intake.
+  await q.reverify(build.id, async () => {});
+  q.add(job(2));
+  q.add(job(3));
+  const reading = profile(s.now);
+  q.connect(reading.lane, reading.m, s.now);
+  const view = q.preview(s.now);
+  assert.equal(view[0]?.task.id, build.id + "-review");
+  assert.deepEqual(
+    view.map((row) => row.proposed),
+    [1, null, null],
+  );
+  assert.equal(q.route([reading], s.now)?.task.id, build.id + "-review");
+});
+
 test("expired impact loses its tie and never clears a known dependency", (t) => {
   const s = scenario(t);
   const { q } = s;
@@ -524,6 +558,74 @@ test("intake ranks the current graph before the cap and preserves only uninterru
   recordIntake(s.q, project, [], s.now, [board(8, [99])]);
   assert.deepEqual(ids(), [5, 1, 6, 8]);
   assert.equal(s.q.status().length, 0);
+});
+
+test("routine intake and dispatch break equal board priority ties by downstream count", (t) => {
+  const { q, now } = scenario(t);
+  q.setImpactScheduling(true);
+  const { lane, m } = profile(now);
+  q.connect(lane, m, now);
+  // One immediate unlock each, but only #3 also has a transitive dependent.
+  const rows = [
+    board(6, [], "P1"),
+    { ...board(1, [], "P3"), Unlocks: 1 },
+    { ...board(3, [], "P3"), Unlocks: 1 },
+    board(2, [1]),
+    board(4, [3]),
+    board(5, [4]),
+  ];
+  const order = intakeOrder(q, project, rows, now).map((row) => row.Issue);
+  assert.deepEqual(order, [6, 3, 1]);
+  recordIntake(q, project, [], now, rows);
+  for (const row of rows.filter((r) => !r.BlockedBy))
+    q.add(job(row.Issue, { priority: boardPriority(row) }));
+  q.db.prepare("UPDATE history SET at=? WHERE phase='queued'").run(now);
+  assert.deepEqual(
+    q.preview(now).map((r) => r.task.issue),
+    order,
+  );
+  const ready = new Set(["work-1", "work-3"]);
+  assert.equal(q.route([{ lane, m }], now, undefined, ready)?.task.issue, 3);
+});
+
+test("new P0 arrivals cannot keep passing an aged eligible issue at intake or dispatch", (t) => {
+  const s = scenario(t);
+  const { q } = s;
+  q.setImpactScheduling(true);
+  const waiting = board(1, [], "P3");
+  const first = board(2, [], "P0");
+  const later = board(3, [], "P0");
+  recordIntake(q, project, [], s.now, [waiting]);
+  s.advance(86400000);
+  recordIntake(q, project, [], s.now, [first, waiting]);
+  s.advance(60000);
+  const rows = [later, waiting, first];
+  const order = intakeOrder(q, project, rows, s.now).map((r) => r.Issue);
+  assert.deepEqual(order, [2, 1, 3]);
+
+  recordIntake(q, project, [], s.now, rows);
+  const { lane, m } = profile(s.now);
+  q.connect(lane, m, s.now);
+  const queued = q.db.prepare(
+    "UPDATE history SET at=? WHERE job=? AND phase='queued'",
+  );
+  for (const [row, wait] of [
+    [later, 0],
+    [first, 60000],
+    [waiting, 86460000],
+  ] as const) {
+    const task = job(row.Issue, { priority: boardPriority(row) });
+    q.add(task);
+    queued.run(s.now - wait, task.id);
+  }
+  assert.deepEqual(
+    q.preview(s.now).map((r) => r.task.issue),
+    order,
+  );
+  const claim = q.route([{ lane, m }], s.now)!;
+  assert.equal(claim.task.issue, 2);
+  q.finish(claim.task, lane, "complete", "fixture", 1, m, m, s.now);
+  assert.equal(q.route([{ lane, m }], s.now)?.task.issue, 1);
 });
 
 test("equal impact prefers more immediate unlocks across repositories and flags cycles for investigation", (t) => {

@@ -3,6 +3,7 @@ import type { Task } from "./policy.ts";
 import { proactive } from "./capacity.ts";
 import { dependencyGraph, observation, scans } from "./issues.ts";
 import { blocked, recoveryRoot } from "./main-repair.ts";
+import { boardPriority } from "./projects.ts";
 import { spec } from "./registry.ts";
 
 const day = 86400000;
@@ -27,13 +28,16 @@ export function priority(s: Signals) {
       reason: "Spare capacity by maintenance weight",
     };
   if (s.incident) return { tier: 0, score: 0, reason: "Confirmed main repair" };
-  if (s.urgent)
-    return { tier: 1, score: -s.age, reason: "Urgent operator request · P0" };
-  if (s.age >= day)
+  // Order by when work joined the urgent queue. An unbounded stream of
+  // new P0s must not keep passing a job that has already waited a day.
+  if (s.urgent || s.age >= day)
     return {
-      tier: 2,
-      score: -s.age,
-      reason: "Aged " + Math.floor(s.age / 3600000) + "h · " + impact,
+      tier: 1,
+      score: (s.urgent ? 0 : day) - s.age,
+      urgent: s.urgent,
+      reason: s.urgent
+        ? "Urgent operator request · P0"
+        : "Aged " + Math.floor(s.age / 3600000) + "h · " + impact,
     };
   if (s.downstream >= 3)
     return { tier: 3, score: -s.downstream, reason: impact };
@@ -44,13 +48,22 @@ export function priority(s: Signals) {
     return { tier: 5, score: 1, reason: "Repeat repair · " + impact };
   return { tier: 5, score: 0, reason: "Product work · " + impact };
 }
-type Rank = ReturnType<typeof priority> & { immediate: number };
+type Rank = ReturnType<typeof priority> & {
+  immediate: number;
+  downstream: number;
+  band: number;
+  priority: number;
+};
 function compare(a: Rank, b: Rank) {
-  return (
-    a.tier - b.tier ||
-    a.score - b.score ||
-    (a.tier === 3 ? b.immediate - a.immediate : 0)
-  );
+  const order = a.tier - b.tier || a.score - b.score;
+  if (order) return order;
+  if (a.tier === 1) return Number(b.urgent) - Number(a.urgent);
+  if (a.tier === 3) return b.immediate - a.immediate;
+  if (a.tier === 5)
+    return (
+      a.band - b.band || a.priority - b.priority || b.downstream - a.downstream
+    );
+  return 0;
 }
 
 function freshScans(observed: ReturnType<typeof scans>, now: number) {
@@ -92,9 +105,12 @@ export function intakeOrder(
   return rows
     .map((row) => {
       const counts = impact(graph, project, row.Issue);
+      const band = boardPriority(row);
       return {
         row,
-        immediate: counts.immediate,
+        band,
+        priority: band,
+        ...counts,
         ...priority({
           ...counts,
           incident: false,
@@ -130,8 +146,8 @@ export function rankQueue(q: Queue, tasks: Task[], now: number) {
     const project = task.project,
       issue = build.issue ?? build.brief?.issue;
     const counts = impact(graph, project, issue);
-    const scan = observed.get(project);
-    const item = scan?.items.find((r) => r.issue === issue);
+    const fresh = seen.get(project);
+    const item = observed.get(project)?.items.find((r) => r.issue === issue);
     const root = String(row?.root ?? id),
       attempt = Number(row?.attempt ?? 0);
     const rank = priority({
@@ -141,7 +157,7 @@ export function rankQueue(q: Queue, tasks: Task[], now: number) {
         root.startsWith("main-fix-") && recoveryRoot(q, project) === root,
       urgent:
         !!(
-          seen.has(project) &&
+          fresh &&
           item &&
           !item.outside &&
           !item.closed &&
@@ -161,39 +177,37 @@ export function rankQueue(q: Queue, tasks: Task[], now: number) {
       repeatedRepair: attempt > 1,
       age: Math.max(0, now - Number(row?.queued ?? now)),
     });
-    // Expiring a boost must not clear a known dependency. A fresh complete
-    // scan can also confirm that a board assignment has left the queue.
-    const missing =
-      build.work === "issue" && seen.has(project) && scan?.fullBoard && !item;
+    // A saved candidate can pass live checks after recurring intake stops.
+    // Expire Ready status, but retain explicit closure and dependency holds.
+    const outside =
+      build.work === "issue" &&
+      fresh &&
+      (item ? item.outside : fresh.fullBoard);
     const restriction =
       root.startsWith("main-fix-") && blocked(q, project, root, undefined, now)
         ? "Waiting for current incident authority"
-        : missing ||
+        : outside ||
             (item &&
               (item.closed ||
-                (build.work === "issue" && item.outside) ||
                 item.decision === "incomplete dependencies" ||
                 item.dependencies.some((d) => !d.closed)))
           ? "Waiting for issue eligibility and dependencies"
           : null;
     const band =
       build.work === "initiative" ? Math.max(6, task.priority) : task.priority;
-    return { task, ...rank, ...counts, band, restriction };
-  });
-  return rows
-    .sort(
-      (a, b) =>
-        compare(a, b) ||
-        (a.tier === 5
-          ? a.band - b.band ||
-            a.task.priority - b.task.priority ||
-            b.downstream - a.downstream
-          : 0),
-    )
-    .map(({ task, reason, restriction }, order) => ({
+    return {
       task,
+      ...rank,
+      ...counts,
+      band,
+      priority: task.priority,
       restriction,
-      reason,
-      order,
-    }));
+    };
+  });
+  return rows.sort(compare).map(({ task, reason, restriction }, order) => ({
+    task,
+    restriction,
+    reason,
+    order,
+  }));
 }
