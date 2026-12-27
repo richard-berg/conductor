@@ -357,6 +357,91 @@ function same(e: Entry, p: Remote) {
   )
     throw Error("Repository or reviewed PR changed. Inspect integration");
 }
+// Missing enforcement is an operator handoff, never a reservation or
+// approval. Keep the reason bound to this observation only.
+type Observed = Pick<
+  Entry,
+  "project" | "job" | "root" | "pr" | "head" | "tree" | "digest" | "base"
+>;
+function protectionPin(mode: Entry["mode"], e: Observed, updated: number) {
+  return JSON.stringify([
+    mode,
+    e.project,
+    e.job,
+    e.root,
+    e.pr,
+    e.head,
+    e.tree,
+    e.digest,
+    e.base,
+    updated,
+  ]);
+}
+export function heldProtection(q: Queue, e: Observed, updated: number) {
+  const pin = q.db
+    .prepare("SELECT value FROM controls WHERE name=?")
+    .get("integration-protection:" + e.job)?.value;
+  return (["native", "managed"] as const).find(
+    (mode) => pin === protectionPin(mode, e, updated),
+  );
+}
+function holdProtection(
+  q: Queue,
+  e: Entry,
+  allowed: () => boolean,
+  observed: unknown,
+) {
+  return q.tx(() => {
+    if (
+      typeof observed !== "number" ||
+      !allowed() ||
+      q.paused(e.project) ||
+      assignmentBlocked(q, e.root) ||
+      inspectionRequired(q, e.root) ||
+      mergeFeedback(q, e.root, e.head) ||
+      integrationBusy(q, e.project, e.pr, e.mode)
+    )
+      return;
+    const updated = Date.now();
+    if (
+      !q.db
+        .prepare(
+          `UPDATE deliveries SET stage='held',updated=? WHERE stage='ci'
+      AND job=? AND root=? AND project=? AND pr=? AND head=? AND tree=? AND digest=? AND updated=?
+      AND NOT EXISTS(SELECT 1 FROM controls WHERE name IN ('freeze:'||deliveries.root,'ambiguous:'||deliveries.job,'local:'||deliveries.root))`,
+        )
+        .run(
+          updated,
+          e.job,
+          e.root,
+          e.project,
+          e.pr,
+          e.head,
+          e.tree,
+          e.digest,
+          observed,
+        ).changes
+    )
+      return;
+    q.db
+      .prepare("INSERT OR REPLACE INTO controls VALUES(?,?)")
+      .run(
+        "integration-protection:" + e.job,
+        protectionPin(e.mode, e, updated),
+      );
+    recordOutcome(q.db, e.job, {
+      kind: "gate",
+      code: "merge",
+      candidate: e.digest,
+      link: e.head,
+    });
+    q.notice(
+      e.job,
+      `PR #${e.pr} on ${e.head} held before ${e.mode} admission. Merge-time feedback protection is unavailable. Inspect current feedback, checks and permissions in GitHub.`,
+    );
+    return true;
+  });
+}
 export function integrate(
   q: Queue,
   t: Target,
@@ -393,6 +478,9 @@ export function integrate(
     digest,
     at: now,
   };
+  const observed = q.db
+    .prepare("SELECT updated FROM deliveries WHERE job=? AND stage='ci'")
+    .get(job)?.updated;
   assertReviewAllowed(q, e);
   const p = api<Remote>("pulls/" + e.pr);
   same(e, p);
@@ -418,10 +506,15 @@ export function integrate(
       throw Error("Unprocessed GitHub feedback");
     if (mergeFeedback(q, e.root, e.head))
       throw Error("Inspect outstanding PR feedback before integration");
-    if (enforced?.(e) !== true)
+    if (enforced?.(e) !== true) {
+      if (!holdProtection(q, e, allowed, observed))
+        throw new TargetHold(
+          "Integration preflight changed. Refresh before admission.",
+        );
       throw Error(
         "Unattended integration disabled. Verify enforced merge-time feedback protection",
       );
+    }
     e.feedbackEnforced = true;
     reserveIntegration(q, e, allowed);
   }

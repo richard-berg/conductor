@@ -40,6 +40,8 @@ import {
   reconcileEntry,
   mergeFeedback,
 } from "../src/integration.ts";
+import { decision } from "../src/decision.ts";
+import { inbox } from "../src/inbox.ts";
 import { spec } from "../src/registry.ts";
 import type { Task } from "../src/policy.ts";
 
@@ -540,7 +542,7 @@ for (const mode of ["native", "managed"] as const) {
   test(
     mode +
       " requires enforced protection and checks for feedback at the last read",
-    (t) => {
+    async (t) => {
       const s = fixture(t);
       const checks = spec(project).checks;
       const route =
@@ -617,6 +619,7 @@ for (const mode of ["native", "managed"] as const) {
       api.prepareWrite = () => {
         if (late) s.issue(9);
       };
+      let moved = false;
       const submit = (protectedRemote = false) =>
         integrate(
           s.q,
@@ -627,9 +630,41 @@ for (const mode of ["native", "managed"] as const) {
           () => true,
           Date.now(),
           route,
-          () => protectedRemote,
+          () => {
+            if (moved) s.q.db.exec("UPDATE deliveries SET updated=updated+1");
+            return protectedRemote;
+          },
         );
+      moved = true;
+      assert.throws(() => submit(), /preflight changed/);
+      assert.equal(flow(s.q, task)?.stage, "ci");
+      assert.equal(control(s.q, "integration-protection:" + root), undefined);
+      moved = false;
       assert.throws(() => submit(), /merge-time/);
+      assert.equal(flow(s.q, task)?.stage, "held");
+      assert.equal(entry(s.q, project), undefined);
+      assert.deepEqual(writes, []);
+      s.restart();
+      const context = { release: "test", paused: false, delivery: true };
+      const view = () => decision(s.q, root, context)!;
+      assert.equal(view().protectionHold, mode);
+      assert.equal(view().scheduled, false);
+      assert.equal(
+        view().blockers.find((b) => b.id === "integration-protection")?.owner,
+        "operator",
+      );
+      const row = (await inbox(s.q, context, Date.now())).find(
+        (r) => r.id === root,
+      )!;
+      assert.ok(row.blockers.some((b) => b.includes(mode + " queue")));
+      assert.equal(row.category, "Needs my decision");
+      s.q.db.prepare("UPDATE deliveries SET head=?").run(fixed);
+      assert.equal(view().protectionHold, undefined);
+      // Simulate an authorized fresh CI observation with an enforcing provider.
+      s.q.db
+        .prepare("UPDATE deliveries SET head=?,stage='ci',updated=updated+1")
+        .run(head);
+      assert.equal(view().protectionHold, undefined);
       failed = true;
       assert.throws(() => submit(true), /unavailable/);
       failed = false;

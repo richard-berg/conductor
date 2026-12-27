@@ -159,9 +159,10 @@ reservation. Only independent publication evidence establishes a PR.
 
 ### Command and hold transition plan
 
-All legacy handling stays in place pending a separate migration decision.
-The table describes local choices after migration. GitHub remains for
-requirements and product review. Never replay historical prose as intent.
+The [command transition](command-transition.md) retires inbound operational
+commands. GitHub remains for requirements and product review. Never replay
+historical prose as intent. When a queue cannot enforce feedback at merge
+time, inspect the [integration hold](integration.md) on the current PR.
 
 | Existing input or state | Local choice and boundary |
 | --- | --- |

@@ -475,7 +475,7 @@ function handoff(
     v.next.owner === "operator" &&
     v.blockers.some(
       (b) =>
-        ["approval", "human-merge"].includes(b.id) &&
+        ["approval", "human-merge", "integration-protection"].includes(b.id) &&
         b.resolution === v.next.action,
     )
   )

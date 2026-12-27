@@ -12,7 +12,7 @@ import { digest } from "./publisher.ts";
 import { checkTask, localOnly, type Task } from "./policy.ts";
 import { control, readinessApproved, requiresHuman } from "./delivery.ts";
 import { reviewStop } from "./review-stop.ts";
-import { mergeFeedback } from "./integration.ts";
+import { heldProtection, mergeFeedback } from "./integration.ts";
 import { productFeedback } from "./product-feedback.ts";
 import { panel, risk } from "./risk.ts";
 import { recoveryRestrictions } from "./recovery-restrictions.ts";
@@ -445,6 +445,23 @@ export function evidence(q: Queue, root: string, now: number) {
     human,
     approval,
     readinessFeedback,
+    protectionHold:
+      d?.stage === "held" && recorded && d.pr && d.head && d.tree && d.digest
+        ? heldProtection(
+            q,
+            {
+              project,
+              root,
+              job: d.job,
+              pr: d.pr,
+              head: d.head,
+              tree: d.tree,
+              digest: d.digest,
+              base,
+            },
+            d.updated,
+          )
+        : undefined,
     feedback,
     productFeedback: productFeedback(q, root, d?.head ?? ""),
     ...(draft ? { directed: draft } : {}),
