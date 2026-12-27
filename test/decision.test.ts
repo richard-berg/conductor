@@ -10,7 +10,21 @@ import { decisionRecorder } from "../src/decision-recorder.ts";
 import { questionWait, replay, type Topic } from "../src/decision-history.ts";
 import { dashboard } from "../src/dashboard.ts";
 import { decisionResponse } from "../src/decision-api.ts";
-import { flow, ingestFeedback, requiresHuman } from "../src/delivery.ts";
+import {
+  control,
+  flow,
+  ingestFeedback,
+  onOutcome,
+  requiresHuman,
+  readinessApproved,
+} from "../src/delivery.ts";
+import {
+  risk,
+  operatorBoundary,
+  qualifiesCantoriReview,
+  type CantoriReview,
+} from "../src/risk.ts";
+import { spec } from "../src/registry.ts";
 import { operator } from "../src/identity.ts";
 import { rememberBuild, recordExport } from "../src/inflight.ts";
 import { schedulePanel, stopPanel } from "../src/quality.ts";
@@ -24,7 +38,7 @@ import {
   requestReplacement,
   pendingReplacement,
 } from "../src/replacement.ts";
-import type { Task } from "../src/policy.ts";
+import { checkTask, type Task } from "../src/policy.ts";
 
 const token = "c".repeat(48);
 const context = { paused: false, delivery: true, release: "synthetic" };
@@ -192,6 +206,47 @@ test("authenticated historical readiness is scoped to one revision and never wai
   assert.equal(read().receipts.length, 1);
   assert.equal(JSON.stringify(read()).includes("private prose"), false);
   assert.ok(operation(read(), "merge").reasons.includes("human-merge"));
+  const approved = () => readinessApproved(s.q, task, flow(s.q, task)!);
+  assert.equal(approved(), true);
+  const update = s.q.db.prepare("UPDATE jobs SET task=? WHERE id=?");
+  for (const change of [
+    { boardDigest: "1".repeat(64) },
+    { objective: "Changed scope" },
+    { paths: ["src/example.ts"], create: [] },
+    { base: "2".repeat(40) },
+  ]) {
+    update.run(JSON.stringify({ ...task, ...change }), root);
+    assert.equal(approved(), false);
+    assert.equal(read().approval, false);
+    update.run(JSON.stringify(task), root);
+  }
+  const registration = spec(task.project);
+  const focus = registration.focus;
+  try {
+    registration.focus = focus + " Changed policy";
+    assert.equal(approved(), false);
+    assert.equal(read().approval, false);
+  } finally {
+    registration.focus = focus;
+  }
+  s.q.db.prepare("UPDATE deliveries SET tree=?").run("3".repeat(40));
+  s.q.db.prepare("UPDATE revisions SET tree=?").run("3".repeat(40));
+  assert.equal(approved(), false);
+  assert.equal(read().approval, false);
+  s.q.db.prepare("UPDATE deliveries SET tree=?").run(tree);
+  s.q.db.prepare("UPDATE revisions SET tree=?").run(tree);
+  s.q.db.exec("UPDATE deliveries SET attempt=attempt+1");
+  assert.equal(approved(), false);
+  s.q.db.exec("UPDATE deliveries SET attempt=attempt-1");
+  assert.equal(approved(), true);
+  const grant = s.q.db
+    .prepare("SELECT value FROM controls WHERE name=?")
+    .get("approved:" + root)!.value!;
+  const replace = s.q.db.prepare("UPDATE controls SET value=? WHERE name=?");
+  replace.run([head, task.base, patch].join(":"), "approved:" + root);
+  assert.equal(approved(), false);
+  assert.equal(read().approval, false);
+  replace.run(grant, "approved:" + root);
   s.q.db.prepare("UPDATE deliveries SET head=?").run("a".repeat(40));
   s.restart();
   assert.equal(read().approval, false);
@@ -237,7 +292,7 @@ test("a bounded board receipt permits reassessment without a scheduled writer", 
   assert.equal(read().recovery?.state, "expired");
   assert.equal(read().scheduled, false);
 });
-test("Tactus #71 settles one question, retains the image wait and never schedules an implementation", (t) => {
+test("Tactus #71 settles one question, retains the image wait and never schedules an implementation", async (t) => {
   const { s, read, log, open, answer, root } = fixture(t);
   open(dependency);
   assert.equal(read().needsDecision, true);
@@ -267,7 +322,16 @@ test("Tactus #71 settles one question, retains the image wait and never schedule
   assert.equal(operation(v, "edit").status, "blocked");
   assert.equal(operation(v, "release").status, "unknown");
   assert.equal(v.repairs.spent, 1);
+  await s.workers(1, () => false);
   assert.deepEqual(s.effects, []);
+  assert.equal(flow(s.q, task)?.stage, "held");
+  assert.equal(readinessApproved(s.q, task, flow(s.q, task)!), false);
+  const api = decisionResponse(s.q, root);
+  assert.ok(api.status === 200 && "target" in api.body);
+  assert.equal(api.body.needsDecision, false);
+  assert.equal(api.body.scheduled, false);
+  assert.equal(api.body.next.owner, "image maintainer");
+  assert.equal(api.body.human, requiresHuman(s.q, task, root));
   s.q.db
     .prepare("INSERT INTO controls VALUES(?,?)")
     .run("veto:" + root, "private veto");
@@ -499,6 +563,14 @@ test("a design answer cannot erase specialist findings, pause, human merge or a 
   ])
     assert.ok(operation(v, "merge").reasons.includes(reason));
   assert.equal(JSON.stringify(v).includes("secret report"), false);
+  const api = decisionResponse(s.q, root);
+  assert.ok(api.status === 200 && "target" in api.body);
+  assert.equal(api.body.needsDecision, false);
+  assert.equal(api.body.scheduled, false);
+  assert.equal(api.body.human, v.human);
+  assert.equal(api.body.unresolvedFindings, true);
+  assert.ok(api.body.restrictions.includes("veto"));
+  assert.deepEqual(s.effects, []);
   assert.equal(
     v.blockers.find((b) => b.id === "findings")?.owner,
     "engineering",
@@ -550,7 +622,19 @@ test("Cantori #46 keeps independent challenge, internal visibility, denial and v
   assert.equal(v.repairs.spent, 1);
   s.q.db.exec("INSERT INTO controls VALUES('veto:cantori46','held')");
   log().answer(token, answer("visibility"));
-  assert.ok(operation(read(), "merge").reasons.includes("veto"));
+  const held = read();
+  assert.ok(operation(held, "merge").reasons.includes("veto"));
+  assert.ok(held.jobs.some((j) => j.failedTest));
+  assert.ok(held.blockers.some((b) => b.owner === "external approver"));
+  assert.equal(held.human, requiresHuman(s.q, build, root));
+  assert.equal(held.scheduled, false);
+  const api = decisionResponse(s.q, "cantori-attendance/pull/46");
+  assert.ok(api.status === 200 && "target" in api.body);
+  assert.equal(api.body.needsDecision, held.needsDecision);
+  assert.equal(api.body.scheduled, held.scheduled);
+  assert.ok(api.body.restrictions.includes("veto"));
+  assert.ok(api.body.jobs.some((j) => j.failedTest));
+  assert.ok(api.body.blockers.some((b) => b.owner === "external approver"));
   s.q.db.exec("UPDATE deliveries SET stage='closed'");
   s.restart();
   const closed = read();
@@ -689,4 +773,392 @@ test("legacy reads neither initialize history nor choose a sibling assignment", 
       .get(),
     undefined,
   );
+});
+
+test("Cantori qualification needs an observed change and independent evidence of the applicable rule", () => {
+  const build: Task = {
+    ...task,
+    id: "cantori46",
+    project: "cantori-attendance",
+    issue: 46,
+    paths: ["report.py"],
+    create: [],
+    objective: "Keep diagnostic detail",
+  };
+  const diff = (path: string, addition: string, removal = "old_value") =>
+    `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-${removal}\n+${addition}\n`;
+  const patch = diff("report.py", "logger.warning('recipient %s', recipient)");
+  const suite = "Unit tests passed. Ran 40 tests in 0.123s";
+  const proof: CantoriReview = {
+    rule: "internal-diagnostic",
+    path: "report.py",
+    line: 1,
+    audienceEvidence: {
+      before: "internal-operators",
+      after: "internal-operators",
+      boundary: "unchanged",
+    },
+    verification: "verified",
+    verificationEvidence: suite,
+  };
+  assert.equal(risk(build), "R2");
+  for (const phrase of [
+    "personal data",
+    "personal-data",
+    "personal_data",
+    "personal–data",
+    "PERSONAL.DATA",
+  ]) {
+    const t = { ...build, objective: "Check " + phrase };
+    assert.equal(risk(t), "R3");
+    assert.equal(qualifiesCantoriReview(t, patch, proof, suite), true);
+  }
+  assert.equal(qualifiesCantoriReview(build, patch), false);
+  assert.equal(qualifiesCantoriReview(build, patch, proof, suite), true);
+  assert.equal(qualifiesCantoriReview(build, patch, proof), false);
+  assert.equal(
+    qualifiesCantoriReview(build, patch, proof, suite + " changed"),
+    false,
+  );
+  const commented = diff(
+    "report.py",
+    "logger.warning('recipient %s', recipient)  # Never include in public reports",
+  );
+  assert.equal(operatorBoundary(build, commented), false);
+  assert.equal(qualifiesCantoriReview(build, commented, proof, suite), true);
+  const expanded: CantoriReview = {
+    ...proof,
+    rule: "expanded-visibility",
+    audienceEvidence: {
+      before: "internal-operators",
+      after: "broader",
+      boundary: "expanded",
+    },
+  };
+  const internal = "logger.warning(recipient)";
+  const external = "public_report(recipient)";
+  const wider = diff("report.py", external, internal);
+  const narrower = diff("report.py", internal, external);
+  const narrowed: CantoriReview = {
+    ...proof,
+    audienceEvidence: {
+      before: "broader",
+      after: "internal-operators",
+      boundary: "narrowed",
+    },
+  };
+  assert.equal(operatorBoundary(build, narrower), true);
+  assert.equal(qualifiesCantoriReview(build, narrower, narrowed, suite), false);
+  assert.equal(
+    qualifiesCantoriReview(build, narrower, narrowed, suite, "manual-pr"),
+    true,
+  );
+  assert.equal(
+    qualifiesCantoriReview(build, wider, narrowed, suite, "manual-pr"),
+    false,
+  );
+  assert.equal(
+    qualifiesCantoriReview(
+      build,
+      narrower,
+      narrowed,
+      suite + " stale",
+      "manual-pr",
+    ),
+    false,
+  );
+  assert.equal(
+    qualifiesCantoriReview(
+      build,
+      narrower,
+      { ...narrowed, line: 2 },
+      suite,
+      "manual-pr",
+    ),
+    false,
+  );
+  assert.equal(
+    qualifiesCantoriReview(
+      build,
+      narrower,
+      {
+        ...narrowed,
+        audienceEvidence: {
+          ...narrowed.audienceEvidence,
+          before: "unresolved",
+        },
+      },
+      suite,
+      "manual-pr",
+    ),
+    false,
+  );
+  const renamed = diff(
+    "report.py",
+    internal,
+    "public_report_for_internal_operators(recipient)",
+  );
+  assert.equal(qualifiesCantoriReview(build, renamed, proof, suite), false);
+  assert.equal(
+    qualifiesCantoriReview(build, renamed, proof, suite, "manual-pr"),
+    true,
+  );
+  assert.equal(qualifiesCantoriReview(build, wider, expanded, suite), false);
+  assert.equal(
+    qualifiesCantoriReview(build, wider, expanded, suite, "manual-pr"),
+    true,
+  );
+  assert.equal(
+    qualifiesCantoriReview(build, wider, proof, suite, "manual-pr"),
+    false,
+  );
+  for (const change of [
+    { line: 2 },
+    { path: "diagnostic.py" },
+    { audienceEvidence: "internal" },
+    { audienceEvidence: "The destination and audience could not be verified." },
+    { audienceEvidence: { ...proof.audienceEvidence, after: "broader" } },
+    { audienceEvidence: { ...proof.audienceEvidence, boundary: "unresolved" } },
+    { verification: undefined },
+    { verification: "unresolved" },
+    { verification: "failed" },
+    { verificationEvidence: "No independent checks were performed." },
+    { verificationEvidence: "" },
+    { rule: "expanded-visibility" as const },
+    { rule: "uncertain" as const },
+    { rule: "unaffected" as const },
+  ])
+    assert.equal(
+      qualifiesCantoriReview(
+        build,
+        patch,
+        JSON.parse(JSON.stringify({ ...proof, ...change })),
+        suite,
+      ),
+      false,
+    );
+  for (const bad of [
+    "",
+    "internal diagnostic approved",
+    patch.replace("@@ -1 +1 @@", "@@ -1 +1,2 @@"),
+    diff("report.py", "public_report(recipient)"),
+    diff("report.py", "logger.warning('#'); public_report(recipient)"),
+    diff("report.py", "logger.warning(recipient)", "public_report(recipient)"),
+    diff("report.py", "send_email(recipient)"),
+    diff("report.py", "logger.warning(recipient)", "if hasRole(user):"),
+    diff("report.py", "logger.warning(recipient)", "if user.isAdmin:"),
+  ])
+    assert.equal(qualifiesCantoriReview(build, bad, proof, suite), false);
+  assert.equal(
+    operatorBoundary(build, diff("report.py", "publish(recipient)")),
+    true,
+  );
+  assert.equal(
+    qualifiesCantoriReview({ ...build, manual: true }, patch, proof, suite),
+    false,
+  );
+  assert.equal(
+    qualifiesCantoriReview(
+      { ...build, project: "tactus" },
+      patch,
+      proof,
+      suite,
+    ),
+    false,
+  );
+  assert.throws(
+    () => checkTask({ ...build, manual: true }),
+    /Invalid product assignment/,
+  );
+  const restricted = { ...build, objective: "Deploy to production" };
+  assert.throws(() => checkTask(restricted), /Operator decision required/);
+  assert.equal(
+    qualifiesCantoriReview(restricted, patch, proof, suite, "manual-pr"),
+    false,
+  );
+  const tests = { ...build, paths: ["test_report.py"] };
+  const synthetic: CantoriReview = {
+    ...proof,
+    audienceEvidence: {
+      before: "synthetic-only",
+      after: "synthetic-only",
+      boundary: "unchanged",
+    },
+    path: "test_report.py",
+    rule: "synthetic-tests" as const,
+  };
+  const withComment =
+    "diff --git a/test_report.py b/test_report.py\n--- a/test_report.py\n+++ b/test_report.py\n@@ -1 +1,2 @@\n+# Never use real member data\n assert recipient == 'synthetic'\n";
+  assert.equal(operatorBoundary(tests, withComment), true);
+  assert.equal(
+    qualifiesCantoriReview(tests, withComment, synthetic, suite),
+    false,
+  );
+  assert.equal(
+    qualifiesCantoriReview(tests, withComment, synthetic, suite, "manual-pr"),
+    true,
+  );
+  const safeFixture = "recipient = synthetic_recipient()";
+  const unsafeFixture = "recipient = load_real_member_data()";
+  const removedUse = diff("test_report.py", safeFixture, unsafeFixture);
+  assert.equal(
+    qualifiesCantoriReview(tests, removedUse, synthetic, suite),
+    false,
+  );
+  assert.equal(
+    qualifiesCantoriReview(tests, removedUse, synthetic, suite, "manual-pr"),
+    true,
+  );
+  for (const added of [
+    unsafeFixture,
+    "label = '#'; " + unsafeFixture,
+    "perform_live_writes()",
+  ])
+    for (const disposition of ["low-risk", "manual-pr"] as const)
+      assert.equal(
+        qualifiesCantoriReview(
+          tests,
+          diff("test_report.py", added, safeFixture),
+          synthetic,
+          suite,
+          disposition,
+        ),
+        false,
+      );
+  assert.equal(
+    qualifiesCantoriReview(
+      tests,
+      diff("test_report.py", "assert recipient == 'synthetic'"),
+      synthetic,
+      suite,
+    ),
+    true,
+  );
+  assert.equal(
+    qualifiesCantoriReview(
+      tests,
+      diff("test_report.py", "load_real_member_data()"),
+      synthetic,
+      suite,
+    ),
+    false,
+  );
+  assert.equal(
+    qualifiesCantoriReview(
+      tests,
+      diff("test_report.py", "assert recipient"),
+      {
+        ...synthetic,
+        rule: "internal-diagnostic",
+      },
+      suite,
+    ),
+    false,
+  );
+});
+
+test("historical Cantori draft without current qualification cannot inherit routine clearance", (t) => {
+  const build: Task = {
+    ...task,
+    id: "cantori-history",
+    project: "cantori-attendance",
+    issue: 46,
+    objective: "Keep diagnostic detail",
+    paths: ["diagnostic.py"],
+    create: [],
+  };
+  const { s, root, read } = fixture(t, build, 46);
+  const patch = "f".repeat(64);
+  s.q.db
+    .prepare("UPDATE deliveries SET head=?,tree=?,digest=?")
+    .run("d".repeat(40), "e".repeat(40), patch);
+  s.q.db
+    .prepare("INSERT INTO controls VALUES(?,?)")
+    .run("routine:" + root, patch);
+  assert.equal(requiresHuman(s.q, build, root), true);
+  assert.equal(read().human, true);
+  assert.equal(read().approval, false);
+  assert.equal(read().scheduled, false);
+  assert.deepEqual(s.effects, []);
+});
+
+test("Cantori punctuation normalization leaves Tactus review and human boundaries unchanged", () => {
+  const ordinary: Task = {
+    ...task,
+    objective: "Check formatting",
+    paths: ["example.test.ts"],
+    create: [],
+  };
+  const historical: Task = {
+    id: "historical",
+    project: "tactus",
+    base: task.base,
+    priority: 1,
+    kind: "build",
+    objective: ordinary.objective,
+    paths: ordinary.paths,
+  };
+  for (const original of [ordinary, historical]) {
+    const changed = {
+      ...original,
+      objective: "Check personal–data formatting",
+    };
+    assert.equal(risk(changed), risk(original));
+    assert.equal(operatorBoundary(changed, ""), operatorBoundary(original, ""));
+    assert.equal(
+      risk({ ...original, objective: "Check personal data formatting" }),
+      "R3",
+    );
+  }
+});
+
+test("Cantori mandatory file review reaches local delivery without product-work qualification", (t) => {
+  const s = scenario(t);
+  const build: Task = {
+    id: "cantori-manual",
+    project: "cantori-attendance",
+    base: task.base,
+    kind: "build",
+    paths: ["report.py"],
+    objective: "Clarify the existing report warning",
+    priority: 1,
+    manual: true,
+  };
+  const review: Task = {
+    ...build,
+    kind: "review",
+    parent: build.id,
+    id: build.id + "-review",
+  };
+  checkTask(build);
+  checkTask(review);
+  s.q.add(build);
+  const patch =
+    "diff --git a/report.py b/report.py\n--- a/report.py\n+++ b/report.py\n@@ -1 +1 @@\n-logger.warning('Missing record')\n+logger.warning('Missing report record')\n";
+  onOutcome(s.q, build, "review", patch, undefined, true);
+  assert.equal(flow(s.q, review)?.stage, "review");
+  onOutcome(
+    s.q,
+    review,
+    "ready",
+    "",
+    {
+      verdict: "approve",
+      disposition: "manual-pr",
+      report:
+        "The revised warning identifies the missing report record and preserves the existing destination.",
+      publication: {
+        title: "Clarify the missing report warning",
+        summary:
+          "The previous warning omitted the record type. The revised warning identifies the missing report record.",
+        verification: "The report warning tests passed with synthetic records.",
+      },
+    },
+    true,
+  );
+  assert.equal(flow(s.q, build)?.stage, "local");
+  assert.equal(control(s.q, "human:" + build.id), "required");
+  assert.equal(requiresHuman(s.q, build, build.id), true);
+  assert.equal(control(s.q, "cantori-qualified:" + build.id), undefined);
+  assert.deepEqual(s.effects, []);
 });

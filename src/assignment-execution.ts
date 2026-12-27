@@ -17,6 +17,7 @@ import {
   flow,
   gate,
   repair,
+  readinessPin,
   save,
   stage,
   target,
@@ -204,7 +205,9 @@ function apply(q: Queue, v: DecisionView, r: Receipt, observed?: Observation) {
       )
     )
       throw Error("Readiness changed");
-    save(q, "approved:" + root, [d.head, t.base, d.digest].join(":"));
+    const pin = readinessPin(q, t, d);
+    if (!pin) throw Error("Revision or approval scope changed");
+    save(q, "approved:" + root, pin);
     stage(q, d, "publish");
     return "Readiness approved for this revision. Delivery will recheck all gates.";
   }

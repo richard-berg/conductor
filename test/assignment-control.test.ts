@@ -1,3 +1,4 @@
+import { decision as decisionView } from "../src/decision.ts";
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { randomUUID } from "node:crypto";
@@ -290,10 +291,12 @@ test("approval is exact, cannot lift human merge and stale approval fails asynch
     assert.equal(flow(s.q, board)?.stage, stale ? "held" : "publish");
     assert.equal(inspectionRequired(s.q, board.id), stale);
     assert.ok(requiresHuman(s.q, board, board.id));
-    assert.equal(
-      control(s.q, "approved:" + board.id),
-      stale ? undefined : [head, base, digest(patch)].join(":"),
-    );
+    const pin = control(s.q, "approved:" + board.id);
+    if (stale) assert.equal(pin, undefined);
+    else {
+      assert.match(pin!, /^readiness-v2:[a-f0-9]{64}$/);
+      assert.equal(decisionView(s.q, board.id, context())!.approval, true);
+    }
     s.q.db.prepare("UPDATE deliveries SET head=?").run(commit);
     assert.ok(inspectionRequired(s.q, board.id));
   }
