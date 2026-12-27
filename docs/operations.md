@@ -978,9 +978,28 @@ the failure and saved commit. After fixing the underlying problem, run
 `node src/main.ts reverify BUILD_ID`. This checks the pinned base, eligibility
 and exact saved Git commit, then reruns verification. With dispatch and
 delivery enabled, an eligible build queues its draft PR before independent
-review, just like a fresh build. Local work stays private. This command
-cannot take over an existing delivery or override a rejected review. A
-changed patch requires a new task.
+review, just like a fresh build. Local work stays private.
+
+For a board replacement, pass the exact `replace-…` build ID returned by
+`recover-board`. This is the only tracked delivery eligible for this command.
+It must still hold its first complete export after verification failed, with
+no prior review or PR. Dispatch, delivery and board builds must be enabled.
+Conductor checks the replacement receipt, current issue, main, competing PRs,
+scope and approved verification inputs. A pass keeps the original branch,
+repair count and restrictions and queues the usual reviews behind any
+eligible draft. It grants no publication or merge approval. If the evidence
+changed, inspect the hold before proceeding. A changed patch requires a new
+task.
+
+New board replacement exports record the snapshot commit and tree before
+verification starts. For an older replacement export missing both, first
+independently confirm the original commit. Run
+`node src/main.ts reverify BUILD_ID --inspected-commit FULL_SHA` with its
+full 40-character SHA. Conductor checks the saved commit, parent and patch
+against that SHA and the original export, then records the commit and tree
+once. Even if verification fails, subsequent retries use the recorded
+identity. The flag cannot override it. Leave the assignment held if you
+cannot establish the original commit.
 
 ### Verification and capacity
 

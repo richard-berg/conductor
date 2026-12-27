@@ -1,4 +1,4 @@
-import { snapshots } from "./candidates.ts";
+import { snapshots, type SnapshotExport } from "./candidates.ts";
 import {
   workspaceEvidence,
   proposalChecks,
@@ -472,7 +472,7 @@ export async function verify(
   t: Task,
   expectedPatch?: string,
   warm?: ReturnType<typeof prewarm>,
-  saved?: (patch: string) => void,
+  saved?: (patch: string, snapshot: SnapshotExport) => void,
   images?: GuestImages,
 ) {
   checkTask(t);
@@ -499,8 +499,8 @@ export async function verify(
   if (expectedPatch !== undefined) {
     if (diff !== expectedPatch) throw Error("Candidate changed since export");
   } else {
-    snapshots(t).save(diff);
-    saved?.(diff);
+    const snapshot = snapshots(t).saveExport(diff);
+    saved?.(diff, snapshot);
   }
   if (t.regression && !pythonProject(t.project)) {
     // Separate one-use guests let the baseline and candidate run concurrently.

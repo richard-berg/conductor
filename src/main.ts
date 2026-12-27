@@ -36,6 +36,7 @@ import {
 import { authorizeRepair, seedExtraRepair } from "./extra-repair.ts";
 import { checkReplay } from "./failed-replay.ts";
 import { prepareRecovery, reverifySaved } from "./recovery.ts";
+import { reverifyReplacement, reverifyTarget } from "./reverify-replacement.ts";
 import {
   conflictFiles,
   retryConflict,
@@ -287,8 +288,8 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
     if (t.specialist === "challenge") await challenge(db, t);
     let outcome: "complete" | "review" | "ready" | "held" = "complete";
     if (t.kind === "build") {
-      patch = await verify(t, undefined, warm, (bytes) =>
-        recordExport(db, t, bytes),
+      patch = await verify(t, undefined, warm, (bytes, snapshot) =>
+        recordExport(db, t, bytes, snapshot),
       );
       outcome = "review";
     } else {
@@ -824,12 +825,19 @@ async function main() {
     );
     return;
   }
-  if (command === "reverify" && arg) {
-    const draft = await reverifySaved(
-      db,
-      arg,
-      () => !stopped() && deliveryEnabled(),
+  if (command === "reverify") {
+    const { id, replacement, inspectedCommit } = reverifyTarget(
+      process.argv.slice(3),
     );
+    const active = () => !stopped() && deliveryEnabled();
+    const draft = replacement
+      ? await reverifyReplacement(
+          db,
+          id,
+          () => active() && existsSync(intakeFlag),
+          inspectedCommit,
+        )
+      : await reverifySaved(db, id, active);
     console.log(
       draft
         ? "Verified saved commit. Draft queued ahead of independent review."
@@ -1119,7 +1127,7 @@ async function main() {
     return;
   }
   throw Error(
-    "Use pilot ISSUE [--scheduled], resume-board BUILD_ID REVIEWED_MAIN_SHA, authorize-repair BUILD_ID PATCH_SHA256 --effort max, approve-pr BUILD_ID PATCH_SHA256, status, report, review-history ROOT, meters, handoffs, strategize [PROJECT], goal FILE, reconcile JOB, inbox [all | ack ID], delivery on|off, check-project [PROJECT], recheck-ci PROJECT PR... [--resume], check-github, check-routes [--all], connect-all [--resume], connect LANE, disable LANE, once LANE JOB, scan, plan, board-builds on|off, add FILE [--deliver | --reviewed-manifest], recover-patches FILE [--deliver], reverify JOB, tick, cycle, stop or resume",
+    "Use pilot ISSUE [--scheduled], resume-board BUILD_ID REVIEWED_MAIN_SHA, authorize-repair BUILD_ID PATCH_SHA256 --effort max, approve-pr BUILD_ID PATCH_SHA256, status, report, review-history ROOT, meters, handoffs, strategize [PROJECT], goal FILE, reconcile JOB, inbox [all | ack ID], delivery on|off, check-project [PROJECT], recheck-ci PROJECT PR... [--resume], check-github, check-routes [--all], connect-all [--resume], connect LANE, disable LANE, once LANE JOB, scan, plan, board-builds on|off, add FILE [--deliver | --reviewed-manifest], recover-patches FILE [--deliver], reverify JOB [--inspected-commit FULL_SHA], tick, cycle, stop or resume",
   );
 }
 try {
