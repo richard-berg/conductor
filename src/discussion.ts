@@ -140,36 +140,44 @@ export type Finding = { path: string; line: number; summary: string };
 export function publicFindings(role: string, values: Finding[], patch: string) {
   if (!/^(architecture|security|performance|challenge|review)$/.test(role))
     throw Error("Unknown role");
-  const lines = new Set<string>();
+  const lines = new Set<string>(),
+    files = new Set<string>();
   let path = "",
     n = 0;
   for (const row of patch.split("\n")) {
     if (row.startsWith("diff --git ")) {
       path = "";
       n = 0;
-    } else if (!n && row.startsWith("+++ b/")) path = row.slice(6);
-    else if (row.startsWith("@@ ")) n = Number(/ \+(\d+)/.exec(row)?.[1]);
+    } else if (!n && row.startsWith("+++ b/")) {
+      path = row.slice(6);
+      files.add(path);
+    } else if (row.startsWith("@@ ")) n = Number(/ \+(\d+)/.exec(row)?.[1]);
     else if (n && row.startsWith("+")) lines.add(path + ":" + n++);
     else if (n && row.startsWith(" ")) n++;
   }
   const safe = Array.isArray(values)
-    ? values.filter((v) => v && prose(v.summary, 25, 500)).slice(0, 12)
+    ? values
+        .filter(
+          (v) =>
+            v &&
+            prose(v.summary, 25, 500) &&
+            typeof v.path === "string" &&
+            files.has(v.path) &&
+            Number.isSafeInteger(v.line) &&
+            v.line > 0 &&
+            !/(?:^|[\s("'])\/[\w.-]+\/|[A-Za-z]:\/|\b(?:review is on hold|repair attempts?|repair budget|repairs? (?:used|remain)|waiting for ci)\b/i.test(
+              v.summary,
+            ),
+        )
+        .slice(0, 12)
     : [];
-  return (
-    safe.length
-      ? safe
-      : [
-          {
-            summary: "A correction is required. The details remain private.",
-            path: "",
-            line: 0,
-          },
-        ]
-  ).map((v) => ({
-    body: "**" + role + " review**\n\n" + v.summary,
-    ...(typeof v.path === "string" &&
-    Number.isSafeInteger(v.line) &&
-    lines.has(v.path + ":" + v.line)
+  return safe.map((v) => ({
+    body:
+      "**" +
+      (role === "review" ? "Independent" : role) +
+      " review**\n\n" +
+      v.summary,
+    ...(lines.has(v.path + ":" + v.line)
       ? { path: v.path, line: v.line, side: "RIGHT" }
       : {}),
   }));
@@ -182,6 +190,7 @@ export function postReview(
   summary: string,
   notes: Note[],
 ) {
+  if (!notes.length) return;
   inspect(t, api);
   const comments = notes.filter((n) => n.path);
   const body = [
@@ -266,4 +275,38 @@ export function resolveAddressed(q: Queue, t: Target, api: Endpoint) {
     if (!r.data.resolveReviewThread.thread.isResolved)
       throw Error("Unconfirmed thread resolution");
   }
+}
+
+// Only edit a status created and recorded by this App for this exact head.
+// Historical reviews, command authors and human replies are never edit targets.
+export function writeStatus(q: Queue, t: Target, api: Endpoint, body: string) {
+  if (!t.head || !t.pr || !t.discussion) throw Error("Expected tracked PR");
+  const old = q.db
+    .prepare(
+      "SELECT id,actor,hash,body FROM discussion WHERE root=? AND head=? AND kind='issue' AND outcome='status'",
+    )
+    .get(t.root, t.head);
+  if (String(old?.body ?? "").replaceAll("\r\n", "\n") === body) return;
+  inspect(t, api);
+  const item = api<Comment>(
+    old ? "issues/comments/" + old.id : "issues/" + t.pr + "/comments",
+    old ? "PATCH" : "POST",
+    { body },
+  );
+  if (
+    item.user.type !== "Bot" ||
+    item.user.login !== author() ||
+    item.body?.replaceAll("\r\n", "\n") !== body ||
+    (old && (item.id !== old.id || item.user.id !== old.actor))
+  )
+    throw Error("PR status unconfirmed");
+  if (!old) record(q, t, { kind: "issue", c: item }, "status");
+  else if (
+    !q.db
+      .prepare(
+        "UPDATE discussion SET hash=?,body=? WHERE root=? AND head=? AND kind='issue' AND outcome='status' AND id=? AND hash=?",
+      )
+      .run(hash(item), body, t.root, t.head, old.id!, old.hash!).changes
+  )
+    throw Error("PR status changed");
 }

@@ -6,6 +6,7 @@ import {
   command,
   operator,
   postReview,
+  writeStatus,
   publicFindings,
   record,
   resolveAddressed,
@@ -188,11 +189,7 @@ export function holdConflict(q: Queue, f: Flow, files: string[] = []) {
 
 function conflictNotice(q: Queue, f: Flow) {
   if (control(q, "dirty:" + f.root) === f.head) return;
-  queueNotice(
-    q,
-    f.root,
-    "This PR conflicts with main. Its branch is unchanged and other work can continue. Resolve through a separate GitHub PR from current main, or request /conductor review when the conflict clears. Changed heads require fresh verification and review.",
-  );
+  queueNotice(q, f.root, "conflict");
   save(q, "dirty:" + f.root, f.head!);
 }
 
@@ -220,21 +217,25 @@ export function stage(q: Queue, f: Flow, next: string, reason?: string) {
   }
   if (next === "merged") wakeIntake(q, f.project);
   if (
+    f.stage === "held" &&
+    next !== "held" &&
+    next !== "publishing" &&
+    f.head &&
+    q.db
+      .prepare(
+        "SELECT 1 FROM discussion WHERE root=? AND head=? AND outcome='status'",
+      )
+      .get(f.root, f.head)
+  )
+    queueNotice(q, f.root, "resolved");
+  if (
     next === "held" &&
     f.pr &&
     f.stage === "ci" &&
-    !reason?.startsWith("Merge conflict") &&
-    control(q, "draft:" + f.root) &&
-    reason
-  ) {
-    queueNotice(
-      q,
-      f.root,
-      reason === "Green PR requires operator approval and merge"
-        ? "CI passed. Operator approval and a manual merge are required."
-        : "CI or merge checks stopped this change. Inspect the checks and use /conductor retry after resolving the blocker.",
-    );
-  }
+    reason === "Green PR requires operator approval and merge" &&
+    control(q, "draft:" + f.root)
+  )
+    queueNotice(q, f.root, "merge");
   if (reason)
     q.notice(
       f.job,
@@ -696,27 +697,38 @@ export function reportBlockers(
   patch: string,
   notes = reviewNotes(q, t, patch),
 ) {
-  const remaining = Math.max(0, 2 - f.attempt);
-  postReview(
-    q,
-    dest,
-    api,
-    (notes.length
-      ? notes.length === 1
-        ? "One review finding needs attention. "
-        : notes.length + " review findings need attention. "
-      : "Review is on hold. ") +
-      (remaining
-        ? remaining === 1
-          ? "One automatic repair attempt remains. "
-          : "Two automatic repair attempts remain."
-        : f.attempt >= ceiling
-          ? "All four repairs have been used. No further repair is available for this change."
-          : extended(q, f, f.feedback ?? "")
-            ? "Independent review found fewer blockers. One more checked repair is authorized, up to four total."
-            : "Automatic repairs have stopped. Further repair requires explicit authorization within the four-attempt limit."),
-    notes,
-  );
+  if (
+    !f.head ||
+    dest.head !== f.head ||
+    dest.root !== f.root ||
+    f.job !== t.id ||
+    f.digest !== digest(patch)
+  )
+    throw Error("Stale review findings");
+  if (control(q, "reported:" + t.id) === f.head) return;
+  const fresh = new Map<string, (typeof notes)[number]>();
+  for (const note of notes) {
+    const id =
+      "review-note:" +
+      f.root +
+      ":" +
+      f.head +
+      ":" +
+      digest(
+        JSON.stringify([
+          note.path,
+          note.line,
+          note.body.split("\n\n").slice(1),
+        ]),
+      );
+    if (!control(q, id)) fresh.set(id, note);
+  }
+  if (fresh.size) {
+    postReview(q, dest, api, "Please address the following findings.", [
+      ...fresh.values(),
+    ]);
+    for (const id of fresh.keys()) save(q, id, "posted");
+  }
   save(q, "reported:" + t.id, f.head!);
 }
 export function validatePatch(t: Task, patch: string) {
@@ -934,7 +946,7 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
       const dest = target(q, t, f),
         api = github(t.project, active);
       inspect(dest, api);
-      if (!control(q, "reported:" + t.id)) {
+      if (control(q, "reported:" + t.id) !== f.head) {
         stage(q, f, "publishing");
         reportBlockers(q, t, f, dest, api, patch);
         stage(q, { ...f, stage: "publishing" }, "repair");
@@ -1079,19 +1091,6 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
     const now = { ...f, ...published, stage: "publishing" };
     const live = target(q, t, now);
     inspectPublished(live, api, f.head);
-    if (fix)
-      postReview(
-        q,
-        live,
-        api,
-        "Repair " +
-          published.head +
-          "\n\n" +
-          fix.summary +
-          "\n\n" +
-          fix.verification,
-        [],
-      );
     stage(
       q,
       now,
@@ -1129,15 +1128,6 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
     stage(q, f, "publishing");
     toggle(dest, api, true);
     save(q, "draft:" + f.root, "yes");
-    postReview(
-      q,
-      { ...dest, draft: true },
-      api,
-      f.attempt >= 2
-        ? "Required CI checks failed. The repair budget is exhausted."
-        : "Required CI checks failed. A correction and fresh review are required.",
-      [],
-    );
     save(q, "reported:" + t.id, f.head);
     stage(q, { ...f, stage: "publishing" }, "ci");
     repair(q, t, f, result.reason, patch);
@@ -1283,39 +1273,121 @@ export function feedbackContext(q: Queue, t: Task) {
           .join("\n")
     : "";
 }
-// Only host-authored status text goes here. Never reflect comment bodies,
-// job IDs, private review reports, or error strings into a public receipt.
-export function queueNotice(q: Queue, root: string, message: string) {
-  const key = "pr-notice:" + root;
-  save(
-    q,
-    key,
-    [control(q, key), message].filter(Boolean).join("\n\n").slice(-4000),
-  );
+// Both queue implementations use the same action surface. Polling, retests,
+// internal errors and queue movement have no public representation.
+const actions = {
+  conflict:
+    "This PR conflicts with main. The maintainer can resolve the conflict separately and request /conductor review when it clears.",
+  approve:
+    "Independent review passed. The operator can use /conductor approve to authorize readiness on this revision. CI and merge protections still apply.",
+  merge:
+    "CI passed. The operator must check the required approvals and merge this revision manually.",
+  ejected:
+    "Integration stopped. The operator must inspect the required checks before requesting /conductor review on this revision.",
+  imported:
+    "The original review is preserved. The operator must review this imported PR before manual merge. Use /conductor review to request fresh verification.",
+  resolved: "The previous request for this revision is no longer pending.",
+};
+type Notice = {
+  head: string;
+  action?: keyof typeof actions;
+  receipts: string[];
+};
+function enqueueStatus(
+  q: Queue,
+  root: string,
+  change:
+    { action: keyof typeof actions } | { receipt: string; clear: boolean },
+) {
+  const head = q.db
+    .prepare("SELECT head FROM deliveries WHERE root=?")
+    .get(root)?.head;
+  if (typeof head !== "string" || !head) return;
+  const key = "pr-action:" + root;
+  const old: Notice | null = JSON.parse(control(q, key) ?? "null");
+  const next: Notice = old?.head === head ? old : { head, receipts: [] };
+  if ("action" in change) next.action = change.action;
+  else {
+    if (change.clear) delete next.action;
+    next.receipts.push(change.receipt);
+  }
+  save(q, key, JSON.stringify(next));
 }
-function sendNotice(q: Queue, dest: Target, api: Endpoint) {
-  const key = "pr-notice:" + dest.root,
-    message = control(q, key);
-  if (!message || control(q, "ambiguous-notice:" + dest.root)) return;
+export function queueNotice(
+  q: Queue,
+  root: string,
+  action: keyof typeof actions,
+) {
+  enqueueStatus(q, root, { action });
+}
+
+// Queue owners call this for a verified revision. A routine ejection followed
+// by an automatic retry needs no operator status.
+export function integrationNotice(
+  q: Queue,
+  root: string,
+  head: string,
+  event: {
+    mode: "native" | "managed";
+    kind: "position" | "retest" | "refresh" | "retry" | "ejected" | "resolved";
+  },
+) {
+  if (event.kind !== "ejected" && event.kind !== "resolved") return;
+  if (
+    q.db.prepare("SELECT head FROM deliveries WHERE root=?").get(root)?.head !==
+    head
+  )
+    return;
+  if (
+    event.kind === "resolved" &&
+    !q.db
+      .prepare(
+        "SELECT 1 FROM discussion WHERE root=? AND head=? AND outcome='status'",
+      )
+      .get(root, head)
+  ) {
+    q.db
+      .prepare(
+        "DELETE FROM controls WHERE name=? AND json_extract(value,'$.action')='ejected' AND json_array_length(value,'$.receipts')=0",
+      )
+      .run("pr-action:" + root);
+    return;
+  }
+  queueNotice(q, root, event.kind);
+}
+
+export function sendNotice(q: Queue, dest: Target, api: Endpoint) {
+  const key = "pr-action:" + dest.root,
+    raw = control(q, key),
+    reservation = "ambiguous-notice:" + dest.root;
+  if (!raw || control(q, reservation)) return;
+  const next: Notice = JSON.parse(raw);
+  if (
+    next.head !== dest.head ||
+    !q.db
+      .prepare("SELECT 1 FROM deliveries WHERE root=? AND head=? AND pr=?")
+      .get(dest.root, dest.head, dest.pr)
+  )
+    return;
+  const title = "**Conductor · " + next.head.slice(0, 12) + "**";
+  const body = [title, next.action && actions[next.action], ...next.receipts]
+    .filter(Boolean)
+    .join("\n\n")
+    .slice(0, 3900);
   inspect(dest, api);
-  // Reserve before submitting. Interrupted writes require reconciliation.
   const reserved = q.tx(() => {
     if (
       !q.db
         .prepare("DELETE FROM controls WHERE name=? AND value=?")
-        .run(key, message).changes
+        .run(key, raw).changes
     )
       return false;
-    q.db
-      .prepare("INSERT INTO controls VALUES(?,?)")
-      .run("ambiguous-notice:" + dest.root, message);
+    q.db.prepare("INSERT INTO controls VALUES(?,?)").run(reservation, raw);
     return true;
   });
   if (!reserved) return;
-  postReview(q, dest, api, message, []);
-  q.db
-    .prepare("DELETE FROM controls WHERE name=?")
-    .run("ambiguous-notice:" + dest.root);
+  writeStatus(q, dest, api, body);
+  q.db.prepare("DELETE FROM controls WHERE name=?").run(reservation);
 }
 export function ingestFeedback(
   q: Queue,
@@ -1475,25 +1547,26 @@ export function ingestFeedback(
           }
         }
         changed ||= outcome !== "rejected";
-        queueNotice(
-          q,
-          f.root,
+        const receipt =
           "Command /conductor " +
-            cmd +
-            " — " +
-            outcome +
-            "." +
-            (outcome === "resumed" && f.stage === "held"
-              ? " The operator pause is lifted. The existing review hold and repair budget are unchanged."
-              : "") +
-            (outcome === "rejected"
-              ? dirty
-                ? " This PR conflicts with main. Request review after the conflict clears."
-                : tip !== t.base
-                  ? " Main has moved. Request /conductor review for fresh verification."
-                  : " Check the current hold, review status and repair budget."
-              : ""),
-        );
+          cmd +
+          " — " +
+          outcome +
+          "." +
+          (outcome !== "rejected"
+            ? ""
+            : dirty
+              ? " Resolve the conflict first."
+              : tip !== t.base
+                ? " Request /conductor review on current main."
+                : " Check the current hold in Project Status.");
+        enqueueStatus(q, f.root, {
+          receipt,
+          clear:
+            outcome !== "rejected" &&
+            outcome !== "paused" &&
+            outcome !== "resumed",
+        });
         q.event(
           t.id,
           "GitHub @richard-berg " + cmd + " on " + f.head + " — " + outcome,
@@ -1525,9 +1598,10 @@ export function poll(
   const dirty = conflicting(p);
   const report =
     !dirty &&
+    currentBase === t.base &&
     f.stage === "held" &&
     dest.draft &&
-    !control(q, "reported:" + t.id) &&
+    control(q, "reported:" + t.id) !== f.head &&
     !!q.db.prepare("SELECT 1 FROM jobs WHERE id=? AND status='held'").get(t.id);
   if (dirty) {
     // A conflict can prevent CI from starting. Check it before discussion,
@@ -1548,11 +1622,7 @@ export function poll(
       )
       .get(t.id, f.updated)
   ) {
-    queueNotice(
-      q,
-      f.root,
-      "Independent review passed. Use /conductor approve to authorize readiness on this verified revision. If main has moved, request /conductor review first. CI and merge protections still apply.",
-    );
+    queueNotice(q, f.root, "approve");
     save(q, "waiting:" + f.root, f.head!);
   }
   const cache = "seen:" + f.root;
@@ -1566,7 +1636,7 @@ export function poll(
     p.draft,
     Math.floor(Date.now() / 600000),
   ]);
-  const notice = control(q, "pr-notice:" + f.root);
+  const notice = control(q, "pr-action:" + f.root);
   if (
     f.stage === "held" &&
     p.updated_at &&
@@ -1623,7 +1693,7 @@ export function poll(
       dirty,
     );
   }
-  if (control(q, "pr-notice:" + f.root)) {
+  if (control(q, "pr-action:" + f.root)) {
     if (
       currentBase !== t.base &&
       currentBase !== dest.recordedBase &&

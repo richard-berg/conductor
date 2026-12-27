@@ -94,16 +94,7 @@ export function migratePull(
     for (const item of observed) record(q, dest, item, "history");
     // Retain all manual gates, including an older hold without a human flag.
     save(q, "human:" + f.root, "required");
-    queueNotice(
-      q,
-      f.root,
-      "Conductor now tracks this PR. The original review is preserved and the merge stays manual. " +
-        (t.base !== tip
-          ? "Main has moved. Use /conductor review for fresh verification. "
-          : "Use /conductor retry to recheck CI or /conductor review to request fresh verification. ") +
-        f.attempt +
-        " repairs used. Importing this PR does not start another repair.",
-    );
+    queueNotice(q, f.root, "imported");
     q.event(
       f.job,
       "Imported existing PR #" +
