@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { queueNotice, sendNotice } from "../src/delivery.ts";
 import { Queue } from "../src/state.ts";
 import assert from "node:assert/strict";
 import { scopedToken, checkedApp, publisherPin } from "../src/identity.ts";
@@ -170,6 +171,13 @@ test("unrelated registrations remain usable when organization pins collide", (t)
     organizations: { "honest-onions": 11, "tactus-project": 11 },
   };
   assert.equal(publisherPin("conductor", collision).id, 10);
+  const invalid = {
+    ...personal,
+    organizations: { "honest-onions": 11, "tactus-project": 0 },
+  };
+  assert.equal(publisherPin("conductor", invalid).id, 10);
+  assert.equal(publisherPin(project, invalid).id, 11);
+  assert.throws(() => publisherPin("tactus", invalid), /Missing/);
   for (const name of [project, "tactus"]) {
     assert.throws(() => publisherPin(name, collision), /Duplicate/);
     assert.throws(() => publisherPin(name, personal), /Missing/);
@@ -189,6 +197,53 @@ test("unrelated registrations remain usable when organization pins collide", (t)
   assert.equal(reportPull("retired", 7), "PR 7");
 });
 
+test("a missing or duplicate installation leaves a status notice pending without reserving a write", (t) => {
+  const q = new Queue(":memory:");
+  const original = spec(project);
+  t.after(() => {
+    projects[project] = original;
+    q.db.close();
+  });
+  projects[project] = validateConfig(project, {
+    ...original,
+    repository: orgRepo,
+  });
+  const head = "b".repeat(40);
+  const dest = {
+    project,
+    root: "root",
+    head,
+    pr: 12,
+    branch: "topic",
+    tree: "a".repeat(40),
+    base: "c".repeat(40),
+  };
+  q.db
+    .prepare(
+      "INSERT INTO deliveries(root,project,job,stage,pr,updated,branch,head) VALUES(?,?,?,'held',12,0,'topic',?)",
+    )
+    .run("root", project, "job", head);
+  queueNotice(q, "root", "conflict");
+  for (const config of [
+    personal,
+    { ...personal, organizations: { "honest-onions": 10 } },
+  ]) {
+    const api = Object.assign(() => assert.fail("No request expected"), {
+      prepareWrite: () => {
+        publisherPin(project, config);
+      },
+    });
+    assert.throws(() => sendNotice(q, dest, api), /publisher installation/);
+    assert.deepEqual(
+      q.db
+        .prepare("SELECT name FROM controls")
+        .all()
+        .map((row) => row.name),
+      ["pr-action:root"],
+    );
+  }
+});
+
 test("only approved names and distinct installations are valid", () => {
   for (const repository of [
     "random/honest-onions",
@@ -200,7 +255,7 @@ test("only approved names and distinct installations are valid", () => {
       validateConfig(project, { ...spec(project), repository }),
     );
   }
-  for (const organizations of [{ someone: 13 }, { "tactus-project": 0 }])
+  for (const organizations of [{ someone: 13 }])
     assert.throws(() => checkedApp({ ...personal, organizations }));
 });
 

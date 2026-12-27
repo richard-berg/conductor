@@ -17,7 +17,7 @@ type Installation = {
   installationId: number;
   slug: string;
   // Only explicitly pinned organization installations may be used.
-  organizations?: Record<string, number>;
+  organizations?: Record<string, unknown>;
 };
 function positive(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
@@ -33,10 +33,8 @@ export function checkedApp(a: Installation) {
       (!orgs ||
         typeof orgs !== "object" ||
         Array.isArray(orgs) ||
-        Object.entries(orgs).some(
-          ([name, id]) =>
-            !["honest-onions", "tactus-project"].includes(name) ||
-            !positive(id),
+        Object.keys(orgs).some(
+          (name) => !["honest-onions", "tactus-project"].includes(name),
         )))
   )
     throw Error("Invalid publisher settings");

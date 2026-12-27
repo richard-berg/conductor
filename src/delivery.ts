@@ -200,6 +200,12 @@ function conflictNotice(q: Queue, f: Flow) {
   save(q, "dirty:" + f.root, f.head!);
 }
 
+// Authentication errors occur before the reservation. Once reserved, an
+// uncertain mutation must still be reconciled against GitHub.
+function beginPublication(q: Queue, f: Flow, api: Endpoint) {
+  api.prepareWrite?.();
+  stage(q, f, "publishing");
+}
 export function stage(q: Queue, f: Flow, next: string, reason?: string) {
   const changed = q.db
     .prepare("UPDATE deliveries SET stage=?,updated=? WHERE job=? AND stage=?")
@@ -914,7 +920,7 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
       throw Error("Invalid review request");
     guards(t.project);
     inspect({ ...dest, base: tip }, api, t.base);
-    stage(q, f, "publishing");
+    beginPublication(q, f, api);
     toggle({ ...dest, base: tip }, api, true, t.base);
     save(q, "draft:" + f.root, "yes");
     stage(
@@ -931,7 +937,7 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
     if (f.pr && control(q, "draft:" + f.root) === "no") {
       const api = github(t.project, active);
       const dest = { ...target(q, t, f), base: trustedTip(t.project) };
-      stage(q, f, "publishing");
+      beginPublication(q, f, api);
       toggle(dest, api, true, t.base);
       save(q, "draft:" + f.root, "yes");
       stage(q, { ...f, stage: "publishing" }, "refresh");
@@ -968,7 +974,7 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
         api = github(t.project, active);
       inspect(dest, api);
       if (control(q, "reported:" + t.id) !== f.head) {
-        stage(q, f, "publishing");
+        beginPublication(q, f, api);
         reportBlockers(q, t, f, dest, api, patch);
         stage(q, { ...f, stage: "publishing" }, "repair");
       }
@@ -1071,7 +1077,7 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
           .get(t.id + "-review")
       )
         throw Error("Approval mismatch");
-      stage(q, f, "publishing");
+      beginPublication(q, f, api);
       resolveAddressed(q, dest, api);
       toggle(dest, api, false);
       save(q, "draft:" + f.root, "no");
@@ -1093,14 +1099,14 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
       q.db.prepare("SELECT 1 FROM integrations WHERE job=?").get(t.id)
     ) {
       if (!active()) return;
-      stage(q, f, "publishing");
+      beginPublication(q, f, api);
       syncBranch(dest, api, priorPin(q, f));
       stage(q, { ...f, stage: "publishing" }, "sync");
       return;
     }
     if (f.tree === change.tree) throw Error("Repair did not change the tree");
     if (!active()) return;
-    stage(q, f, "publishing");
+    beginPublication(q, f, api);
     if (t.work === "initiative") dest.issue = openInitiative(q, t, f.root, api);
     const fix = f.pr ? publication(JSON.parse(fresh ?? "null")) : undefined;
     if (fix) dest.headline = fix.title;
@@ -1148,7 +1154,7 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
   }
   if (result.advisory) q.event(t.id, result.reason);
   if (result.kind === "repair") {
-    stage(q, f, "publishing");
+    beginPublication(q, f, api);
     toggle(dest, api, true);
     save(q, "draft:" + f.root, "yes");
     save(q, "reported:" + t.id, f.head);
@@ -1385,6 +1391,7 @@ export function sendNotice(q: Queue, dest: Target, api: Endpoint) {
       .get(dest.root, dest.head, dest.pr)
   )
     return;
+  api.prepareWrite?.();
   const title = "**Conductor · " + next.head.slice(0, 12) + "**";
   const body = [title, next.action && actions[next.action], ...next.receipts]
     .filter(Boolean)
@@ -1760,7 +1767,7 @@ export function poll(
     !control(q, "freeze:" + f.root) &&
     !control(q, "ambiguous:" + t.id)
   ) {
-    stage(q, f, "publishing");
+    beginPublication(q, f, api);
     reportBlockers(q, t, f, { ...dest, base: currentBase }, api, patch);
     stage(q, { ...f, stage: "publishing" }, "held");
   }

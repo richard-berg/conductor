@@ -236,6 +236,7 @@ export function integrate(
     )
       throw Error("Queue ejected this revision. Inspect before a new review");
     if (prior) e.priorRemoval = prior.id;
+    api.prepareWrite?.();
     reserve(q, e, allowed);
     enqueue(api, e, node.id);
     return;
@@ -254,6 +255,7 @@ export function integrate(
       if (live.mergeable !== true || live.mergeable_state !== "clean")
         throw Error("PR mergeability changed");
       const items = activity(live, api, true);
+      api.prepareWrite?.();
       reserve(q, e, () => {
         if (untracked(q, t, items).length)
           throw Error("Unprocessed GitHub feedback");
