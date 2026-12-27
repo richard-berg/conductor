@@ -1,3 +1,4 @@
+import { blocked, checkRepair } from "./main-repair.ts";
 import { entry, integrate, reconcileEntry, uncertain } from "./integration.ts";
 import { snapshots } from "./candidates.ts";
 import { schedulePanel } from "./quality.ts";
@@ -941,6 +942,7 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
   }
   gate(t, f);
   const patch = sealedPatch(t, f.digest!);
+  checkRepair(q, f.project, f.root, t.paths, patch);
   if (f.stage === "repair") {
     if (f.pr) {
       const dest = target(q, t, f),
@@ -1239,7 +1241,7 @@ export function nextPublished(q: Queue, project: string) {
     LEFT JOIN issue_impact x ON x.project=d.project AND x.issue=json_extract(j.task,'$.issue')
     WHERE d.project=? AND d.pr IS NOT NULL AND d.stage='ci'
     AND NOT EXISTS(SELECT 1 FROM controls WHERE name='freeze:'||d.root)
-    ORDER BY coalesce(x.downstream,0) DESC, i.job IS NULL, d.pr LIMIT 1`,
+    ORDER BY d.root LIKE 'main-fix-%' DESC, coalesce(x.downstream,0) DESC, i.job IS NULL, d.pr LIMIT 1`,
     )
     .get(project)?.job;
 }
@@ -1819,17 +1821,20 @@ export function advance(
     if (
       (f.stage === "draft" || f.stage === "publish") &&
       !f.pr &&
+      !f.root.startsWith("main-fix-") &&
       ciBlocks(q).some((b) => b.project === f.project)
     )
       continue;
     // Drain a batch of rechecked PRs one at a time. Main can advance
     // between them, so each following PR must go through reconciliation.
+    if (f.stage === "ci" && blocked(q, f.project, f.root)) continue;
     if (f.stage === "ci" && entry(q, f.project)) continue;
     if (f.stage === "ci" && f.pr && nextPublished(q, f.project) !== f.job)
       continue;
     if (
       f.stage === "publish" &&
       !f.pr &&
+      !f.root.startsWith("main-fix-") &&
       q.db
         .prepare(
           "SELECT 1 FROM deliveries WHERE project=? AND job!=? AND (stage IN ('publishing','merging','sync') OR (stage='ci' AND NOT EXISTS(SELECT 1 FROM controls WHERE name='freeze:'||deliveries.root)))",

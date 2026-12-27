@@ -1,3 +1,4 @@
+import { blocked } from "./main-repair.ts";
 import { spec } from "./registry.ts";
 import {
   merge,
@@ -96,6 +97,7 @@ function reserve(q: Queue, e: Entry, allowed: () => boolean) {
   q.tx(() => {
     if (
       !allowed() ||
+      blocked(q, e.project, e.root) ||
       q.paused(e.project) ||
       entry(q, e.project) ||
       !q.db
@@ -174,6 +176,7 @@ export function integrate(
   const target = targetFor(t.project);
   if (
     !target ||
+    blocked(q, t.project, t.root) ||
     !t.head ||
     !t.pr ||
     !t.tree ||
