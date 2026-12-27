@@ -4,7 +4,13 @@ import {
   processAssignments,
 } from "./assignment-execution.ts";
 import { taskBlocked } from "./assignment-gates.ts";
-import { measure, measureAsync, measureModel, timer } from "./outcomes.ts";
+import {
+  measure,
+  measureAsync,
+  measureModel,
+  observeOperatorAction,
+  timer,
+} from "./outcomes.ts";
 import { jobLimit } from "./risk.ts";
 import { configuredRoute } from "./native-queue.ts";
 import { entry as integrationEntry } from "./integration.ts";
@@ -577,6 +583,7 @@ async function main() {
       process.argv[6] !== "max"
     )
       throw Error("Use authorize-repair BUILD_ID PATCH_SHA256 --effort max");
+    observeOperatorAction(db.db, arg, "authorize-repair");
     authorizeRepair(
       db,
       arg,
@@ -590,6 +597,7 @@ async function main() {
     return;
   }
   if (command === "approve-pr" && arg && process.argv[4]) {
+    observeOperatorAction(db.db, arg, "approve-pr");
     approveProposal(db, arg, process.argv[4]);
     return;
   }
@@ -821,6 +829,7 @@ async function main() {
       statSync(stopFile, { bigint: true }).mtimeNs !== stamp;
     const readings = await available(db, [lane]);
     if (cancel()) throw Error("Pause changed");
+    observeOperatorAction(db.db, id, "once");
     const selected = db.route(readings, Date.now(), id);
     if (!selected) throw Error("Requested job or profile is not eligible");
     console.log(await execute(selected.task, lane, selected.before, cancel));
@@ -948,6 +957,7 @@ async function main() {
       process.argv.slice(3),
     );
     const active = () => !stopped() && deliveryEnabled();
+    observeOperatorAction(db.db, id, "reverify");
     const draft = replacement
       ? await reverifyReplacement(
           db,

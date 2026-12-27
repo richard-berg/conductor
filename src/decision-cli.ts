@@ -65,6 +65,7 @@ export async function decisionCli(
   selectProduct = productChoice,
 ) {
   const [target = ""] = args;
+  if (args[1] === "--outcome") return outcomeCli(args, confirm);
   if (args[1] === "--denial") {
     const { denialCli } = await import("./denial-cli.ts");
     return denialCli(target, decisionLink(target)?.path, args.slice(2));
@@ -204,6 +205,113 @@ export async function decisionCli(
             (product ? " --product --port " : " --receipt --port ") +
             port
         : "Decision unavailable. No new request submitted. Check the local dashboard and upgrade to a compatible client.",
+    );
+    return 1;
+  }
+}
+
+async function outcomeCli(args: string[], confirm: typeof choose) {
+  const values = args.slice();
+  const port = values.at(-2) === "--port" ? values.splice(-2)[1]! : "43127";
+  const [selector = "", , code, target, proof] = values;
+  const assessment = code === "avoidable" || code === "necessary";
+  if (
+    !/^[a-z][a-z0-9-]{0,35}\/[-a-z0-9]{1,80}$/.test(selector) ||
+    !/^[1-9]\d{0,4}$/.test(port) ||
+    Number(port) > 65535 ||
+    !(
+      values.length === 2 ||
+      (values.length === 5 &&
+        code &&
+        target &&
+        proof &&
+        (assessment
+          ? /^[a-f0-9]{32}$/.test(target)
+          : ["verified", "reopened", "rejected"].includes(code) &&
+            /^[a-f0-9]{64}$/.test(target)) &&
+        /^[a-f0-9]{64}$/.test(proof))
+    )
+  ) {
+    console.error(
+      "Use decision PROJECT/JOB --outcome [verified|reopened|rejected PATCH_SHA256 EVIDENCE_SHA256 | avoidable|necessary EVENT_ID EVIDENCE_SHA256] [--port PORT]",
+    );
+    return 2;
+  }
+  const origin = "http://127.0.0.1:" + port;
+  const url = origin + "/api/v1/outcomes/" + selector;
+  const options = () => ({
+    redirect: "error" as const,
+    signal: AbortSignal.timeout(5000),
+  });
+  let submitted = false;
+  try {
+    const page = await fetch(origin, options());
+    const token =
+      page.ok && /nonce="([a-f0-9]{48})"/.exec(await page.text())?.[1];
+    if (!token) throw Error();
+    const headers = { origin, "x-control": token };
+    const response = await fetch(url, { ...options(), headers });
+    if (!response.ok) throw Error();
+    const view = await response.json();
+    if (
+      view.protocol !== 1 ||
+      view.project !== selector.split("/")[0] ||
+      typeof view.previous !== "string" ||
+      !/^[a-f0-9]{32}$/.test(view.previous) ||
+      typeof view.release !== "string" ||
+      !/^[a-f0-9]{16}$/.test(view.release)
+    )
+      throw Error();
+    if (!code || !target || !proof) {
+      console.log(JSON.stringify(view, null, 2));
+      return 0;
+    }
+    if (
+      !(await confirm(
+        [
+          selector,
+          JSON.stringify(view),
+          code + " " + target,
+          "Evidence " + proof,
+          "Record historical evidence only? [y/N] ",
+        ].join("\n"),
+      ))
+    )
+      return 0;
+    submitted = true;
+    const result = await fetch(url, {
+      ...options(),
+      method: "POST",
+      headers: {
+        ...headers,
+        "x-protocol": "1",
+        "x-release": view.release,
+        "x-previous": view.previous,
+        "x-outcome": code,
+        "x-target": target,
+        "x-evidence": proof,
+      },
+    });
+    if (result.status === 409) {
+      console.error("Evidence refused. Refresh the outcome preview.");
+      return 1;
+    }
+    if (!result.ok) throw Error();
+    const receipt = await result.json();
+    if (
+      receipt.protocol !== 1 ||
+      receipt.recorded !== true ||
+      typeof receipt.evidence !== "string" ||
+      !/^[a-f0-9]{16}$/.test(receipt.evidence)
+    )
+      throw Error();
+    console.log(JSON.stringify(receipt));
+    return 0;
+  } catch {
+    console.error(
+      submitted
+        ? "Recording outcome unknown. Inspect the local outcome history before retrying."
+        : "Outcome preview unavailable. Check the local dashboard.",
     );
     return 1;
   }
