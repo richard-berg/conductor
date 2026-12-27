@@ -18,7 +18,7 @@ export function pilotTimingRows(db: DatabaseSync, root: string, issue: number) {
       FROM jobs j LEFT JOIN history h ON h.job=j.id JOIN jobs first ON first.id=?
       WHERE j.project='conductor' AND first.project=j.project
         AND json_extract(j.task,'$.kind')='build'
-        AND json_extract(j.task,'$.brief.issue')=?
+        AND j.id NOT LIKE 'draft-dashboard-%' AND json_extract(j.task,'$.brief.issue')=?
         AND json_extract(j.task,'$.brief.hash')=json_extract(first.task,'$.brief.hash')
       GROUP BY j.id,h.at
     )

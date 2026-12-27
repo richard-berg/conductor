@@ -1,4 +1,4 @@
-import { checkExportPin, pinPilot } from "./pilot-scope.ts";
+import { checkExportPin, pinPilot, directedBuild } from "./pilot-scope.ts";
 import { checkIntent, rememberBuild } from "./inflight.ts";
 import { observeFinding, verifyFinding } from "./commission.ts";
 import { observation, updateImpact } from "./issues.ts";
@@ -359,6 +359,8 @@ export function repin(q: Queue, t: Task, base: string) {
   checkTask(t);
   if (t.kind !== "build" || !/^[0-9a-f]{40}$/.test(base))
     throw Error("Invalid repin");
+  if (directedBuild(t))
+    throw Error("Directed draft requires the authorized base");
   if (
     q.db
       .prepare(

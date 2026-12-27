@@ -27,6 +27,9 @@ import {
   type DraftReceipt,
   type DraftHost,
 } from "../src/directed-draft.ts";
+import { deferInfrastructure } from "../src/preflight.ts";
+import { reverifySaved } from "../src/recovery.ts";
+import { repin } from "../src/intake.ts";
 import { operator } from "../src/identity.ts";
 import { recordExport, rememberBuild } from "../src/inflight.ts";
 import { admit, assignment } from "../src/pilot.ts";
@@ -156,6 +159,8 @@ function pilot(ctx: TestContext, live = false) {
     api<T>(path: string, method = "GET", body?: unknown): T {
       assert.equal(s.q.db.isTransaction, false);
       if (path === "user") return { id: operator } as T;
+      if (path.startsWith("git/ref/heads/"))
+        return { object: { sha: head } } as T;
       if (method === "POST") {
         assert.equal(claim(), undefined);
         s.effect(path, body);
@@ -409,6 +414,26 @@ test("a private worker cannot become a draft by reusing the issue", (ctx) => {
   );
   x.finish();
   assert.equal(flow(x.s.q, x.t)?.stage, "review");
+});
+test("a directed assignment cannot become a private retry or skip its draft on recovery", async (ctx) => {
+  const x = pilot(ctx, true);
+  assert.equal(
+    deferInfrastructure(x.s.q, x.t, "Command failed: docker run"),
+    false,
+  );
+  assert.throws(() => repin(x.s.q, x.t, "e".repeat(40)), /authorized base/);
+  await assert.rejects(
+    reverifySaved(x.s.q, x.t.id, () => true),
+    /draft review/,
+  );
+  x.finish();
+  const api = x.host.api;
+  x.host.api = <T>(path: string, method?: string, body?: unknown) =>
+    path.startsWith("git/ref/heads/")
+      ? ({ object: { sha: "e".repeat(40) } } as T)
+      : api<T>(path, method, body);
+  assert.throws(() => x.advance(), /branch changed/);
+  assert.equal(x.pull, undefined);
 });
 function repairing(ctx: TestContext) {
   const x = pilot(ctx);

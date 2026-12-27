@@ -480,6 +480,15 @@ export function advanceDirectedDraft(q: Queue, id: string, host: DraftHost) {
       if (method === "POST") {
         identity();
         preflight();
+        if (path === "pulls") {
+          const head = control(q, headKey);
+          if (
+            !head ||
+            host.api<{ object: { sha: string } }>("git/ref/heads/" + f.branch)
+              .object.sha !== head
+          )
+            throw Error("Directed branch changed before draft creation");
+        }
         if (!reserved) {
           q.tx(() => stage(q, check("draft"), "publishing"));
           reserved = true;
