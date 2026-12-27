@@ -417,6 +417,7 @@ function sourceStatus(id: string, g: Group, data: ReturnType<typeof sources>) {
   ) {
     action = "Inspect the alert and the current job status.";
   } else if (incident) {
+    owner = "operator";
     action = "Inspect the open target failure in main-health.";
   } else if (
     !data.assignments.has(id) &&
