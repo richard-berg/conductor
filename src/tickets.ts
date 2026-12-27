@@ -1,3 +1,4 @@
+import { denialState, observeIssues } from "./denials.ts";
 import { assessBenefit, recordFinding, type Finding } from "./benefit.ts";
 import { author, publisherApp } from "./identity.ts";
 import { github } from "./publisher.ts";
@@ -146,6 +147,10 @@ export function processFindings(
         (origin === "scan" && maintenance(project) !== "off"));
     if (!allowed() || assessBenefit(project, item).state !== "awaiting issue")
       continue;
+    const held = () =>
+      denialState(q, project, id).open.find(
+        (e) => e.operation === "publishIssue",
+      );
     const copy = publicCopy(item),
       key = titleKey(copy.title);
     const update = (from: string, state: string, issue?: number) =>
@@ -162,7 +167,22 @@ export function processFindings(
         desks.set(project, remote);
       }
       const { entries, desk } = remote;
-      const own = entries.find((r) => same(r, copy, desk.bot));
+      const matches = entries.filter(
+        (r) => titleKey(r.title) === key || r.body?.includes(copy.title),
+      );
+      const own = matches.find((r) => same(r, copy, desk.bot));
+      const incident = held();
+      if (incident) {
+        // A unique exact publisher match reconciles either filing state.
+        // Never adopt a similar issue or assume absence proves a failed POST.
+        const confirmed = !!own && matches.length === 1;
+        observeIssues(q, id, {
+          incident: incident.id,
+          state: confirmed ? "confirmed" : matches.length ? "possible" : "none",
+          numbers: matches.map((r) => r.number),
+        });
+        if (!confirmed) continue;
+      }
       if (own) {
         update(
           String(row.state),
@@ -172,9 +192,7 @@ export function processFindings(
         continue;
       }
       if (row.state === "filing") continue;
-      const existing = entries.find(
-        (r) => titleKey(r.title) === key || r.body?.includes(copy.title),
-      );
+      const existing = matches[0];
       if (existing) {
         update(
           "awaiting issue",
@@ -189,6 +207,7 @@ export function processFindings(
       }
       if (!allowed()) continue;
       const reserved = q.tx(() => {
+        if (held()) return false;
         const busy = q.db
           .prepare(
             "SELECT task FROM jobs WHERE project=? AND status IN ('queued','running','waiting','review','verifying','ready','held')",
@@ -215,7 +234,7 @@ export function processFindings(
         return update("awaiting issue", "filing");
       });
       if (!reserved) continue;
-      if (!allowed()) {
+      if (!allowed() || held()) {
         update("filing", "awaiting issue");
         continue;
       }
@@ -225,6 +244,15 @@ export function processFindings(
       entries.push(result);
       update("filing", "filed", result.number);
     } catch {
+      const incident = held();
+      if (incident) {
+        observeIssues(q, id, {
+          incident: incident.id,
+          state: "unavailable",
+          numbers: [],
+        });
+        continue;
+      }
       if (
         q.db
           .prepare("INSERT OR IGNORE INTO controls VALUES(?,?)")

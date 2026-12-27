@@ -1,3 +1,4 @@
+import { requireClear } from "./denials.ts";
 import { queueProblem, type QueueRule } from "./queue-policy.ts";
 import { route, type Route, nativeState, enqueue } from "./native-queue.ts";
 import { activity, operator, untracked } from "./discussion.ts";
@@ -99,6 +100,7 @@ function checkTarget(q: Queue, project: string, root: string) {
 }
 function reserve(q: Queue, e: Entry, allowed: () => boolean) {
   q.tx(() => {
+    requireClear(q, e.project, e.root, "merge");
     if (mergeFeedback(q, e.root, e.head))
       throw Error("Inspect outstanding PR feedback before integration");
     const permitted = allowed();
@@ -188,6 +190,7 @@ export function integrate(
   now: number,
   policy: Route = route(t.project),
 ) {
+  requireClear(q, t.project, t.root, "merge");
   const target = targetFor(t.project);
   checkTarget(q, t.project, t.root);
   if (

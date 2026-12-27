@@ -1,3 +1,10 @@
+import {
+  denied,
+  guardedWrites,
+  requireClear,
+  ExternalDenial,
+  type Effect,
+} from "./denials.ts";
 import { blocked, checkRepair } from "./main-repair.ts";
 import {
   entry,
@@ -127,6 +134,7 @@ export function openInitiative(
     throw Error("Product mandate changed");
   const prior = initiativeLink(q, root);
   if (prior.issue) return prior.issue;
+  requireClear(q, t.project, root, "publishIssue");
   const { number } = api<{ number: number }>(
     "issues",
     "POST",
@@ -205,9 +213,17 @@ function conflictNotice(q: Queue, f: Flow) {
 
 // Authentication errors occur before the reservation. Once reserved, an
 // uncertain mutation must still be reconciled against GitHub.
-function beginPublication(q: Queue, f: Flow, api: Endpoint) {
+function beginPublication(
+  q: Queue,
+  f: Flow,
+  api: Endpoint,
+  ...operations: Effect[]
+) {
   api.prepareWrite?.();
-  stage(q, f, "publishing");
+  q.tx(() => {
+    for (const op of operations) requireClear(q, f.project, f.root, op);
+    stage(q, f, "publishing");
+  });
 }
 export function stage(q: Queue, f: Flow, next: string, reason?: string) {
   const changed = q.db
@@ -1091,9 +1107,10 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
           .get(t.id + "-review")
       )
         throw Error("Approval mismatch");
-      beginPublication(q, f, api);
-      resolveAddressed(q, dest, api);
-      toggle(dest, api, false);
+      beginPublication(q, f, api, "ready");
+      const guarded = guardedWrites(q, f, "ready", api);
+      resolveAddressed(q, dest, guarded);
+      toggle(dest, guarded, false);
       save(q, "draft:" + f.root, "no");
       stage(q, { ...f, stage: "publishing" }, "ci", "Approved for CI");
       return;
@@ -1113,18 +1130,33 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
       q.db.prepare("SELECT 1 FROM integrations WHERE job=?").get(t.id)
     ) {
       if (!active()) return;
-      beginPublication(q, f, api);
-      syncBranch(dest, api, priorPin(q, f));
+      beginPublication(q, f, api, "publishDraft");
+      syncBranch(
+        dest,
+        guardedWrites(q, f, "publishDraft", api),
+        priorPin(q, f),
+      );
       stage(q, { ...f, stage: "publishing" }, "sync");
       return;
     }
     if (f.tree === change.tree) throw Error("Repair did not change the tree");
     if (!active()) return;
-    beginPublication(q, f, api);
+    const filing = t.work === "initiative" && !dest.issue;
+    beginPublication(
+      q,
+      f,
+      api,
+      "publishDraft",
+      ...(filing ? ["publishIssue" as const] : []),
+    );
     if (t.work === "initiative") dest.issue = openInitiative(q, t, f.root, api);
     const fix = f.pr ? publication(JSON.parse(fresh ?? "null")) : undefined;
     if (fix) dest.headline = fix.title;
-    const published = publish(dest, change, api);
+    const published = publish(
+      dest,
+      change,
+      guardedWrites(q, f, "publishDraft", api),
+    );
     q.tx(() => {
       q.db
         .prepare("UPDATE deliveries SET head=?,tree=?,pr=? WHERE job=?")
@@ -1267,13 +1299,14 @@ export function ciBlocks(q: Queue) {
 export function nextPublished(q: Queue, project: string) {
   return q.db
     .prepare(
-      `SELECT d.job FROM deliveries d LEFT JOIN integrations i ON i.job=d.job LEFT JOIN jobs j ON j.id=d.job
+      `SELECT d.root,d.job FROM deliveries d LEFT JOIN integrations i ON i.job=d.job LEFT JOIN jobs j ON j.id=d.job
     LEFT JOIN issue_impact x ON x.project=d.project AND x.issue=json_extract(j.task,'$.issue')
     WHERE d.project=? AND d.pr IS NOT NULL AND d.stage='ci'
     AND NOT EXISTS(SELECT 1 FROM controls WHERE name='freeze:'||d.root)
-    ORDER BY d.root LIKE 'main-fix-%' DESC, coalesce(x.downstream,0) DESC, i.job IS NULL, d.pr LIMIT 1`,
+    ORDER BY d.root LIKE 'main-fix-%' DESC, coalesce(x.downstream,0) DESC, i.job IS NULL, d.pr`,
     )
-    .get(project)?.job;
+    .all(project)
+    .find((d) => !denied(q, project, String(d.root), "merge"))?.job;
 }
 // Give a blocker in final review up to five minutes to publish first.
 // Never delay an already published PR that must clear the single-PR gate.
@@ -1810,6 +1843,21 @@ export function advance(
       f.stage === "image-wait"
     )
       continue;
+    if (
+      (f.stage === "draft" || f.stage === "publish") &&
+      (denied(
+        q,
+        f.project,
+        f.root,
+        f.stage === "publish" && f.pr && control(q, "draft:" + f.root) === "yes"
+          ? "ready"
+          : "publishDraft",
+      ) ||
+        (JSON.parse(String(row.task)).work === "initiative" &&
+          !initiativeLink(q, f.root).issue &&
+          denied(q, f.project, f.root, "publishIssue")))
+    )
+      continue;
     // A draft-only grant never enters managed discussion, readiness or integration.
     if (f.project === "conductor" && f.root.startsWith("draft-dashboard-")) {
       dispatchDraft(q, JSON.parse(String(row.task)), active);
@@ -1919,9 +1967,13 @@ export function advance(
       !f.root.startsWith("main-fix-") &&
       q.db
         .prepare(
-          "SELECT 1 FROM deliveries WHERE project=? AND job!=? AND (stage IN ('publishing','merging','sync') OR (stage='ci' AND NOT EXISTS(SELECT 1 FROM controls WHERE name='freeze:'||deliveries.root)))",
+          "SELECT root,stage FROM deliveries WHERE project=? AND job!=? AND (stage IN ('publishing','merging','sync') OR (stage='ci' AND NOT EXISTS(SELECT 1 FROM controls WHERE name='freeze:'||deliveries.root)))",
         )
-        .get(f.project, f.job)
+        .all(f.project, f.job)
+        .some(
+          (d) =>
+            d.stage !== "ci" || !denied(q, f.project, String(d.root), "merge"),
+        )
     )
       continue;
     if (
@@ -2015,6 +2067,7 @@ export function advance(
         continue;
       }
       const writing = live.stage === "publishing" || live.stage === "merging";
+      if (!writing && e instanceof ExternalDenial) continue;
       if (writing) save(q, "ambiguous:" + f.job, "yes");
       if (!writing && (!active() || live.stage !== f.stage)) continue;
       const detail =

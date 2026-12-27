@@ -79,7 +79,12 @@ export function requestExtension(
   });
   return true;
 }
-export function finishExtension(q: Queue, t: Task, report: string) {
+export function finishExtension(
+  q: Queue,
+  t: Task,
+  report: string,
+  notify = true,
+) {
   const r = q.db.prepare("SELECT value FROM controls WHERE name=?").get(t.id);
   if (!r) return;
   const { job, digest, file } = JSON.parse(String(r.value));
@@ -99,5 +104,6 @@ export function finishExtension(q: Queue, t: Task, report: string) {
         "extension:" + job,
         JSON.stringify({ digest, file, report: report.slice(0, 2300) }),
       );
-  else q.notice(job, "Scope assessment requires operator review. See " + t.id);
+  else if (notify)
+    q.notice(job, "Scope assessment requires operator review. See " + t.id);
 }
