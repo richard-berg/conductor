@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { snapshots } from "../src/candidates.ts";
+import { recordIntake } from "../src/intake.ts";
 import { decisionCli } from "../src/decision-cli.ts";
 import { holdReview } from "../src/quality.ts";
 import { evaluate } from "../src/review-convergence.ts";
@@ -14,7 +15,6 @@ import { decision } from "../src/decision.ts";
 import { decisionRecorder } from "../src/decision-recorder.ts";
 import { reverifyRequests } from "../src/reverify-request.ts";
 import { Queue } from "../src/state.ts";
-import { applyProjectControl, projectControl } from "../src/project-control.ts";
 import { scenario } from "./scenario.ts";
 import { dashboard } from "../src/dashboard.ts";
 import { rememberBuild, recordExport } from "../src/inflight.ts";
@@ -38,6 +38,23 @@ const patch = "fixture diff";
 const route = "/api/v1/reverify/honest-onions/issues/637";
 function fixture(t: test.TestContext) {
   const s = scenario(t);
+  recordIntake(
+    s.q,
+    build.project,
+    [{ issue: 637, decision: "already tracked" }],
+    s.now,
+    [
+      {
+        Issue: 637,
+        Title: build.objective,
+        Priority: "P1",
+        Outside: "",
+        Unlocks: 0,
+        Dependencies: [],
+        BlockedBy: "",
+      },
+    ],
+  );
   s.q.add(build);
   s.q.db.exec("UPDATE jobs SET status='running', tokens=123");
   rememberBuild(s.q, build);
@@ -187,6 +204,53 @@ test(
   },
 );
 
+test("capacity failure permits a fresh selection, never replay of the original", async (t) => {
+  const { s, open } = fixture(t);
+  s.q.add({
+    id: "busy",
+    kind: "audit",
+    project: build.project,
+    base: build.base,
+    priority: 1,
+    objective: "Inspect the fixture",
+    paths: [],
+  });
+  s.q.db.exec("UPDATE jobs SET status='running' WHERE id='busy'");
+  let api = await open();
+  const offer = await (await api.get()).json();
+  const key = randomUUID();
+  const first = await (await api.post(offer.selection, key)).json();
+  assert.equal(first.state, "recorded");
+  await new Promise((resolve) => setImmediate(resolve));
+  const failed = await (await api.get(first.url)).json();
+  assert.equal(failed.state, "failed");
+  assert.match(failed.next, /capacity/);
+  await api.close();
+  s.restart();
+  s.q.db.exec("UPDATE jobs SET status='complete' WHERE id='busy'");
+  api = await open();
+  const fresh = await (await api.get()).json();
+  assert.equal(fresh.revision, offer.revision);
+  assert.equal(fresh.previous, failed.id);
+  assert.equal(fresh.state, undefined);
+  assert.notEqual(fresh.selection, offer.selection);
+  assert.deepEqual(await (await api.get()).json(), fresh);
+  assert.deepEqual(await (await api.post(offer.selection, key)).json(), failed);
+  assert.deepEqual(await (await api.post(offer.selection)).json(), failed);
+  assert.equal((await api.post(fresh.selection, key)).status, 409);
+  assert.deepEqual(s.effects, []);
+  const replies = await Promise.all([
+    api.post(fresh.selection),
+    api.post(fresh.selection, randomUUID(), { "x-source": "cli" }),
+  ]);
+  for (const response of replies)
+    assert.equal((await response.json()).id, fresh.id);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal((await (await api.get(fresh.url)).json()).state, "succeeded");
+  assert.deepEqual(await (await api.get(first.url)).json(), failed);
+  assert.equal(s.effects.length, 1);
+});
+
 test("authenticated preview, stale protocol, competing assignments and key conflicts fail closed", async (t) => {
   const { s, open, host } = fixture(t);
   const api = await open();
@@ -233,17 +297,26 @@ test("authenticated preview, stale protocol, competing assignments and key confl
   assert.equal((await api.post(selection, key)).status, 409);
   host.context = () => context;
   for (const action of ["pause", "resume"]) {
-    const p = projectControl(s.q, build.project, context.release)!;
-    assert.ok(
-      applyProjectControl(
-        s.q,
-        build.project,
-        action,
-        p.id,
-        () => context.release,
-      ),
+    const state = await (await api.get("/state")).json();
+    const p = state.projects.find(
+      (row: { name: string }) => row.name === build.project,
+    ).control;
+    assert.equal(p.action, action);
+    const result = await fetch(
+      api.origin + "/" + action + "/" + build.project,
+      { method: "POST", headers: { ...api.headers, "x-request": p.id } },
     );
+    assert.equal(result.status, 200);
+    assert.equal((await result.json()).release, context.release);
+    assert.equal(state.version, context.release);
+    assert.equal(state.delivery, context.delivery);
+    assert.equal(s.q.paused(build.project), action === "pause");
   }
+  host.context = () => ({ ...context, paused: true, delivery: false });
+  const stopped = await (await api.get("/state")).json();
+  assert.equal(stopped.paused, true);
+  assert.equal(stopped.delivery, false);
+  host.context = () => context;
   assert.equal((await api.post(selection, key)).status, 409);
   const fresh = await (await api.get()).json();
   s.q.add({ ...build, id: "another" });
@@ -253,12 +326,72 @@ test("authenticated preview, stale protocol, competing assignments and key confl
   assert.deepEqual(s.effects, []);
 });
 
+// Render the Projects issue list from the server response and expand the row.
+async function savedCommitLink(origin: string) {
+  const state = await (await fetch(origin + "/state")).json();
+  const html = await (await fetch(origin + "/projects")).text();
+  assert.match(html, /src="\/issues.js"/);
+  const script = await (await fetch(origin + "/issues.js")).text();
+  class Element {
+    value = "";
+    children: Element[] = [];
+    text = "";
+    href = "";
+    onclick?: () => void;
+    setAttribute() {}
+    focus() {}
+    append(...items: unknown[]) {
+      for (const item of items)
+        if (item instanceof Element) this.children.push(item);
+    }
+    replaceChildren(...items: Element[]) {
+      this.children = items;
+    }
+    replaceWith(next: Element) {
+      this.children = next.children;
+    }
+    querySelectorAll() {
+      return [];
+    }
+    querySelector() {
+      return this.find("#637");
+    }
+    find(label: string): Element | undefined {
+      if (this.text.includes(label)) return this;
+      for (const child of this.children) {
+        const found = child.find(label);
+        if (found) return found;
+      }
+    }
+  }
+  const nodes: Record<string, Element> = {};
+  runInNewContext(script + '\nprojectIssues("").filter(state)', {
+    state,
+    URLSearchParams,
+    location: { hash: "" },
+    $: (id: string) => (nodes[id] ??= new Element()),
+    el: (_tag: string, text: string) =>
+      Object.assign(new Element(), { text: text ?? "" }),
+    repoFor: (project: string) => state.repositories[project],
+    github: { link: () => new Element() },
+  });
+  const rows = nodes.issueRows!;
+  const expand = rows.find("#637");
+  assert.ok(expand?.onclick, "Held #637 must be visible on Projects");
+  expand.onclick();
+  const href = rows.find("Inspect saved commit")?.href;
+  assert.ok(href);
+  return new URL(href, origin);
+}
+
 test("the real dashboard script and CLI attach distinct client keys to one private operation", async (t) => {
   const { s, open } = fixture(t);
   save(s.q, "local:" + build.id, "true");
   rememberBuild(s.q, build);
   const api = await open();
-  const page = await (await fetch(api.origin + "/reverify")).text();
+  const location = await savedCommitLink(api.origin);
+  assert.equal(location.origin, api.origin);
+  const page = await (await fetch(location)).text();
   const elements: any = {
     "#target": {},
     "#status": { append() {} },
@@ -271,7 +404,7 @@ test("the real dashboard script and CLI attach distinct client keys to one priva
     {
       crypto,
       AbortSignal,
-      location: { hash: "#honest-onions/issues/637" },
+      location,
       history: {
         replaceState: (_: null, _title: string, hash: string) =>
           hashes.push(hash.slice(1)),
@@ -452,6 +585,12 @@ test("changed requirements, candidate, review veto and interruption fence contin
       ["held"],
     );
     assert.equal((await (await api.post(selection)).json()).id, receipt.id);
+    if (reason === "failure") {
+      // Reproduce the identical observation even though a verifier ran.
+      // Only failures before reservation may reoffer that same decision.
+      s.q.db.exec("UPDATE jobs SET ended=NULL");
+      assert.deepEqual(await (await api.get()).json(), outcome);
+    }
     if (reason === "veto")
       assert.ok(
         decision(s.q, build.id, host.context())!.restrictions.includes("veto"),

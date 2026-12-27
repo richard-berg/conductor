@@ -11,6 +11,7 @@ import {
 import { selectedRelease } from "./upgrade.ts";
 import { readHandoffs } from "./operator-queue.ts";
 import { decisionResponse } from "./decision-api.ts";
+import type { Context } from "./decision.ts";
 import {
   Refused,
   reverifyRequests,
@@ -156,7 +157,12 @@ function reportPath(id: string) {
     /* Some jobs stop before writing a report. */
   }
 }
-export function snapshot(q: Queue, now = Date.now(), minutes = 1440) {
+export function snapshot(
+  q: Queue,
+  now = Date.now(),
+  minutes = 1440,
+  context?: Context,
+) {
   const since = now - minutes * 60000;
   const rows = (sql: string, ...params: number[]) =>
     q.db.prepare(sql).all(...params);
@@ -173,10 +179,13 @@ export function snapshot(q: Queue, now = Date.now(), minutes = 1440) {
     )
     .get(since, now)!;
   const path = join(root, "release.json");
-  const version = existsSync(path)
-    ? JSON.parse(readFileSync(path, "utf8")).version
-    : "development";
-  const paused = existsSync(stopFile);
+  const version =
+    context?.release ??
+    (existsSync(path)
+      ? JSON.parse(readFileSync(path, "utf8")).version
+      : "development");
+  const paused = context?.paused ?? existsSync(stopFile);
+  const delivery = context?.delivery ?? existsSync(join(data, "delivery"));
   const service =
     q.db.prepare("SELECT phase FROM pulses WHERE id='@supervisor'").get()
       ?.phase ?? "online";
@@ -220,7 +229,7 @@ export function snapshot(q: Queue, now = Date.now(), minutes = 1440) {
       since,
       paused,
       existsSync(intakeFlag),
-      existsSync(join(data, "delivery")),
+      delivery,
       new Map(upNext.map((r) => [String(r.job), r.wait ?? ""])),
       links,
       readHandoffs(data),
@@ -228,7 +237,7 @@ export function snapshot(q: Queue, now = Date.now(), minutes = 1440) {
     ),
     version,
     paused,
-    delivery: existsSync(join(data, "delivery")),
+    delivery,
     ciBlocks: ciBlocks(q),
     active: activeWork.length,
     queued: upNext.length,
@@ -389,9 +398,13 @@ export function dashboard(
   if (simulation && (port !== 0 || existsSync(join(root, "release.json"))))
     throw Error("Reverification requires an isolated supervisor");
   const context = () => {
-    const view = simulation?.context();
-    if (view && view.release === selected()) return view;
+    if (!simulation) return;
+    const view = simulation.context();
+    if (!view?.release || view.release !== selected())
+      throw new Refused("Supervisor release unavailable.");
+    return view;
   };
+  const controlRelease = simulation ? () => context()?.release : selected;
   const requests =
     simulation &&
     reverifyRequests(q, {
@@ -482,7 +495,12 @@ export function dashboard(
           JSON.stringify(
             state
               ? {
-                  ...snapshot(q, Date.now(), Number(state[1] ?? 1440)),
+                  ...snapshot(
+                    q,
+                    Date.now(),
+                    Number(state[1] ?? 1440),
+                    context(),
+                  ),
                   reverifyProtocol: requests ? 1 : undefined,
                 }
               : {
@@ -597,7 +615,7 @@ export function dashboard(
       );
       const lookup = /^\/receipts\/([0-9a-f]{64})$/.exec(req.url ?? "");
       if (req.method === "GET" && (preview || lookup)) {
-        const release = selected();
+        const release = controlRelease();
         if (!release) {
           res.writeHead(503);
           res.end();
@@ -626,7 +644,13 @@ export function dashboard(
         return reject();
       const id = req.headers["x-request"];
       if (typeof id !== "string" || !/^[0-9a-f]{64}$/.test(id)) return reject();
-      const result = applyProjectControl(q, match[2]!, match[1]!, id, selected);
+      const result = applyProjectControl(
+        q,
+        match[2]!,
+        match[1]!,
+        id,
+        controlRelease,
+      );
       if (!result) {
         res.writeHead(409);
         res.end();

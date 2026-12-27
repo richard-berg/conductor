@@ -116,10 +116,14 @@ function subject(q: Queue, selector: string, host: ReverifyHost) {
   return { task, pin };
 }
 type Pin = ReturnType<typeof subject>["pin"];
-function preview(pin: Pin, commit: string, tree: string) {
-  const id = hash([pin, commit, tree]);
+function preview(q: Queue, pin: Pin, commit: string, tree: string) {
+  const subjectId = hash([pin, commit, tree]);
+  const previous = control(q, "reverify-retry:" + subjectId);
+  const id = previous ? hash([subjectId, previous]) : subjectId;
   return {
     ...pin,
+    subjectId,
+    previous,
     commit,
     tree,
     id,
@@ -181,7 +185,7 @@ export function reverifyRequests(q: Queue, host: ReverifyHost) {
     throw Error("Expected a disposable supervisor queue");
   const current = (r: Receipt) => {
     const { task, pin } = subject(q, r.selector, host);
-    if (preview(pin, r.commit, r.tree).id !== r.id)
+    if (preview(q, pin, r.commit, r.tree).id !== r.id)
       throw new Refused("Selection changed. Inspect the assignment.");
     return task;
   };
@@ -257,15 +261,21 @@ export function reverifyRequests(q: Queue, host: ReverifyHost) {
       );
     } catch (error) {
       q.tx(() => {
-        if (receipt(q, r.id)?.state === "recorded")
+        if (receipt(q, r.id)?.state === "recorded") {
+          // Reservation would have committed "running" in the same transaction
+          // as the job. Only an unreserved failure can advance the next offer.
+          // A replay of the old selection still resolves to its original receipt.
+          if (!(error instanceof Refused))
+            save(q, "reverify-retry:" + r.subjectId, r.id);
           write(
             q,
             r,
             error instanceof Refused ? "superseded" : "failed",
             error instanceof Refused
               ? error.message
-              : "Preflight or reservation failed. Inspect current evidence and capacity.",
+              : "Preflight or reservation failed. Check evidence and capacity, then inspect the saved commit for a fresh choice.",
           );
+        }
       });
     }
   }
@@ -304,7 +314,7 @@ export function reverifyRequests(q: Queue, host: ReverifyHost) {
     async preview(selector: string) {
       const { task, pin } = subject(q, selector, host);
       const saved = await host.inspect(task);
-      const offer = preview(pin, saved.commit, saved.tree);
+      const offer = preview(q, pin, saved.commit, saved.tree);
       assertSnapshot(offer, saved);
       return receipt(q, offer.id) ?? offer;
     },
@@ -333,7 +343,7 @@ export function reverifyRequests(q: Queue, host: ReverifyHost) {
           );
         if (existing) return { receipt: existing, fresh: false };
         const { pin } = subject(q, selector, host);
-        const offer = preview(pin, commit, tree);
+        const offer = preview(q, pin, commit, tree);
         if (offer.id !== id)
           throw new Refused("Selection changed. Refresh before acting.");
         const recorded = Date.now();
