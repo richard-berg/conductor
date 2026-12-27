@@ -35,6 +35,7 @@ import {
 import { authorizeRepair, seedExtraRepair } from "./extra-repair.ts";
 import { checkReplay } from "./failed-replay.ts";
 import { prepareRecovery, reverifySaved } from "./recovery.ts";
+import { reverifyReplacement } from "./reverify-replacement.ts";
 import {
   conflictFiles,
   retryConflict,
@@ -824,11 +825,15 @@ async function main() {
     return;
   }
   if (command === "reverify" && arg) {
-    const draft = await reverifySaved(
-      db,
-      arg,
-      () => !stopped() && deliveryEnabled(),
-    );
+    if (process.argv.length !== 4) throw Error("Use reverify BUILD_ID");
+    const active = () => !stopped() && deliveryEnabled();
+    const draft = /^replace-[a-f0-9]{32}$/.test(arg)
+      ? await reverifyReplacement(
+          db,
+          arg,
+          () => active() && existsSync(intakeFlag),
+        )
+      : await reverifySaved(db, arg, active);
     console.log(
       draft
         ? "Verified saved commit. Draft queued ahead of independent review."
