@@ -366,3 +366,34 @@ test("an ordinary interrupted turn remains eligible for the separate exhaustion 
   const s = scenario(ctx);
   await assert.rejects(replay(ctx, s.root, [], 1), InterruptedTurn);
 });
+
+test("a scope decline produces one actionable private notice even after the scope reservation times out", (ctx) => {
+  const { q, now } = scenario(ctx);
+  const audit: Task = {
+    id: "scope-test",
+    project: "tactus",
+    kind: "audit",
+    planning: true,
+    base: task.base,
+    paths: [],
+    priority: 0,
+    objective: "Review the proposed file.",
+  };
+  q.add(audit);
+  q.db.exec("UPDATE jobs SET status='running',lane='premium-1'");
+  save(
+    q,
+    audit.id,
+    JSON.stringify({ job: "prior", digest: "a".repeat(64), file: "test.ts" }),
+  );
+  holdDeclinedCommand(
+    q,
+    audit,
+    "premium-1",
+    { at: now, owner: "synthetic", windows: [] },
+    new CommandDeclined(2),
+  );
+  const notices = q.db.prepare("SELECT detail FROM pending_notices").all();
+  assert.equal(notices.length, 1);
+  assert.match(String(notices[0]?.detail), /Reviewer unknown.*Investigate/);
+});

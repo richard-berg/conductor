@@ -70,8 +70,11 @@ The supervisor library in `src/decision-recorder.ts` separates trusted
 observations from token-authenticated product answers. It appends one
 event per transition with a per-assignment sequence, exact revision and
 supersession link. Identical retries return the original event. The
-journal is initialized only by a producer. There is no new write route.
-No historical prose is imported. No scheduler or delivery control is changed.
+journal is initialized only by a producer. No historical prose is imported.
+The separate [external denial workflow](codex-declines.md) exposes local
+report and clearance receipts in `denials.history`. Open incidents and
+trusted merge observations feed the corresponding operation gates.
+Product answers cannot settle an external denial.
 
 `questionWait` consumes one complete assignment stream over an unchanged
 scope. Supply an observation cutoff no later than retirement or a scope
@@ -80,7 +83,7 @@ question count. Empty or inconsistent history returns null.
 
 ## Handoff
 
-1. Connect trusted question, image and external decision producers to
+1. Connect trusted question and image decision producers to
    the installed supervisor. Add evidence-based clearance and retirement
    events before reporting across scope changes. Keep product decisions
    separate from implementation grants.
@@ -97,7 +100,7 @@ the synthetic replays, private dashboard and CLI checks.
 ## Reverify saved commit · isolated #40 slice
 
 The [settled interview](https://github.com/richard-berg/conductor/issues/6#issuecomment-8108088615)
-governs the interaction. The installed supervisor has **no new write route**.
+governs the interaction. The installed supervisor has **no Reverify write route**.
 Only a disposable #38 supervisor on an ephemeral port with injected snapshot,
 validation and verifier dependencies advertises `reverifyProtocol: 1` on
 `/state`. Run `node --test test/reverify-request.test.ts` to exercise it.
