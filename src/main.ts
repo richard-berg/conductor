@@ -81,7 +81,15 @@ import {
   pollMeters,
 } from "./router.ts";
 import { exportWorker, inWorker, prewarm } from "./linux.ts";
-import { data, stopFile, probe, runCodex, InterruptedTurn } from "./host.ts";
+import {
+  data,
+  stopFile,
+  probe,
+  runCodex,
+  InterruptedTurn,
+  CommandDeclined,
+} from "./host.ts";
+import { holdDeclinedCommand } from "./command-hold.ts";
 import {
   assertCurrent,
   assertScope,
@@ -332,6 +340,8 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
     );
     return t.id + " " + outcome;
   } catch (e) {
+    if (e instanceof CommandDeclined)
+      return holdDeclinedCommand(db, t, lane, before, e);
     if (e instanceof InterruptedTurn && command !== "once") {
       try {
         await warm?.dispose();

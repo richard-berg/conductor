@@ -292,6 +292,46 @@ export function jobPrompt(t: Task, cwd: string, context: string) {
 }
 type Effort = "medium" | "high" | "xhigh" | "max";
 export class InterruptedTurn extends Error {}
+export class CommandDeclined extends Error {
+  readonly tokens: number;
+  constructor(tokens: number) {
+    super(
+      "Codex command declined. Reviewer unknown. Investigate permissions and possible effects before any retry.",
+    );
+    this.tokens = tokens;
+  }
+}
+
+// exec JSONL preserves the command status, but omits the app-server
+// auto-review notification. Never infer the reviewer from output or prose.
+function commandDecline(
+  t: Task,
+  event: { type?: unknown; item?: Record<string, unknown> },
+) {
+  const item = event.item;
+  if (
+    event.type !== "item.completed" ||
+    item?.type !== "command_execution" ||
+    item.status !== "declined" ||
+    typeof item.id !== "string" ||
+    !item.id.trim() ||
+    typeof item.command !== "string" ||
+    typeof item.aggregated_output !== "string" ||
+    !(item.exit_code === null || Number.isInteger(item.exit_code))
+  )
+    return;
+  return {
+    source: "codex-exec",
+    at: Date.now(),
+    job: t.id,
+    project: t.project,
+    base: t.base,
+    action: item.type,
+    status: item.status,
+    reviewer: "unknown",
+    next: "investigate",
+  };
+}
 
 export function runCodex(
   t: Task,
@@ -337,6 +377,7 @@ export function runCodex(
       stdio: "pipe",
     });
     const usage = turnUsage();
+    let decline: ReturnType<typeof commandDecline>;
     let completed = false;
     let bytes = 0,
       errors = "";
@@ -350,6 +391,7 @@ export function runCodex(
       bytes += s.length;
       try {
         const event = JSON.parse(s);
+        decline ??= commandDecline(t, event);
         if (event.type === "turn.completed") {
           completed = true;
           usage.add(event.usage);
@@ -369,12 +411,14 @@ export function runCodex(
           bytes,
           tokens,
           split,
+          decline,
           model: args[args.indexOf("--model") + 1],
           effort: args[args.indexOf("--effort") + 1],
           at: Date.now(),
           requestedTier: args.includes("--service-tier") ? "fast" : "default",
         }),
       );
+      if (decline) return fail(new CommandDeclined(tokens));
       const answered =
         existsSync(output) && !!readFileSync(output, "utf8").trim();
       if (code !== 0 || !answered) {
