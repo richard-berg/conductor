@@ -117,7 +117,7 @@ export function captureBlocked(
 
 // Private discovery only. Callers must independently establish current
 // authority, scope and base compatibility before any replay or verification.
-export function inspectPartial(q: Queue, t: Task, repo?: string) {
+export function inspectPartial(q: Pick<Queue, "db">, t: Task, repo?: string) {
   const row = q.db
     .prepare("SELECT value FROM controls WHERE name=?")
     .get(key(t.id));
