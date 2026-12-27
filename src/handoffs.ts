@@ -7,6 +7,7 @@ import { recoveryRestrictions } from "./recovery-restrictions.ts";
 import { projects, type Project, type Task } from "./policy.ts";
 import { digest } from "./publisher.ts";
 import { refreshed } from "./reconcile.ts";
+import { measure } from "./outcomes.ts";
 import type { Queue } from "./state.ts";
 
 type Handoff = {
@@ -391,7 +392,7 @@ export function reconcileHandoffs(
       continue;
     let result: Observation;
     try {
-      result = observe(d, read(d.project, d.pr), expected, clock());
+      result = measure(q.db, d.job, "poll", () => observe(d, read(d.project, d.pr), expected, clock()));
     } catch {
       result = { state: "unavailable" };
     }

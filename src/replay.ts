@@ -196,7 +196,7 @@ export function retryConflict(
   if (!row?.feedback) return false;
   const next = { ...t, id: "refresh-" + digest(t.id + ":retry").slice(0, 28) };
   reserveConflict(q, String(row.root), next, files, now);
-  q.add(next);
+  q.add(next, undefined, {previous:t.id,reason:"retry"});
   q.db
     .prepare("INSERT INTO controls SELECT ?,value FROM controls WHERE name=?")
     .run("correction:" + next.id, "correction:" + t.id);

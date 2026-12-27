@@ -1,3 +1,4 @@
+import { measure, measureAsync, timer } from "./outcomes.ts";
 import { jobLimit } from "./risk.ts";
 import { configuredRoute } from "./native-queue.ts";
 import { entry as integrationEntry } from "./integration.ts";
@@ -209,8 +210,10 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
     if (!t.boardDigest) assertCurrent(t);
     if (t.id.startsWith("main-fix-") && blocked(db, t.project, t.id))
       throw Error("Recovery no longer authorized");
-    checkout(t);
+    measure(db.db,t.id,"checkout",()=>checkout(t));
+    const provisioned = t.kind === "build" ? timer(db.db,t.id,"provisioning") : undefined;
     const executeModel = async (worker?: string) => {
+      provisioned?.(true);
       if (t.boardDigest || t.finding) current(db, t);
       if (t.kind === "review") checkEvidence(db, t);
       const effort = modelEffort(db, t);
@@ -236,6 +239,9 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
         .prepare("INSERT OR REPLACE INTO controls VALUES(?,?)")
         .run("effort:" + t.id, effort);
       try {
+        const startup = timer(db.db,t.id,"startup");
+        let execution: ReturnType<typeof timer> | undefined;
+        try {
         tokens = await runCodex(
           t,
           work(t.id),
@@ -244,7 +250,17 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
           db.home(lane),
           worker,
           effort,
+          () => {
+            startup(true);
+            execution = timer(db.db,t.id,"model");
+          },
         );
+        execution?.(true);
+        } catch (error) {
+          if (execution) execution(false);
+          else startup(false);
+          throw error;
+        }
       } catch (e) {
         if (worker) captureBlocked(db, t, worker, e, conflicts);
         throw e;
@@ -260,13 +276,17 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
         exportWorker(t, work(t.id), worker, conflicts);
       }
     };
-    if (t.kind === "build")
-      await inWorker(
-        t,
-        executeModel,
-        conflicts ? seedConflict(db, t, conflicts) : [],
-      );
-    else await executeModel();
+    if (t.kind === "build") {
+      try {
+        await inWorker(
+          t,
+          executeModel,
+          conflicts ? seedConflict(db, t, conflicts) : [],
+        );
+      } finally {
+        provisioned?.(false);
+      }
+    } else await executeModel();
     if (t.project !== "conductor") {
       try {
         const { incidental } = JSON.parse(
@@ -287,12 +307,12 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
       phase = "verification";
       beat();
     }
-    if (t.specialist === "challenge") await challenge(db, t);
+    if (t.specialist === "challenge") await measureAsync(db.db,t.id,"offline",()=>challenge(db,t));
     let outcome: "complete" | "review" | "ready" | "held" = "complete";
     if (t.kind === "build") {
-      patch = await verify(t, undefined, warm, (bytes, snapshot) =>
+      patch = await measureAsync(db.db,t.id,"offline",()=>verify(t, undefined, warm, (bytes, snapshot) =>
         recordExport(db, t, bytes, snapshot),
-      );
+      ));
       outcome = "review";
     } else {
       assertScope(t);

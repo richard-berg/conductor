@@ -10,7 +10,8 @@ import { rankQueue } from "./ranking.ts";
 import { capacityOrder } from "./capacity.ts";
 import { parallelBoard, jobLimit, projectWait } from "./risk.ts";
 import { DatabaseSync } from "node:sqlite";
-import { admitWriter } from "./writer.ts";
+import { admitWriter, selectedRelease } from "./writer.ts";
+import { admitOutcome, capacityWait, installOutcomes, measureAsync, type Successor } from "./outcomes.ts";
 import {
   checkTask,
   eligible,
@@ -150,6 +151,7 @@ export class Queue {
  CREATE TABLE IF NOT EXISTS notices(id INTEGER PRIMARY KEY,job TEXT,detail TEXT,time INTEGER,seen INTEGER DEFAULT 0,notified INTEGER DEFAULT 0);
  CREATE TABLE IF NOT EXISTS events(time INTEGER,job TEXT,detail TEXT);
 `);
+    installOutcomes(this.db, selectedRelease());
     const sql = pendingView(this.db);
     if (
       this.db
@@ -214,7 +216,9 @@ export class Queue {
       .prepare("INSERT INTO events VALUES(?,?,?)")
       .run(Date.now(), job, detail);
   }
-  add(task: Task, retryOf?: string) {
+  add(task: Task, retryOf?: string, successor?: Successor): void {
+    if (!this.db.isTransaction)
+      return this.tx(() => this.add(task, retryOf, successor));
     checkTask(task);
     if (observer(task.project)) throw Error("Project is observation only");
     if (task.project === pilotProject) checkPilot(this, task, retryOf);
@@ -229,6 +233,7 @@ export class Queue {
         "INSERT INTO jobs(id,project,task,priority,status) VALUES(?,?,?,?,'queued')",
       )
       .run(task.id, task.project, JSON.stringify(task), task.priority);
+    admitOutcome(this.db, task, successor ?? (retryOf ? {previous:retryOf,reason:"retry"} : undefined));
     this.event(task.id, "queued");
     this.record(task.id, "queued");
   }
@@ -839,6 +844,8 @@ export class Queue {
         if (full) return "Worker limit";
       };
       const wait = blocked();
+      if (!preview && wait)
+        capacityWait(this.db, t.id, ["Worker limit","Project build limit","Private engine busy"].includes(wait));
       if (wait) {
         if (preview) yield { ...choice, wait };
         continue;
@@ -886,6 +893,7 @@ export class Queue {
         }
         if (preview || estimated === 1) break;
       }
+      if (!preview && !best) capacityWait(this.db,t.id,true);
       if (best) yield { ...choice, wait: null, claim: best };
       else if (preview)
         yield {
@@ -955,7 +963,7 @@ export class Queue {
     const timer = setInterval(pulse, 15000);
     let passed = false;
     try {
-      await check(t);
+      await measureAsync(this.db,t.id,"offline",()=>check(t));
       passed = true;
     } finally {
       clearInterval(timer);
