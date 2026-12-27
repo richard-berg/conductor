@@ -115,6 +115,28 @@ function recovery(q: Queue, t: Task, now: number) {
   return { state: "unknown" };
 }
 
+// Keep the journal and read-only recovery preview on the same scope pin.
+export function decisionScope(t: Task, root: string) {
+  const registration = spec(t.project);
+  const policy = digest(JSON.stringify(registration));
+  const issue = t.issue ?? t.brief?.issue ?? null;
+  const requirements =
+    t.boardDigest ??
+    t.brief?.hash ??
+    digest(JSON.stringify([t.objective, t.paths]));
+  const scope = digest(
+    JSON.stringify([
+      registration.repository,
+      registration.branch,
+      root,
+      issue,
+      requirements,
+      policy,
+    ]),
+  );
+  return { policy, issue, requirements, scope };
+}
+
 // Require an exact root. A former job, another assignment on the same issue
 // and an unrelated PR with the same number must never select a successor.
 export function evidence(q: Queue, root: string, now: number) {
@@ -148,22 +170,7 @@ export function evidence(q: Queue, root: string, now: number) {
   }
   const { id, project, base } = t;
   const registration = spec(project);
-  const policy = digest(JSON.stringify(registration));
-  const issue = t.issue ?? t.brief?.issue ?? null;
-  const requirements =
-    t.boardDigest ??
-    t.brief?.hash ??
-    digest(JSON.stringify([t.objective, t.paths]));
-  const scope = digest(
-    JSON.stringify([
-      registration.repository,
-      registration.branch,
-      root,
-      issue,
-      requirements,
-      policy,
-    ]),
-  );
+  const { policy, issue, requirements, scope } = decisionScope(t, root);
   const target = {
     project,
     repository: registration.repository,
