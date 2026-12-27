@@ -136,9 +136,13 @@ import { recheckHeld, openHeld } from "./backfill.ts";
 import { notify } from "./notify.ts";
 import { githubReport } from "./github.ts";
 import { decisionCli } from "./decision-cli.ts";
+import { privateOutcome } from "./new-work.ts";
+import { newWorkCli } from "./new-work-cli.ts";
 import { admitWriter, installed } from "./writer.ts";
 if (process.argv[2] === "decision")
   process.exit(await decisionCli(process.argv.slice(3)));
+if (process.argv[2]?.startsWith("https://") || process.argv[2] === "new-work")
+  process.exit(await newWorkCli(process.argv.slice(process.argv[2] === "new-work" ? 3 : 2)));
 const [command = "status", arg] = process.argv.slice(2);
 const inspect =
   ["status", "report", "review-history"].includes(command) ||
@@ -190,6 +194,7 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
   const evidenceFor = () =>
     [
       readBrief(t),
+      privateOutcome(db,t),
       feedbackContext(db, t),
       t.kind === "build"
         ? buildContext(db, t)

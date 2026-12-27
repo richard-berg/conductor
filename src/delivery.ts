@@ -64,6 +64,7 @@ import {
   type Target,
 } from "./publisher.ts";
 
+import { assertReviewAllowed, reviewStop } from "./review-stop.ts";
 export const deliveryFlag = join(data, "delivery");
 export const enabled = () => existsSync(deliveryFlag);
 type Flow = Omit<
@@ -441,6 +442,10 @@ export function onOutcome(
           "Reviewed proposal requires safe CI approval before publication. Patch SHA-256 " +
             f.digest,
         );
+        return;
+      }
+      if (f.pr && reviewStop(q, f.root)?.blocked) {
+        stage(q, f, "held", "Stop for my review. Inspect the reviewed draft.");
         return;
       }
       if (
@@ -1069,6 +1074,10 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
     guards(project);
     if (trustedTip(project) !== t.base) throw Error("Main advanced");
     if (f.stage === "publish" && f.pr && dest.draft) {
+      if (reviewStop(q, f.root)?.blocked) {
+        stage(q,f,"held","Stop for my review. Inspect the reviewed draft.");
+        return;
+      }
       if (
         (requiresHuman(q, t, f.root) ||
           control(q, "feedback:" + f.root) === f.head) &&
@@ -1090,9 +1099,16 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
           .get(t.id + "-review")
       )
         throw Error("Approval mismatch");
-      beginPublication(q, f, api);
+      api.prepareWrite?.();
+      q.tx(() => {
+        assertReviewAllowed(q,{...f,base:t.base});
+        stage(q, f, "publishing");
+      });
       resolveAddressed(q, dest, api);
-      toggle(dest, api, false);
+      toggle(dest, <T>(path:string,method?:string,body?:unknown)=>{
+        if(method==="POST")assertReviewAllowed(q,{...f,base:t.base});
+        return api<T>(path,method,body);
+      }, false);
       save(q, "draft:" + f.root, "no");
       stage(q, { ...f, stage: "publishing" }, "ci", "Approved for CI");
       return;
@@ -1173,6 +1189,10 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
     save(q, "reported:" + t.id, f.head);
     stage(q, { ...f, stage: "publishing" }, "ci");
     repair(q, t, f, result.reason, patch);
+    return;
+  }
+  if (reviewStop(q,f.root)?.blocked) {
+    stage(q,f,"held","Stop for my review. Inspect the reviewed PR.");
     return;
   }
   if (requiresHuman(q, t, f.root) || mergeFeedback(q, f.root, f.head)) {

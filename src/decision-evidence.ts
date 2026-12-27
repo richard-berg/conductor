@@ -3,6 +3,7 @@ import { spec } from "./registry.ts";
 import { digest } from "./publisher.ts";
 import { checkTask, localOnly, type Task } from "./policy.ts";
 import { control, requiresHuman } from "./delivery.ts";
+import { reviewStop } from "./review-stop.ts";
 import { mergeFeedback } from "./integration.ts";
 import { panel, risk } from "./risk.ts";
 import { recoveryRestrictions } from "./recovery-restrictions.ts";
@@ -196,6 +197,7 @@ export function evidence(q: Queue, root: string, now: number) {
   const has = (key: string) =>
     !!q.db.prepare("SELECT 1 FROM controls WHERE name=?").get(key);
   const restrictions = recoveryRestrictions(q.db, project, root, id);
+  if (reviewStop(q,root)?.blocked) restrictions.push("review-stop");
   if (d && !d.pr && (d.head || d.tree))
     restrictions.push("incomplete-delivery");
   if (!valid) restrictions.push("invalid-assignment");

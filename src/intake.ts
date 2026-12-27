@@ -272,7 +272,10 @@ export function trackedIssue(q: Queue, project: Project, n: number) {
     .get(project, n, String(n));
 }
 export function enqueue(q: Queue, t: Task) {
-  return q.tx(() => {
+  return q.tx(() => enqueueInTransaction(q,t));
+}
+export function enqueueInTransaction(q: Queue,t:Task) {
+    if (!q.db.isTransaction) throw Error("Board admission requires a transaction");
     if (!t.boardDigest || !t.issue || t.kind !== "build")
       throw Error("Expected a board build");
     if (
@@ -284,7 +287,6 @@ export function enqueue(q: Queue, t: Task) {
       return false;
     q.add(t);
     return true;
-  });
 }
 
 function git(project: Project, ...args: string[]) {

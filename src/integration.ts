@@ -15,6 +15,7 @@ import {
 import type { Queue } from "./state.ts";
 import { targetFor } from "./watch-main.ts";
 import { wakeIntake } from "./issues.ts";
+import { assertReviewAllowed } from "./review-stop.ts";
 
 export type Entry = {
   project: string;
@@ -92,6 +93,7 @@ export function mergeFeedback(q: Queue, root: string, head: string) {
 }
 function reserve(q: Queue, e: Entry, allowed: () => boolean) {
   q.tx(() => {
+    assertReviewAllowed(q,e);
     if (mergeFeedback(q, e.root, e.head))
       throw Error("Inspect outstanding PR feedback before integration");
     if (
@@ -206,6 +208,7 @@ export function integrate(
     digest,
     at: now,
   };
+  assertReviewAllowed(q,e);
   const p = api<Remote>("pulls/" + e.pr);
   same(e, p);
   verifyCandidate(e, api);

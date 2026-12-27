@@ -110,6 +110,10 @@ export function recordExport(
   checkIntent(q, t);
   const key = "export:" + t.id;
   const evidence = { task: digest(JSON.stringify(t)), patch: digest(patch) };
+  if (snapshot && snapshot.base === t.base && snapshot.patch === patch)
+    save(q, "review-snapshot:" + t.id, JSON.stringify({
+      base:t.base,commit:snapshot.commit,tree:snapshot.tree,patch:evidence.patch,
+    }));
   if (!control(q, "replacement:" + t.id))
     return save(q, key, JSON.stringify(evidence));
   if (
