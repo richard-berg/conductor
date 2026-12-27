@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
 import test, { type TestContext } from "node:test";
 import { decision } from "../src/decision.ts";
 import {
@@ -7,9 +8,10 @@ import {
   flow,
   holdConflict,
   queueNotice,
+  revision,
   save,
 } from "../src/delivery.ts";
-import { reconcileHandoffs } from "../src/handoffs.ts";
+import { exportedPatch, reconcileHandoffs } from "../src/handoffs.ts";
 import { operator } from "../src/identity.ts";
 import { inbox } from "../src/inbox.ts";
 import { recordExport, rememberBuild } from "../src/inflight.ts";
@@ -287,6 +289,100 @@ function rereview(
   }
   return next;
 }
+
+// Substitute only the host operations imported directly by this copy of
+// backfill. Exercise the real reservation, verification transaction and poll.
+async function offlineBackfill() {
+  const url = new URL("../src/backfill.ts?offline", import.meta.url).href;
+  const stubs: Record<string, string> = {
+    "node:child_process": "export function execFileSync() {}",
+    "node:fs": "export function mkdirSync() {}",
+    "./publisher.ts": `export const sealedPatch = () => ${JSON.stringify(edits)}`,
+    "./delivery.ts":
+      "export function validatePatch() {} export function gate() {}",
+    "./intake.ts":
+      "export const trustedTip = () => '2'.repeat(40), prepare = () => 'eligible'",
+    "./replay.ts":
+      "export const replayPatch = () => ({files: [], patch: 'replay'})",
+    "./projects.ts":
+      "export function checkout() {} export const verify = async () => 'second edit\\nthird edit'",
+  };
+  const hooks = registerHooks({
+    resolve(specifier, context, next) {
+      const real = next(specifier, context);
+      if (context.parentURL !== url || !Object.hasOwn(stubs, specifier))
+        return real;
+      const source = `export * from "${real.url}"; ${stubs[specifier]}`;
+      return {
+        url: "data:text/javascript," + encodeURIComponent(source),
+        shortCircuit: true,
+      };
+    },
+  });
+  try {
+    const module: typeof import("../src/backfill.ts") = await import(url);
+    return module.recheckHeld;
+  } finally {
+    hooks.deregister();
+  }
+}
+
+function specialistHold(t: TestContext, base = task.base) {
+  const held = fixture(t);
+  const { q } = held;
+  const old: Task = { ...task, base, publish: true };
+  q.db.exec(`DELETE FROM revisions;
+    DELETE FROM controls WHERE name='draft:original';
+    UPDATE deliveries SET pr=NULL,head=NULL,tree=NULL`);
+  q.db
+    .prepare("UPDATE jobs SET task=?,reason='Specialist requested correction'")
+    .run(JSON.stringify(old));
+  return { ...held, old };
+}
+
+test("a verified backfill retains its own export when main absorbs another edit after publication", async (t) => {
+  const recheck = await offlineBackfill();
+  const { q, delivery, poll, old } = specialistHold(t);
+  const next = refreshed(old, "2".repeat(40));
+  assert.equal(await recheck(q, job, () => true), next.id);
+  assert.equal(delivery().stage, "held");
+  assert.equal(exportedPatch(q, old), undefined);
+  assert.equal(control(q, "intent:" + next.id), undefined);
+  assert.equal(exportedPatch(q, next), digest("second edit\nthird edit"));
+  q.db
+    .prepare("UPDATE deliveries SET pr=?,head=?,tree=?")
+    .run(pr, original, tree);
+  revision(q, next, flow(q, next)!);
+  rereview(q, next, "3".repeat(40), "third edit");
+  assert.equal(poll().resolved, 1);
+  assert.equal(delivery().stage, "superseded");
+});
+
+test("a backfill cannot replace a conflicting export or supply missing proof on an unchanged base", async (t) => {
+  const recheck = await offlineBackfill();
+  const base = "2".repeat(40);
+  const { q, old, delivery } = specialistHold(t);
+  const next = refreshed(old, base);
+  const key = "export:" + next.id;
+  const conflict = JSON.stringify({
+    task: digest(JSON.stringify(next)),
+    patch,
+  });
+  save(q, key, conflict);
+  const before = delivery();
+  await assert.rejects(
+    recheck(q, job, () => true),
+    /UNIQUE constraint/,
+  );
+  assert.deepEqual(delivery(), before);
+  assert.equal(control(q, key), conflict);
+  assert.equal(q.db.prepare("SELECT * FROM integrations").get(), undefined);
+
+  const same = specialistHold(t, base);
+  assert.equal(await recheck(same.q, job, () => true), job);
+  assert.equal(exportedPatch(same.q, same.old), undefined);
+  assert.equal(same.delivery().stage, "held");
+});
 
 test("a smaller patch on each new base preserves the published candidate history", (t) => {
   const { s, q, poll, delivery } = fixture(t);
