@@ -15,6 +15,19 @@ read through [strict protection](https://docs.github.com/en/repositories/configu
 Conductor cannot protect against an administrator removing rules during
 submission or prevent unrelated external writes.
 
+Immediately before managed submission, read the PR, issue comments,
+inline comments and reviews again, even when the counters are zero.
+Missing, edited, unprocessed or incomplete discussion stops the write.
+The reservation transaction checks recorded feedback again. A new head
+does not clear an operator comment or a review recorded as feedback.
+There is no automatic clearance based on a later reply or approval.
+
+These reads cannot exclude feedback published between the last read and
+GitHub accepting the squash. Strict status checks and thread resolution
+alone do not cover ordinary PR comments. Before unattended rollout,
+demonstrate an enforced merge-time gate for that interval. A disposable
+replay can verify local behavior only.
+
 On 2026-12-26 the effective checks were strict for Beancount, Cantori
 and Monday. Honest Onions and Tactus need strict checks before deploying
 this path for unattended merges. Otherwise the reviewed PR is held.
@@ -24,7 +37,9 @@ transfers are part of this implementation.
 
 The delivery transition and merge_entries reservation commit together
 before the GitHub write. A lost reply leaves the target reserved. The
-next poll reads the PR and verifies identity, head, parent and tree before
-confirming success. An unresolved write stays reserved for investigation.
+next poll reads the PR and verifies identity, head, parent and tree. Both
+an acknowledged squash and a recovered one must be reachable from the
+target before the reservation clears. A later push is fine if the squash
+is still an ancestor. Missing or unavailable proof keeps the reservation.
 Inspect the PR, target history and App activity. Never retry a write on
 the strength of a timeout. A notice is emitted once per uncertain job.
