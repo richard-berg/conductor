@@ -55,9 +55,9 @@ export function guidance(
   if (pr && /merge conflict|published branch conflict/i.test(reason))
     return {
       category: "Engineering",
-      action: "Resolve the conflict on GitHub",
+      action: "Inspect the PR conflict and confirm branch ownership",
       detail:
-        "Leave the published branch intact. Use a fresh isolated worktree from current main for a replacement PR. If the original head becomes mergeable, request /conductor review for fresh verification.",
+        "Leave the published branch intact while Conductor holds this PR. Inspect the conflicting changes on GitHub. If the original head becomes mergeable again, request /conductor review for fresh verification.",
     };
   if (
     /operator review required|restricted work|no authorized repair|requires operator decision|reserved for operator|approval|veto/i.test(
