@@ -1,3 +1,4 @@
+import { taskBlocked } from "./assignment-gates.ts";
 import {
   isolatedEngine,
   autonomy,
@@ -928,6 +929,8 @@ export class Queue {
         continue;
       if (t.kind === "build" && readyBuilds && !readyBuilds.has(t.id)) continue;
       const blocked = () => {
+        if (taskBlocked(this, t))
+          return "Assignment paused, cancelled or awaiting operator request";
         if (impact && choice.restriction) return choice.restriction;
         const hold = this.maintenanceHold(t);
         if (hold) return hold;
@@ -1124,6 +1127,7 @@ export class Queue {
       const t: Task = JSON.parse(String(row.task));
       checkTask(t);
       if (t.kind !== "build" || t.id !== id) throw Error("Expected a build");
+      if (taskBlocked(this, t)) throw Error("Assignment restricted");
       const hold = this.maintenanceHold(t);
       if (hold) throw Error(hold);
       const busy = this.db

@@ -1,3 +1,4 @@
+import { assignmentBlocked, inspectionRequired } from "./assignment-gates.ts";
 import { requireClear } from "./denials.ts";
 import { recordOutcome } from "./outcomes.ts";
 import { queueProblem, type QueueRule } from "./queue-policy.ts";
@@ -124,6 +125,8 @@ export function reserveIntegration(q: Queue, e: Entry, allowed: () => boolean) {
     checkTarget(q, e.project, e.root);
     if (
       !permitted ||
+      assignmentBlocked(q, e.root) ||
+      inspectionRequired(q, e.root) ||
       q.paused(e.project) ||
       entry(q, e.project) ||
       !q.db
