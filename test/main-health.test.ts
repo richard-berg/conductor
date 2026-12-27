@@ -59,3 +59,41 @@ test("two green PRs, broken main, interruption and eventual recovery (#600 + #62
   for (const table of ["notices", "jobs", "deliveries"])
     assert.equal(s.q.db.prepare("SELECT count(*) n FROM " + table).get()?.n, 0);
 });
+test("independent failures persist through pending, missed and late observations only on the affected target", (t) => {
+  const s = scenario(t);
+  const run: Run = {
+    sha: "bad",
+    id: 21,
+    attempt: 1,
+    event: "push",
+    workflow: 12,
+    jobs: { test: "failure", lint: "failure" },
+  };
+  const red = observe(s.q, target, "bad", [run], s.now);
+  assert.equal(red.open.length, 2);
+  assert.equal(health(s.q, { ...target, branch: "other" }), undefined);
+  s.advance(100);
+  assert.equal(
+    observe(
+      s.q,
+      target,
+      "next",
+      [{ ...run, sha: "next", id: 22, jobs: { test: "pending" } }],
+      s.now,
+    ).status,
+    "pending",
+  );
+  s.restart();
+  assert.equal(observe(s.q, target, "next", [], s.now).status, "missing");
+  assert.equal(
+    observe(
+      s.q,
+      target,
+      "old",
+      [{ ...run, sha: "old", jobs: { test: "success", lint: "success" } }],
+      s.now - 1,
+    ).open.length,
+    2,
+  );
+  assert.equal(s.q.db.prepare("SELECT count(*) n FROM notices").get()?.n, 0);
+});

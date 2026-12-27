@@ -30,6 +30,7 @@ export type Incident = {
   last: Evidence;
 };
 export type Health = {
+  cursor?: number;
   tip: string;
   good?: string;
   at: number;
@@ -62,8 +63,9 @@ export function observe(
   sha: string,
   runs: Run[] | null,
   now: number,
+  cursor?: number,
 ) {
-  return q.tx(() => {
+  const save = () => {
     const previous = health(q, t);
     if (previous && previous.at > now) return previous;
     const state: Health = {
@@ -74,6 +76,7 @@ export function observe(
       status: runs ? "missing" : "unavailable",
       open: previous?.open ?? [],
     };
+    if (cursor !== undefined) state.cursor = cursor;
     if (previous?.tip !== sha) delete state.run;
     for (const run of runs ?? []) {
       if (
@@ -95,7 +98,7 @@ export function observe(
       state.run = run;
     }
     const run = state.run;
-    if (run && runs) {
+    if (run && runs?.length) {
       const evidence = {
         sha,
         id: run.id,
@@ -143,5 +146,6 @@ export function observe(
       .prepare("INSERT OR REPLACE INTO target_health VALUES(?,?)")
       .run(targetKey(t), JSON.stringify(state));
     return state;
-  });
+  };
+  return q.db.isTransaction ? save() : q.tx(save);
 }
