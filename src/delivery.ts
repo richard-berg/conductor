@@ -55,7 +55,12 @@ import { dispatchDraft } from "./live-draft.ts";
 import { directedBuild } from "./pilot-scope.ts";
 import { checkTask, localOnly, type Task } from "./policy.ts";
 import type { Queue } from "./state.ts";
-import { measure, recordOutcome } from "./outcomes.ts";
+import {
+  measure,
+  observeContention,
+  observeExpiry,
+  recordOutcome,
+} from "./outcomes.ts";
 import {
   candidate,
   conflicting,
@@ -459,7 +464,12 @@ export function onOutcome(
           "Reviewed proposal requires safe CI approval before publication. Patch SHA-256 " +
             f.digest,
         );
-        recordOutcome(q.db,f.job,{kind:"gate",code:"safe-ci",candidate:f.digest,link:f.digest!});
+        recordOutcome(q.db, f.job, {
+          kind: "gate",
+          code: "safe-ci",
+          candidate: f.digest,
+          link: f.digest!,
+        });
         return;
       }
       if (
@@ -577,7 +587,13 @@ export function approveProposal(q: Queue, id: string, hash: string) {
     q.db
       .prepare("INSERT OR REPLACE INTO controls VALUES(?,?)")
       .run("human:" + f.root, "required");
-    recordOutcome(q.db,f.job,{kind:"gate",code:"approved",actor:"operator",link:hash,candidate:hash});
+    recordOutcome(q.db, f.job, {
+      kind: "gate",
+      code: "approved",
+      actor: "operator",
+      link: hash,
+      candidate: hash,
+    });
     stage(
       q,
       f,
@@ -639,7 +655,11 @@ export function repair(
         .run(t.id, f.digest, "extra-repair:" + f.root).changes
     )
       throw Error("Extra repair already consumed");
-    q.add(next, t.id, {previous:t.id,reason:"repair",operator:!!(extra || grant || reserve)});
+    q.add(next, t.id, {
+      previous: t.id,
+      reason: "repair",
+      operator: !!(extra || grant || reserve),
+    });
     if (t.project === "conductor" && t.brief)
       q.db
         .prepare("INSERT INTO controls VALUES(?,?)")
@@ -665,7 +685,12 @@ export function repair(
         f.tree ?? null,
       );
     if (!r.changes) throw Error("Repair ownership changed");
-    recordOutcome(q.db,next.id,{kind:"evidence",code:"charged",link:f.job,candidate:f.digest});
+    recordOutcome(q.db, next.id, {
+      kind: "evidence",
+      code: "charged",
+      link: f.job,
+      candidate: f.digest,
+    });
     q.event(next.id, "Bounded repair of " + f.job);
   });
 }
@@ -795,9 +820,14 @@ export function reportBlockers(
     if (!control(q, id)) fresh.set(id, note);
   }
   if (fresh.size) {
-    postReview(q, dest, api, "Please address the following findings.", [
-      ...fresh.values(),
-    ],expectedAuthor);
+    postReview(
+      q,
+      dest,
+      api,
+      "Please address the following findings.",
+      [...fresh.values()],
+      expectedAuthor,
+    );
     for (const id of fresh.keys()) save(q, id, "posted");
   }
   save(q, "reported:" + t.id, f.head!);
@@ -1092,8 +1122,10 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
     const sha = confirmSync(dest, change.tree, api);
     if (sha) {
       finishSync(q, t, f, sha, change.tree);
-    } else if (Date.now() - f.updated > 600000)
+    } else if (Date.now() - f.updated > 600000) {
       stage(q, f, "held", "Branch update timed out");
+      observeExpiry(q.db, f.job, "sync", f.updated);
+    }
     return;
   }
   if (f.stage === "publish" || f.stage === "draft") {
@@ -1114,8 +1146,18 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
           [f.head, t.base, f.digest].join(":")
       ) {
         q.tx(() => {
-          stage(q, f, "held", "Review passed. Waiting for operator approval of this draft");
-          recordOutcome(q.db, f.job, {kind:"gate",code:"readiness",candidate:f.digest,link:f.head!});
+          stage(
+            q,
+            f,
+            "held",
+            "Review passed. Waiting for operator approval of this draft",
+          );
+          recordOutcome(q.db, f.job, {
+            kind: "gate",
+            code: "readiness",
+            candidate: f.digest,
+            link: f.head!,
+          });
         });
         return;
       }
@@ -1196,8 +1238,10 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
   if (!f.pr || !f.head || !f.tree) throw Error("Missing protected PR");
   const result = measure(q.db, t.id, "poll", () => ci(dest, api));
   if (result.kind === "wait") {
-    if (Date.now() - f.updated > 6 * 3600000)
+    if (Date.now() - f.updated > 6 * 3600000) {
       stage(q, f, "held", "CI or mergeability unresolved after six hours");
+      observeExpiry(q.db, f.job, "ci", f.updated);
+    }
     return;
   }
   q.event(t.id, "CI " + (result.kind === "merge" ? "green" : result.kind));
@@ -1230,7 +1274,12 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
   if (requiresHuman(q, t, f.root) || mergeFeedback(q, f.root, f.head)) {
     q.tx(() => {
       stage(q, f, "held", "Green PR requires operator approval and merge");
-      recordOutcome(q.db, f.job, {kind:"gate",code:"merge",candidate:f.digest,link:f.head!});
+      recordOutcome(q.db, f.job, {
+        kind: "gate",
+        code: "merge",
+        candidate: f.digest,
+        link: f.head!,
+      });
     });
     return;
   }
@@ -1289,7 +1338,11 @@ export function recheckCI(
   if (candidate(t, patch).tree !== f.tree) throw Error("Reviewed tree changed");
   const dest = target(q, t, f);
   const base = trustedTip(project);
-  const result = ci({ ...dest, base }, github(project, active), t.base);
+  const result = apply
+    ? measure(q.db, t.id, "poll", () =>
+        ci({ ...dest, base }, github(project, active), t.base),
+      )
+    : ci({ ...dest, base }, github(project, active), t.base);
   if (result.kind !== "merge") throw Error(result.reason);
   if (apply)
     q.tx(() => {
@@ -1905,12 +1958,14 @@ export function advance(
         continue;
       save(q, key, String(Date.now()));
       try {
-        measure(q.db, f.job, "poll", () => poll(
-          q,
-          JSON.parse(String(row.task)),
-          f,
-          () => active() && !q.paused(f.project),
-        ));
+        measure(q.db, f.job, "poll", () =>
+          poll(
+            q,
+            JSON.parse(String(row.task)),
+            f,
+            () => active() && !q.paused(f.project),
+          ),
+        );
       } catch (e) {
         const live = flow(q, JSON.parse(String(row.task)));
         if (live?.stage === "publishing") {
@@ -1934,6 +1989,7 @@ export function advance(
             "held",
             "GitHub discussion unresolved after six hours",
           );
+          observeExpiry(q.db, live.job, "discussion", live.updated);
         } else
           q.event(
             f.job,
@@ -1951,8 +2007,10 @@ export function advance(
     )
       continue;
     if (f.stage === "scope") {
-      if (Date.now() - f.updated > 90 * 60000)
+      if (Date.now() - f.updated > 90 * 60000) {
         stage(q, f, "held", "Scope review timed out");
+        observeExpiry(q.db, f.job, "scope", f.updated);
+      }
       continue;
     }
     if (f.stage === "replaying") {
@@ -1967,6 +2025,7 @@ export function advance(
         )
           stage(q, f, "refresh", "Retry interrupted unpublished replay");
         else stage(q, f, "held", "Recovery needed for interrupted integration");
+        observeExpiry(q.db, f.job, "replaying", f.updated);
       }
       continue;
     }
@@ -1979,10 +2038,24 @@ export function advance(
       continue;
     // Drain a batch of rechecked PRs one at a time. Main can advance
     // between them, so each following PR must go through reconciliation.
-    if (f.stage === "ci" && blocked(q, f.project, f.root)) continue;
-    if (f.stage === "ci" && entry(q, f.project)) continue;
-    if (f.stage === "ci" && f.pr && nextPublished(q, f.project) !== f.job)
-      continue;
+    if (f.stage === "ci") {
+      if (blocked(q, f.project, f.root)) {
+        observeContention(q.db, f, "dependency");
+        continue;
+      }
+      if (entry(q, f.project)) {
+        observeContention(q.db, f, "serialization");
+        continue;
+      }
+      if (f.pr) {
+        const first = nextPublished(q, f.project);
+        if (first !== f.job) {
+          observeContention(q.db, f, first ? "serialization" : "clear");
+          continue;
+        }
+      }
+      observeContention(q.db, f, "clear");
+    }
     if (
       f.stage === "publish" &&
       !f.pr &&
@@ -1996,15 +2069,20 @@ export function advance(
           (d) =>
             d.stage !== "ci" || !denied(q, f.project, String(d.root), "merge"),
         )
-    )
+    ) {
+      observeContention(q.db, f, "serialization");
       continue;
+    }
     if (
       f.stage === "publish" &&
       !f.pr &&
       JSON.parse(String(row.task)).work === "maintenance" &&
       mergeWindow(q, f.project, Date.now())
-    )
+    ) {
+      observeContention(q.db, f, "dependency");
       continue;
+    }
+    if (f.stage === "publish" && !f.pr) observeContention(q.db, f, "clear");
     if (
       freshOnly &&
       f.stage !== "draft" &&
@@ -2015,10 +2093,14 @@ export function advance(
     if (f.stage === "merging" && entry(q, f.project)?.job === f.job) {
       try {
         if (
-          !measure(q.db, f.job, "poll", () => reconcileEntry(q, f.project, github(f.project, active))) &&
+          !measure(q.db, f.job, "poll", () =>
+            reconcileEntry(q, f.project, github(f.project, active)),
+          ) &&
           Date.now() - f.updated > 15 * 60000
-        )
+        ) {
           uncertain(q, f.job);
+          observeExpiry(q.db, f.job, "merging", f.updated);
+        }
       } catch {
         uncertain(q, f.job);
       }
@@ -2033,6 +2115,7 @@ export function advance(
           "held",
           "Interrupted GitHub write. Inspect branch " + f.branch,
         );
+        observeExpiry(q.db, f.job, f.stage, f.updated);
       }
       continue;
     }

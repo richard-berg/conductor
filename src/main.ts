@@ -1,4 +1,4 @@
-import { measure, measureAsync, timer } from "./outcomes.ts";
+import { measure, measureAsync, measureModel, timer } from "./outcomes.ts";
 import { jobLimit } from "./risk.ts";
 import { configuredRoute } from "./native-queue.ts";
 import { entry as integrationEntry } from "./integration.ts";
@@ -206,12 +206,15 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
           .run("single:" + t.id, "yes");
       rememberBuild(db, t);
     }
-    if (!conflicts) refreshBrief(db, t);
-    if (!t.boardDigest) assertCurrent(t);
-    if (t.id.startsWith("main-fix-") && blocked(db, t.project, t.id))
-      throw Error("Recovery no longer authorized");
-    measure(db.db,t.id,"checkout",()=>checkout(t));
-    const provisioned = t.kind === "build" ? timer(db.db,t.id,"provisioning") : undefined;
+    measure(db.db, t.id, "preflight", () => {
+      if (!conflicts) refreshBrief(db, t);
+      if (!t.boardDigest) assertCurrent(t);
+      if (t.id.startsWith("main-fix-") && blocked(db, t.project, t.id))
+        throw Error("Recovery no longer authorized");
+    });
+    measure(db.db, t.id, "checkout", () => checkout(t));
+    const provisioned =
+      t.kind === "build" ? timer(db.db, t.id, "provisioning") : undefined;
     const executeModel = async (worker?: string) => {
       provisioned?.(true);
       if (t.boardDigest || t.finding) current(db, t);
@@ -239,42 +242,33 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
         .prepare("INSERT OR REPLACE INTO controls VALUES(?,?)")
         .run("effort:" + t.id, effort);
       try {
-        const startup = timer(db.db,t.id,"startup");
-        let execution: ReturnType<typeof timer> | undefined;
-        try {
-        tokens = await runCodex(
-          t,
-          work(t.id),
-          reports(t.id),
-          evidence,
-          db.home(lane),
-          worker,
-          effort,
-          () => {
-            startup(true);
-            execution = timer(db.db,t.id,"model");
-          },
+        tokens = await measureModel(db.db, t.id, (started) =>
+          runCodex(
+            t,
+            work(t.id),
+            reports(t.id),
+            evidence,
+            db.home(lane),
+            worker,
+            effort,
+            started,
+          ),
         );
-        execution?.(true);
-        } catch (error) {
-          if (execution) execution(false);
-          else startup(false);
-          throw error;
-        }
       } catch (e) {
         if (worker) captureBlocked(db, t, worker, e, conflicts);
         throw e;
       }
-      if (worker) {
-        if (t.work && !conflicts) {
-          const { edits } = JSON.parse(
-            readFileSync(join(reports(t.id), "answer.json"), "utf8"),
-          );
-          const bound = bindOutput(db, t, edits, treeAt(t.project, t.base));
-          Object.assign(t, bound);
-        }
-        exportWorker(t, work(t.id), worker, conflicts);
-      }
+      if (worker)
+        measure(db.db, t.id, "export", () => {
+          if (t.work && !conflicts) {
+            const { edits } = JSON.parse(
+              readFileSync(join(reports(t.id), "answer.json"), "utf8"),
+            );
+            const bound = bindOutput(db, t, edits, treeAt(t.project, t.base));
+            Object.assign(t, bound);
+          }
+          exportWorker(t, work(t.id), worker, conflicts);
+        });
     };
     if (t.kind === "build") {
       try {
@@ -298,21 +292,28 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
         db.event(t.id, "Unable to validate incidental findings");
       }
     }
-    after = await probe(db.home(lane));
-    if (!validReading(after, lane, Date.now()))
-      throw Error("Unexpected usage reading after job");
-    db.refresh(lane, after);
+    after = await measureAsync(db.db, t.id, "meter", async () => {
+      const reading = await probe(db.home(lane));
+      after = reading;
+      if (!validReading(reading, lane, Date.now()))
+        throw Error("Unexpected usage reading after job");
+      db.refresh(lane, reading);
+      return reading;
+    });
     if (t.kind === "build" || t.specialist === "challenge") {
       db.release(t, lane);
       phase = "verification";
       beat();
     }
-    if (t.specialist === "challenge") await measureAsync(db.db,t.id,"offline",()=>challenge(db,t));
+    if (t.specialist === "challenge")
+      await measureAsync(db.db, t.id, "offline", () => challenge(db, t));
     let outcome: "complete" | "review" | "ready" | "held" = "complete";
     if (t.kind === "build") {
-      patch = await measureAsync(db.db,t.id,"offline",()=>verify(t, undefined, warm, (bytes, snapshot) =>
-        recordExport(db, t, bytes, snapshot),
-      ));
+      patch = await measureAsync(db.db, t.id, "offline", () =>
+        verify(t, undefined, warm, (bytes, snapshot) =>
+          recordExport(db, t, bytes, snapshot),
+        ),
+      );
       outcome = "review";
     } else {
       assertScope(t);
