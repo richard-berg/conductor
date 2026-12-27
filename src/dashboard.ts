@@ -48,6 +48,12 @@ function timestamp(at: unknown) {
 const repositories = Object.fromEntries(
   projectNames.map((p) => [p, spec(p).repository]),
 );
+// Capture the identity at process start. A later pointer or manifest change
+// must never make the old dashboard claim to be the replacement.
+const manifest = join(root, "release.json");
+const release = existsSync(manifest)
+  ? JSON.parse(readFileSync(manifest, "utf8"))
+  : undefined;
 function references(
   q: Queue,
   keys: Set<string>,
@@ -180,12 +186,14 @@ export function snapshot(
       "SELECT count(*) reviews,sum(status='ready') approved FROM jobs WHERE id LIKE '%-review' AND status IN ('ready','held') AND json_extract(task,'$.generation') IS NULL AND id NOT LIKE '%-fix-%' AND ended BETWEEN ? AND ?",
     )
     .get(since, now)!;
-  const path = join(root, "release.json");
-  const version =
-    context?.release ??
-    (existsSync(path)
-      ? JSON.parse(readFileSync(path, "utf8")).version
-      : "development");
+  const version = context?.release ?? release?.version ?? "development";
+  const commit =
+    !context &&
+    release?.source?.dirty === false &&
+    typeof release.source.commit === "string" &&
+    /^[a-f0-9]{40}$/.test(release.source.commit)
+      ? release.source.commit
+      : undefined;
   const paused = context?.paused ?? existsSync(stopFile);
   const delivery = context?.delivery ?? existsSync(join(data, "delivery"));
   const service = readOnly
@@ -241,6 +249,7 @@ export function snapshot(
       !readOnly,
     ),
     version,
+    commit,
     paused,
     delivery,
     ciBlocks: ciBlocks(q),

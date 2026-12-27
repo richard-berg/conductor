@@ -188,6 +188,16 @@ can stay paused during validation. The separate SQLite integrity check opens
 the configured database read-only. These checks still run under the operator's
 account, so only run reviewed code.
 
+For isolated validation, use a separate clean, independently trusted tools
+worktree and `./deploy.ps1 -ApprovedCommit SHA -ImageId sha256:DIGEST`.
+The operator approves both the exact current main commit and immutable
+image. Keep the candidate commit available in the trusted repository's
+object database. The exporter compares verification inputs with raw Git
+blobs at the tools commit. Checkout line endings do not affect this check.
+Changed inputs require separate review. The ordinary operator deployment
+path still executes checkout-controlled validation on the host. Routine
+qualification is read-only and grants no integration or release permission.
+
 A busy lock or stale SHA leaves the selected release unchanged. Verify the
 selected version against the dashboard at `http://127.0.0.1:43127/state`.
 Allow a supervisor tick and launcher startup for the switch. The first
@@ -254,17 +264,49 @@ an open file handle. The presence of `deploy.lock` alone does not indicate
 an active deployment. Leave the lock and pointer alone. A staged directory
 or `pointer-*.tmp` file does not establish which version was selected.
 
-Before pointer replacement the prior selection remains in effect. After
-replacement the new version can be selected even if the launcher handoff
-never finished. Check the scheduled task and compare the dashboard version
-with the selected manifest. Read the source commit from that manifest.
-If the supervisor is down,
-the operator can still inspect the files and run the release script from
-a trusted checkout. Recheck current main before retrying a deployment.
-Before rollback, confirm the earlier version can read the current queue and
-artifacts. SQLite integrity alone cannot establish schema compatibility.
-If selection or compatibility is unclear, stop and investigate. Do not
-replay jobs or integrations to recover a launcher handoff.
+Before pointer replacement the prior selection remains in effect. A new
+selection writes `pending-VERSION.json` after the final checks and closes
+it before replacing the pointer. Only a matching `current.txt` proves that
+an interrupted selection crossed that boundary. The next serialized
+activation or rollback finishes that receipt as `selected-VERSION.json`
+before changing the pointer again. Stage-only inspection leaves it intact.
+A pending receipt for any other version grants no rollback permission.
+Never rename receipts, edit the pointer or synthesize missing evidence.
+
+**Operator recovery without a running supervisor**
+
+1. Inspect `%LOCALAPPDATA%\Conductor\current.txt`, the selected directory
+   under `releases`, its manifest, inventory and selection receipt. Check
+   `data/supervisor-home.txt` against the installation and inspect the
+   Windows scheduled task and surviving children. Keep dispatch paused
+   and let active writers drain. Preserve private state and evidence.
+2. From a clean trusted tools worktree, use
+   `./deploy.ps1 -Rollback VERSION -StageOnly` to validate a previously
+   selected compatible version, including the current version after an
+   interrupted handoff. Only the operator may run
+   `./deploy.ps1 -Rollback VERSION` to select it and request launcher startup.
+   For a fresh deployment, recheck current main and repeat the authorized
+   deployment procedure. A version with a selection field and no valid
+   receipt from either supported location requires investigation.
+3. Check the scheduled task and `http://127.0.0.1:43127/state?minutes=60`.
+   Confirm the selected version, exact manifest commit and `readOnly: false`.
+   For a legacy dashboard lacking a commit, verify the SHA manually.
+   A timeout or mismatch leaves handoff unconfirmed. Inspect the pointer
+   again before acting. Never replay jobs or integrations to recover startup.
+
+**State compatibility**
+
+Activation and rollback retain the same state directory, SQLite queue,
+job and assignment records, artifacts, publication evidence and installation
+binding. Neither operation reverses migrations or external writes. Before
+switching versions, review schema and artifact changes in both directions.
+Check the proposed version against a protected disposable copy of a consistent
+state backup, including pending work, holds and uncertain integrations.
+SQLite integrity alone cannot establish compatibility. Drain all writers
+before a switch to older locking behavior. If compatibility is uncertain,
+keep dispatch paused and investigate a compatible release. Restoring an old
+queue can lose newer work or duplicate remote effects and requires separate
+operator reconciliation.
 
 Run `node --test test/release-selection.test.ts test/release-check.test.ts`
 with PowerShell 7.4+ for the disposable checks. The selection test uses
@@ -275,9 +317,9 @@ operator rollback. It compares job and integration rows and counts simulated
 launcher handoffs. Linux workers without PowerShell skip the selection test.
 
 Remaining work for [#22](https://github.com/richard-berg/conductor/issues/22)
-includes independent trust and host isolation, qualification of the real
-archive and Windows task handoff, supervisor drain and restart, running SHA
-confirmation, cross-version state compatibility and proof against duplicate
+includes qualification of the isolated path and Windows task handoff,
+real supervisor drain and restart, live running SHA confirmation,
+cross-version state compatibility testing and proof against duplicate
 remote integrations. The fixture covers process interruption. Power loss
 and main movement after the final remote read remain outside its scope.
 
