@@ -379,23 +379,23 @@ export function requestReplacement(
 
 // Snapshot one bounded pass. Give each project its oldest due request
 // before a second probe anywhere, even when one board has a long backlog.
+// Legacy requests omit the project, so use the job for every request.
 function dueReplacements(q: Queue, now: number, limit: number, job?: string) {
   return q.db
     .prepare(
       `WITH requests AS (
          SELECT name,value,json_extract(value,'$.id') AS id,
-           json_extract(value,'$.project') AS project,
            json_extract(value,'$.receipt') AS receipt,
            json_extract(value,'$.due') AS due,json_extract(value,'$.until') AS until
          FROM controls WHERE name GLOB 'replace-wait:*' AND json_valid(value)
            AND (? IS NULL OR name='replace-wait:'||?)
        )
-       SELECT name,value FROM requests
-       WHERE name='replace-wait:'||id
+       SELECT name,value FROM requests JOIN jobs ON jobs.id=requests.id
+       WHERE name='replace-wait:'||requests.id
          AND due BETWEEN 0 AND ? AND due=CAST(due AS INTEGER)
          AND until BETWEEN 0 AND ${Number.MAX_SAFE_INTEGER} AND until=CAST(until AS INTEGER)
          AND length(receipt)=64 AND receipt NOT GLOB '*[^a-f0-9]*'
-       ORDER BY row_number() OVER (PARTITION BY project ORDER BY due,name),due,name
+       ORDER BY row_number() OVER (PARTITION BY jobs.project ORDER BY due,name),due,name
        LIMIT ?`,
     )
     .all(job ?? null, job ?? null, now, limit);

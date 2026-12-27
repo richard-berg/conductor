@@ -62,15 +62,22 @@ function fixture(ctx: test.TestContext) {
   return { s, live, hold, authorize, pending, queued };
 }
 
-test("discovery queues independent authorized recoveries and defers competing or paused work", (ctx) => {
+test("discovery queues independent authorized recoveries and defers work with a competing PR or pause", (ctx) => {
   const { s, live, hold, authorize, pending, queued } = fixture(ctx);
   const first = authorize("tactus", 10);
   const competing = authorize("tactus", 11);
   const other = authorize("honest-onions", 12);
   const paused = authorize("cantori-attendance", 13);
   const passive = hold("monday-to-azure", 14);
+  const discover = () =>
+    discoverReplacements(s.q, () => true, {
+      ...live,
+      current(task) {
+        if (task.id === competing) throw Error("Competing PR");
+      },
+    });
   s.q.db.exec("INSERT INTO paused_projects VALUES('cantori-attendance')");
-  discoverReplacements(s.q, () => true, live);
+  discover();
   assert.deepEqual(queued(), ["honest-onions", "tactus"]);
   assert.equal(pending(first), null);
   assert.equal(pending(other), null);
@@ -79,11 +86,12 @@ test("discovery queues independent authorized recoveries and defers competing or
   assert.equal(control(s.q, "superseded:" + passive), undefined);
   s.restart();
   s.q.db.exec("DELETE FROM paused_projects");
-  discoverReplacements(s.q, () => true, live);
+  discover();
   assert.deepEqual(queued(), ["honest-onions", "tactus"]);
   ctx.mock.timers.tick(300000);
-  discoverReplacements(s.q, () => true, live);
+  discover();
   assert.deepEqual(queued(), ["cantori-attendance", "honest-onions", "tactus"]);
+  assert.equal(pending(competing).due, s.now + 600000);
 });
 
 test("a large backlog gets one bounded pass in due order with a turn for another project", (ctx) => {
@@ -109,6 +117,32 @@ test("a large backlog gets one bounded pass in due order with a turn for another
   probes.length = 0;
   discoverReplacements(s.q, () => true, wait);
   assert.deepEqual(probes, backlog.slice(19));
+});
+
+test("legacy requests without project metadata get a turn per project in the first pass", (ctx) => {
+  const { s, live, authorize, pending, queued } = fixture(ctx);
+  function legacy(project: string, issue: number) {
+    const id = authorize(project, issue);
+    const { receipt, until, rebuild, due } = pending(id);
+    s.q.db
+      .prepare("UPDATE controls SET value=? WHERE name=?")
+      .run(
+        JSON.stringify({ id, receipt, until, rebuild, due }),
+        "replace-wait:" + id,
+      );
+    return id;
+  }
+  for (let i = 0; i < 20; i++) legacy("tactus", 100 + i);
+  ctx.mock.timers.tick(1);
+  const other = legacy("honest-onions", 1);
+  discoverReplacements(s.q, () => true, {
+    ...live,
+    current(task) {
+      if (task.project === "tactus") throw Error("Competing PR");
+    },
+  });
+  assert.deepEqual(queued(), ["honest-onions"]);
+  assert.equal(pending(other), null);
 });
 
 test("a pass rechecks expiry, exact control bytes and the discovery deadline between requests", (ctx) => {
