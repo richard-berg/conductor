@@ -260,6 +260,74 @@ test("replay unions overlapping waits by project and issue and separates autonom
   db.close();
 });
 
+test("automatic and operator reservations survive a later refreshBrief repin", () => {
+  const { db, build } = fixture();
+  const reserved = "d".repeat(40);
+  const refreshed = "e".repeat(40);
+  const pin = db.prepare(
+    "UPDATE jobs SET task=json_set(task,'$.base',?) WHERE id=?",
+  );
+  const event = db.prepare("INSERT INTO events VALUES(?,?,?)");
+  for (const issue of [8, 9]) {
+    const root = "board-tactus-" + issue;
+    const next = root + "-resume";
+    build(root, issue, 80, 90);
+    build(next, issue, 110, 130);
+    pin.run(reserved, next);
+    db.prepare(
+      "INSERT INTO deliveries VALUES(?,?,?,'repairing',110,NULL,NULL,NULL)",
+    ).run(root, project, next);
+    const action =
+      issue === 8
+        ? "Recovered unstarted board build"
+        : "Operator resumed blocked board build";
+    event.run(111, root, action + " as " + next + " on " + reserved);
+  }
+  const report = () => objectiveReport(db, { from: 100, until: 120 }, project);
+  const before = report();
+  assert.equal(before.projects[0]!.totals.automaticResumes, 1);
+  assert.equal(before.projects[0]!.totals.operatorResumes, 1);
+  for (const issue of [8, 9]) {
+    const next = "board-tactus-" + issue + "-resume";
+    pin.run(refreshed, next);
+    event.run(
+      131,
+      next,
+      "Unchanged scope verified on " + refreshed.slice(0, 12),
+    );
+  }
+  assert.deepEqual(report(), before);
+  db.exec(
+    "UPDATE events SET detail=substr(detail,1,length(detail)-1) WHERE time=111",
+  );
+  assert.equal(report().projects[0]!.totals.automaticResumes, 0);
+  assert.equal(report().projects[0]!.totals.operatorResumes, 0);
+  db.close();
+});
+
+test("a malformed terminal timestamp cannot turn a resolution into an open wait", () => {
+  const { db, build, journal } = fixture();
+  build("first", 7, 110, 120);
+  const record = journal("first");
+  record(1, 130);
+  record(2, 170, "resolved", 1);
+  const report = () => objectiveReport(db, w, project).projects[0]!.totals;
+  assert.equal(report().productQuestionMs, 40);
+  const damage = db.prepare(
+    "UPDATE decision_events_v1 SET record=json_set(record,'$.event.occurred',json(?)) WHERE sequence=2",
+  );
+  for (const occurred of ["170", null, 201.5, Number.MAX_SAFE_INTEGER + 1]) {
+    damage.run(JSON.stringify(occurred));
+    const totals = report();
+    assert.equal(totals.unclassifiedJournals, 1);
+    assert.equal(totals.productQuestionMs, null);
+    assert.equal(totals.journalInterventions, null);
+    assert.equal(totals.open, 0);
+    assert.equal(totals.eitherMs, 10);
+  }
+  db.close();
+});
+
 test("absent journal, gaps, invalid actors, scope changes, ambiguous admissions and retirement stay unknown", () => {
   const { db, build, journal, merge } = fixture();
   build("first", 7, 120, 140);

@@ -224,8 +224,10 @@ function reservations(
     )
     .iterate(project, w.until)) {
     const detail = String(row.detail);
+    // resumeBoard records the reservation SHA here. refreshBrief can later
+    // repin the same successor without changing its identity or requirements.
     const resume =
-      /^(Recovered unstarted board build|Operator resumed blocked board build) as ([-a-z0-9]+) on ([a-f0-9]{40})$/.exec(
+      /^(Recovered unstarted board build|Operator resumed blocked board build) as ([-a-z0-9]+) on [a-f0-9]{40}$/.exec(
         detail,
       );
     const retry =
@@ -255,8 +257,7 @@ function reservations(
       (!replace && prior.requirements !== next.requirements) ||
       next.admitted > row.time ||
       (resume &&
-        (next.base !== resume[3] ||
-          next.id !== prior.id + "-resume" ||
+        (next.id !== prior.id + "-resume" ||
           prior.id !== "board-" + project + "-" + prior.issue ||
           !deliveries.has(prior.id))) ||
       (replace && superseded.get("superseded:" + prior.id)?.value !== next.id)
@@ -293,6 +294,8 @@ function projectReport(db: DatabaseSync, project: string, w: Window) {
     unclassifiedMerges,
   } = data;
   const actions = reservations(db, project, w, data);
+  // Apply the cutoff only to safe integer timestamps. SQLite sorts text
+  // after numbers, so a plain comparison can hide a malformed resolution.
   const journal = db
     .prepare(
       "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='decision_events_v1'",
@@ -300,8 +303,10 @@ function projectReport(db: DatabaseSync, project: string, w: Window) {
     .get()
     ? db.prepare(`SELECT DISTINCT sequence,id,CASE WHEN json_valid(record) THEN json_extract(record,'$.event') END event
         FROM decision_events_v1 WHERE project=? AND root=?
-        AND CASE WHEN json_valid(record) THEN
-          coalesce(json_extract(record,'$.event.occurred') < ?,1) ELSE 1 END ORDER BY sequence`)
+        AND CASE WHEN NOT json_valid(record) THEN 1
+          WHEN json_type(record,'$.event.occurred')='integer'
+            THEN json_extract(record,'$.event.occurred') NOT BETWEEN ? AND ?
+          ELSE 1 END ORDER BY sequence`)
     : null;
   const revision = db.prepare(
     "SELECT 1 FROM revisions WHERE root=? AND job=? AND created<=?",
@@ -342,7 +347,12 @@ function projectReport(db: DatabaseSync, project: string, w: Window) {
                 ["queued", "waiting"].includes(b.status),
               w,
             );
-      const entries = journal?.all(project, b.id, w.until);
+      const entries = journal?.all(
+        project,
+        b.id,
+        w.until,
+        Number.MAX_SAFE_INTEGER,
+      );
       const scopeChanged =
         d && builds.get(d.job)?.requirements !== b.requirements;
       const decision =
