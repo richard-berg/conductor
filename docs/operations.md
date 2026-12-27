@@ -805,7 +805,7 @@ verified outcomes and open waits. Keep missing outcomes unclassified.
 ### Dedicated publisher
 
 Automated writes require the configured GitHub App. To configure it,
-pause and drain deliveries, then install a private GitHub App on the selected
+pause and drain the affected project, then install the publisher App on the selected
 repositories with Contents and Pull requests write permissions. Allow that
 App on the separate Conductor branch lock only. Preserve all main protections.
 Place `private-key.pem` and `app.json` in the operator-only directory
@@ -817,6 +817,22 @@ the operator identity. The [publisher](../src/identity.ts) requests a
 [repository-scoped installation token](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app)
 for writes and fails closed on a configured App error. Autonomous projects
 also require Issues write permission for initiating product work.
+
+For the [organization rollout](native-queue.md), keep `installationId` for
+the personal account. After each approved transfer, install the same App on
+only the transferred repository. Add its numeric installation ID under
+`organizations` in the operator's local `app.json`. For example, a partial
+rollout might use `"organizations": {"honest-onions": 12345}` with an
+illustrative ID. The second key is `tactus-project`. Missing, reused or
+unexpected installations block credential issuance for the affected scope.
+Keep keys and live installation settings out of Git.
+
+Change only that project's `repository` in a reviewed cutover, using
+`honest-onions/honest-onions` or `tactus-project/tactus`. Keep the personal
+project boards and operator identity. Verify repository, owner and CI workflow
+IDs, the operator's Git remotes, App access and the board before resuming.
+An organization registration has no integration route until explicitly
+qualified and configured. Never reuse the old route after a transfer.
 
 ### GitHub branch rules
 

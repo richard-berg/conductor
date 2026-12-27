@@ -3,7 +3,7 @@ export { rescanWarning } from "../adapters/review.ts";
 import { assertFixture, checkPythonChanges } from "../adapters/historical.ts";
 export { assertFixture, checkPythonChanges } from "../adapters/historical.ts";
 import { author, operator, publisherEnvironment } from "./identity.ts";
-import { branch, pythonProject } from "./registry.ts";
+import { branch, pythonProject, spec } from "./registry.ts";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { snapshots } from "./candidates.ts";
@@ -185,7 +185,7 @@ export function description(t: Target) {
   };
 }
 export function assertPull(t: Target, p: Pull) {
-  const repo = "richard-berg/" + t.project;
+  const repo = spec(t.project).repository;
   const { title, body } = description(t);
   if (
     !t.head ||
@@ -307,7 +307,7 @@ export function github(
     const url =
       path === "graphql" || path === "user"
         ? path
-        : "repos/richard-berg/" + project + "/" + path;
+        : "repos/" + spec(project).repository + "/" + path;
     try {
       return JSON.parse(
         execFileSync(
@@ -470,7 +470,7 @@ export function publish(t: Target, change: Candidate, api: Endpoint) {
     variables: {
       input: {
         branch: {
-          repositoryNameWithOwner: "richard-berg/" + t.project,
+          repositoryNameWithOwner: spec(t.project).repository,
           branchName: t.branch,
         },
         expectedHeadOid: t.head ?? t.base,

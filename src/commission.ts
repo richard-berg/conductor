@@ -65,7 +65,7 @@ export function observeFinding(project: string, n: number): FindingSnapshot {
           "api",
           "--paginate",
           "--slurp",
-          "repos/richard-berg/" + project + "/issues/" + n + "/events",
+          "repos/" + spec(project).repository + "/issues/" + n + "/events",
         ]),
       ).flat(),
     );

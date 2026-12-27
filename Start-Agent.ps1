@@ -9,14 +9,18 @@ $PSNativeCommandUseErrorActionPreference = $true
 $common = git -C $PSScriptRoot rev-parse --path-format=absolute --git-common-dir
 $repo = [IO.Path]::GetDirectoryName($common)
 $parent = [IO.Path]::GetDirectoryName($repo)
+$slug = "richard-berg/$Project"
 if ($Project -cne 'conductor') {
   $spec = Get-Content -Raw -LiteralPath "$PSScriptRoot/projects/$Project.json" | ConvertFrom-Json
-  if ($spec.repository -cne "richard-berg/$Project" -or $spec.branch -cne 'main' -or $spec.folder -cnotmatch '^[A-Za-z0-9-]+$') {
+  $destinations = @{ 'honest-onions' = 'honest-onions/honest-onions'; 'tactus' = 'tactus-project/tactus' }
+  if ($destinations.ContainsKey($Project) -and $spec.repository -ceq $destinations[$Project]) {
+    $slug = $destinations[$Project]
+  }
+  if ($spec.repository -cne $slug -or $spec.branch -cne 'main' -or $spec.folder -cnotmatch '^[A-Za-z0-9-]+$') {
     throw 'Unexpected project configuration'
   }
   $repo = Join-Path $parent $spec.folder
 }
-$slug = "richard-berg/$Project"
 $url = "https://github.com/$slug.git"
 foreach ($remote in @((git -C $repo remote get-url --all origin); (git -C $repo remote get-url --push --all origin))) {
   if ($remote -cnotin @($url, "https://github.com/$slug", "git@github.com:$slug.git", "git@github.com:$slug")) {

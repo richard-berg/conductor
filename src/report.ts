@@ -1,3 +1,4 @@
+import { spec } from "./registry.ts";
 import { recoveryLines } from "./recovery-report.ts";
 import { join } from "node:path";
 import { writeFileSync, renameSync } from "node:fs";
@@ -363,8 +364,8 @@ export function writeReport(q: Queue) {
         (r.pr
           ? " · [PR " +
             r.pr +
-            "](https://github.com/richard-berg/" +
-            r.project +
+            "](https://github.com/" +
+            spec(String(r.project)).repository +
             "/pull/" +
             r.pr +
             ")"

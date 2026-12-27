@@ -1,12 +1,14 @@
+import { projects } from "./registry.ts";
 // Never open a queue, follow redirects, send a user-supplied URL or fall
 // back to checkout policy if the installed dashboard is unavailable.
 export async function decisionCli(args: string[]) {
   const [target = "", flag, port = "43127"] = args;
   const link =
-    /^https:\/\/github\.com\/richard-berg\/([a-z][a-z0-9-]{0,35}\/(?:issues|pull)\/[1-9]\d{0,8})\/?$/.exec(
+    /^https:\/\/github\.com\/([a-z0-9-]+)\/(([a-z][a-z0-9-]{0,35})\/(?:issues|pull)\/[1-9]\d{0,8})\/?$/.exec(
       target,
     );
   if (
+    (link && projects[link[3]!]?.repository !== link[1] + "/" + link[3]) ||
     (!link && !/^[-a-z0-9]{1,80}$/.test(target)) ||
     !(args.length === 1 || (args.length === 3 && flag === "--port")) ||
     !/^[1-9]\d{0,4}$/.test(port) ||
@@ -26,7 +28,7 @@ export async function decisionCli(args: string[]) {
       page.ok && /nonce="([a-f0-9]{48})"/.exec(await page.text())?.[1];
     if (!token) throw Error();
     const response = await fetch(
-      origin + "/api/v1/decisions/" + (link?.[1] ?? target),
+      origin + "/api/v1/decisions/" + (link?.[2] ?? target),
       {
         ...options,
         headers: { origin, "x-control": token },

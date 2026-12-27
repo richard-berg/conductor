@@ -1,6 +1,6 @@
 import { run } from "./host.ts";
 import { author, operator } from "./identity.ts";
-import { branch } from "./registry.ts";
+import { branch, spec } from "./registry.ts";
 import { projects, type Project } from "./policy.ts";
 import type { Queue } from "./state.ts";
 
@@ -42,7 +42,7 @@ function fetchPull(project: Project, pr: number): Remote {
         "github.com",
         "--method",
         "GET",
-        "repos/richard-berg/" + project + "/pulls/" + pr,
+        "repos/" + spec(project).repository + "/pulls/" + pr,
       ],
       undefined,
       15000,
@@ -56,7 +56,7 @@ export function observe(
   expected: string,
   now: number,
 ): Observation {
-  const repo = "richard-berg/" + d.project;
+  const repo = spec(d.project).repository;
   if (
     !/^[a-f0-9]{40}$/.test(d.head) ||
     !/^conductor\/[a-f0-9]{24}$/.test(d.branch) ||
@@ -118,7 +118,7 @@ export function reconcileHandoffs(
   const rows = q.db
     .prepare(
       `SELECT d.job,d.project,d.pr,d.branch,d.head,d.stage,d.updated,(SELECT value FROM controls WHERE name='legacy-owner:'||d.root) legacy,
- EXISTS(SELECT 1 FROM events e WHERE e.job=d.job AND e.detail='Green PR requires operator approval and merge https://github.com/richard-berg/'||d.project||'/pull/'||d.pr) AS manual,
+ EXISTS(SELECT 1 FROM events e WHERE e.job=d.job AND manual_handoff(e.detail,d.project,d.pr)) AS manual,
  EXISTS(SELECT 1 FROM revisions v WHERE v.root=d.root AND v.job=d.job AND v.pr=d.pr AND v.head=d.head AND v.tree=d.tree) AS recorded
  FROM deliveries d LEFT JOIN pull_status s ON d.job=s.job
  WHERE d.pr IS NOT NULL AND d.head IS NOT NULL

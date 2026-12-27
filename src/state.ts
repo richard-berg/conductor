@@ -1,4 +1,9 @@
-import { isolatedEngine, autonomy, observer } from "./registry.ts";
+import {
+  isolatedEngine,
+  autonomy,
+  observer,
+  projects as registrations,
+} from "./registry.ts";
 import { checkPilot, isConductorReport, pilotProject } from "./pilot-scope.ts";
 import { discoveryAllowed, maintenanceBlock } from "./scope.ts";
 import { rankQueue } from "./ranking.ts";
@@ -27,6 +32,19 @@ export class Queue {
   constructor(path: string, impactScheduling = false) {
     this.impactScheduling = impactScheduling;
     this.db = new DatabaseSync(path);
+    // Existing events retain their original links after a transfer. Only
+    // recognize the personal URL and the currently registered destination.
+    this.db.function("manual_handoff", (detail, project, pr) => {
+      if (typeof project !== "string" || typeof pr !== "number") return 0;
+      const current = registrations[project]?.repository;
+      const prefix =
+        "Green PR requires operator approval and merge https://github.com/";
+      return Number(
+        detail === prefix + "richard-berg/" + project + "/pull/" + pr ||
+          (current !== undefined &&
+            detail === prefix + current + "/pull/" + pr),
+      );
+    });
     this.db.exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;
  CREATE TABLE IF NOT EXISTS meter_status(lane TEXT PRIMARY KEY, verified INTEGER, checked INTEGER NOT NULL, problem TEXT);
  CREATE TABLE IF NOT EXISTS pull_status(job TEXT PRIMARY KEY, checked INTEGER NOT NULL, state TEXT NOT NULL, verified INTEGER);
@@ -57,9 +75,10 @@ export class Queue {
  CREATE TABLE IF NOT EXISTS deliveries(root TEXT PRIMARY KEY,project TEXT NOT NULL,job TEXT UNIQUE NOT NULL,stage TEXT NOT NULL,attempt INTEGER DEFAULT 0,branch TEXT UNIQUE NOT NULL,pr INTEGER,head TEXT,tree TEXT,digest TEXT,feedback TEXT,updated INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS notices(id INTEGER PRIMARY KEY,job TEXT,detail TEXT,time INTEGER,seen INTEGER DEFAULT 0,notified INTEGER DEFAULT 0);
  CREATE TABLE IF NOT EXISTS events(time INTEGER,job TEXT,detail TEXT);
- CREATE VIEW IF NOT EXISTS pending_notices AS SELECT n.* FROM notices n WHERE n.seen=0 AND NOT EXISTS(
+ -- Shadow older on-disk definitions without changing other open connections.
+ CREATE TEMP VIEW pending_notices AS SELECT n.* FROM notices n WHERE n.seen=0 AND NOT EXISTS(
    SELECT 1 FROM deliveries d WHERE d.job=n.job AND d.stage IN ('merged','closed')
-   AND n.detail='Green PR requires operator approval and merge https://github.com/richard-berg/'||d.project||'/pull/'||d.pr);`);
+   AND manual_handoff(n.detail,d.project,d.pr));`);
   }
   record(job: string, phase: string) {
     this.db

@@ -248,7 +248,10 @@ export function stage(q: Queue, f: Flow, next: string, reason?: string) {
       f.job,
       reason +
         (f.pr
-          ? " https://github.com/richard-berg/" + f.project + "/pull/" + f.pr
+          ? " https://github.com/" +
+            spec(f.project).repository +
+            "/pull/" +
+            f.pr
           : ""),
     );
 }
