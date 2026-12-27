@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -17,7 +18,10 @@ import test from "node:test";
 import { Queue } from "../src/state.ts";
 
 test("release selection survives contention, moved main and interruption on both sides of replacement", async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "release selection-"));
+  // Windows runners can supply an 8.3 temp path that PowerShell expands.
+  const root = mkdtempSync(
+    join(realpathSync.native(tmpdir()), "release selection-"),
+  );
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
   const env: NodeJS.ProcessEnv = {
     HOME: root,
