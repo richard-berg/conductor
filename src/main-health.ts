@@ -87,6 +87,7 @@ export function alertIncident(
   project: string,
   branch: string,
   i: Incident,
+  recovery?: Evidence,
 ) {
   if (
     q.db
@@ -95,13 +96,11 @@ export function alertIncident(
   )
     q.notice(
       "main-" + project,
-      project +
-        "/" +
-        branch +
-        " push failed (" +
-        i.job +
-        "). Operator should inspect the failure and any in-flight integrations in main-health. " +
-        i.first.link,
+      `${project}/${branch} push failed (${i.job}). ` +
+        (recovery
+          ? `${i.first.link} Recovered on a verified push. ${recovery.link}`
+          : "Operator should inspect the failure and any in-flight integrations in main-health. " +
+            i.first.link),
     );
 }
 
@@ -179,7 +178,10 @@ export function observe(
       else delete state.scanPage;
       // History supplies negative evidence only. Never replace the live tip
       // or its attempt watermark while replaying an older failure.
-      for (const r of poll.missed) failures(t, state, r);
+      for (const r of poll.missed) {
+        if (state.goodEvidence && newer(state.goodEvidence, r)) continue;
+        failures(t, state, r);
+      }
     }
     if (previous?.tip !== sha) delete state.run;
     const matching = runs
@@ -225,6 +227,15 @@ export function observe(
       state.good = sha;
       state.goodEvidence = state.evidence!;
       for (const incident of state.open) {
+        // The same incident key suppresses a second notice for prior alerts.
+        if (poll)
+          alertIncident(
+            q,
+            poll.project,
+            t.branch,
+            incident,
+            state.goodEvidence,
+          );
         q.db
           .prepare("INSERT INTO incident_history VALUES(?,?,?)")
           .run(

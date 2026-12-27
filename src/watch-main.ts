@@ -185,14 +185,27 @@ export function pollMain(q: Queue, t: Source, get: Get, now: number) {
   const scan = previous?.scanPage ?? 1;
   let current = previous?.tip ?? "";
   let live: Run[] | null = null;
-  try {
-    current = tip();
-    const recent = page(1);
-    const older = scan === 1 ? recent : page(scan);
-    // Keep watching the live tip while catching up one older page per pass.
-    // Never advance the cursor past a failure whose jobs we haven't read.
-    const unique = new Map<number, Summary>();
-    for (const r of scan === 1 ? recent : [...recent, ...older]) {
+  const readAttempt = (r: Summary) => {
+    const run = evidence(t, get, r);
+    // Retain confirmed failures even if a later read fails. Incomplete
+    // evidence must not advance the watermark past a failed attempt.
+    if (
+      Object.values(run.jobs).some((j) => j === "failure" || j === "timed_out")
+    )
+      poll.missed.push(run);
+    if (
+      r.status === "completed" &&
+      (r.conclusion === "failure" || r.conclusion === "timed_out") &&
+      t.jobs.some((job) => !run.jobs[job] || run.jobs[job] === "pending")
+    )
+      throw Error("Incomplete failed attempt");
+    return run;
+  };
+  const unique = new Map<number, Summary>();
+  let latest: Summary | undefined;
+  let result: Run | undefined;
+  const collect = (items: Summary[]) => {
+    for (const r of items) {
       if (!trusted(t, r)) continue;
       const prior = unique.get(r.id);
       if (
@@ -212,26 +225,32 @@ export function pollMain(q: Queue, t: Source, get: Get, now: number) {
         unique.set(r.id, r);
     }
     const runs = [...unique.values()].sort((a, b) => a.id - b.id);
-    const latest = runs.findLast((r) => r.head_sha === current);
+    const tipRun = runs.findLast((r) => r.head_sha === current);
+    if (tipRun !== latest) {
+      latest = tipRun;
+      result =
+        latest && latest.run_attempt >= (observed[latest.id] ?? 0)
+          ? readAttempt(latest)
+          : undefined;
+    }
+    return runs;
+  };
+  try {
+    current = tip();
+    // Capture page one's tip before an older page can time out. Overlapping
+    // pages still share conflict checks and can supply a newer attempt.
+    let older = page(1);
+    let runs = collect(older);
+    if (scan > 1) {
+      older = page(scan);
+      runs = collect(older);
+    }
     const more =
       poll.cursor > 0 &&
       older.length === 100 &&
       !older.some((r) => trusted(t, r) && r.id <= poll.cursor);
     let budget = 4;
     let backlog = false;
-    // Read the current attempt first, including under a large history backlog.
-    // Save confirmed failures even if another read subsequently fails.
-    let result =
-      latest && latest.run_attempt >= (observed[latest.id] ?? 0)
-        ? evidence(t, get, latest)
-        : undefined;
-    if (
-      result &&
-      Object.values(result.jobs).some(
-        (j) => j === "failure" || j === "timed_out",
-      )
-    )
-      poll.missed.push(result);
     // A delayed run can appear below the cursor without ever having been
     // listed as pending. Reconsider unknown IDs within the rolling window.
     const known = Object.keys(previous?.observed ?? {}).map(Number);
@@ -258,7 +277,7 @@ export function pollMain(q: Queue, t: Source, get: Get, now: number) {
         )
           throw Error("Invalid previous attempt");
         if (prior.conclusion === "failure" || prior.conclusion === "timed_out")
-          poll.missed.push(evidence(t, get, prior));
+          readAttempt(prior);
         observed[r.id] = ++attempt;
       }
       if (attempt + 1 < r.run_attempt) {
@@ -278,7 +297,7 @@ export function pollMain(q: Queue, t: Source, get: Get, now: number) {
           continue;
         }
         budget--;
-        poll.missed.push(evidence(t, get, r));
+        readAttempt(r);
       }
       observed[r.id] = r.run_attempt;
     }
@@ -316,7 +335,7 @@ export function pollMain(q: Queue, t: Source, get: Get, now: number) {
             (latestNow.id === result.id &&
               latestNow.run_attempt > result.attempt))
         )
-          result = evidence(t, get, latestNow);
+          result = readAttempt(latestNow);
       }
     }
     const end = tip();

@@ -13,6 +13,10 @@ import { health } from "../src/main-health.ts";
 const project = "honest-onions";
 const target = targetFor(project)!;
 const source = { id: target.repositoryId, full_name: target.repo };
+const runsPath =
+  "actions/workflows/" +
+  target.workflow +
+  "/runs?event=push&branch=main&per_page=100";
 function push(id: number, conclusion: string, attempt = 1): Summary {
   return {
     id,
@@ -32,6 +36,7 @@ function watcher(s: ReturnType<typeof scenario>) {
   const calls: string[] = [];
   const failures = new Map<number, string[]>();
   const prior = new Map<string, Summary>();
+  const overrides = new Map<string, () => unknown>();
   function poll(tip: Summary, runs: Summary[], refresh = runs) {
     s.advance(180000);
     let reads = 0;
@@ -41,14 +46,10 @@ function watcher(s: ReturnType<typeof scenario>) {
       target,
       (path: string): any => {
         calls.push(path);
+        const override = overrides.get(path);
+        if (override) return override();
         if (path === "commits/main") return { sha: tip.head_sha };
-        if (
-          path.startsWith(
-            "actions/workflows/" +
-              target.workflow +
-              "/runs?event=push&branch=main&per_page=100",
-          )
-        ) {
+        if (path.startsWith(runsPath)) {
           if (path.endsWith("&page=2"))
             return { workflow_runs: runs.slice(100, 200) };
           return { workflow_runs: (reads++ ? refresh : runs).slice(0, 100) };
@@ -85,8 +86,107 @@ function watcher(s: ReturnType<typeof scenario>) {
       s.now,
     );
   }
-  return { poll, calls, failures, prior };
+  return { poll, calls, failures, prior, overrides };
 }
+
+test("saved green evidence supersedes a late failure but not a later failed rerun", (t) => {
+  const s = scenario(t);
+  const { poll } = watcher(s);
+  const good = push(11, "success"),
+    cancelled = push(12, "cancelled");
+  assert.equal(poll(good, [good]).status, "green");
+  s.restart();
+  const late = poll(cancelled, [cancelled, push(10, "failure")]);
+  assert.equal(late.status, "cancelled");
+  assert.equal(late.open.length, 0);
+  assert.equal(blocked(s.q, project, "other"), false);
+  assert.equal(s.q.db.prepare("SELECT count(*) n FROM notices").get()?.n, 0);
+  const failed = poll(cancelled, [cancelled, push(11, "failure", 2)]);
+  assert.equal(failed.open[0]?.first.attempt, 2);
+  assert.equal(blocked(s.q, project, "other"), true);
+});
+
+for (const kind of ["previous attempt", "listed run", "current tip"])
+  test("incomplete jobs retry after restart for a failed " + kind, (t) => {
+    const s = scenario(t);
+    const { poll, prior, overrides, calls } = watcher(s);
+    const failed = push(2, "failure"),
+      rerun = push(2, "cancelled", 2),
+      cancelled = push(3, "cancelled");
+    prior.set("2/1", failed);
+    const path = "actions/runs/2/attempts/1/jobs?per_page=100";
+    overrides.set(path, () => ({ jobs: [], total_count: target.jobs.length }));
+    const runs = kind === "previous attempt" ? [rerun] : [cancelled, failed];
+    const partial =
+      kind === "current tip" ? poll(failed, [failed]) : poll(runs[0]!, runs);
+    assert.ok(calls.includes(path));
+    assert.equal(partial.observed?.[2] ?? 0, 0);
+    assert.equal(partial.open.length, 0);
+    s.restart();
+    overrides.clear();
+    const retry = poll(runs[0]!, runs);
+    assert.ok(calls.includes(path));
+    assert.equal(retry.open[0]?.first.id, 2);
+    assert.equal(retry.open[0]?.first.attempt, 1);
+    assert.equal(retry.observed?.[2], kind === "previous attempt" ? 2 : 1);
+    assert.equal(blocked(s.q, project, "other"), true);
+  });
+
+test("page two timing out preserves the checkpoint and holds a newly failing tip", (t) => {
+  const s = scenario(t);
+  const { poll, calls, overrides } = watcher(s);
+  const old = push(1, "success");
+  poll(old, [old]);
+  const runs = Array.from({ length: 110 }, (_, i) =>
+    push(110 - i, "cancelled"),
+  );
+  assert.equal(poll(runs[0]!, runs).scanPage, 2);
+  const pageTwo = runsPath + "&page=2";
+  overrides.set(pageTwo, () => {
+    throw Error("timeout");
+  });
+  const red = push(111, "failure");
+  const interrupted = poll(red, [red, ...runs]);
+  const jobs = calls.indexOf("actions/runs/111/attempts/1/jobs?per_page=100");
+  assert.ok(jobs >= 0 && jobs < calls.indexOf(pageTwo));
+  assert.equal(interrupted.open[0]?.first.id, 111);
+  assert.equal(interrupted.scanPage, 2);
+  assert.equal(interrupted.cursor, 1);
+  s.restart();
+  assert.equal(blocked(s.q, project, "other"), true);
+  const fix = push(112, "success");
+  const recovery = [fix, red, ...runs];
+  const pending = poll(fix, recovery);
+  assert.equal(pending.open.length, 1);
+  assert.equal(pending.goodEvidence?.id, 1);
+  assert.equal(pending.scanPage, 2);
+  overrides.clear();
+  const caught = poll(fix, recovery);
+  assert.equal(caught.scanPage, undefined);
+  assert.equal(caught.cursor, 112);
+  assert.equal(caught.status, "green");
+  assert.equal(caught.open.length, 0);
+  assert.equal(s.q.db.prepare("SELECT count(*) n FROM notices").get()?.n, 1);
+});
+
+test("failure and verified recovery discovered together produce one recovery notice", (t) => {
+  const s = scenario(t);
+  const { poll } = watcher(s);
+  const green = push(3, "success");
+  const runs = [green, push(2, "failure")];
+  assert.equal(poll(green, runs).status, "green");
+  s.restart();
+  assert.equal(poll(green, runs).open.length, 0);
+  const notices = s.q.db.prepare("SELECT detail FROM notices").all();
+  assert.equal(notices.length, 1);
+  assert.match(String(notices[0]?.detail), /recovered/i);
+  assert.match(String(notices[0]?.detail), /runs\/2\/attempts\/1/);
+  assert.match(String(notices[0]?.detail), /runs\/3\/attempts\/1/);
+  assert.equal(
+    s.q.db.prepare("SELECT count(*) n FROM incident_history").get()?.n,
+    1,
+  );
+});
 
 test("late failure below the cursor commits with its notice or retries intact", (t) => {
   const s = scenario(t);
