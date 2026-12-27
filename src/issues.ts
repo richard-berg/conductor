@@ -1,3 +1,4 @@
+import { recoveryHint } from "./recovery-report.ts";
 import type { boardQueue } from "./projects.ts";
 import type { Queue } from "./state.ts";
 import { projectNames, spec } from "./registry.ts";
@@ -340,6 +341,11 @@ export function issueStatus(
           String(j.stage),
         ) ||
           Number(j.updated) >= since)) ||
+        (!j.stage &&
+          j.status === "held" &&
+          q.db
+            .prepare("SELECT 1 FROM controls WHERE name IN (?,?)")
+            .get("recovery-note:" + j.id, "partial:" + j.id)) ||
         ["queued", "running", "verifying", "review", "waiting"].includes(
           String(j.status),
         ))
@@ -352,7 +358,10 @@ export function issueStatus(
       entries.set(id, {
         project,
         issue,
-        title: workLabel(task),
+        title:
+          !j.stage && j.status === "held"
+            ? "Held issue #" + issue
+            : workLabel(task),
         decision: "Tracked locally",
         dependencies: [],
       });
@@ -514,6 +523,10 @@ export function issueStatus(
             ids,
             builds.every((b) => (b.stage ?? b.status) === stage) ? notes : [],
           ));
+        }
+        if (stage === "held" && builds.length === 1 && j) {
+          const hint = recoveryHint(q, String(j.id), j.updated, j.ended);
+          if (hint) detail = [detail, hint].filter(Boolean).join(" ");
         }
       } else if (
         stage === "superseded" &&

@@ -379,16 +379,20 @@ export function pendingReplacement(
   active: () => boolean,
   live = checks,
   now = Date.now(),
+  job?: string,
+  receipt?: string,
 ) {
   if (!active()) return;
   const row = q.db
     .prepare(
       `SELECT name,value FROM controls WHERE name LIKE 'replace-wait:%'
-   AND json_extract(value,'$.due')<=? ORDER BY json_extract(value,'$.due') LIMIT 1`,
+   AND json_extract(value,'$.due')<=? AND (? IS NULL OR name='replace-wait:'||?)
+   ORDER BY json_extract(value,'$.due') LIMIT 1`,
     )
-    .get(now);
+    .get(now, job ?? null, job ?? null);
   if (!row) return;
   const request = JSON.parse(String(row.value));
+  if (job && (request.id !== job || request.receipt !== receipt)) return;
   const clear = () =>
     q.db
       .prepare("DELETE FROM controls WHERE name=? AND value=?")

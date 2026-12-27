@@ -66,6 +66,7 @@ import {
   type Task,
   type Meter,
 } from "./policy.ts";
+import { migrate, observeUpgrade, selectedRelease } from "./upgrade.ts";
 import { reconcileHandoffs } from "./handoffs.ts";
 import {
   available,
@@ -708,6 +709,34 @@ async function main() {
   }
   if (command === "meters") {
     if (!stopped()) console.log(await pollMeters(db));
+    return;
+  }
+  if (command === "observe-upgrade" || command === "migrate-recovery") {
+    const version = selectedRelease();
+    if (!version || stopped())
+      throw Error("Recovery requires the selected running release");
+    const current = () => !stopped() && selectedRelease() === version;
+    if (command === "observe-upgrade")
+      observeUpgrade(db, data, version, current);
+    else {
+      if (!arg || process.argv.length !== 7 || process.argv[4] !== version)
+        throw Error(
+          "Use migrate-recovery PROJECT SELECTED_VERSION TOKEN LIMIT",
+        );
+      console.log(
+        migrate(
+          db,
+          data,
+          version,
+          arg,
+          process.argv[5]!,
+          Number(process.argv[6]),
+          current,
+          undefined,
+          () => deliveryEnabled() && existsSync(intakeFlag),
+        ),
+      );
+    }
     return;
   }
   if (command === "handoffs") {

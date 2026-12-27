@@ -1,3 +1,4 @@
+import { recoveryLines } from "./recovery-report.ts";
 import { join } from "node:path";
 import { writeFileSync, renameSync } from "node:fs";
 import { data } from "./host.ts";
@@ -327,6 +328,7 @@ export function writeReport(q: Queue) {
     "",
     "Board issues count distinct issue numbers with merged board assignments per project. Maintenance counts merged maintenance changes. Product and test changes are subsets of merges. Human time and defects cover recorded outcomes only.",
     "",
+    ...recoveryLines(q),
     "## Decisions and engineering follow-up",
     "",
     ...(s.decisions.length ? [] : ["No pending decisions in this window."]),

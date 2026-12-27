@@ -953,3 +953,13 @@ patch. A new trusted tip must still pass board, file, competition and image
 checks. A partial draft goes only to the isolated writer. It must export the
 entire change and pass normal verification and reviews. The historical
 attempt, budget, restrictions and evidence remain linked.
+
+### Recovery across releases
+
+Run `node src/recovery-preview.ts [--data DIRECTORY] [PROJECT]` from the proposed code. A source checkout needs the directory containing conductor.sqlite and repos. A release defaults to its configured directory. Keep the JSON under private data. The preview uses a read-only SQLite connection and local Git objects plus GitHub queries. Missing tips, missing permissions and incomplete evidence can require investigation. A declared package still needs an actual offline image check at recovery time.
+
+Each selected release records one observation per project. The latest totals appear in the report. Issue details retain the original hold and add recovery guidance. The preview distinguishes a historical attempt from the current delivery and an existing operation. A proposed closure records GitHub history without rejecting the objective. A verified manual squash needs the same repository, target, tree and first parent as the saved candidate and an unambiguous reference from the closed issue. Neither operation edits GitHub.
+
+For an authorized rollout, inspect a fresh **single-project** preview and its token. From the selected release run `node src/main.ts migrate-recovery PROJECT SELECTED_VERSION TOKEN LIMIT` with a limit from 1 through 25. Use the version in current.txt. Start with one. The first applicable rows in preview order are pinned to this batch. A pending replacement can run only with its own unexpired operator receipt, ordinary delivery and board switches, and fresh eligibility checks. An edited issue, changed policy or saved patch grants no authority.
+
+Repeat the same command after interruption to finish the same batch. After a switch, use the selected release and inspect a new preview. Completed work and evidence persist across rollback. Compare the before and after observations in the private upgrade controls and repeat the read-only preview before expanding. Post-batch totals describe remaining work, with retired, started and skipped counts for that batch. Investigate any unexplained divergence before continuing.
