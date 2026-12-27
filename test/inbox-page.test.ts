@@ -6,6 +6,8 @@ import { setImmediate } from "node:timers/promises";
 
 // Exercise the shipped script and poll callback without a browser dependency.
 class Element {
+  href?: string;
+  rel?: string;
   value = "";
   textContent = "";
   children: (Element | string)[] = [];
@@ -34,6 +36,70 @@ class Element {
     );
   }
 }
+
+test("incident detail links only exact attempts on the registered repository", async () => {
+  const elements = new Map<string, Element>();
+  const get = (id: string) => {
+    if (!elements.has(id)) elements.set(id, new Element());
+    return elements.get(id)!;
+  };
+  const links: Element[] = [];
+  const attempt = "https://github.com/org/repo/actions/runs/2/attempts/1";
+  const row = {
+    id: "main-one",
+    project: "one",
+    category: "Investigate",
+    source: "Target health",
+    title: "Failing push",
+    targetHealth: { hold: true },
+    stage: "Open incident",
+    schedule: "Due",
+    unread: 0,
+    next: { owner: "operator", action: "Inspect" },
+    evidence: [
+      "test · " + attempt,
+      "lint · " + attempt.replace("org/repo", "org/other"),
+      "test · " + attempt + "?next=elsewhere",
+    ],
+    history: [{ text: "Verified recovery · " + attempt, at: 1 }],
+  };
+  runInNewContext(
+    readFileSync(new URL("../src/inbox.js", import.meta.url), "utf8"),
+    {
+      window: {},
+      location: { hash: "#main-one" },
+      AbortSignal,
+      Option: Element,
+      document: {
+        getElementById: get,
+        currentScript: { nonce: "fixture" },
+        createElement(tag: string) {
+          const el = new Element();
+          if (tag === "a") links.push(el);
+          return el;
+        },
+      },
+      setInterval() {},
+      fetch: async () => ({
+        ok: true,
+        json: async () => ({
+          now: 1000,
+          repositories: { one: "org/repo" },
+          rows: [row],
+        }),
+      }),
+    },
+  );
+  await setImmediate();
+  const attempts = links.filter((a) => a.textContent === "View attempt");
+  assert.deepEqual(
+    attempts.map((a) => a.href),
+    [attempt, attempt],
+  );
+  assert.ok(attempts.every((a) => a.rel === "noopener noreferrer"));
+  assert.match(get("item").text(), /org\/other/);
+  assert.match(get("item").text(), /next=elsewhere/);
+});
 
 test("search reaches older notices and keeps project, page and detail across failed polls", async () => {
   const elements = new Map<string, Element>();

@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory)][ValidatePattern('^[a-z][a-z0-9-]{0,35}$')][string]$Project,
-    [Parameter(Mandatory)][ValidateSet('question','proposal','feedback','review')][string]$Kind,
+    [Parameter(Mandatory)][ValidateSet('question','proposal','feedback','review','restriction')][string]$Kind,
     [Parameter(Mandatory)][ValidatePattern('^[1-9][0-9]{0,15}$')][string]$Notice,
     [Parameter(Mandatory)][ValidateSet('yes','no')][string]$Link
 )
@@ -9,6 +9,7 @@ $ErrorActionPreference = 'Stop'
 $summary = @{
     question = 'A product question is blocking work.'
     proposal = 'A proposal needs your decision.'
+    restriction = 'Check the external restriction.'
     feedback = 'Review outstanding feedback.'
     review = 'A revision needs your review.'
 }[$Kind]

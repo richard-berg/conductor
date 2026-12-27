@@ -58,7 +58,7 @@ export function notificationPolicy(folder = data): Policy {
 type Rows = Awaited<ReturnType<typeof inbox>>;
 type Message = {
   project: string;
-  kind: "question" | "proposal" | "feedback" | "review";
+  kind: "question" | "proposal" | "feedback" | "review" | "restriction";
   notice: number;
   link: boolean;
 };

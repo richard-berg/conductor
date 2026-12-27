@@ -100,8 +100,7 @@ async function mark(mode, id) {
       "Read status unconfirmed. Refresh before retrying.";
   }
 }
-function historyEntry(h, r) {
-  const li = node("li", (h.at ? time(h.at) + " · " : "") + h.text);
+function historyEntry(h, r, li) {
   if (h.finding)
     li.append(
       " ",
@@ -214,15 +213,39 @@ function card(r, expanded) {
 }
 function detail(r) {
   const box = card(r, true);
+  if (r.denialTarget) {
+    const denials = node("a", "External denials and clearance");
+    denials.href = "/denials#" + encodeURIComponent(r.id);
+    box.append(denials);
+  }
+  function evidenceLine(value) {
+    const text =
+      typeof value === "string"
+        ? value
+        : (value.at ? time(value.at) + " · " : "") + value.text;
+    const item = node("li", text);
+    // Only link exact Actions attempts belonging to this registered target.
+    const match =
+      r.targetHealth &&
+      / · (https:\/\/github\.com\/([\w-]+\/[\w.-]+)\/actions\/runs\/[1-9]\d*\/attempts\/[1-9]\d*)$/.exec(
+        text,
+      );
+    if (match && match[2] === snapshot.repositories[r.project]) {
+      const link = node("a", "View attempt");
+      link.href = match[1];
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      item.textContent = text.slice(0, match.index) + " · ";
+      item.append(link);
+    }
+    return typeof value === "string" ? item : historyEntry(value, r, item);
+  }
   function section(name, records, index, go) {
     box.append(node("h2", name + " (" + records.length + ")"));
     const list = node("ul"),
       pager = node("div", "", "pager");
     const view = paginate(records, index, pager, go);
-    for (const value of view.items)
-      list.append(
-        typeof value === "string" ? node("li", value) : historyEntry(value, r),
-      );
+    for (const value of view.items) list.append(evidenceLine(value));
     box.append(list);
     if (records.length > 15) box.append(pager);
     return view.current;
@@ -238,7 +261,7 @@ function detail(r) {
   );
   if (selected) {
     const list = node("ul");
-    list.append(historyEntry(selected, r));
+    list.append(evidenceLine(selected));
     box.append(node("h2", "Selected notice"), list);
   }
   const filtered = matches.length && matches.length < r.history.length;

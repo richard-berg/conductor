@@ -15,7 +15,8 @@ class Element {
   value = "";
   checked = false;
   disabled = false;
-  style = {};
+  hidden = false;
+  style: { display?: string } = {};
   classList = { add() {} };
   onclick?: () => void;
   oninput?: () => void;
@@ -132,7 +133,7 @@ async function page(t: TestContext, pathname: "/" | "/projects") {
     waiting: [],
     activeWork: [job],
     upNext: [] as (typeof job)[],
-    accounts: [],
+    accounts: [] as { lane: string; status: string }[],
   };
   const html = source("dashboard.html");
   const elements = new Map<string, Element>();
@@ -331,6 +332,43 @@ test("a partial project list is rejected even when omitted projects have no issu
   assert.equal(get("error").textContent, "");
   assert.equal(get("selectedCount").textContent, "1 of 1 shown");
   assert.match(get("issueRows").textContent, /Current issue/);
+});
+
+test("worker profiles have their own heading and stay visible on narrow screens", () => {
+  const html = source("dashboard.html");
+  assert.match(
+    html,
+    /<section aria-labelledby="profilesHeading">\s*<h2 id="profilesHeading">Worker profiles<\/h2>\s*<div id="profiles">/,
+  );
+  assert.doesNotMatch(html, /#profiles\s*\{[^}]*display:\s*none/);
+});
+
+test("worker profiles stay visible and current as a third job starts and finishes", async (t) => {
+  const { get, data, poll } = await page(t, "/");
+  const profiles = get("profiles");
+  data.upNext = [{ ...job, job: "queued-build" }];
+  for (const count of [0, 1, 2, 3, 2, 4]) {
+    const status = count >= 3 ? "busy" : "ready";
+    data.activeWork = Array(count).fill(job);
+    data.accounts = [
+      { lane: "standard-1", status },
+      { lane: "standard-2", status: "exhausted" },
+    ];
+    await poll();
+    assert.equal(get("error").textContent, "");
+    assert.equal(get("live").querySelectorAll("article").length, count);
+    assert.match(get("next").textContent, /queued-build/);
+    assert.equal(profiles.hidden, false);
+    assert.notEqual(profiles.style.display, "none");
+    assert.deepEqual(
+      profiles.children.map((card) => card.children.map((n) => n.textContent)),
+      data.accounts.map(({ lane, status }) => [lane, status]),
+    );
+  }
+  data.accounts = [];
+  await poll();
+  assert.equal(profiles.hidden, false);
+  assert.equal(profiles.textContent, "No worker profiles configured.");
 });
 
 test("a failed live update clears finished work while the queue and tables refresh", async (t) => {
