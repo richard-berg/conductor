@@ -26,6 +26,10 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { Queue } from "../src/state.ts";
+import threads, { type WorkerOptions } from "node:worker_threads";
+import { runInNewContext } from "node:vm";
+import type { Check, Reply } from "../src/reverify-host.ts";
+import { decisionCli } from "../src/decision-cli.ts";
 
 const first = "20261227-120000-11111111";
 const next = "20261227-120100-22222222";
@@ -155,6 +159,486 @@ test("checkout cannot initialize, migrate or operate an installed queue", (t) =>
   linkSync(file, link);
   assert.throws(() => new Queue(link), refusal);
 });
+
+// Exercise installed admission, the actual dashboard handlers, #24, timers,
+// release change and restart. Only the crash case starts a real worker
+// thread, which exits without running any guest or external checks.
+for (const outcome of [
+  "pass",
+  "recorded",
+  "preflight",
+  "preflight-uncertain",
+  "preflight-failed",
+  "handoff",
+  "drain",
+  "lost",
+  "evidence",
+  "uncertain-before",
+  "uncertain-after",
+  "lost-validation",
+]) {
+  test("installed Reverify · " + outcome, { timeout: 15000 }, async (t) => {
+    let q: Queue;
+    t.after(() => q?.db.close());
+    const { active, data, file, pointer, run } = fixture(t, true);
+    const source = (name: string) =>
+      pathToFileURL(join(active, "src", name + ".ts")).href;
+    const { Queue: InstalledQueue }: typeof import("../src/state.ts") =
+      await import(source("state"));
+    const { rememberBuild, recordExport }: typeof import("../src/inflight.ts") =
+      await import(source("inflight"));
+    const {
+      dashboard,
+      supervisorDashboard,
+    }: typeof import("../src/dashboard.ts") = await import(source("dashboard"));
+    q = new InstalledQueue(file);
+    const task = {
+      id: "board-honest-onions-637",
+      project: "honest-onions",
+      issue: 637,
+      kind: "build",
+      work: "issue",
+      priority: 1,
+      base: "a".repeat(40),
+      boardDigest: "b".repeat(64),
+      paths: ["apps/api/test/draft-concurrent.test.ts"],
+      create: [],
+      objective: "Repair the draft fixture.",
+    } as const;
+    const build = { ...task, paths: [...task.paths], create: [] };
+    const patch = "fixture diff";
+    q.add(build);
+    q.db.exec(
+      "UPDATE jobs SET status='held',reason='Saved commit verification failed',tokens=123",
+    );
+    rememberBuild(q, build);
+    recordExport(q, build, patch);
+    writeFileSync(join(data, "delivery"), "");
+    const stop = join(data, "STOP");
+    const disposable = new InstalledQueue(":memory:");
+    assert.throws(
+      () =>
+        supervisorDashboard(
+          disposable,
+          () => first,
+          () => false,
+        ),
+      /selected supervisor queue/,
+    );
+    disposable.db.close();
+    assert.throws(
+      () => dashboard(q, 0, () => first, {} as never),
+      /isolated supervisor/,
+    );
+    if (outcome === "pass") {
+      const result = run(active, "src/main.ts", "reverify", task.id);
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, /decision ISSUE_URL --reverify/);
+    }
+
+    t.mock.timers.enable({
+      apis: ["Date", "setInterval"],
+      now: Date.UTC(2026, 11, 27),
+    });
+    const signals = (["SIGINT", "SIGTERM"] as const).map((signal) => ({
+      signal,
+      before: process.listeners(signal),
+    }));
+    let listener!: Server;
+    const listen = t.mock.method(
+      Server.prototype,
+      "listen",
+      function (this: Server, port: number, host: string) {
+        assert.equal(port, 43127);
+        assert.equal(host, "127.0.0.1");
+        listener = this;
+        return this;
+      },
+    );
+    const close = t.mock.method(
+      Server.prototype,
+      "close",
+      function (this: Server, done: () => void) {
+        done();
+        return this;
+      },
+    );
+    const gate = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<void>();
+    const operations: string[] = [];
+    const recorded = outcome === "recorded";
+    const preflight = [
+      "preflight",
+      "preflight-uncertain",
+      "preflight-failed",
+      "uncertain-before",
+    ].includes(outcome);
+    const handoff = [
+      "recorded",
+      "preflight",
+      "preflight-uncertain",
+      "handoff",
+    ].includes(outcome);
+    const crashed = Promise.withResolvers<number>();
+    const original = threads.Worker;
+    class Worker extends EventEmitter {
+      constructor(entry: URL, options: WorkerOptions) {
+        super();
+        assert.equal(entry.href, source("reverify-worker"));
+        assert.deepEqual(options.execArgv, []);
+        const check: Check = options.workerData;
+        operations.push(check.kind);
+        const stall = recorded
+          ? check.kind === "inspect" &&
+            !!q.db
+              .prepare(
+                "SELECT 1 FROM controls WHERE name GLOB 'reverify-receipt:*' AND json_extract(value,'$.state')='recorded'",
+              )
+              .get()
+          : preflight
+            ? check.kind === "validate"
+            : check.kind === "verify";
+        const finish = () => {
+          if (check.kind === "validate") {
+            const after = operations.includes("verify");
+            if (after && outcome === "lost-validation") {
+              this.emit("exit", 1);
+              return;
+            }
+            if (!after && outcome === "preflight-failed") {
+              this.emit("message", {
+                kind: "failed",
+                reason: "board",
+              } satisfies Reply);
+              this.emit("exit", 0);
+              return;
+            }
+            if (
+              outcome === (after ? "uncertain-after" : "uncertain-before") ||
+              (!after && outcome === "preflight-uncertain")
+            ) {
+              this.emit("message", { kind: "uncertain" } satisfies Reply);
+              this.emit("exit", 0);
+              return;
+            }
+          }
+          if (check.kind === "verify" && outcome === "lost") {
+            // Lose a real thread after reservation, without a verifier reply.
+            const worker = new original(
+              new URL("data:text/javascript,process.exit(1)"),
+              { env: options.env, execArgv: [] },
+            );
+            worker.once("error", crashed.reject);
+            worker.once("exit", (code) => {
+              this.emit("exit", code);
+              crashed.resolve(code);
+            });
+            return;
+          }
+          const reply: Reply =
+            check.kind === "inspect"
+              ? {
+                  kind: "inspect",
+                  saved: {
+                    commit: "c".repeat(40),
+                    tree: "d".repeat(40),
+                    patch,
+                  },
+                }
+              : check.kind === "validate"
+                ? { kind: "validate", images: { id: "approved", engine: "" } }
+                : outcome === "evidence"
+                  ? { kind: "failed", reason: "evidence" }
+                  : { kind: "verify", patch: check.patch };
+          this.emit("message", reply);
+          this.emit("exit", 0);
+        };
+        if (stall) {
+          started.resolve();
+          void gate.promise.then(finish);
+        } else queueMicrotask(finish);
+      }
+    }
+    threads.Worker = Worker as unknown as typeof original;
+    syncBuiltinESMExports();
+    t.after(() => {
+      gate.resolve();
+      threads.Worker = original;
+      syncBuiltinESMExports();
+      listen.mock.restore();
+      close.mock.restore();
+      for (const { signal, before } of signals)
+        for (const handler of process.listeners(signal))
+          if (!before.includes(handler)) process.off(signal, handler);
+    });
+    const origin = "http://127.0.0.1:43127";
+    const path = "/api/v1/reverify/honest-onions/issues/637";
+    let token = "";
+    function request(url: string, method = "GET", headers = {}) {
+      return new Promise<Response>((resolve) => {
+        const res = {
+          statusCode: 200,
+          setHeader() {},
+          writeHead(status: number) {
+            this.statusCode = status;
+          },
+          end(body: string) {
+            resolve(new Response(body, { status: this.statusCode }));
+          },
+        };
+        listener.emit(
+          "request",
+          {
+            url,
+            method,
+            headers: {
+              host: "127.0.0.1:43127",
+              origin,
+              "x-control": token,
+              ...headers,
+            },
+          },
+          res,
+        );
+      });
+    }
+    const get = async (url: string) => (await request(url)).json();
+    async function start(index: number) {
+      writeFileSync(pointer, first);
+      writeFileSync(stop, "paused");
+      await import(source("scheduler") + "?" + index);
+      listener.emit("listening");
+      rmSync(stop);
+      token = (await (await request("/")).text()).match(/nonce="(\w+)"/)![1]!;
+    }
+    await start(1);
+    assert.equal((await get("/state")).reverifyProtocol, 1);
+    const offer = await get(path);
+    assert.equal(offer.release, first);
+    const headers = {
+      "x-source": "dashboard",
+      "x-selection": offer.selection,
+      "x-protocol": "1",
+      "x-request": crypto.randomUUID(),
+    };
+    assert.equal(
+      (await request(path, "POST", { ...headers, "x-protocol": "2" })).status,
+      400,
+    );
+    assert.equal(
+      (await request(path, "POST", { ...headers, "x-control": "old" })).status,
+      403,
+    );
+    const page = await (await request("/reverify")).text();
+    const nodes: Record<string, any> = {};
+    let poll!: () => Promise<void>;
+    const hashes: string[] = [];
+    const http = (url: string, init?: RequestInit) =>
+      request(url.replace(origin, "") || "/", init?.method, init?.headers);
+    t.mock.method(globalThis, "fetch", http);
+    await runInNewContext(
+      page.match(/<script nonce="\w+">([\s\S]+)<\/script>/)![1]!,
+      {
+        crypto,
+        AbortSignal,
+        fetch: http,
+        location: { hash: "#honest-onions/issues/637" },
+        document: { querySelector: (id: string) => (nodes[id] ??= {}) },
+        history: {
+          replaceState: (_: null, _title: string, hash: string) =>
+            hashes.push(hash.slice(1)),
+        },
+        setTimeout: (callback: typeof poll) => {
+          poll = callback;
+        },
+      },
+    );
+    assert.match(
+      nodes["#evidence"].textContent,
+      /Saved commit verification failed/,
+    );
+    const cli = await decisionCli(
+      [
+        "https://github.com/richard-berg/honest-onions/issues/637",
+        "--reverify",
+      ],
+      async () => {
+        await nodes.button.onclick();
+        assert.match(nodes["#status"].textContent, /^recorded/);
+        return true;
+      },
+    );
+    assert.equal(cli, 0);
+    assert.equal(hashes[1], offer.id);
+    await started.promise;
+    assert.equal(
+      q.db
+        .prepare(
+          "SELECT count(*) n FROM controls WHERE name GLOB 'reverify-source:*'",
+        )
+        .get()?.n,
+      2,
+    );
+    assert.equal((await get(path)).id, offer.id);
+    const state = recorded ? "recorded" : "running";
+    const controlValue = (name: string) =>
+      q.db.prepare("SELECT value FROM controls WHERE name=?").get(name)?.value;
+    const fence = () => controlValue("interrupted:" + task.id);
+    assert.equal((await get(offer.url)).state, state);
+    assert.equal(fence(), recorded ? undefined : offer.id);
+    assert.equal(
+      q.db.prepare("SELECT status FROM jobs WHERE id=?").get(task.id)?.status,
+      recorded || preflight ? "held" : "verifying",
+    );
+    assert.deepEqual(
+      operations.filter((kind) => kind !== "inspect"),
+      recorded ? [] : preflight ? ["validate"] : ["validate", "verify"],
+    );
+    assert.equal((await get("/state")).issues[0].reverify.state, state);
+    await poll();
+    assert.ok(nodes["#status"].textContent.startsWith(state));
+    const version = q.db.prepare("PRAGMA data_version");
+    let reconciledVersion: ReturnType<typeof version.get>;
+    if (handoff) {
+      const before = version.get();
+      writeFileSync(pointer, next);
+      t.mock.timers.tick(16000);
+      assert.equal(close.mock.callCount(), 1);
+      assert.deepEqual(version.get(), before);
+      const old = token;
+      await start(2);
+      assert.equal(
+        (await request(path, "POST", { ...headers, "x-control": old })).status,
+        403,
+      );
+      assert.equal(
+        (await get(offer.url)).state,
+        recorded ? "recorded" : "reconciling",
+      );
+      assert.equal(fence(), recorded ? undefined : offer.id);
+      if (!recorded) {
+        reconciledVersion = version.get();
+        assert.ok(reconciledVersion);
+      }
+    } else if (outcome === "drain") {
+      const signal = signals[1]!;
+      const drain = process
+        .listeners(signal.signal)
+        .find((fn) => !signal.before.includes(fn))!;
+      drain(signal.signal);
+      t.mock.timers.tick(3000);
+      assert.equal(close.mock.callCount(), 1);
+    }
+    gate.resolve();
+    if (outcome === "lost") assert.equal(await crashed.promise, 1);
+    await setImmediate();
+    await setImmediate();
+    if (handoff && !recorded)
+      assert.deepEqual(
+        version.get(),
+        reconciledVersion,
+        "stale supervisor wrote after reconciliation",
+      );
+    const raw = () =>
+      JSON.parse(
+        String(
+          q.db
+            .prepare("SELECT value FROM controls WHERE name=?")
+            .get("reverify-receipt:" + offer.id)?.value,
+        ),
+      );
+    const succeeded = outcome === "pass" || recorded;
+    const uncertain = [
+      "preflight",
+      "preflight-uncertain",
+      "handoff",
+      "lost",
+      "uncertain-before",
+      "uncertain-after",
+      "lost-validation",
+    ].includes(outcome);
+    assert.equal(
+      raw().state,
+      succeeded ? "succeeded" : uncertain ? "reconciling" : "failed",
+    );
+    assert.equal(
+      operations.filter((k) => k === "verify").length,
+      preflight ? 0 : 1,
+    );
+    assert.equal(
+      operations.filter((k) => k === "validate").length,
+      succeeded || ["uncertain-after", "lost-validation"].includes(outcome)
+        ? 2
+        : 1,
+    );
+    assert.equal(fence(), uncertain ? offer.id : undefined);
+    assert.equal(
+      controlValue("reverify-retry:" + raw().subjectId),
+      outcome === "preflight-failed" ? offer.id : undefined,
+    );
+    assert.equal(
+      q.db.prepare("SELECT count(*) n FROM deliveries").get()?.n,
+      Number(succeeded),
+    );
+    assert.equal(
+      q.db.prepare("SELECT tokens FROM jobs WHERE id=?").get(task.id)?.tokens,
+      123,
+    );
+    if (outcome !== "drain") {
+      const result = await get(offer.url);
+      if (succeeded) {
+        assert.equal(result.progress.stage, "draft");
+        assert.equal(result.progress.pr, null);
+        assert.ok(
+          result.progress.reviews.some(
+            (r: any) => r.role === "review" && r.status === "queued",
+          ),
+        );
+        if (outcome === "pass") {
+          await poll();
+          assert.match(nodes["#progress"].textContent, /publication pending/);
+          const head = "e".repeat(40);
+          q.db
+            .prepare("UPDATE deliveries SET stage='review',pr=77,head=?,tree=?")
+            .run(head, offer.tree);
+          assert.equal((await get(offer.url)).progress.pr, null);
+          q.db
+            .prepare("INSERT INTO revisions VALUES(?,?,?,?,?,?,?)")
+            .run(task.id, task.id, head, task.base, offer.tree, 77, Date.now());
+          assert.equal((await get(offer.url)).progress.pr, 77);
+        }
+      }
+      if (outcome === "preflight-failed") {
+        assert.match(result.next, /Recheck current issue approval/);
+        const fresh = await get(path);
+        assert.equal(fresh.previous, offer.id);
+        assert.equal(fresh.state, undefined);
+        assert.notEqual(fresh.selection, offer.selection);
+      }
+      if (uncertain) {
+        assert.equal(fence(), offer.id);
+        assert.match(result.next, /guest cleanup/);
+        q.recover(Date.now() + 91 * 60000);
+        assert.equal(fence(), offer.id);
+        const { interruptedExport } = await import(source("inflight"));
+        interruptedExport(q, () =>
+          assert.fail("uncertain verification replayed"),
+        );
+        assert.equal((await request(path)).status, 409);
+      }
+      if (outcome === "evidence")
+        assert.match(result.next, /rejected its evidence/);
+      const beforeReplay = [...operations];
+      const replay = await (await request(path, "POST", headers)).json();
+      assert.equal(replay.id, offer.id);
+      assert.equal(replay.state, result.state);
+      await setImmediate();
+      assert.deepEqual(operations, beforeReplay);
+      writeFileSync(pointer, next);
+      t.mock.timers.tick(3000);
+    }
+  });
+}
 
 test("selected CLI and paused children survive restart and hand off to the next selection", (t) => {
   const { checkout, active, install, pointer, main, refused, data, dir } =

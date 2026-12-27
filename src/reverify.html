@@ -28,8 +28,11 @@
   <a href="/projects">Projects</a>
   <h1>Saved commit</h1>
   <p id="target"></p>
+  <a id="issue" hidden>Open originating issue</a>
   <pre id="evidence"></pre>
   <p id="status" role="status">Inspecting…</p>
+  <p id="progress"></p>
+  <a id="pr" hidden></a>
   <button hidden>Reverify saved commit</button>
   <script nonce="NONCE_VALUE">
     const target = document.querySelector("#target"),
@@ -48,6 +51,15 @@
       });
     function display(r) {
       target.textContent = r.selector + " · " + r.release;
+      const issue = document.querySelector("#issue");
+      if (r.repository) {
+        issue.href =
+          "https://github.com/" +
+          r.repository +
+          "/issues/" +
+          r.selector.split("/").at(-1);
+        issue.hidden = false;
+      }
       evidence.textContent = [
         "Commit " + r.commit,
         "Base " + r.base,
@@ -56,10 +68,66 @@
         ...r.scope,
         "Prior failure · " + r.failure,
         r.continuation,
+        "Restrictions · " + r.restrictions.join(", "),
       ].join("\n");
       statusLine.textContent = r.state
-        ? r.state + " · " + r.next + " Receipt " + r.id
+        ? r.state +
+          " · " +
+          r.next +
+          " Receipt " +
+          r.id +
+          " · Updated " +
+          new Date(r.updated).toLocaleString() +
+          " · " +
+          Math.max(
+            0,
+            Math.floor(
+              ((["recorded", "running"].includes(r.state)
+                ? Date.now()
+                : r.updated) -
+                r.recorded) /
+                1000,
+            ),
+          ) +
+          " s elapsed"
         : "Held before review. No verification queued.";
+      const p = r.progress;
+      const pendingDraft = p?.stage === "draft" && !p.pr;
+      if (p) {
+        document.querySelector("#progress").textContent = [
+          pendingDraft
+            ? "Draft reserved, publication pending"
+            : "Assignment · " + p.stage,
+          ...p.reviews.map((j) => j.role + " · " + j.status),
+          p.next,
+        ].join(" · ");
+        if (p.pr) {
+          const pr = document.querySelector("#pr");
+          pr.textContent = "Open PR #" + p.pr;
+          pr.href = "https://github.com/" + r.repository + "/pull/" + p.pr;
+          pr.hidden = false;
+        }
+      }
+      if (
+        ["recorded", "running"].includes(r.state) ||
+        (r.state === "succeeded" &&
+          (pendingDraft ||
+            p?.reviews.some((j) => ["queued", "running"].includes(j.status))))
+      ) {
+        setTimeout(async () => {
+          try {
+            const response = await read("requests/" + r.id);
+            const update = await response.json();
+            if (!response.ok || update.protocol !== 1 || update.id !== r.id)
+              throw Error();
+            display(update);
+          } catch {
+            statusLine.append(
+              " Status unavailable. Reload this receipt after the supervisor reconnects.",
+            );
+          }
+        }, 2000);
+      }
     }
     async function inspect() {
       if (!lookup && !/^[a-z][a-z0-9-]{0,35}\/issues\/[1-9]\d{0,8}$/.test(key))
@@ -73,6 +141,8 @@
       }
       if (offer.protocol !== 1 || offer.action !== "reverify") throw Error();
       display(offer);
+      if (!lookup && offer.state)
+        history.replaceState(null, "", "#" + offer.id);
       if (lookup || offer.state) return;
       if (offer.selector !== key || !offer.selection) throw Error();
       button.hidden = false;
@@ -101,7 +171,6 @@
             throw Error();
           display(r);
           history.replaceState(null, "", "#" + r.id);
-          statusLine.append(" Reload for current status.");
         } catch {
           statusLine.textContent =
             "Outcome unknown. Reload to look up request " + retry + ".";

@@ -174,6 +174,11 @@ const inspect =
   (command === "inbox" && (!marking || liveInbox)) ||
   (command === "main-health" && arg !== "--poll");
 const file = join(data, "conductor.sqlite");
+if (installed && command === "reverify" && !/^replace-[a-f0-9]{32}$/.test(arg ?? "")) {
+  admitWriter(file);
+  console.error("Use decision ISSUE_URL --reverify through the running supervisor.");
+  process.exit(1);
+}
 if (!inspect && !existsSync(data)) {
   admitWriter(file);
   mkdirSync(data, { recursive: true });

@@ -161,6 +161,7 @@ export async function decisionCli(
             "Patch " + view.patch,
             ...view.scope,
             view.failure,
+            "Held before review. No verification queued.",
             view.continuation,
             "Reverify saved commit? [y/N] ",
           ].join("\n"),
@@ -202,7 +203,7 @@ export async function decisionCli(
             retry +
             (product ? " --product --port " : " --receipt --port ") +
             port
-        : "Decision unavailable. Check the local dashboard and protocol version.",
+        : "Decision unavailable. No new request submitted. Check the local dashboard and upgrade to a compatible client.",
     );
     return 1;
   }
