@@ -1,4 +1,6 @@
 import { createInterface } from "node:readline/promises";
+import { createHmac } from "node:crypto";
+import { Writable } from "node:stream";
 
 export function decisionLink(target: string) {
   const match =
@@ -66,6 +68,10 @@ export async function decisionCli(
 ) {
   const [target = ""] = args;
   if (args[1] === "--outcome") return outcomeCli(args, confirm);
+  if (args[1] === "--protected") {
+    if (args.length !== 2) return 2;
+    return protectedCli(target, confirm);
+  }
   if (args[1] === "--denial") {
     const { denialCli } = await import("./denial-cli.ts");
     return denialCli(target, decisionLink(target)?.path, args.slice(2));
@@ -312,6 +318,155 @@ async function outcomeCli(args: string[], confirm: typeof choose) {
       submitted
         ? "Recording outcome unknown. Inspect the local outcome history before retrying."
         : "Outcome preview unavailable. Check the local dashboard.",
+    );
+    return 1;
+  }
+}
+
+async function protectedCli(target: string, confirm: typeof choose) {
+  const link = decisionLink(target);
+  const receipt = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(target);
+  if (
+    (!receipt &&
+      (link?.kind !== "pull" ||
+        !link.path.startsWith("richard-berg/conductor/pull/"))) ||
+    !process.stdin.isTTY ||
+    !process.stdout.isTTY
+  ) {
+    console.error(
+      "Use decision CONDUCTOR_PR_URL_OR_REQUEST_UUID --protected in an interactive terminal.",
+    );
+    return 2;
+  }
+  const origin = "http://127.0.0.1:43127";
+  const path =
+    "/api/v1/protected/" + (receipt ? "receipt/" + target : link!.path);
+  let request: string | undefined;
+  try {
+    const page = await fetch(origin + "/protected", {
+      redirect: "error",
+      signal: AbortSignal.timeout(5000),
+    });
+    const nonce =
+      page.ok && /nonce="([a-f0-9]{48})"/.exec(await page.text())?.[1];
+    if (!nonce) throw Error();
+    const terminal = createInterface({
+      input: process.stdin,
+      terminal: true,
+      output: new Writable({
+        write(_chunk, _encoding, done) {
+          done();
+        },
+      }),
+    });
+    process.stdout.write("Operator key (hidden) ");
+    let key: string;
+    try {
+      key = await terminal.question("");
+    } finally {
+      terminal.close();
+      process.stdout.write("\n");
+    }
+    if (!/^[a-f0-9]{64}$/.test(key)) throw Error();
+    const send = async (selection = "") => {
+      const method = selection ? "POST" : "GET";
+      const proof = createHmac("sha256", Buffer.from(key, "hex"))
+        .update([nonce, method, path, "cli", selection].join("\n"))
+        .digest("hex");
+      const response = await fetch(origin + path, {
+        redirect: "error",
+        signal: AbortSignal.timeout(135000),
+        method,
+        headers: {
+          origin,
+          "x-control": nonce,
+          "x-protocol": "1",
+          "x-source": "cli",
+          "x-operator-proof": proof,
+          ...(selection ? { "x-selection": selection } : {}),
+        },
+      });
+      const view = await response.json();
+      if (
+        !response.ok ||
+        view.protocol !== 1 ||
+        view.releaseAuthorized !== false
+      )
+        throw Error();
+      return view;
+    };
+    const view = await send();
+    if (receipt) {
+      if (view.receipt?.id !== target || !view.historical) throw Error();
+      console.log(JSON.stringify(view, null, 2));
+      return 0;
+    }
+    if (
+      !view.offer ||
+      view.offer.pr !== Number(link!.selector.split("/").at(-1)) ||
+      !["ready", "confirm-ready", "operator-squash", "confirm-squash"].includes(
+        view.offer.action,
+      ) ||
+      !view.id ||
+      !view.selection ||
+      !Number.isSafeInteger(view.expires)
+    )
+      throw Error();
+    const prompt =
+      view.offer.action === "ready"
+        ? "Authorize manual readiness"
+        : view.offer.action === "confirm-ready"
+          ? "Confirm observed operator readiness"
+          : view.offer.action === "operator-squash"
+            ? "Authorize manual squash"
+            : "Confirm observed operator squash";
+    console.log(
+      JSON.stringify(
+        {
+          target,
+          release: view.release,
+          installedCommit: view.commit,
+          request: view.id,
+          expires: new Date(view.expires).toISOString(),
+          candidate: view.offer,
+        },
+        null,
+        2,
+      ),
+    );
+    if (
+      !(await confirm(
+        prompt + " for this exact revision? No GitHub write or release. [y/N] ",
+      ))
+    )
+      return 0;
+    if (Date.now() >= view.expires) throw Error();
+    request = view.id;
+    const result = await send(view.selection);
+    if (
+      result.receipt?.id !== request ||
+      result.receipt?.version !== view.offer.version
+    )
+      throw Error();
+    console.log(JSON.stringify(result, null, 2));
+    if (result.historical)
+      console.log(
+        "Historical receipt only. Inspect current state before acting.",
+      );
+    else if (
+      ["awaiting-readiness", "awaiting-operator"].includes(result.result)
+    )
+      console.log(
+        "Wait until the next second. Recheck the exact PR and main, then perform only the authorized GitHub action before expiry. Use --match-head-commit for squash. Inspect again to confirm.",
+      );
+    return 0;
+  } catch {
+    console.error(
+      request
+        ? "Outcome unknown. Inspect with decision " +
+            request +
+            " --protected. Do not repeat a remote action."
+        : "Protected control unavailable. Inspect the installed supervisor, qualification and GitHub evidence.",
     );
     return 1;
   }

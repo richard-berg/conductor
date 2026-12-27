@@ -46,6 +46,7 @@ export type Entry = {
     publisher: string;
     receipt: string;
     evidence: string;
+    manual?: { node: string; expires: number; updated: number };
   };
 };
 export function entry(q: Queue, project: string): Entry | undefined {
@@ -180,7 +181,13 @@ export function reserveIntegration(q: Queue, e: Entry, allowed: () => boolean) {
     );
   });
 }
-function complete(q: Queue, e: Entry, sha: string, api: Endpoint) {
+function complete(
+  q: Queue,
+  e: Entry,
+  sha: string,
+  api: Endpoint,
+  confirm?: (entry: Entry, sha: string) => void,
+) {
   // A squash object can exist without being on the target. Accept a later
   // tip only if it still contains the result, including after a lost reply.
   const result = api<{ merge_base_commit: { sha: string } }>(
@@ -189,6 +196,9 @@ function complete(q: Queue, e: Entry, sha: string, api: Endpoint) {
   if (result.merge_base_commit.sha !== sha)
     throw Error("Queue result missing on target");
   q.tx(() => {
+    if (e.handoff?.manual && !confirm)
+      throw Error("Explicit squash observation required");
+    confirm?.(e, sha);
     if (
       !q.db
         .prepare(
@@ -221,6 +231,8 @@ function complete(q: Queue, e: Entry, sha: string, api: Endpoint) {
 }
 type Remote = Pull & {
   merge_commit_sha: string;
+  merged_at?: string;
+  auto_merge?: unknown;
   merged_by?: { id: number; login: string; type: string };
   head: { repo: { id: number } };
   base: { repo: { id: number } };
@@ -358,9 +370,18 @@ export function integrate(
   complete(q, e, sha, api);
 }
 
-export function reconcileEntry(q: Queue, project: string, api: Endpoint) {
+export function reconcileEntry(
+  q: Queue,
+  project: string,
+  api: Endpoint,
+  confirm?: (entry: Entry, sha: string) => void,
+) {
   const e = entry(q, project);
   if (!e) return;
+  // Installed manual handoffs have an explicit observation request. A
+  // background sweep must never consume it or poll through changed evidence.
+  if (e.handoff?.manual && !confirm) return;
+  if (confirm && !e.handoff?.manual) throw Error("Expected manual reservation");
   if (
     project !== e.project ||
     (project === "conductor" && (!e.handoff || e.mode !== "managed"))
@@ -411,6 +432,20 @@ export function reconcileEntry(q: Queue, project: string, api: Endpoint) {
                   " immediately and withdraw any pending queue entry. Withdrawal is unconfirmed.",
           );
       });
+  }
+  if (e.handoff?.manual) {
+    const at = Date.parse(p.merged_at ?? "");
+    if (
+      p.node_id !== e.handoff.manual.node ||
+      p.auto_merge != null ||
+      p.merged !== true ||
+      p.state !== "closed" ||
+      !Number.isSafeInteger(at) ||
+      at <= e.at ||
+      at >= e.handoff.manual.expires ||
+      at > Date.now()
+    )
+      throw Error("Missing timely authenticated operator squash");
   }
   if (e.mode === "native") {
     if (p.merged && p.state === "closed" && p.merge_commit_sha) {
@@ -493,7 +528,7 @@ export function reconcileEntry(q: Queue, project: string, api: Endpoint) {
     commit.parents[0]?.sha !== e.base
   )
     throw Error("Merged result changed. Inspect tree and parent");
-  complete(q, e, p.merge_commit_sha, api);
+  complete(q, e, p.merge_commit_sha, api, confirm);
   return p.merge_commit_sha;
 }
 

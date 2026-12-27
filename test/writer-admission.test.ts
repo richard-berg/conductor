@@ -1064,6 +1064,13 @@ test(
       const headers = { "x-control": token };
       assert.equal((await fetch(url + "/state", { headers })).status, 200);
       assert.equal((await state()).version, first);
+      // Both handlers belong to the same selected supervisor. Serving the
+      // operator page does not authorize any protected operation.
+      assert.equal((await fetch(url + "/protected")).status, 200);
+      assert.equal(
+        (await fetch(url + "/api/v1/protected/preview")).status,
+        403,
+      );
       // A client that never completes its headers cannot block handoff.
       socket.on("error", () => {});
       socket.connect(port, "127.0.0.1");
