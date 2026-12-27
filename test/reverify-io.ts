@@ -71,8 +71,13 @@ child.execFileSync = ((cmd: string, args: string[], options: object) => {
       if (change === "engine-stop") Atomics.add(gate, 3, 4);
       return "";
     }
-    if (args[0] === "exec" && args[4] === "sha256sum")
-      return createHash("sha256").update("corrected\n").digest("hex");
+    if (args[0] === "exec" && args[4] === "sha256sum") {
+      const hash = createHash("sha256").update("corrected\n").digest("hex");
+      return args
+        .slice(7)
+        .map((file) => hash + " *" + file + "\n")
+        .join("");
+    }
   }
   throw Error("Unexpected external operation");
 }) as typeof child.execFileSync;
