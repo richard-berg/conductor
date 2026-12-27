@@ -7,6 +7,7 @@ import { operator } from "./identity.ts";
 import { github, type Endpoint, type Check } from "./publisher.ts";
 
 export type RetestPolicy = { operatorUpdates: boolean; managed: boolean };
+const uncertainRefresh = "Inspect uncertain refresh or missing checks";
 type Repo = { id: number; full_name: string };
 type Pull = {
   changed_files: number;
@@ -87,6 +88,11 @@ export function retest(
   init(q);
   const priorStatus = q.db.prepare(
     "SELECT status FROM retests WHERE project=? AND pr=? AND incident=? AND head=? AND tip=?",
+  );
+  // A rerun can match a different incident without resolving the prior PUT.
+  const unresolved = q.db.prepare(
+    `SELECT 1 FROM retests WHERE project=? AND pr=? AND head=?
+ AND (status='submitted' OR (tip=? AND status=?))`,
   );
   const same = (repo: Repo) =>
     repo?.id === t.repositoryId && repo.full_name === t.repo;
@@ -231,18 +237,13 @@ export function retest(
     }
     if (pending) {
       if (now - Number(pending.updated) > 30 * 60000)
-        save("Inspect uncertain refresh or missing checks", true);
+        save(uncertainRefresh, true);
       continue;
     }
     if (writes >= 2) continue;
-    if (
-      q.db
-        .prepare(
-          "SELECT 1 FROM retests WHERE project=? AND pr=? AND head=? AND status='submitted'",
-        )
-        .get(project, pr, head)
-    )
-      continue;
+    const refreshBlocked = () =>
+      unresolved.get(project, pr, head, tip, uncertainRefresh);
+    if (refreshBlocked()) continue;
     const live = api<Pull>("pulls/" + pr);
     if (
       live.state !== "open" ||
@@ -349,6 +350,7 @@ export function retest(
         !q.paused(project) &&
         health(q, t)?.status === "green" &&
         health(q, t)?.tip === tip &&
+        !refreshBlocked() &&
         !q.db
           .prepare("SELECT 1 FROM deliveries WHERE project=? AND pr=?")
           .get(project, pr) &&

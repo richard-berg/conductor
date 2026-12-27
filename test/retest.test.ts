@@ -65,6 +65,7 @@ function fixture(t: TestContext) {
     event: "pull_request",
     workflow_id: target.workflow,
     run_attempt: 1,
+    failedJob: "test",
     status: "completed",
     conclusion: "failure",
     pull_requests: [
@@ -115,8 +116,8 @@ function fixture(t: TestContext) {
         name,
         head_sha: r.head_sha,
         run_id: id,
-        run_attempt: 1,
-        conclusion: id < 20 && name === "test" ? "failure" : "success",
+        run_attempt: r.run_attempt,
+        conclusion: id < 20 && name === r.failedJob ? "failure" : "success",
       }));
       return { jobs, total_count: jobs.length } as T;
     }
@@ -353,6 +354,32 @@ test("an uncertain refresh cannot retry through an older or newer identical inci
   assert.deepEqual(statuses(), held);
   record(bad, 14, { test: signal });
   record(tip, 15, {});
+  poll();
+  assert.equal(s.effects.length, 1);
+  assert.deepEqual(statuses(), held);
+});
+
+test("an uncertain refresh still holds when a rerun matches a different incident", (t) => {
+  const { s, project, bad, tip, signal, record, poll, pulls, runs } =
+    fixture(t);
+  pulls.splice(1);
+  record("a".repeat(40), 10, { fixtures: signal });
+  record(bad, 11, { fixtures: signal, test: signal });
+  record(tip, 12, {});
+  poll();
+  const statuses = () =>
+    results(s.q, project).map((r) => [r.incident, r.status]);
+  assert.deepEqual(statuses(), [[11, "submitted"]]);
+  s.advance(31 * 60000);
+  record(tip, 12, {});
+  poll();
+  const held = [[11, "Inspect uncertain refresh or missing checks"]];
+  assert.deepEqual(statuses(), held);
+
+  s.restart();
+  const run = runs.find((r) => r.id === 1)!;
+  run.run_attempt++;
+  run.failedJob = "fixtures";
   poll();
   assert.equal(s.effects.length, 1);
   assert.deepEqual(statuses(), held);
