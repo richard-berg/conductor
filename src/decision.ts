@@ -374,6 +374,15 @@ function project(
       block("feedback", "operator", "Reconcile outstanding feedback.", [
         "merge",
       ]);
+    if(input.directed){
+      const receipt=input.directed;
+      if(stage==="held" && receipt.reason)
+        block("directed-hold","operator",String(receipt.reason),execution);
+      block("draft-only","operator",
+        receipt.stopForReview ? "Stop for operator review on the draft. Readiness, merge and release remain separate." :
+          "Only the draft and CI are authorized. Review the candidate before any further delivery.",
+        ["publishIssue","ready","merge","external","release","extendBudget"]);
+    }
     if (input.local)
       block(
         "private",
@@ -500,6 +509,7 @@ function recommend(blockers: Blocker[], operations: Assessment[]) {
     blockers.find((b) => b.id.startsWith("question:")) ??
     blockers.find((b) => b.owner === "external approver") ??
     blockers.find((b) => b.id === "image") ??
+    blockers.find((b) => b.id === "directed-hold") ??
     blockers.find((b) => b.id === "in-flight") ??
     blockers.find((b) => b.id === "feedback") ??
     (assessment && { owner: "supervisor", resolution: assessment.next }) ??
