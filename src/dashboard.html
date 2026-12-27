@@ -567,6 +567,7 @@
       <strong class="brand"><i></i>Conductor</strong>
       <a href="/inbox">Inbox</a>
       <a href="/new-work">New work</a>
+      <a href="/assignments">Assignment controls</a>
       <a href="/">Throughput &amp; queueing</a>
       <a href="/projects">Project status</a>
       <a href="/activity">Token activity</a>
@@ -1192,7 +1193,7 @@
       return selected;
     }
 
-    let lastControl=0;
+    let lastControl = 0;
     function renderProjectControls(s) {
       $("controls").replaceChildren(
         ...s.projects.map((p) => {
@@ -1208,7 +1209,9 @@
                 p.autonomy,
                 "Maintenance " + (p.maintenance ?? "off"),
                 "Automatic delivery " + (p.automaticDelivery ? "on" : "off"),
-              ].filter(Boolean).join(" · "),
+              ]
+                .filter(Boolean)
+                .join(" · "),
             ),
           );
           if (s.readOnly || p.mode === "observe") return group;
@@ -1216,36 +1219,62 @@
           let b = el("button", a, p.paused ? "pause" : "");
           b.onclick = async () => {
             b.disabled = true;
-            const call=++lastControl;
+            const call = ++lastControl;
             const note = $("projectReceipt");
             const request = p.control;
-            if (request?.protocol !== 1 || request.action !== a || request.project !== p.name || !/^[a-f0-9]{64}$/.test(request.id)) {
-              note.textContent = "Project status changed. Refresh before acting.";
+            if (
+              request?.protocol !== 1 ||
+              request.action !== a ||
+              request.project !== p.name ||
+              !/^[a-f0-9]{64}$/.test(request.id)
+            ) {
+              note.textContent =
+                "Project status changed. Refresh before acting.";
               return;
             }
-            const link=el("a","Receipt "+request.id.slice(0,10));
-            link.href="/receipts/"+request.id;
-            note.replaceChildren("Recording "+a+" for "+p.name+"… ",link);
+            const link = el("a", "Receipt " + request.id.slice(0, 10));
+            link.href = "/receipts/" + request.id;
+            note.replaceChildren(
+              "Recording " + a + " for " + p.name + "… ",
+              link,
+            );
             try {
               const response = await fetch("/" + a + "/" + p.name, {
                 method: "POST",
-                headers: { "x-control": "NONCE_VALUE", "x-request": request.id },
+                headers: {
+                  "x-control": "NONCE_VALUE",
+                  "x-request": request.id,
+                },
                 signal: AbortSignal.timeout(1800),
               });
-              if(call!==lastControl)return;
-              if(response.status===409||response.status===403){
-                note.textContent="Project request refused. Reload to check the current status.";
+              if (call !== lastControl) return;
+              if (response.status === 409 || response.status === 403) {
+                note.textContent =
+                  "Project request refused. Reload to check the current status.";
                 return;
               }
-              if(!response.ok) throw Error();
-              const result=await response.json();
-              if(call!==lastControl)return;
-              if(result.id!==request.id || result.release!==request.release || result.project!==p.name || result.action!==a ||result.protocol!==1) throw Error();
-              note.replaceChildren(p.name+" · "+a+" recorded by "+result.release+" · ",link);
+              if (!response.ok) throw Error();
+              const result = await response.json();
+              if (call !== lastControl) return;
+              if (
+                result.id !== request.id ||
+                result.release !== request.release ||
+                result.project !== p.name ||
+                result.action !== a ||
+                result.protocol !== 1
+              )
+                throw Error();
+              note.replaceChildren(
+                p.name + " · " + a + " recorded by " + result.release + " · ",
+                link,
+              );
               load();
             } catch {
-              if(call!==lastControl)return;
-              note.replaceChildren("Outcome unknown. Check the project and this receipt before retrying. ",link);
+              if (call !== lastControl) return;
+              note.replaceChildren(
+                "Outcome unknown. Check the project and this receipt before retrying. ",
+                link,
+              );
             }
           };
           b.setAttribute("aria-label", a + " " + p.name);
@@ -1420,7 +1449,9 @@
       // Select none can only hide projects that have a checkbox.
       if (
         Array.isArray(issues) &&
-        issues.some((r) => typeof r?.project === "string" && !names.has(r.project))
+        issues.some(
+          (r) => typeof r?.project === "string" && !names.has(r.project),
+        )
       )
         throw Error();
     }
