@@ -135,13 +135,16 @@ export function qualityContext(q: Queue, t: Task) {
       .join("\n"),
   ].join("\n");
 }
-export function finishPanel(q: Queue, t: Task, passed: boolean) {
+export function finishPanel(
+  q: Queue,
+  t: Task,
+  passed: boolean,
+  dir = reports(t.id),
+) {
   if (!t.specialist) return;
   if (passed) {
-    const report = readFileSync(join(reports(t.id), "result.md"), "utf8");
-    const answer = JSON.parse(
-      readFileSync(join(reports(t.id), "answer.json"), "utf8"),
-    );
+    const report = readFileSync(join(dir, "result.md"), "utf8");
+    const answer = JSON.parse(readFileSync(join(dir, "answer.json"), "utf8"));
     const fix = concreteFinding(t, answer);
     storeInput(q, subject(q, t), t, answer);
     const audit =

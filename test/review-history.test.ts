@@ -6,12 +6,18 @@ import type { Queue } from "../src/state.ts";
 import type { Task } from "../src/policy.ts";
 import {
   qualityContext,
+  finishPanel,
   schedulePanel,
   resolvePanel,
   finishReview,
   holdReview,
 } from "../src/quality.ts";
-import { onOutcome, flow, repair } from "../src/delivery.ts";
+import {
+  onOutcome,
+  flow,
+  repair,
+  registerBuildReview,
+} from "../src/delivery.ts";
 import { digest } from "../src/publisher.ts";
 import {
   reviewInput,
@@ -23,7 +29,11 @@ import {
   finalPlan,
   type Answer,
 } from "../src/review-history.ts";
-import { readFileSync } from "node:fs";
+
+import { admit, assignment } from "../src/pilot.ts";
+
+import { accept } from "../src/response.ts";
+import { mkdirSync, writeFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 const build: Task = {
@@ -206,7 +216,7 @@ function panelResult(q: Queue, b: Task, answer: Answer, attempt = 0) {
 function finish(
   q: Queue,
   b: Task,
-  answer: Answer,
+  answer: Answer & Pick<import("../src/delivery.ts").Decision, "publication">,
   archive: () => string = () => {
     throw Error("Unexpected retry");
   },
@@ -386,5 +396,164 @@ test("a final review cannot skip required specialist evidence", (ctx) => {
   assert.throws(
     () => reviewHistory(s.q, build, false, () => nextPatch),
     /changed/,
+  );
+});
+
+test("directed #31 rehearsal preserves human control across a disputed fix and restart", (ctx) => {
+  const s = scenario(ctx);
+  const b = assignment(
+    {
+      number: 31,
+      state: "OPEN",
+      author: { login: "richard-berg" },
+      editor: null,
+      lastEditedAt: null,
+      title: "Keep worker profiles visible",
+      body: "Keep profiles visible and current across two to three to two jobs. Include a bidirectional test.",
+      labels: { nodes: [], totalCount: 0 },
+      assignees: { totalCount: 0 },
+      closedByPullRequestsReferences: { totalCount: 0 },
+    },
+    build.base,
+  );
+  assert.throws(() => s.q.add(b), /pilot/i);
+  admit(s.q, b, "operator");
+  const blocker = {
+    ...problem,
+    id: "profiles-transition",
+    kind: "verification" as const,
+    evidence:
+      "The regression test ends at three jobs. It misses the return to two.",
+    impact:
+      "A missing status update after the third job finishes goes undetected.",
+    resolution:
+      "Check both visibility and current worker status after returning to two jobs.",
+  };
+  const fixed = {
+    id: blocker.id,
+    evidence:
+      "The two-to-three-to-two test now asserts each visible status and fails with stale statuses.",
+  };
+  const followUp = {
+    ...optional,
+    id: "profile-order",
+    evidence:
+      "Profile order changes between polls while the same profiles and statuses remain visible.",
+    impact: "The operator may need to scan the list again.",
+    resolution: "Consider retaining the order of profiles on refresh.",
+  };
+  function panels(task: Task, bytes: string, revised: boolean) {
+    s.q.recordLocal(task, "scripted verification");
+    registerBuildReview(s.q, task, bytes, false);
+    const audits = s.q.db
+      .prepare(
+        "SELECT task FROM jobs WHERE json_extract(task,'$.subject')=? ORDER BY id",
+      )
+      .all(task.id);
+    assert.equal(audits.length, 2);
+    for (const row of audits) {
+      const audit: Task = JSON.parse(String(row.task));
+      assert.equal(audit.brief?.hash, b.brief?.hash);
+      const result =
+        audit.specialist === "architecture"
+          ? {
+              ...correction,
+              review: {
+                findings: [
+                  revised
+                    ? {
+                        ...blocker,
+                        evidence:
+                          "Reviewer disputes whether the final status assertion runs after the count changes.",
+                      }
+                    : blocker,
+                ],
+                resolved: [],
+              },
+            }
+          : revised
+            ? { ...clear, review: { findings: [followUp], resolved: [fixed] } }
+            : clear;
+      const dir = join(s.root, audit.id);
+      mkdirSync(dir);
+      writeFileSync(
+        join(dir, "answer.json"),
+        JSON.stringify({
+          ...result,
+          edits: [],
+          findings: [],
+          publication: null,
+          incidental: [],
+          report: result.review.findings.length
+            ? result.review.findings
+                .map((f) => f.evidence + " " + f.resolution)
+                .join("\n")
+            : "Checked the current profiles and independent verification evidence.",
+        }),
+      );
+      accept(audit, dir, dir);
+      s.q.recordLocal(audit, "scripted audit");
+      s.q.tx(() => finishPanel(s.q, audit, true, dir));
+      s.restart();
+    }
+  }
+  panels(b, patch, false);
+  const f = flow(s.q, b)!;
+  assert.equal(f.stage, "repair");
+  assert.equal(f.attempt, 0);
+  repair(s.q, b, f, f.feedback!, patch);
+  const next: Task = JSON.parse(
+    String(
+      s.q.db.prepare("SELECT task FROM jobs JOIN deliveries ON job=id").get()!
+        .task,
+    ),
+  );
+  panels(next, nextPatch, true);
+  const decision = history(s.q, b.id).at(-1)!.decision;
+  assert.equal(decision.action, "adjudicate");
+  assert.equal(decision.reason, "conflicting findings");
+  assert.match(
+    reviewHistory(s.q, next, true, (t) => (t.id === b.id ? patch : nextPatch)),
+    /profiles-transition/,
+  );
+  const approval = finish(s.q, next, {
+    ...approve,
+    publication: {
+      title: "Keep worker status visible during dashboard refresh",
+      summary:
+        "Worker profiles remain readable as the active job count crosses the previous threshold.",
+      verification:
+        "The scripted test checks profile visibility and updated statuses in both directions.",
+    },
+    review: {
+      findings: [followUp],
+      resolved: [
+        {
+          id: blocker.id,
+          evidence:
+            "Independent inspection confirms both transitions wait for the new status and assert the visible rows.",
+        },
+      ],
+    },
+  });
+  assert.equal(approval.phase, "adjudication");
+  s.restart();
+  const status = admit(s.q, b, "operator");
+  assert.equal(status.id, next.id);
+  assert.equal(status.attempt, 1);
+  assert.equal(status.stage, "local");
+  assert.equal(status.digest, digest(nextPatch));
+  assert.equal(flow(s.q, next)!.pr, null);
+  assert.equal(
+    s.q.db
+      .prepare("SELECT value FROM controls WHERE name=?")
+      .get("human:" + b.id)?.value,
+    "required",
+  );
+  assert.equal(summary(s.q, Date.now(), 0).reviews.followUps, 1);
+  assert.equal(
+    s.q.db.prepare("SELECT count(*) n FROM jobs WHERE status='queued'").get()!
+      .n,
+    0,
   );
 });
