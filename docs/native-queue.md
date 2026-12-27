@@ -3,7 +3,7 @@
 On December 26, 2026 all six registrations resolved to personal accounts
 and none of the target rules included a merge queue. Beancount Household,
 Cantori Attendance, Honest Onions, Monday to Azure and Tactus use managed
-integration on main. Conductor is directed with no publisher route.
+integration on main. Conductor is directed and its dashboard pilot has no PR publication route.
 [GitHub eligibility and setup](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue)
 require organization ownership. Treat a transfer as a separate operator
 decision. The current owner and publisher installation are pinned.

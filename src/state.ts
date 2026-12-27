@@ -1,5 +1,5 @@
 import { isolatedEngine, autonomy, observer } from "./registry.ts";
-import { checkPilot, pilotProject } from "./pilot-scope.ts";
+import { checkPilot, isConductorReport, pilotProject } from "./pilot-scope.ts";
 import { discoveryAllowed, maintenanceBlock } from "./scope.ts";
 import { rankQueue } from "./ranking.ts";
 import { capacityOrder } from "./capacity.ts";
@@ -635,7 +635,7 @@ export class Queue {
         if (
           !discoveryAllowed(t.project, t.work) ||
           (autonomy(t.project) === "directed" &&
-            ((t.planning && !t.proposal) ||
+            ((t.planning && !t.proposal && !isConductorReport(t)) ||
               /^(?:watch|contract|board)-/.test(t.id))) ||
           this.paused(t.project)
         )

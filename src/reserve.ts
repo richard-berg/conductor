@@ -1,3 +1,8 @@
+import {
+  conductorReport,
+  isConductorReport,
+  pilotProject,
+} from "./pilot-scope.ts";
 import { spec, projectNames, autonomy, maintenance } from "./registry.ts";
 import { benefitPrompt, priorGuidance, recordFinding } from "./benefit.ts";
 import { workLabel } from "./work-label.ts";
@@ -62,7 +67,7 @@ export function acceptReserve(
     (!productOnly && !t.id.startsWith("reserve-")) ||
     maintenanceBlock(t) ||
     q.paused(project) ||
-    level === "directed" ||
+    (level === "directed" && !isConductorReport(t)) ||
     boardActive(q, project)
   )
     return 0;
@@ -219,6 +224,18 @@ export function replenish(q: Queue, now = Date.now()) {
         q.event(project, "Reserve awaiting validation or scope review");
         continue;
       }
+      const enqueue = (task: Task) =>
+        q.tx(() => {
+          if (
+            (nextReserve(q, project) ?? Infinity) <= now &&
+            backlog(q) < queueTarget(q) * 0.75
+          )
+            q.add(task);
+        });
+      if (project === pilotProject) {
+        enqueue(conductorReport(base, now.toString(36)));
+        continue;
+      }
       const productOnly = maintenance(project) === "off";
       const id =
         (productOnly ? "product-plan-" : "reserve-") +
@@ -280,13 +297,7 @@ export function replenish(q: Queue, now = Date.now()) {
           "\nPlanning context " +
           JSON.stringify(recent ?? {}),
       };
-      q.tx(() => {
-        if (
-          (nextReserve(q, project) ?? Infinity) <= now &&
-          backlog(q) < queueTarget(q) * 0.75
-        )
-          q.add(task);
-      });
+      enqueue(task);
     } catch {
       q.event(project, "Cannot confirm reserve inputs");
     }

@@ -259,8 +259,9 @@ prior initiatives. No current project opts into this level.
 
 The optional `maintenance` field in each project registration defaults to
 `off`, including registrations created before the switch. The registry
-rejects unknown values. Observation mode and directed autonomy each force
-the effective level to `off`. Project pauses and the global stop still
+rejects unknown values. Observation mode forces the effective level to
+`off`. Directed projects also stay off except for Conductor's explicit
+`report` opt-in described below. Project pauses and the global stop still
 apply. The dashboard shows maintenance alongside autonomy and automatic delivery.
 
 | Setting | Background discovery | Unsolicited fixes |
@@ -280,6 +281,17 @@ allows only reconciliation against the App's exact issue title and body.
 Inspect an unresolved filing in GitHub before intervention. No Ready label
 or board assignment is added.
 
+**Directed Conductor reporting**
+
+Conductor can run a fixed read-only scan of pinned source and tests on
+spare capacity. It excludes private pilot briefs and review history.
+Only a completed scan can supply public findings for the supervisor's
+repository. The host rechecks the current opt-in before filing. The
+dashboard pilot still requires an explicit assignment. Neither a filing
+nor a Ready label authorizes a Conductor build.
+
+**Managed and autonomous projects**
+
 In `automatic`, a confirmed, unchanged App issue can start a maintenance
 build when intake is enabled, dependencies are closed, no conflicting PR
 exists and the project passes normal validation. To approve an App issue as
@@ -290,8 +302,8 @@ labels, edits and incomplete evidence stop this path. An untouched queued
 build can gain approved priority without a duplicate assignment. Prior
 execution and explicit holds require separate reconciliation.
 
-Leave registrations unset until the operator
-chooses a level for each project in [#26](https://github.com/richard-berg/conductor/issues/26).
+Record project choices in [#26](https://github.com/richard-berg/conductor/issues/26).
+Leave unanswered registrations unset.
 
 Approved board work, explicit goals and their verification, review and
 repair continue with maintenance off. Autonomous projects can still plan new
@@ -308,8 +320,8 @@ issue evidence and stay held even after a later opt-in.
 Run `node src/maintenance-rollout.ts` in the proposed release worktree.
 Compare its validated matrix with #26. Pending means there is no recorded
 configuration choice. Confirm each explicit setting against the operator's
-decision and review the registration diff. Directed and observation-only
-projects stay outside this rollout.
+decision and review the registration diff. Verify that Conductor stays
+directed even when reporting and automatic delivery are enabled.
 
 After an authorized deployment, run
 `node src/maintenance-rollout.ts --live (git rev-parse HEAD)` in the clean
