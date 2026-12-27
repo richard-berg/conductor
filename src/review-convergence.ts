@@ -1,4 +1,4 @@
-// Offline comparison only. Inputs are host-assembled observations for one
+// Pure decision policy. Inputs are host-assembled observations for one
 // pinned objective. Nothing here schedules work, grants authority or approves CI.
 import { isDeepStrictEqual } from "node:util";
 import type { Role } from "./risk.ts";
@@ -24,9 +24,9 @@ export type Observation = {
   resolution: string;
 };
 
-type Proof = { id: string; evidence: string };
+export type Proof = { id: string; evidence: string };
 export type PanelReport = {
-  role: Role;
+  role: Role | "review";
   revision: string;
   veto?: string;
   findings: Observation[];
@@ -42,7 +42,7 @@ export type ReviewRound = {
 
 type Disposition =
   "block" | "safety" | "follow-up" | "advice" | "dismiss" | "incomplete";
-function classify(f: Observation): Disposition {
+export function classify(f: Observation): Disposition {
   if (
     typeof f.id !== "string" ||
     !/^[a-z][a-z0-9-]{0,63}$/.test(f.id) ||
@@ -78,7 +78,7 @@ function classify(f: Observation): Disposition {
 }
 
 type Action = "repair" | "adjudicate" | "held" | "final-review";
-type Decision = {
+export type Decision = {
   revision: string;
   action: Action;
   reason: string;
@@ -88,8 +88,8 @@ type Decision = {
   dismissed: Proof[];
 };
 
-function evaluate(
-  required: readonly Role[],
+export function evaluate(
+  required: readonly PanelReport["role"][],
   round: ReviewRound,
   open: string[],
   closed: Set<string>,
@@ -184,7 +184,7 @@ function evaluate(
 // retries. Rebuild state from committed panels without reissuing their actions.
 // No more writer rounds after a hold, adjudication request or panel clearance.
 export function replayReview(
-  required: readonly Role[],
+  required: readonly PanelReport["role"][],
   rounds: readonly ReviewRound[],
   committed: readonly ReviewRound[] = [],
 ) {

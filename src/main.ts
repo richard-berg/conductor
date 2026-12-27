@@ -40,6 +40,9 @@ import {
   unlinkSync,
   statSync,
 } from "node:fs";
+import { finalPlan, reviewRecords } from "./review-history.ts";
+import { WorkerBlocker } from "./response.ts";
+import { finishReview, holdReview } from "./quality.ts";
 import { basename, join } from "node:path";
 import {
   lanes,
@@ -124,7 +127,8 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
     after: Meter | undefined;
   let evidence = "",
     patch = "",
-    decision: Decision | undefined;
+    decision: Decision | undefined,
+    plan: ReturnType<typeof finalPlan> | undefined;
   let phase = "checkout",
     launched = false;
   const conflicts = conflictFiles(db, t.id);
@@ -246,7 +250,8 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
         decision = JSON.parse(
           readFileSync(join(reports(t.id), "answer.json"), "utf8"),
         ) as Decision;
-        outcome = decision.verdict === "approve" ? "ready" : "held";
+        plan = finalPlan(db, t, decision);
+        outcome = plan.status;
       }
     }
     if (
@@ -282,6 +287,7 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
           );
         else if (t.planning) planned(db, t);
         finishPanel(db, t, true);
+        if (plan && decision && finishReview(db, t, decision, plan)) return;
         onOutcome(db, t, outcome, patch, decision, active);
         if (pending) {
           db.db
@@ -341,6 +347,13 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
       after,
       Date.now(),
       () => {
+        if (
+          e instanceof WorkerBlocker &&
+          (t.specialist || t.kind === "review")
+        ) {
+          holdReview(db, (t.subject ?? t.parent)!, "Explicit reviewer veto");
+          return;
+        }
         if (t.planning && t.id.startsWith("scope-")) finishExtension(db, t, "");
         if (
           conflicts &&
@@ -772,6 +785,10 @@ async function main() {
     console.log(await tick());
     return;
   }
+  if (command === "review-history" && arg) {
+    console.log(JSON.stringify(reviewRecords(db, arg), null, 2));
+    return;
+  }
   if (command === "outcome" && arg) {
     const minutes = Number(process.argv[4]),
       defects = Number(process.argv[5]);
@@ -938,7 +955,7 @@ async function main() {
     return;
   }
   throw Error(
-    "Use pilot ISSUE [--scheduled], resume-board BUILD_ID REVIEWED_MAIN_SHA, authorize-repair BUILD_ID PATCH_SHA256 --effort max, approve-pr BUILD_ID PATCH_SHA256, status, report, meters, handoffs, strategize [PROJECT], goal FILE, reconcile JOB, inbox [all | ack ID], delivery on|off, check-project [PROJECT], recheck-ci PROJECT PR... [--resume], check-github, check-routes [--all], connect-all [--resume], connect LANE, disable LANE, once LANE JOB, scan, plan, board-builds on|off, add FILE [--deliver | --reviewed-manifest], recover-patches FILE [--deliver], reverify JOB, tick, cycle, stop or resume",
+    "Use pilot ISSUE [--scheduled], resume-board BUILD_ID REVIEWED_MAIN_SHA, authorize-repair BUILD_ID PATCH_SHA256 --effort max, approve-pr BUILD_ID PATCH_SHA256, status, report, review-history ROOT, meters, handoffs, strategize [PROJECT], goal FILE, reconcile JOB, inbox [all | ack ID], delivery on|off, check-project [PROJECT], recheck-ci PROJECT PR... [--resume], check-github, check-routes [--all], connect-all [--resume], connect LANE, disable LANE, once LANE JOB, scan, plan, board-builds on|off, add FILE [--deliver | --reviewed-manifest], recover-patches FILE [--deliver], reverify JOB, tick, cycle, stop or resume",
   );
 }
 try {
