@@ -38,7 +38,8 @@ function New-ReleaseArchive($folder, $commit, $isolated, $toolsCommit) {
     foreach ($project in Get-ChildItem -LiteralPath "$folder/projects" -Filter '*.json') {
       foreach ($guide in (Get-Content -Raw -LiteralPath $project.FullName | ConvertFrom-Json).guidance) {
         if (!$guide.scoped) {continue}
-        if ($guide.scoped -cnotmatch '^[a-z0-9-]+\.md$') {throw 'Invalid local guide name'}
+        if ($guide.scoped -isnot [string] -or $guide.scoped -cnotmatch '\A[a-z0-9-]+\.md\z' -or
+            $guide.scopedSha256 -isnot [string] -or $guide.scopedSha256 -notmatch '\A[a-f0-9]{64}\z') {throw 'Invalid local guide name or digest'}
         if ($isolated) {
           $trusted = Get-Content -Raw -LiteralPath (Join-Path "$PSScriptRoot/projects" $project.Name) | ConvertFrom-Json
           if (!($trusted.guidance | Where-Object { $_.scoped -ceq $guide.scoped -and $_.scopedSha256 -ceq $guide.scopedSha256 })) {
@@ -53,8 +54,12 @@ function New-ReleaseArchive($folder, $commit, $isolated, $toolsCommit) {
   }finally{Pop-Location}
 }
 
-function Initialize-ReleaseLauncher($version) {
+function Initialize-ReleaseLauncher($version, $isolated) {
   $task=Get-ScheduledTask -TaskName $name
+  if ($isolated) {
+    if ($Install) {throw 'Install the trusted launcher separately before isolated selection'}
+    Assert-ManagedLauncher $task $pythonw $launcher $node $base
+  }
   $old=$task.Actions[0]
   $first=$old.WorkingDirectory -eq $homeTree
   if($task.Actions.Count -ne 1 -or ($old.WorkingDirectory -ne $base -and !$first)){throw 'Unexpected scheduled action'}

@@ -189,10 +189,12 @@ the configured database read-only. These checks still run under the operator's
 account, so only run reviewed code.
 
 For isolated validation, use a separate clean, independently trusted tools
-worktree and `./deploy.ps1 -ApprovedCommit SHA -ImageId sha256:DIGEST`.
-The operator approves both the exact current main commit and immutable
-image. Keep the candidate commit available in the trusted repository's
-object database. The exporter compares verification inputs with raw Git
+worktree and `./deploy.ps1 -ApprovedCommit SHA -ImageId sha256:DIGEST -StageOnly`.
+Follow the [independent approval and drain procedure](release-continuity.md)
+before staging or selecting an isolated release. The operator approves the
+exact tools revision, current main commit, immutable image, workflow attempt
+and permitted action outside the candidate. Keep the candidate commit
+available in the trusted repository's object database. The exporter compares verification inputs with raw Git
 blobs at the tools commit. Checkout line endings do not affect this check.
 Changed inputs require separate review. The ordinary operator deployment
 path still executes checkout-controlled validation on the host. Routine
@@ -308,7 +310,7 @@ keep dispatch paused and investigate a compatible release. Restoring an old
 queue can lose newer work or duplicate remote effects and requires separate
 operator reconciliation.
 
-Run `node --test test/release-selection.test.ts test/release-check.test.ts`
+Run `node --test test/release-selection.test.ts test/release-check.test.ts test/release-isolation.test.ts test/release-policy.test.ts`
 with PowerShell 7.4+ for the disposable checks. The selection test uses
 local Git repositories, synthetic release files and a private queue. It
 exercises the deployment lock, both main checks, inventory and validation,
@@ -316,12 +318,10 @@ stage-only mode, interruption on either side of pointer replacement and
 operator rollback. It compares job and integration rows and counts simulated
 launcher handoffs. Linux workers without PowerShell skip the selection test.
 
-Remaining work for [#22](https://github.com/richard-berg/conductor/issues/22)
-includes qualification of the isolated path and Windows task handoff,
-real supervisor drain and restart, live running SHA confirmation,
-cross-version state compatibility testing and proof against duplicate
-remote integrations. The fixture covers process interruption. Power loss
-and main movement after the final remote read remain outside its scope.
+See [release continuity](release-continuity.md) for the disposable
+qualification boundaries and remaining operator checks for
+[#22](https://github.com/richard-berg/conductor/issues/22). No test grants
+cutover, integration or release authority.
 
 ### Onboarding a project
 
