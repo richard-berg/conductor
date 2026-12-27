@@ -8,6 +8,7 @@ import { pilotProject } from "./pilot-scope.ts";
 import { projectNames, spec } from "./registry.ts";
 import { boardImpact, dependencyProblem, issueRestricted } from "./issues.ts";
 import { guidance } from "./operator-queue.ts";
+import { objectiveImpact } from "./ranking.ts";
 import {
   targetKey,
   type Evidence as PushEvidence,
@@ -739,6 +740,7 @@ async function snapshot(queue: Queue, context: Context, now: number) {
     const data = sources(q);
     const integrations = integrationObservations(q);
     const { graph, sources: blockers } = boardSources(q, now);
+    const counts = objectiveImpact(q, graph);
     const impactEnabled = q.impactScheduling;
     const represented = new Set<string>();
     function details(id: string) {
@@ -747,7 +749,7 @@ async function snapshot(queue: Queue, context: Context, now: number) {
       return [
         "Distinct downstream issues including indirect dependencies · " +
           [...downstream].sort().join(", "),
-        "Shared descendants count once per source. Counts across sources overlap. Immediate counts cover only fresh Ready items losing their last known dependency. Other gates still apply.",
+        "Shared descendants and issues with the same unambiguous objective binding count once per source. Other issues count separately. Counts across sources overlap. Immediate counts cover fresh Ready items losing their last known dependency. Other gates still apply.",
       ];
     }
     const task = q.db.prepare("SELECT task FROM jobs WHERE id=?");
@@ -828,6 +830,7 @@ async function snapshot(queue: Queue, context: Context, now: number) {
           ? dependencyWait
           : undefined);
       const linked = graph.entries.has(key) || graph.children.has(key);
+      const impactCounts = counts(key);
       if (v && !v.retired) represented.add(key);
       // A dependency wait must not replace a specific decision, veto,
       // pause or reconciliation instruction on an existing assignment.
@@ -867,10 +870,10 @@ async function snapshot(queue: Queue, context: Context, now: number) {
           date(data.jobs.get(id)?.updated) ??
           g.history.at(-1)?.at ??
           null,
-        immediate: linked ? (graph.immediate.get(key)?.size ?? 0) : null,
+        immediate: linked ? impactCounts.immediate : null,
         staleImpact: graph.stale.has(key),
         impact: linked
-          ? (graph.descendants.get(key)?.size ?? 0)
+          ? impactCounts.downstream
           : row.issue
             ? (impact.get(g.project, row.issue)?.downstream ?? null)
             : null,
@@ -879,6 +882,7 @@ async function snapshot(queue: Queue, context: Context, now: number) {
     for (const [key, source] of blockers) {
       if (represented.has(key)) continue;
       const item = graph.entries.get(key)!;
+      const impactCounts = counts(key);
       rows.push({
         id: "dependency:" + key,
         project: item.project,
@@ -902,8 +906,8 @@ async function snapshot(queue: Queue, context: Context, now: number) {
         since: null,
         history: [] as Evidence[],
         unread: 0,
-        impact: graph.descendants.get(key)?.size ?? 0,
-        immediate: graph.immediate.get(key)?.size ?? 0,
+        impact: impactCounts.downstream,
+        immediate: impactCounts.immediate,
         staleImpact: graph.stale.has(key),
         pr: null,
         observation: "",

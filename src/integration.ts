@@ -1,3 +1,4 @@
+import { assignmentBlocked, inspectionRequired } from "./assignment-gates.ts";
 import { requireClear } from "./denials.ts";
 import { queueProblem, type QueueRule } from "./queue-policy.ts";
 import { route, type Route, nativeState, enqueue } from "./native-queue.ts";
@@ -242,6 +243,8 @@ export function reserveIntegration(q: Queue, e: Entry, allowed: () => boolean) {
       throw Error("Queue ejected this revision. Inspect before a new review");
     if (
       !permitted ||
+      assignmentBlocked(q, e.root) ||
+      inspectionRequired(q, e.root) ||
       q.paused(e.project) ||
       !q.db
         .prepare(

@@ -113,6 +113,11 @@ export function extraRepair(q: Queue, t: Task, root: string, feedback: string) {
     .get("extra-repair:" + root);
   if (!grant) return false;
   const g = JSON.parse(String(grant.value));
+  if(g.directed) return !g.seed && t.project==="conductor" && !!t.brief &&
+    t.id===g.job && t.base===g.base && t.brief.hash===g.requirements &&
+    digest(feedback)===g.feedback && !!q.db.prepare(
+      "SELECT 1 FROM deliveries WHERE root=? AND job=? AND digest=? AND pr IS NULL AND head IS NULL AND tree IS NULL"
+    ).get(root,t.id,g.hash);
   return (
     !g.seed &&
     t.work === "issue" &&
