@@ -1174,6 +1174,7 @@ async function incidentQueue(permission: Authority) {
         return real;
       const source = `import * as m from "${real.url}";
         export const recoveryRoot = m.recoveryRoot;
+        export const managedRepair = m.managedRepair;
         export const blocked = (q,p,r,policy,now) =>
           m.blocked(q,p,r,policy ?? ${JSON.stringify(permission)},now);`;
       return {

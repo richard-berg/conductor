@@ -730,6 +730,13 @@ test("only a separately selected and eligible queued operator assignment gets re
   assert.equal(recoveryRoot(s.q, project), task.id);
   assert.equal(blocked(s.q, project, task.id, permission, s.now), true);
   assert.equal(blocked(s.q, project, task.id, selected, s.now), false);
+  // A selected goal keeps its ordinary ID. Removing its installation grant
+  // must still fence dispatch after restart.
+  assert.equal(
+    s.q.preview(s.now, true).find((item) => item.task.id === task.id)
+      ?.restriction,
+    "Waiting for current incident authority",
+  );
   assert.equal(blocked(s.q, project, ordinary.id, selected, s.now), true);
   assert.equal(s.q.status().length, 2);
   assert.deepEqual(

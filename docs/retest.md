@@ -57,7 +57,8 @@ covers the operator PR, a managed CI hold, existing fresh checks, a conflict,
 an unrelated failure and a fork. Managed replay qualification supplies the
 offline replay handoff and exercises revision recording through `finishSync`,
 then checks that review and human merge requirements survive reconciliation.
-The production rollout remains unchanged. Offline evidence cannot establish
+Production enrollment is disabled by default and requires a separate
+[local recovery policy](recovery-policy.md). Offline evidence cannot establish
 live event delivery or branch permissions.
 
 The API cannot pin the base atomically. A moving base invalidates the

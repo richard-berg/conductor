@@ -260,6 +260,8 @@ function beginPublication(
   q.tx(() => {
     assertPublicationAllowed(q, f);
     for (const op of operations) requireClear(q, f.project, f.root, op);
+    if (managedRepair(q, f.project, f.root) && blocked(q, f.project, f.root))
+      throw Error("Main repair permission changed");
     stage(q, f, "publishing");
   });
 }
@@ -938,6 +940,7 @@ export function repair(
         .run(t.id, f.digest, "extra-repair:" + f.root).changes
     )
       throw Error("Extra repair already consumed");
+    checkRepair(q, f.project, f.root, next.paths, patch);
     q.add(next, t.id, {
       previous: t.id,
       reason: "repair",
@@ -3024,7 +3027,14 @@ export function advance(
       active() &&
       !q.paused(f.project) &&
       !assignmentBlocked(q, f.root) &&
-      epoch === control(q, "assignment-latest:" + f.root);
+      epoch === control(q, "assignment-latest:" + f.root) &&
+      (!managedRepair(q, f.project, f.root) || !blocked(q, f.project, f.root));
+    if (
+      managedRepair(q, f.project, f.root) &&
+      !["publishing", "merging", "sync"].includes(f.stage) &&
+      !allowed()
+    )
+      continue;
     if (
       assignmentBlocked(q, f.root) &&
       !["publishing", "merging", "sync"].includes(f.stage)
@@ -3049,7 +3059,11 @@ export function advance(
     ) {
       try {
         feedbackBoundary(q, f.root);
-        io.discussion(q, target(q, JSON.parse(String(row.task)), f), io.github(f.project, active));
+        io.discussion(
+          q,
+          target(q, JSON.parse(String(row.task)), f),
+          io.github(f.project, active),
+        );
         // An unsuccessful read is never fresh evidence on the next pass.
         save(q, "feedback-poll:" + f.root, String(Date.now()));
       } catch {
