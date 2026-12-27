@@ -5,6 +5,21 @@ import type { ReverifyHost } from "./reverify-request.ts";
 import type { GuestImages } from "./linux.ts";
 
 export class UncertainVerification extends Error {}
+export class CheckFailed extends Error {}
+
+const remedy = {
+  validation:
+    "Check pinned dependencies, scope and existing image approvals. Prepare any missing image separately.",
+  board:
+    "Recheck current issue approval, requirements, trusted base and competing PRs.",
+  suite:
+    "The offline suite failed. Inspect tests.log and correct the cause before retrying.",
+  evidence:
+    "The suite exited successfully but the verifier rejected its evidence. Inspect tests.log for skipped or missing checks.",
+  proposal: "Offline proposal checks failed. Inspect proposal-checks.log.",
+  bytes:
+    "Candidate bytes changed. Inspect the saved commit and checkout before retrying.",
+};
 
 // Only validation approvals for this project cross the thread boundary.
 // Keep their order stable for the receipt's local freshness check.
@@ -25,7 +40,7 @@ export type Reply =
   | { kind: "validate"; images: GuestImages }
   | { kind: "verify"; patch: string }
   | { kind: "uncertain" }
-  | { kind: "failed" };
+  | { kind: "failed"; reason?: keyof typeof remedy };
 
 // The supervisor supplies its own queue and release observation. One fixed
 // entry point per call, no client-selected module, command or working path.
@@ -76,11 +91,19 @@ export function reverifyHost(
           (result.kind !== check.kind && result.kind !== "failed")
         ) {
           reject(
-            check.kind === "verify"
-              ? new UncertainVerification("Verifier completion unknown")
+            check.kind !== "inspect"
+              ? new UncertainVerification(
+                  "Validation or verifier completion unknown",
+                )
               : Error("Interrupted saved commit check"),
           );
-        } else resolve(result);
+        } else if (
+          result.kind === "failed" &&
+          result.reason &&
+          Object.hasOwn(remedy, result.reason)
+        )
+          reject(new CheckFailed(remedy[result.reason]));
+        else resolve(result);
       });
     });
   }

@@ -243,39 +243,56 @@ function replay(ctx: TestContext, authorized = true) {
     };
   }
   const advance = (task = t) => advanceDirectedDraft(s.q, task.id, host(task));
-  function panel() {
+  function reviewRound(subject: Task, round = 0) {
     const q = s.q;
     for (const r of q.db
       .prepare("SELECT task FROM jobs WHERE json_extract(task,'$.subject')=?")
-      .all(t.id)) {
+      .all(subject.id)) {
       const audit: Task = JSON.parse(String(r.task));
       const fix = audit.specialist === "architecture";
       const finding = {
-        id: "headings",
+        id: round ? "sorted-headings" : "headings",
         kind: "acceptance",
         severity: "major",
         scope: "assignment",
-        evidence: "Reload removes the heading on the second table.",
+        evidence: round
+          ? "Sorting removes the remaining heading."
+          : "Reload removes the heading on the second table.",
         impact: "The table becomes ambiguous.",
         resolution: "Keep headings on refresh.",
       } as const;
       q.recordLocal(audit, "reviewed");
-      storeInput(q, t, audit, {
+      storeInput(q, subject, audit, {
         verdict: fix ? "changes" : "complete",
         disposition: fix ? "repair" : "operator",
-        review: { findings: fix ? [finding] : [], resolved: [] },
+        review: {
+          findings: fix ? [finding] : [],
+          resolved:
+            fix && round
+              ? [
+                  {
+                    id: "headings",
+                    evidence: "The original reload now preserves the heading.",
+                  },
+                ]
+              : [],
+        },
       });
       q.db
         .prepare("INSERT INTO panel_results VALUES(?,?,?,?,?)")
         .run(
           audit.id,
-          t.id,
+          subject.id,
           audit.specialist!,
           fix ? "repair" : "complete",
           fix ? finding.evidence : "No issues.",
         );
-      resolvePanel(q, t.id);
+      resolvePanel(q, subject.id);
     }
+  }
+  function panel() {
+    const q = s.q;
+    reviewRound(t);
     const f = flow(q, t)!;
     assert.equal(f.stage, "repair");
     if (authorized) advance();
@@ -344,6 +361,7 @@ function replay(ctx: TestContext, authorized = true) {
     finish,
     advance,
     panel,
+    reviewRound,
     refresh,
     reviews,
     check(sha: string) {
@@ -437,6 +455,8 @@ test("#7 one authorized draft across repair, unrelated main, uncertain writes, p
   const { s, t } = x;
   const receipt = directedReceipt(s.q, t.id)!;
   assert.equal(receipt.stage, "queued");
+  assert.equal(x.host(t).current(t.id), undefined);
+  assert.equal(x.host(t).correction(t.id), undefined);
   assert.equal(x.admitOnce(), t.id);
   x.finish(t, patch);
   assert.equal(x.claim(), undefined);
@@ -528,6 +548,7 @@ test("changed authority, an operator veto and private material cannot publish", 
   const key = pilotKey(7, x.t);
   const original = control(q, key)!;
   save(q, key, JSON.stringify({ ...JSON.parse(original), merge: true }));
+  assert.throws(() => x.host(x.t).current(x.t.id), /permission/);
   assert.throws(() => x.advance(), /permission/);
   save(q, key, original);
   save(q, "veto:" + x.t.id, "operator");
@@ -742,4 +763,80 @@ test("a lost synchronization response is reconciled against its pinned parents b
     );
     assert.equal(x.claim()?.subject, second.id);
   }
+});
+
+test("#41 check-only observation of green CI cannot promote a draft or replenish its correction", (ctx) => {
+  const x = replay(ctx);
+  const { s, t } = x;
+  x.finish(t, patch);
+  x.advance();
+  const initial = directedReceipt(s.q, t.id)!;
+  const build = x.panel();
+  x.advance(build);
+  const head = x.pull.head.sha;
+  assert.notEqual(head, initial.head);
+  const writes = s.effects.length;
+  for (let i = 0; i < 2; i++) {
+    s.restart();
+    runDraft(s.q, build, x.host(build));
+    const receipt = directedReceipt(s.q, t.id)!;
+    assert.equal(receipt.receipt, initial.receipt);
+    assert.equal(receipt.spent, 1);
+    assert.equal(receipt.permissions.repairs, 1);
+    assert.equal(receipt.checks?.head, head);
+    assert.equal(receipt.checks?.base, base);
+    assert.ok(receipt.checks?.checks.length);
+    assert.ok(receipt.checks.checks.every((check) => check.state === "passed"));
+    for (const permission of ["ready", "merge", "release"] as const)
+      assert.equal(receipt.permissions[permission], false);
+    assert.equal(receipt.stage, "review");
+    assert.equal(control(s.q, "approved:" + t.id), undefined);
+    assert.equal(x.pull.draft, true);
+    assert.equal(x.pull.head.sha, head);
+    assert.ok(!eligible(s.q, build, flow(s.q, build)!));
+    assert.equal(s.effects.length, writes);
+  }
+  x.reviewRound(build, 1);
+  assert.equal(history(s.q, t.id).at(-1)?.pin.head, head);
+  assert.equal(x.host(build).correction(build.id), undefined);
+  runDraft(s.q, build, x.host(build));
+  s.restart();
+  runDraft(s.q, build, x.host(build));
+  const final = directedReceipt(s.q, t.id)!;
+  assert.equal(final.spent, 1);
+  assert.equal(final.permissions.repairs, 1);
+  assert.equal(final.head, head);
+  assert.equal(final.pr, 33);
+  assert.equal(
+    s.q.db
+      .prepare(
+        "SELECT count(*) n FROM jobs WHERE status='queued' AND json_extract(task,'$.kind')='build'",
+      )
+      .get()?.n,
+    0,
+  );
+  assert.equal(s.effects.length, writes);
+  assert.equal(s.effects.filter((e) => e.kind === "pulls").length, 1);
+  assert.equal(s.effects.filter((e) => e.kind === "graphql").length, 2);
+});
+
+test("#41 private check-only completion cannot obtain a draft receipt or publish on restart", (ctx) => {
+  const x = replay(ctx, false);
+  x.finish(x.t, patch);
+  const original = flow(x.s.q, x.t)!;
+  const pin = reviewPin(x.s.q, x.t);
+  for (let i = 0; i < 2; i++) {
+    x.s.restart();
+    runDraft(x.s.q, x.t, x.host(x.t));
+    assert.equal(directedReceipt(x.s.q, x.t.id), undefined);
+    assert.equal(x.host(x.t).current(x.t.id), undefined);
+    assert.equal(x.host(x.t).correction(x.t.id), undefined);
+    assert.equal(control(x.s.q, "directed-ci:" + x.t.id), undefined);
+    assert.equal(control(x.s.q, "approved:" + x.t.id), undefined);
+    assert.deepEqual(reviewPin(x.s.q, x.t), pin);
+    assert.deepEqual(flow(x.s.q, x.t), original);
+    assert.throws(x.admitOnce, /private assignment/);
+    assert.deepEqual(x.s.effects, []);
+  }
+  assert.equal(x.claim()?.subject, x.t.id);
 });

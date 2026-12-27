@@ -25,6 +25,8 @@ export async function reverifySaved(
   active: () => boolean,
   check = verifySaved,
   request?: {
+    owns(): boolean;
+    draft: boolean;
     reserve(): void;
     reserved(): void;
     settle(passed: boolean): void;
@@ -59,6 +61,8 @@ export async function reverifySaved(
         throw Error("Delivery paused during verification");
       registerBuildReview(q, t, patch, enabled);
       draft = flow(q, t)?.stage === "draft";
+      if (request && draft && !request.draft)
+        throw Error("Draft outside displayed continuation");
     },
     () => {
       untracked();

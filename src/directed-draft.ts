@@ -772,7 +772,10 @@ export function advanceDirectedDraft(q: Queue, id: string, host: DraftHost) {
             identity();
             checkIssue(f.pr!);
             checkTip();
-            q.tx(() => stage(q, check("draft"), "sync"));
+            q.tx(() => {
+              requireClear(q, f.project, f.root, "publishDraft");
+              stage(q, check("draft"), "sync");
+            });
           }
           return host.api<T>(path, method, body);
         },

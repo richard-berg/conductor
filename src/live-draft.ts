@@ -493,9 +493,13 @@ export function draftAuthority(
   active: () => boolean,
 ): Pick<DraftHost, "current" | "correction"> {
   function current(job: string) {
-    if (!active() || q.paused(project) || job !== t.id) return;
-    const receipt: DraftReceipt = JSON.parse(control(q, key(job)) ?? "null");
-    if (receipt?.id === digest(JSON.stringify(grantFor(q, t)))) return receipt;
+    if (!directedBuild(t) || !active() || q.paused(project) || job !== t.id)
+      return;
+    const receipt: DraftReceipt | null = JSON.parse(
+      control(q, key(job)) ?? "null",
+    );
+    if (receipt && receipt.id === digest(JSON.stringify(grantFor(q, t))))
+      return receipt;
   }
   return {
     current,

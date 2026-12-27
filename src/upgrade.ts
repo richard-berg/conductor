@@ -14,6 +14,27 @@ const key = (release: string, project: string) =>
   "upgrade:" + release + ":" + project;
 const fingerprint = (row: Row) => digest(JSON.stringify(row));
 
+// Offline qualification consumes the existing private observation. Never run
+// discovery, remote reads, recovery planning or a migration to fill a gap.
+export function upgradePreviewSubjects(
+  q: Queue,
+  release: string,
+  project: string,
+) {
+  if (!projectNames.includes(project)) throw Error("Unknown upgrade project");
+  const raw = control(q, key(release, project) + ":preview");
+  if (!raw) return;
+  const report: Report = JSON.parse(raw);
+  if (
+    !Array.isArray(report.rows) ||
+    report.rows.some(
+      (r) => typeof r.root !== "string" || typeof r.job !== "string",
+    )
+  )
+    throw Error("Invalid private upgrade observation");
+  return report.rows.map(({ root, job }) => ({ root, job }));
+}
+
 function snapshot(q: Queue, folder: string, project: string, read: Read) {
   const items = inventory(q.db, folder, project);
   return preview(items, read);

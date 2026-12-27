@@ -23,6 +23,7 @@ import { evaluate } from "../src/review-convergence.ts";
 import { decision } from "../src/decision.ts";
 import { decisionRecorder } from "../src/decision-recorder.ts";
 import { reverifyRequests } from "../src/reverify-request.ts";
+import { CheckFailed, UncertainVerification } from "../src/reverify-host.ts";
 import { Queue } from "../src/state.ts";
 import { scenario } from "./scenario.ts";
 import { dashboard as packagedDashboard } from "../src/dashboard.ts";
@@ -313,9 +314,34 @@ for (const [interruption, change] of [
       host.context = () => ({ ...original(), ...change });
       finish.resolve();
       await new Promise((resolve) => setImmediate(resolve));
-      const refused = await (await api.get(first.url)).json();
+      const lookup = await api.get(first.url);
+      assert.equal(lookup.status, 200);
+      const refused = await lookup.json();
       assert.equal(refused.state, "superseded");
-      assert.equal((await api.get()).status, 409);
+      if ("release" in change) {
+        assert.equal((await api.get()).status, 403);
+        assert.equal((await api.post(offer.selection, key)).status, 403);
+        const unused = randomUUID();
+        assert.equal((await api.post(offer.selection, unused)).status, 403);
+        assert.equal((await api.get("/api/v1/requests/" + unused)).status, 404);
+        assert.deepEqual(
+          await (await api.get("/api/v1/requests/" + key)).json(),
+          refused,
+        );
+        for (const headers of [
+          {},
+          { ...api.headers, "x-control": "stale" },
+          { ...api.headers, origin: "https://example.com" },
+        ]) {
+          const denied = await fetch(api.origin + first.url, { headers });
+          assert.equal(denied.status, 403);
+        }
+        const state = await (await api.get("/state")).json();
+        assert.equal(state.readOnly, true);
+        assert.equal(state.reverifyProtocol, undefined);
+      } else {
+        assert.equal((await api.get()).status, 409);
+      }
       assert.equal(s.effects.length, 0);
       await api.close();
       s.restart();
@@ -481,25 +507,29 @@ async function savedCommitLink(origin: string) {
   return new URL(href, origin);
 }
 
-test("the real dashboard script and CLI attach distinct client keys to one private operation", async (t) => {
-  const { s, open } = fixture(t);
-  save(s.q, "local:" + build.id, "true");
-  rememberBuild(s.q, build);
-  const api = await open();
-  const location = await savedCommitLink(api.origin);
-  assert.equal(location.origin, api.origin);
+async function renderSavedCommit(
+  location: URL,
+  read: (path: string, options: RequestInit) => Promise<Response>,
+) {
   const page = await (await fetch(location)).text();
   const elements: any = {
     "#target": {},
+    "#issue": {},
+    "#progress": {},
+    "#pr": {},
     "#status": { append() {} },
     "#evidence": {},
     button: { hidden: true },
   };
   const hashes: string[] = [];
+  const timers: Array<() => Promise<void>> = [];
   const inspect = runInNewContext(
     page.match(/<script nonce="\w+">([\s\S]+)<\/script>/)![1]!,
     {
       crypto,
+      setTimeout(callback: () => Promise<void>) {
+        timers.push(callback);
+      },
       AbortSignal,
       location,
       history: {
@@ -507,14 +537,28 @@ test("the real dashboard script and CLI attach distinct client keys to one priva
           hashes.push(hash.slice(1)),
       },
       document: { querySelector: (id: string) => elements[id] },
-      fetch: (path: string, options: RequestInit) =>
-        fetch(api.origin + path, {
-          ...options,
-          headers: { ...options.headers, origin: api.origin },
-        }),
+      fetch: read,
     },
   );
   await inspect;
+  return { elements, hashes, timers };
+}
+
+test("the real dashboard script and CLI attach distinct client keys to one private operation", async (t) => {
+  const { s, open } = fixture(t);
+  save(s.q, "local:" + build.id, "true");
+  rememberBuild(s.q, build);
+  const api = await open();
+  const location = await savedCommitLink(api.origin);
+  assert.equal(location.origin, api.origin);
+  const { elements, hashes } = await renderSavedCommit(
+    location,
+    (path, options) =>
+      fetch(api.origin + path, {
+        ...options,
+        headers: { ...options.headers, origin: api.origin },
+      }),
+  );
   assert.equal(elements.button.hidden, false);
   assert.match(elements["#evidence"].textContent, /No draft/);
   assert.equal(s.effects.length, 0);
@@ -779,4 +823,235 @@ test("restart resolves a recorded intent once and reconciles uncertain starts wi
     );
     await api.close();
   }
+});
+
+for (const outcome of ["clean", "uncertain"]) {
+  test(
+    `handoff during preflight reconciles before a late ${outcome} validation result`,
+    { timeout: 10000 },
+    async (t) => {
+      const { s, host } = fixture(t);
+      const selector = "honest-onions/issues/637";
+      const started = Promise.withResolvers<void>();
+      const finish = Promise.withResolvers<void>();
+      let validations = 0;
+      host.validate = async () => {
+        ++validations;
+        started.resolve();
+        await finish.promise;
+        if (outcome === "uncertain")
+          throw new UncertainVerification("private guest diagnostic");
+      };
+      const original = reverifyRequests(s.q, host);
+      const offer = await original.preview(selector);
+      const key = randomUUID();
+      original.submit(selector, offer.selection, key, "dashboard");
+      await started.promise;
+      const draining = original.drain();
+      // A separate connection must see the committed fence even when the
+      // stalled validator has produced no guest or other external effect.
+      const nextQueue = new Queue(join(s.root, "queue.sqlite"));
+      const replacement = reverifyRequests(nextQueue, {
+        ...host,
+        validate: async () => {
+          ++validations;
+        },
+      });
+      const fence = (q: Queue) =>
+        q.db
+          .prepare("SELECT value FROM controls WHERE name=?")
+          .get("interrupted:" + build.id)?.value;
+      try {
+        assert.equal(nextQueue.db.isTransaction, false);
+        assert.equal(replacement.lookup(key)?.state, "running");
+        assert.equal(fence(nextQueue), offer.id);
+        replacement.resume();
+        const held = replacement.lookup(key);
+        assert.equal(held?.state, "reconciling");
+        assert.deepEqual(
+          replacement.submit(selector, offer.selection, key, "dashboard"),
+          held,
+        );
+        assert.deepEqual(
+          replacement.submit(selector, offer.selection, randomUUID(), "cli"),
+          held,
+        );
+        await assert.rejects(
+          replacement.preview(selector),
+          /Reconcile interrupted verification/,
+        );
+        await replacement.drain();
+        assert.equal(validations, 1);
+        assert.deepEqual(s.effects, []);
+        assert.equal(flow(nextQueue, build), undefined);
+        finish.resolve();
+        await draining;
+        assert.deepEqual(replacement.lookup(key), held);
+        assert.equal(fence(nextQueue), offer.id);
+      } finally {
+        finish.resolve();
+        await draining;
+        await replacement.drain();
+        nextQueue.db.close();
+      }
+      s.restart();
+      const restarted = reverifyRequests(s.q, host);
+      restarted.resume();
+      await restarted.drain();
+      assert.equal(restarted.lookup(key)?.state, "reconciling");
+      assert.equal(fence(s.q), offer.id);
+      assert.equal(
+        s.q.db
+          .prepare("SELECT 1 FROM controls WHERE name=?")
+          .get("reverify-retry:" + offer.subjectId),
+        undefined,
+      );
+      assert.equal(validations, 1);
+      assert.deepEqual(s.effects, []);
+      assert.equal(flow(s.q, build), undefined);
+      assert.deepEqual(
+        s.q.status().map((j) => j.status),
+        ["held"],
+      );
+    },
+  );
+}
+
+for (const phase of [1, 2]) {
+  test(`uncertain validation ${phase} fences the original assignment across restart`, async (t) => {
+    const { s, host } = fixture(t);
+    const selector = "honest-onions/issues/637";
+    let validations = 0;
+    host.validate = async () => {
+      assert.equal(s.q.db.isTransaction, false);
+      if (++validations === phase)
+        throw new UncertainVerification("private guest diagnostic");
+    };
+    const requests = reverifyRequests(s.q, host);
+    const offer = await requests.preview(selector);
+    const key = randomUUID();
+    requests.submit(selector, offer.selection, key, "dashboard");
+    await requests.drain();
+    const result = requests.lookup(key);
+    assert.equal(result?.state, "reconciling");
+    assert.match(result!.next, /guest cleanup/);
+    assert.doesNotMatch(JSON.stringify(result), /private guest diagnostic/);
+    assert.equal(validations, phase);
+    assert.equal(s.effects.length, phase - 1);
+    assert.equal(flow(s.q, build), undefined);
+    const fence = () =>
+      s.q.db
+        .prepare("SELECT value FROM controls WHERE name=?")
+        .get("interrupted:" + build.id)?.value;
+    assert.equal(fence(), offer.id);
+    assert.equal(
+      s.q.db
+        .prepare("SELECT 1 FROM controls WHERE name=?")
+        .get("reverify-retry:" + offer.subjectId),
+      undefined,
+    );
+    s.restart();
+    const restarted = reverifyRequests(s.q, host);
+    restarted.resume();
+    assert.equal(fence(), offer.id);
+    await assert.rejects(
+      restarted.preview(selector),
+      /Reconcile interrupted verification/,
+    );
+    assert.deepEqual(
+      restarted.submit(selector, offer.selection, key, "dashboard"),
+      result,
+    );
+    assert.deepEqual(
+      restarted.submit(selector, offer.selection, randomUUID(), "cli"),
+      result,
+    );
+    await restarted.drain();
+    assert.equal(validations, phase);
+    assert.equal(s.effects.length, phase - 1);
+    assert.equal(flow(s.q, build), undefined);
+  });
+}
+
+test("a definite post-verification validation failure retains its remedy without an uncertainty fence", async (t) => {
+  const { s, host } = fixture(t);
+  let validations = 0;
+  host.validate = async () => {
+    if (++validations === 2)
+      throw new CheckFailed("Recheck current issue approval.");
+  };
+  const requests = reverifyRequests(s.q, host);
+  const selector = "honest-onions/issues/637";
+  const offer = await requests.preview(selector);
+  requests.submit(selector, offer.selection, randomUUID(), "dashboard");
+  await requests.drain();
+  const result = requests.lookup(offer.id);
+  assert.equal(result?.state, "failed");
+  assert.equal(result?.next, "Recheck current issue approval.");
+  assert.equal(s.effects.length, 1);
+  assert.equal(flow(s.q, build), undefined);
+  assert.equal(
+    s.q.db
+      .prepare("SELECT 1 FROM controls WHERE name=?")
+      .get("interrupted:" + build.id),
+    undefined,
+  );
+});
+
+test("the receipt page follows successful verification through publication and review", async (t) => {
+  const { s, open } = fixture(t);
+  const api = await open();
+  const offer = await (await api.get()).json();
+  const first = await (await api.post(offer.selection)).json();
+  await new Promise((resolve) => setImmediate(resolve));
+  const receipt = await (await api.get(first.url)).json();
+  assert.equal(receipt.state, "succeeded");
+  assert.equal(receipt.progress.stage, "draft");
+  assert.ok(!receipt.progress.pr);
+  const location = new URL("/reverify#" + receipt.id, api.origin);
+  const calls: string[] = [];
+  let update = receipt;
+  const { elements, timers } = await renderSavedCommit(
+    location,
+    async (path, options) => {
+      calls.push(path);
+      assert.equal(options.method ?? "GET", "GET");
+      assert.equal(
+        new Headers(options.headers).get("x-control"),
+        api.headers["x-control"],
+      );
+      return Response.json(update);
+    },
+  );
+  assert.equal(elements.button.hidden, true);
+  assert.match(elements["#status"].textContent, /succeeded/);
+  assert.match(elements["#progress"].textContent, /publication pending/);
+  for (const status of ["queued", "running", "ready"]) {
+    assert.equal(timers.length, 1);
+    update = {
+      ...receipt,
+      progress: {
+        stage: "review",
+        pr: 42,
+        reviews: [
+          { role: "review", status: "ready" },
+          { role: "security", status },
+        ],
+        next: "Review status updated",
+      },
+    };
+    await timers.shift()!();
+    assert.equal(elements["#pr"].hidden, false);
+    assert.equal(
+      elements["#pr"].href,
+      "https://github.com/" + receipt.repository + "/pull/42",
+    );
+    assert.ok(
+      elements["#progress"].textContent.includes("security · " + status),
+    );
+    assert.match(elements["#status"].textContent, /succeeded/);
+  }
+  assert.equal(timers.length, 0);
+  assert.deepEqual(calls, Array(4).fill("/api/v1/requests/" + receipt.id));
+  assert.equal(s.effects.length, 1);
 });

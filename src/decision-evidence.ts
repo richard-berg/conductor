@@ -1,5 +1,5 @@
 import {
-  decisionScope,
+  decisionScope as productDecisionScope,
   requirementBindings,
   activeProducts,
   productMatch,
@@ -10,11 +10,11 @@ import { inspectionRequired } from "./assignment-gates.ts";
 import { spec } from "./registry.ts";
 import { digest } from "./publisher.ts";
 import { checkTask, localOnly, type Task } from "./policy.ts";
-import { control, requiresHuman } from "./delivery.ts";
+import { control, readinessApproved, requiresHuman } from "./delivery.ts";
 import { reviewStop } from "./review-stop.ts";
 import { mergeFeedback } from "./integration.ts";
 import { productFeedback } from "./product-feedback.ts";
-import { panel, risk } from "./risk.ts";
+import { cantoriPolicy, cantoriWork, panel, risk } from "./risk.ts";
 import { recoveryRestrictions } from "./recovery-restrictions.ts";
 import { discoveryAllowed } from "./scope.ts";
 import { reviewRecords } from "./review-history.ts";
@@ -133,7 +133,24 @@ function recovery(q: Queue, t: Task, now: number) {
   return { state: "unknown" };
 }
 
-export { decisionScope };
+// Keep the journal and read-only recovery preview on the same scope pin.
+export function decisionScope(t: Task, root: string) {
+  const pin = productDecisionScope(t, root);
+  if (!cantoriWork(t)) return pin;
+  const registration = spec(t.project);
+  const policy = digest(JSON.stringify([registration, cantoriPolicy]));
+  const scope = digest(
+    JSON.stringify([
+      registration.repository,
+      registration.branch,
+      root,
+      pin.issue,
+      pin.requirements,
+      policy,
+    ]),
+  );
+  return { ...pin, policy, scope };
+}
 
 // Require an exact root. A former job, another assignment on the same issue
 // and an unrelated PR with the same number must never select a successor.
@@ -378,7 +395,8 @@ export function evidence(q: Queue, root: string, now: number) {
     recorded &&
     d?.digest &&
     candidate.patch === d.digest &&
-    control(q, "approved:" + root) === [d.head, base, d.digest].join(":")
+    !restrictions.includes("export-mismatch") &&
+    readinessApproved(q, t, d)
   );
   // Draft readiness checks this head only. The integration gate also
   // retains operator comments and independent reviews across revisions.
