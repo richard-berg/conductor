@@ -113,6 +113,11 @@ function card(r, expanded) {
 }
 function detail(r) {
   const box = card(r, true);
+  if (r.denialTarget) {
+    const denials = node("a", "External denials and clearance");
+    denials.href = "/denials#" + encodeURIComponent(r.id);
+    box.append(denials);
+  }
   function evidenceLine(value) {
     const text =
       typeof value === "string"
