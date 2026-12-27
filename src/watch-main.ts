@@ -80,10 +80,46 @@ const valid = (n: number) => Number.isSafeInteger(n) && n > 0;
 const failed = (result: string | null) =>
   result === "failure" || result === "timed_out";
 
-export function failureSignal(get: Get, id: number) {
+export function failureSignal(
+  get: Get,
+  id: number,
+  exclude?: (reason: "infrastructure" | "prerequisites" | "flaky") => void,
+) {
   const notes = get<
-    { annotation_level: string; path: string; start_line: number }[]
+    {
+      annotation_level: string;
+      path: string;
+      start_line: number;
+      message?: string;
+    }[]
   >("check-runs/" + id + "/annotations?per_page=100");
+  // Untrusted annotations may veto a repair, never authorize one. Retain
+  // only the category. Do not store messages, environment values or logs.
+  if (exclude)
+    for (const note of notes) {
+      if (
+        note.annotation_level !== "failure" ||
+        typeof note.message !== "string"
+      )
+        continue;
+      const message = note.message.slice(0, 2000);
+      if (
+        /\b(?:runner (?:lost communication|disconnected|unavailable)|service unavailable|connection timed out|ECONNRESET|ENOTFOUND|no space left on device|HTTP 50[234])\b/i.test(
+          message,
+        )
+      )
+        exclude("infrastructure");
+      else if (
+        /\b(?:command not found|(?:ERR_)?MODULE_NOT_FOUND|cannot find (?:module|package)|module not found|ModuleNotFoundError|no module named|missing (?:required )?(?:dependency|prerequisite|environment variable)|executable file not found)\b/i.test(
+          message,
+        )
+      )
+        exclude("prerequisites");
+      else if (
+        /\b(?:flaky test|passed on retry|passed after retry)\b/i.test(message)
+      )
+        exclude("flaky");
+    }
   const sites = notes
     .filter(
       (n) =>
@@ -99,7 +135,7 @@ export function failureSignal(get: Get, id: number) {
 export function evidence(t: Source, get: Get, r: Summary): Run {
   const jobs: Record<string, string> = Object.create(null),
     signals: Record<string, string> = Object.create(null);
-  const result = {
+  const result: Run = {
     sha: r.head_sha,
     id: r.id,
     attempt: r.run_attempt,
@@ -144,7 +180,15 @@ export function evidence(t: Source, get: Get, r: Summary): Run {
         : (j.conclusion ?? "pending");
     if (jobs[j.name] === "failure") {
       try {
-        const signal = failureSignal(get, j.id);
+        const signal = failureSignal(
+          get,
+          j.id,
+          r.event === "push"
+            ? (reason) => {
+                (result.barriers ??= Object.create(null))[j.name] ??= reason;
+              }
+            : undefined,
+        );
         if (signal) signals[j.name] = signal;
       } catch (error) {
         // Push failures stand on their own. PR retests require annotations.

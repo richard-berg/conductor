@@ -1,4 +1,11 @@
-import { blocked, checkRepair } from "./main-repair.ts";
+import {
+  blocked,
+  checkRepair,
+  managedRepair,
+  recoveryRoot,
+  requireRepairProof,
+  settleRecovery,
+} from "./main-repair.ts";
 import {
   entry,
   integrate,
@@ -698,7 +705,9 @@ export function queueDraft(q: Queue, t: Task) {
     const prior = answer(String(previous.previous)).publication;
     if (prior) save(q, "draft-copy:" + f.root, JSON.stringify(prior));
   }
-  stage(q, f, "draft");
+  // A managed repair must first pass its independent paired execution.
+  // Leave it in review so the ordinary panel and final reviewer can run.
+  if (!managedRepair(q, f.project, f.root)) stage(q, f, "draft");
 }
 export function revision(q: Queue, t: Task, f: Flow) {
   q.db
@@ -921,6 +930,14 @@ export function finishSync(
 }
 
 function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
+  if (managedRepair(q, f.project, f.root)) {
+    if (blocked(q, f.project, f.root) || trustedTip(t.project) !== t.base)
+      throw Error(
+        "Main repair evidence changed. Inspect target and existing candidate",
+      );
+    if (f.stage !== "repair")
+      requireRepairProof(q, f.project, f.root, f.job, t.base, f.digest ?? "");
+  }
   if (f.stage === "redraft-review" || f.stage === "redraft-repair") {
     const dest = target(q, t, f),
       api = github(t.project, active);
@@ -1271,9 +1288,9 @@ export function nextPublished(q: Queue, project: string) {
     LEFT JOIN issue_impact x ON x.project=d.project AND x.issue=json_extract(j.task,'$.issue')
     WHERE d.project=? AND d.pr IS NOT NULL AND d.stage='ci'
     AND NOT EXISTS(SELECT 1 FROM controls WHERE name='freeze:'||d.root)
-    ORDER BY d.root LIKE 'main-fix-%' DESC, coalesce(x.downstream,0) DESC, i.job IS NULL, d.pr LIMIT 1`,
+    ORDER BY d.root=? DESC, coalesce(x.downstream,0) DESC, i.job IS NULL, d.pr LIMIT 1`,
     )
-    .get(project)?.job;
+    .get(project, recoveryRoot(q, project) ?? "")?.job;
 }
 // Give a blocker in final review up to five minutes to publish first.
 // Never delay an already published PR that must clear the single-PR gate.
@@ -1810,6 +1827,20 @@ export function advance(
       f.stage === "image-wait"
     )
       continue;
+    // Reconcile persisted work even after a grant expires or is removed.
+    // Do this before discussion polling and both single-PR gates. A local
+    // retirement never authorizes a GitHub mutation.
+    if (f.stage === "ci" && managedRepair(q, f.project, f.root)) {
+      settleRecovery(q, f.project, Date.now());
+      if (
+        !q.db
+          .prepare(
+            "SELECT 1 FROM deliveries WHERE root=? AND job=? AND stage='ci' AND updated=?",
+          )
+          .get(f.root, f.job, f.updated)
+      )
+        continue;
+    }
     // A draft-only grant never enters managed discussion, readiness or integration.
     if (f.project === "conductor" && f.root.startsWith("draft-dashboard-")) {
       dispatchDraft(q, JSON.parse(String(row.task)), active);
@@ -1903,7 +1934,9 @@ export function advance(
     if (
       (f.stage === "draft" || f.stage === "publish") &&
       !f.pr &&
-      !f.root.startsWith("main-fix-") &&
+      !(
+        managedRepair(q, f.project, f.root) && !blocked(q, f.project, f.root)
+      ) &&
       ciBlocks(q).some((b) => b.project === f.project)
     )
       continue;
@@ -1916,12 +1949,18 @@ export function advance(
     if (
       f.stage === "publish" &&
       !f.pr &&
-      !f.root.startsWith("main-fix-") &&
       q.db
         .prepare(
-          "SELECT 1 FROM deliveries WHERE project=? AND job!=? AND (stage IN ('publishing','merging','sync') OR (stage='ci' AND NOT EXISTS(SELECT 1 FROM controls WHERE name='freeze:'||deliveries.root)))",
+          "SELECT 1 FROM deliveries WHERE project=? AND job!=? AND (stage IN ('publishing','merging','sync') OR (?=0 AND stage='ci' AND NOT EXISTS(SELECT 1 FROM controls WHERE name='freeze:'||deliveries.root)))",
         )
-        .get(f.project, f.job)
+        .get(
+          f.project,
+          f.job,
+          Number(
+            managedRepair(q, f.project, f.root) &&
+              !blocked(q, f.project, f.root),
+          ),
+        )
     )
       continue;
     if (

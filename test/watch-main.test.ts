@@ -1061,3 +1061,45 @@ test("a classified failure absorbs a matching provisional incident after an anno
   assert.equal(open[0]?.first.id, 2);
   assert.equal(open[0]?.last.id, 3);
 });
+
+for (const [diagnostic, message] of Object.entries({
+  module: "Cannot find module PRIVATE",
+  package: "Cannot find package 'PRIVATE' imported from fixture.ts",
+  esm: "Error [ERR_MODULE_NOT_FOUND]: Cannot find package 'PRIVATE' imported from fixture.ts",
+  esmCode: "Error [ERR_MODULE_NOT_FOUND]: PRIVATE",
+  commonjsCode: "Error code MODULE_NOT_FOUND PRIVATE",
+  python: "ModuleNotFoundError: PRIVATE",
+}))
+  test(`diagnostic annotation hints restrict repair without persisting private messages (${diagnostic})`, (t) => {
+    const s = scenario(t),
+      w = watcher(s);
+    const green = push(1, "success"),
+      one = push(2, "failure"),
+      two = push(3, "failure");
+    w.poll(green, [green]);
+    const job = target.jobs.indexOf("test") + 1;
+    w.overrides.set(`check-runs/${job}/annotations?per_page=100`, () => [
+      {
+        annotation_level: "failure",
+        path: "fixture.ts",
+        start_line: 68,
+        message,
+      },
+    ]);
+    const first = w.poll(one, [one]);
+    assert.equal(first.open[0]?.barrier, "prerequisites");
+    assert.doesNotMatch(JSON.stringify(first), /PRIVATE/);
+    w.overrides.clear();
+    s.restart();
+    const second = w.poll(two, [two, one]);
+    assert.equal(second.open[0]?.barrier, "prerequisites");
+    assert.equal(second.run?.signals?.test, first.run?.signals?.test);
+    assert.equal(requestRepair(s, second)?.root, undefined);
+    assert.equal(s.q.status().length, 0);
+    assert.equal(
+      s.q.db.prepare("SELECT count(*) n FROM refresh_budget").get()?.n,
+      0,
+    );
+    assert.doesNotMatch(JSON.stringify(second), /PRIVATE/);
+    assert.equal(blocked(s.q, project, "other"), true);
+  });

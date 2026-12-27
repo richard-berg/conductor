@@ -16,6 +16,7 @@ export type Run = {
   workflow: number;
   jobs: Record<string, string>;
   signals?: Record<string, string>;
+  barriers?: Record<string, "infrastructure" | "prerequisites" | "flaky">;
   conclusion?: string | null;
 };
 export type Evidence = {
@@ -38,6 +39,7 @@ export type Incident = {
   intermediateLinks?: string[];
   bases?: string[];
   affectedPRs?: number[];
+  barrier?: "infrastructure" | "prerequisites" | "flaky";
 };
 type PushAttempt = Pick<Run, "sha" | "id" | "attempt">;
 type Unfinished = PushAttempt & { completed: boolean };
@@ -294,6 +296,15 @@ function failures(t: Target, state: Health, run: Run) {
         last: evidence,
         ...(state.goodEvidence && { previousGreen: state.goodEvidence }),
       });
+    // Negative diagnostic evidence can only restrict repair eligibility.
+    const incident = current ?? state.open.at(-1)!;
+    const barrier =
+      run.sha === state.goodEvidence?.sha
+        ? "flaky"
+        : run.jobs[job] === "timed_out"
+          ? "infrastructure"
+          : run.barriers?.[job];
+    if (barrier) incident.barrier ??= barrier;
   }
   return failed.length > 0;
 }

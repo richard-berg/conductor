@@ -13,6 +13,7 @@ import {
   type Target,
 } from "./main-health.ts";
 import { targetAction, targetFor } from "./watch-main.ts";
+import { classify, effort } from "./main-repair.ts";
 import { DatabaseSync } from "node:sqlite";
 import { setImmediate } from "node:timers/promises";
 
@@ -88,6 +89,34 @@ function mainIncidents(
     const state: Health = JSON.parse(String(row.value));
     targets.set(key, { target, state });
     if (state.open.length || persistentUncertainty(state)) group(key, project);
+    const work = effort(q, project);
+    if (work && state.open.length) {
+      const g = group(key, project);
+      g.history.push({ at: date(state.at), text: work.reason });
+      if (work.operatorRoots?.length)
+        g.history.push({
+          at: null,
+          text:
+            "Linked assignments under existing ownership · " +
+            work.operatorRoots.join(", "),
+        });
+      if (work.operatorPRs?.length)
+        g.history.push({
+          at: null,
+          text:
+            "Operator PRs · " + work.operatorPRs.map((n) => "#" + n).join(", "),
+        });
+    }
+    for (const receipt of q.db
+      .prepare("SELECT value FROM controls WHERE name GLOB ?")
+      .iterate("main-recovery:" + project + ":*")) {
+      const record = JSON.parse(String(receipt.value));
+      if (record.recovery)
+        group(key, project).history.push({
+          at: date(record.recovery.evidence.at),
+          text: record.reason,
+        });
+    }
     for (const r of closed?.iterate(scope) ?? []) {
       const incident: Incident = JSON.parse(String(r.incident));
       const recovery: PushEvidence = JSON.parse(String(r.recovery));
@@ -466,6 +495,14 @@ function sourceStatus(
     const evidence = [
       `${repo}/${branch} · push workflow ${workflow} · tip ${tip}`,
       hold ? "Unrelated integrations held." : "No target incident hold.",
+      ...(open.length
+        ? [
+            "Diagnosis · " +
+              classify(state).kind +
+              " · " +
+              classify(state).reason,
+          ]
+        : []),
       ...open.flatMap(incidentEvidence).map((e) => e.text),
     ];
     if (
