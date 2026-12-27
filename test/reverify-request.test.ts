@@ -251,6 +251,66 @@ test("capacity failure permits a fresh selection, never replay of the original",
   assert.equal(s.effects.length, 1);
 });
 
+for (const [interruption, change] of [
+  ["a supervisor pause", { paused: true }],
+  ["an unavailable release", { release: "" }],
+] as const) {
+  test(
+    `${interruption} during preflight requires fresh confirmation after restart`,
+    { timeout: 10000 },
+    async (t) => {
+      const { s, host, open } = fixture(t);
+      const started = Promise.withResolvers<void>();
+      const finish = Promise.withResolvers<void>();
+      host.validate = async () => {
+        started.resolve();
+        await finish.promise;
+      };
+      let api = await open();
+      const offer = await (await api.get()).json();
+      const key = randomUUID();
+      const first = await (await api.post(offer.selection, key)).json();
+      assert.equal(first.state, "recorded");
+      await started.promise;
+      const original = host.context;
+      host.context = () => ({ ...original(), ...change });
+      finish.resolve();
+      await new Promise((resolve) => setImmediate(resolve));
+      const refused = await (await api.get(first.url)).json();
+      assert.equal(refused.state, "superseded");
+      assert.equal((await api.get()).status, 409);
+      assert.equal(s.effects.length, 0);
+      await api.close();
+      s.restart();
+      host.context = original;
+      api = await open();
+      const fresh = await (await api.get()).json();
+      assert.equal(fresh.revision, offer.revision);
+      assert.equal(fresh.state, undefined);
+      assert.equal(fresh.previous, first.id);
+      assert.notEqual(fresh.selection, offer.selection);
+      assert.deepEqual(
+        await (await api.post(offer.selection, key)).json(),
+        refused,
+      );
+      assert.deepEqual(await (await api.post(offer.selection)).json(), refused);
+      assert.equal((await api.post(fresh.selection, key)).status, 409);
+      assert.equal(s.effects.length, 0);
+      assert.equal((await api.post(fresh.selection)).status, 202);
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(
+        (await (await api.get(fresh.url)).json()).state,
+        "succeeded",
+      );
+      assert.deepEqual(await (await api.get(first.url)).json(), refused);
+      assert.deepEqual(
+        s.effects.map((effect) => effect.kind),
+        ["verify"],
+      );
+    },
+  );
+}
+
 test("authenticated preview, stale protocol, competing assignments and key conflicts fail closed", async (t) => {
   const { s, open, host } = fixture(t);
   const api = await open();

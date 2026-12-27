@@ -262,11 +262,10 @@ export function reverifyRequests(q: Queue, host: ReverifyHost) {
     } catch (error) {
       q.tx(() => {
         if (receipt(q, r.id)?.state === "recorded") {
-          // Reservation would have committed "running" in the same transaction
-          // as the job. Only an unreserved failure can advance the next offer.
-          // A replay of the old selection still resolves to its original receipt.
-          if (!(error instanceof Refused))
-            save(q, "reverify-retry:" + r.subjectId, r.id);
+          // "recorded" proves no reservation committed. Even a refusal can be
+          // transient. Advance only the next eligible preview, preserving the
+          // original selection and receipt for replays.
+          save(q, "reverify-retry:" + r.subjectId, r.id);
           write(
             q,
             r,
