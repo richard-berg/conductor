@@ -260,7 +260,20 @@ test("one operator reassessment can retry an initial failed export on reviewed m
     q.db.prepare("DELETE FROM controls WHERE name=?").run(key);
   }
   assert.equal(q.db.prepare("SELECT count(*) n FROM jobs").get()?.n, 1);
+  const moved = { ...initial, base: "c".repeat(40) };
+  pinPilot(q, initial, moved);
+  q.db
+    .prepare("UPDATE jobs SET task=? WHERE id=?")
+    .run(JSON.stringify(moved), id);
+  assert.throws(() => retry(), /scope or permission/);
+  rememberBuild(q, moved);
   const next = retry();
+  const admitted = { ...initial, id: next.id, base: tip };
+  assert.throws(() => repin(q, admitted, "d".repeat(40)), /export base moved/);
+  assert.throws(
+    () => pinPilot(q, admitted, { ...admitted, base: "d".repeat(40) }),
+    /export base moved/,
+  );
   assert.deepEqual(
     JSON.parse(
       String(

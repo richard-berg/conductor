@@ -104,10 +104,19 @@ export function checkPilot(q: Queue, t: Task, retryOf?: string) {
   )
     throw Error("Pilot assignment changed");
 }
+export function checkExportPin(q: Queue, t: Task, base: string) {
+  if (t.project !== pilotProject || !t.brief) return;
+  const pin = q.db
+    .prepare("SELECT value FROM controls WHERE name=?")
+    .get("pilot-export-base:" + t.brief.issue);
+  if (pin && pin.value !== base)
+    throw Error("Operator-reviewed pilot export base moved");
+}
 // A replay derives a private pin only from an existing assignment and its
 // original grant. The operator's grant is immutable, including the old base.
 export function pinPilot(q: Queue, prior: Task, next: Task) {
   if (prior.project !== "conductor") return;
+  checkExportPin(q, prior, next.base);
   const n = prior.brief?.issue;
   const grant =
     n &&

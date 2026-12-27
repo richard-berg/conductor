@@ -45,13 +45,12 @@ export function retryPilotExport(
     throw Error("Expected an operator pilot");
   const fresh = observe(q, issue, base, grant.source === "operator-tables");
   if (fresh.number !== issue) throw Error("Unexpected pilot issue");
-  const prior = assignment(
+  const approved = assignment(
     fresh,
     grant.base,
     grant.source === "operator-tables",
   );
-  const id = prior.id;
-  const next = { ...prior, id: id + "-export-retry", base };
+  const id = approved.id;
   return q.tx(() => {
     if (
       !active() ||
@@ -69,6 +68,8 @@ export function retryPilotExport(
       )
       .all(project, issue);
     const job = jobs[0];
+    const prior = JSON.parse(String(job?.task ?? "null"));
+    const next = { ...approved, id: id + "-export-retry", base };
     if (
       jobs.length !== 1 ||
       job?.id !== id ||
@@ -76,7 +77,7 @@ export function retryPilotExport(
       !/^Command failed: pwsh -NoProfile -File [^\r\n]+[\\/]validation[\\/]save\.ps1 -Container [a-f0-9]{64} -Files /.test(
         String(job.reason),
       ) ||
-      !isDeepStrictEqual(JSON.parse(String(job.task)), prior) ||
+      !isDeepStrictEqual(prior, { ...approved, base: prior?.base }) ||
       q.db
         .prepare("SELECT 1 FROM deliveries WHERE job=? OR root=?")
         .get(id, id) ||
@@ -98,6 +99,9 @@ export function retryPilotExport(
       );
     checkPilot(q, prior);
     checkIntent(q, prior);
+    q.db
+      .prepare("INSERT INTO controls VALUES(?,?)")
+      .run("pilot-export-base:" + issue, base);
     pinPilot(q, prior, next);
     q.add(next, id);
     q.event(
