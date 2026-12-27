@@ -143,6 +143,14 @@ import {
 import { migratePull } from "./migrate.ts";
 import { recheckHeld, openHeld } from "./backfill.ts";
 import { notify } from "./notify.ts";
+import { inbox } from "./inbox.ts";
+import {
+  acknowledgement,
+  acknowledgeLive,
+  inboxPage,
+  inboxUsage,
+  markRead,
+} from "./inbox-cli.ts";
 import { githubReport } from "./github.ts";
 import { decisionCli } from "./decision-cli.ts";
 import { admitWriter, installed } from "./writer.ts";
@@ -155,9 +163,14 @@ if (process.argv[2] === "assignment" || process.argv[2]?.startsWith("https://"))
 if (process.argv[2] === "decision")
   process.exit(await decisionCli(process.argv.slice(3)));
 const [command = "status", arg] = process.argv.slice(2);
+const marking = command === "inbox" && (arg === "ack" || arg === "ack-through");
+// Only the installed CLI may address the operator dashboard. A checkout
+// pointed at bound state must fail admission before making a network call.
+const liveInbox = marking && installed;
+if (liveInbox) admitWriter(join(data, "conductor.sqlite"));
 const inspect =
   ["status", "report", "review-history"].includes(command) ||
-  (command === "inbox" && arg !== "ack") ||
+  (command === "inbox" && (!marking || liveInbox)) ||
   (command === "main-health" && arg !== "--poll");
 const file = join(data, "conductor.sqlite");
 if (!inspect && !existsSync(data)) {
@@ -165,7 +178,7 @@ if (!inspect && !existsSync(data)) {
   mkdirSync(data, { recursive: true });
 }
 const db =
-  inspect && !existsSync(file)
+  liveInbox || (inspect && !existsSync(file))
     ? new Queue(":memory:")
     : new Queue(file, undefined, { readOnly: inspect });
 function stopped() {
@@ -498,7 +511,22 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
     await warm?.dispose();
   }
 }
+function inboxContext() {
+  return {
+    release: selectedRelease() ?? "development",
+    paused: stopped(),
+    delivery: deliveryEnabled(),
+  };
+}
+async function sendAlerts() {
+  const context = inboxContext();
+  await notify(db, context, {
+    active: () =>
+      !stopped() && (!installed || selectedRelease() === context.release),
+  });
+}
 async function main() {
+  if (command === "notify") return sendAlerts();
   if (command === "migrate-pr" && arg && process.argv.length === 5) {
     console.log(
       migratePull(
@@ -968,21 +996,33 @@ async function main() {
         ? "Delivery enabled for eligible new work. No historical patches imported."
         : "Delivery paused. Existing PRs left unchanged.",
     );
-    notify(db);
     return;
   }
   if (command === "inbox") {
-    if (arg === "ack" && /^\d+$/.test(process.argv[4] ?? ""))
-      db.db
-        .prepare("UPDATE notices SET seen=1 WHERE id<=?")
-        .run(Number(process.argv[4]));
-    else if (arg && arg !== "all") throw Error("Use inbox [all | ack ID]");
-    console.table(
-      db.db
-        .prepare(
-          "SELECT id,datetime(time/1000,'unixepoch','localtime') AS time,job,detail FROM notices WHERE id IN (SELECT id FROM pending_notices) OR ?=1 ORDER BY id DESC LIMIT 100",
-        )
-        .all(arg === "all" ? 1 : 0),
+    const args = process.argv.slice(3);
+    if (marking) {
+      const selection = acknowledgement(args);
+      const result = liveInbox
+        ? await acknowledgeLive(selection)
+        : markRead(db, selection, () => "development");
+      if (!result)
+        throw Error(
+          "Notice unavailable or request refused. Refresh the inbox.",
+        );
+      console.log(JSON.stringify(result));
+      return;
+    }
+    if (arg === "--help") {
+      console.log(inboxUsage);
+      return;
+    }
+    const now = Date.now();
+    console.log(
+      JSON.stringify(
+        inboxPage(await inbox(db, inboxContext(), now), args, now),
+        null,
+        2,
+      ),
     );
     return;
   }
@@ -1223,14 +1263,14 @@ async function main() {
     return;
   }
   throw Error(
-    "Use pilot ISSUE [--scheduled], resume-board BUILD_ID REVIEWED_MAIN_SHA, authorize-repair BUILD_ID PATCH_SHA256 --effort max, approve-pr BUILD_ID PATCH_SHA256, status, report, review-history ROOT, meters, handoffs, strategize [PROJECT], goal FILE, reconcile JOB, inbox [all | ack ID], delivery on|off, check-project [PROJECT], recheck-ci PROJECT PR... [--resume], check-github, check-routes [--all], connect-all [--resume], connect LANE, disable LANE, once LANE JOB, scan, plan, board-builds on|off, impact-scheduling on|off, add FILE [--deliver | --reviewed-manifest], recover-patches FILE [--deliver], reverify JOB [--inspected-commit FULL_SHA], tick, cycle, stop or resume",
+    "Use pilot ISSUE [--scheduled], resume-board BUILD_ID REVIEWED_MAIN_SHA, authorize-repair BUILD_ID PATCH_SHA256 --effort max, approve-pr BUILD_ID PATCH_SHA256, status, report, review-history ROOT, meters, handoffs, strategize [PROJECT], goal FILE, reconcile JOB, inbox --help, delivery on|off, check-project [PROJECT], recheck-ci PROJECT PR... [--resume], check-github, check-routes [--all], connect-all [--resume], connect LANE, disable LANE, once LANE JOB, scan, plan, board-builds on|off, impact-scheduling on|off, add FILE [--deliver | --reviewed-manifest], recover-patches FILE [--deliver], reverify JOB [--inspected-commit FULL_SHA], tick, cycle, stop or resume",
   );
 }
 try {
   await main();
 } catch (e) {
   const msg = e instanceof Error ? e.message.slice(0, 300) : "command failed";
-  if (!inspect) db.event("error", msg);
+  if (!inspect && !marking) db.event("error", msg);
   if (
     ["cycle", "integrate", "strategize", "refresh", "discover"].includes(
       command,
@@ -1241,6 +1281,6 @@ try {
   console.error(msg);
   process.exitCode = 1;
 } finally {
-  if (command === "cycle" && !stopped()) notify(db);
+  if (command === "cycle" && !stopped()) await sendAlerts();
   db.db.close();
 }
