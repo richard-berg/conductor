@@ -9,6 +9,7 @@ type Board = ReturnType<typeof boardQueue>;
 type Item = {
   closed?: boolean;
   outside?: string;
+  priority?: string;
   issue: number;
   title: string;
   dependencies: Board[number]["Dependencies"];
@@ -36,6 +37,7 @@ export function observation(
     ...(error ? { error } : {}),
     items: board.map((r) => ({
       issue: r.Issue,
+      priority: r.Priority,
       title: r.Title,
       dependencies: r.Dependencies,
       ...(r.Outside ? { outside: r.Outside } : {}),
@@ -48,7 +50,7 @@ export function observation(
     })),
   };
 }
-function scans(q: Queue) {
+export function scans(q: Queue) {
   const scans = new Map<string, Scan & { next: number }>();
   for (const row of q.db
     .prepare(
@@ -67,11 +69,24 @@ const projects = new Map(projectNames.map((p) => [spec(p).repository, p]));
 export function dependencyGraph(observations: Map<string, Scan>) {
   const children = new Map<string, Set<string>>();
   const last = new Map<string, Set<string>>();
+  const known = new Set<string>(),
+    ready = new Set<string>();
   for (const [project, scan] of observations) {
     const repo = spec(project).repository;
     for (const row of scan.items) {
       if (row.closed) continue;
-      const open = row.dependencies.filter((r) => !r.closed);
+      const node = key(repo, row.issue);
+      if (!scan.error) {
+        known.add(node);
+        if (!row.outside) ready.add(node);
+      }
+      const open = [
+        ...new Map(
+          row.dependencies
+            .filter((r) => !r.closed)
+            .map((r) => [key(r.repository, r.issue), r]),
+        ).values(),
+      ];
       for (const ref of open) {
         if (!ref.repository) continue;
         const id = key(ref.repository, ref.issue);
@@ -97,7 +112,17 @@ export function dependencyGraph(observations: Map<string, Scan>) {
     seen.delete(id);
     descendants.set(id, seen);
   }
-  return { children, descendants, last };
+  // Last open edge does not imply immediate progress on a backlog item,
+  // missing vertex or dependency cycle. Admission still checks every gate.
+  const immediate = new Map<string, Set<string>>();
+  for (const [id, edges] of last) {
+    if (!known.has(id)) continue;
+    const ids = [...edges].filter(
+      (child) => ready.has(child) && !descendants.get(child)?.has(id),
+    );
+    if (ids.length) immediate.set(id, new Set(ids));
+  }
+  return { children, descendants, last, immediate };
 }
 export function updateImpact(q: Queue) {
   const { descendants } = dependencyGraph(scans(q));
@@ -256,7 +281,7 @@ export function issueStatus(
   hasReport: (id: string) => boolean = () => false,
 ) {
   const observed = scans(q);
-  const { children, descendants, last } = dependencyGraph(observed);
+  const { children, descendants, last, immediate } = dependencyGraph(observed);
   const entries = new Map<string, Entry>();
   const retry = new Set(
     q.db
@@ -578,6 +603,7 @@ export function issueStatus(
         dependencies: row.dependencies.map((r) => key(r.repository, r.issue)),
         unblocks: [...(children.get(id) ?? [])],
         impact: descendants.get(id)?.size ?? 0,
+        immediate: immediate.get(id)?.size ?? 0,
         at: scan?.at,
         next: scan?.next,
         stale,

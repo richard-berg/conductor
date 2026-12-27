@@ -69,6 +69,10 @@ test("one confirmed main repair across restart, a failed fix and external recove
   send();
   const root = recoveryRoot(s.q, project)!;
   assert.ok(root);
+  assert.equal(
+    s.q.preview(s.now).find((x) => x.task.id === root)?.reason,
+    "Confirmed main repair",
+  );
   assert.equal(blocked(s.q, project, root, permission, s.now), false);
   assert.equal(blocked(s.q, project, "unrelated", permission), true);
   assert.equal(s.q.db.prepare("SELECT count(*) n FROM notices").get()?.n, 1);
@@ -76,6 +80,10 @@ test("one confirmed main repair across restart, a failed fix and external recove
   send();
   assert.equal(s.q.db.prepare("SELECT count(*) n FROM jobs").get()?.n, 1);
   assert.equal(blocked(s.q, project, root, permission, s.now), true);
+  assert.notEqual(
+    s.q.preview(s.now).find((x) => x.task.id === root)?.reason,
+    "Confirmed main repair",
+  );
   record(run(fixed, 5, "success"));
   send();
   assert.equal(blocked(s.q, project, "unrelated", permission), false);

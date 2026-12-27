@@ -282,6 +282,16 @@ function projectIssues(nonce, repaint, reload) {
       el("small", "Downstream"),
       r.impact ? String(r.impact) + " affected" : "—",
     );
+    if (r.impact) {
+      impact.append(
+        el(
+          "small",
+          (r.immediate ?? 0) + " Ready items would lose their final dependency",
+        ),
+      );
+      impact.title =
+        "Distinct downstream issues can overlap across rows. Ready items still need admission checks.";
+    }
     if (r.last.length)
       impact.append(el("small", "Last blocker for " + r.last.length));
     grid.append(title, why, action, impact);
