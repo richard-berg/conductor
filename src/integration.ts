@@ -1,8 +1,11 @@
+import { queueProblem, type QueueRule } from "./queue-policy.ts";
 import { route, type Route, nativeState, enqueue } from "./native-queue.ts";
-import { inspect } from "./publisher.ts";
+import { activity, operator, untracked } from "./discussion.ts";
 import { blocked } from "./main-repair.ts";
 import { spec } from "./registry.ts";
 import {
+  assertPull,
+  inspect,
   merge,
   type Target,
   type Endpoint,
@@ -37,40 +40,13 @@ export function entry(q: Queue, project: string): Entry | undefined {
     .get(project);
   return row ? JSON.parse(String(row.payload)) : undefined;
 }
-type Rule = {
-  type: string;
-  parameters?: {
-    strict_required_status_checks_policy: boolean;
-    required_status_checks: { context: string; integration_id: number }[];
-  };
-};
 function verifyCandidate(e: Entry, api: Endpoint) {
   const required = spec(e.project).checks;
-  const rules = api<Rule[]>("rules/branches/" + encodeURIComponent(e.branch));
-  if (rules.some((r) => r.type === "merge_queue") !== (e.mode === "native"))
-    throw Error("Queue rule mismatch. Reconcile queue mode before submitting");
-  const strict = rules
-    .filter(
-      (r) =>
-        r.type === "required_status_checks" &&
-        (e.mode === "native" ||
-          r.parameters?.strict_required_status_checks_policy === true),
-    )
-    .flatMap((r) => r.parameters!.required_status_checks);
-  if (
-    !required.length ||
-    required.some(
-      (context) =>
-        !strict.some(
-          (c) => c.context === context && c.integration_id === 15368,
-        ),
-    )
-  )
-    throw Error(
-      "Require strict up-to-date Actions checks on " +
-        e.branch +
-        " before managed integration",
-    );
+  const rules = api<QueueRule[]>(
+    "rules/branches/" + encodeURIComponent(e.branch),
+  );
+  const problem = queueProblem(e.project, e.mode, rules);
+  if (problem) throw Error(problem);
   // A head containing the current tip is itself the combined candidate.
   if (e.mode === "managed") {
     const comparison = api<{ merge_base_commit: { sha: string } }>(
@@ -101,8 +77,21 @@ function verifyCandidate(e: Entry, api: Endpoint) {
       "Required combined candidate checks changed. Inspect current head CI",
     );
 }
+// A newer head does not clear an operator comment. Only count feedback,
+// never the publisher's review receipts or an operational command.
+export function mergeFeedback(q: Queue, root: string, head: string) {
+  return !!q.db
+    .prepare(
+      `SELECT 1 FROM controls WHERE name=? AND value=?
+       UNION ALL SELECT 1 FROM discussion WHERE root=? AND outcome='feedback'
+       AND (kind='review' OR actor=?) LIMIT 1`,
+    )
+    .get("feedback:" + root, head, root, operator);
+}
 function reserve(q: Queue, e: Entry, allowed: () => boolean) {
   q.tx(() => {
+    if (mergeFeedback(q, e.root, e.head))
+      throw Error("Inspect outstanding PR feedback before integration");
     if (
       !allowed() ||
       blocked(q, e.project, e.root) ||
@@ -127,7 +116,14 @@ function reserve(q: Queue, e: Entry, allowed: () => boolean) {
     );
   });
 }
-function complete(q: Queue, e: Entry, sha: string) {
+function complete(q: Queue, e: Entry, sha: string, api: Endpoint) {
+  // A squash object can exist without being on the target. Accept a later
+  // tip only if it still contains the result, including after a lost reply.
+  const result = api<{ merge_base_commit: { sha: string } }>(
+    "compare/" + sha + "..." + encodeURIComponent(e.branch),
+  );
+  if (result.merge_base_commit.sha !== sha)
+    throw Error("Queue result missing on target");
   q.tx(() => {
     if (
       !q.db
@@ -250,11 +246,23 @@ export function integrate(
     if (method && method !== "GET") {
       if (method !== "PUT" || path !== "pulls/" + e.pr + "/merge")
         throw Error("Unexpected mutation");
-      reserve(q, e, allowed);
+      // Comment counters can lag behind publication. Read all three lists
+      // after the last base check, even when the PR reports no comments.
+      const live = api<Remote>("pulls/" + e.pr);
+      same(e, live);
+      assertPull(t, live);
+      if (live.mergeable !== true || live.mergeable_state !== "clean")
+        throw Error("PR mergeability changed");
+      const items = activity(live, api, true);
+      reserve(q, e, () => {
+        if (untracked(q, t, items).length)
+          throw Error("Unprocessed GitHub feedback");
+        return allowed();
+      });
     }
     return api<T>(path, method, body);
   });
-  complete(q, e, sha);
+  complete(q, e, sha, api);
 }
 
 export function reconcileEntry(q: Queue, project: string, api: Endpoint) {
@@ -264,12 +272,7 @@ export function reconcileEntry(q: Queue, project: string, api: Endpoint) {
   same(e, p);
   if (e.mode === "native") {
     if (p.merged && p.state === "closed" && p.merge_commit_sha) {
-      const result = api<{ merge_base_commit: { sha: string } }>(
-        "compare/" + p.merge_commit_sha + "..." + encodeURIComponent(e.branch),
-      );
-      if (result.merge_base_commit.sha !== p.merge_commit_sha)
-        throw Error("Queue result missing on target");
-      complete(q, e, p.merge_commit_sha);
+      complete(q, e, p.merge_commit_sha, api);
       return p.merge_commit_sha;
     }
     const node = nativeState(api, e);
@@ -336,7 +339,7 @@ export function reconcileEntry(q: Queue, project: string, api: Endpoint) {
     commit.parents[0]?.sha !== e.base
   )
     throw Error("Merged result changed. Inspect tree and parent");
-  complete(q, e, p.merge_commit_sha);
+  complete(q, e, p.merge_commit_sha, api);
   return p.merge_commit_sha;
 }
 

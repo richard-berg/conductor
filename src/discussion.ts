@@ -37,18 +37,28 @@ export function command({ kind, c }: Activity) {
     c.body?.trim() ?? "",
   )?.[1];
 }
-export function activity(p: Pull, api: Endpoint) {
+export function activity(p: Pull, api: Endpoint, verifyEmpty = false) {
+  if (
+    verifyEmpty &&
+    (!Number.isSafeInteger(p.comments) ||
+      !Number.isSafeInteger(p.review_comments))
+  )
+    throw Error("Incomplete PR discussion");
   const list = (path: string, kind: string, count?: number) => {
     const rows = api<Comment[]>(path + "?per_page=100");
-    if (rows.length >= 100 || (count !== undefined && rows.length !== count))
+    if (
+      rows.length >= 100 ||
+      (count !== undefined && rows.length !== count) ||
+      new Set(rows.map((c) => c.id)).size !== rows.length
+    )
       throw Error("Incomplete PR discussion");
     return rows.map((c) => ({ kind, c }));
   };
   return [
-    ...(p.comments
+    ...(verifyEmpty || p.comments
       ? list("issues/" + p.number + "/comments", "issue", p.comments)
       : []),
-    ...(p.review_comments
+    ...(verifyEmpty || p.review_comments
       ? list("pulls/" + p.number + "/comments", "inline", p.review_comments)
       : []),
     ...list("pulls/" + p.number + "/reviews", "review"),

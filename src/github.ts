@@ -1,4 +1,6 @@
 import { spec } from "./registry.ts";
+import { configuredRoute } from "./native-queue.ts";
+import { queueProblem } from "./queue-policy.ts";
 import { publisherApp } from "./identity.ts";
 import { run } from "./host.ts";
 import type { Project as Product } from "./policy.ts";
@@ -164,6 +166,7 @@ export function requiresApproval(
 }
 export function githubReport(only?: Project) {
   return (only ? [only] : (Object.keys(checks) as Project[])).map((project) => {
+    const queue = configuredRoute(project)?.mode;
     const get = <T>(path: string): T =>
       JSON.parse(
         run("gh", [
@@ -197,6 +200,8 @@ export function githubReport(only?: Project) {
       return {
         project,
         manual: requiresApproval(ref.branchProtectionRule),
+        queue,
+        queueProblem: queueProblem(project, queue, main),
         failures: checkBranchRules(project, {
           main,
           work,
@@ -220,6 +225,8 @@ export function githubReport(only?: Project) {
     } catch {
       return {
         project,
+        queue,
+        queueProblem: "Unable to verify queue rules",
         failures: ["Unable to read branch rules. Check GitHub access."],
       };
     }
