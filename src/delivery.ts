@@ -17,12 +17,14 @@ import {
 
 import {
   entry,
+  integrationBusy,
   integrate,
   TargetHold,
   mergeFeedback,
   reconcileEntry,
   uncertain,
 } from "./integration.ts";
+import { configuredRoute } from "./native-queue.ts";
 import { snapshots } from "./candidates.ts";
 import { schedulePanel } from "./quality.ts";
 import { assess, extended, ceiling } from "./repair-budget.ts";
@@ -2219,6 +2221,29 @@ export function nextPublished(q: Queue, project: string) {
     .all(project, recoveryRoot(q, project) ?? "")
     .find((d) => !denied(q, project, String(d.root), "merge"))?.job;
 }
+// GitHub sequences native peers. Keep the local priority gate for managed
+// targets and preserve serialization while a route is unconfigured.
+export function integrationWait(
+  q: Queue,
+  f: Pick<Flow, "project" | "job" | "pr">,
+  mode = configuredRoute(f.project)?.mode,
+) {
+  return integrationSchedule(q, f, mode).wait;
+}
+function integrationSchedule(
+  q: Queue,
+  f: Pick<Flow, "project" | "job" | "pr">,
+  mode = configuredRoute(f.project)?.mode,
+): { wait: boolean; contention: "serialization" | "clear" } {
+  if (integrationBusy(q, f.project, f.pr, mode ?? "managed"))
+    return { wait: true, contention: "serialization" };
+  if (mode !== "native" && f.pr) {
+    const first = nextPublished(q, f.project);
+    if (first !== f.job)
+      return { wait: true, contention: first ? "serialization" : "clear" };
+  }
+  return { wait: false, contention: "clear" };
+}
 // Give a blocker in final review up to five minutes to publish first.
 // Never delay an already published PR that must clear the single-PR gate.
 export function mergeWindow(q: Queue, project: string, now: number) {
@@ -3049,7 +3074,11 @@ export function advance(
     ) {
       try {
         feedbackBoundary(q, f.root);
-        io.discussion(q, target(q, JSON.parse(String(row.task)), f), io.github(f.project, active));
+        io.discussion(
+          q,
+          target(q, JSON.parse(String(row.task)), f),
+          io.github(f.project, active),
+        );
         // An unsuccessful read is never fresh evidence on the next pass.
         save(q, "feedback-poll:" + f.root, String(Date.now()));
       } catch {
@@ -3234,36 +3263,33 @@ export function advance(
       ciBlocks(q).some((b) => b.project === f.project)
     )
       continue;
-    // Drain a batch of rechecked PRs one at a time. Main can advance
-    // between them, so each following PR must go through reconciliation.
     if (f.stage === "ci") {
       if (blocked(q, f.project, f.root)) {
         observeContention(q.db, f, "dependency");
         continue;
       }
-      if (entry(q, f.project)) {
-        observeContention(q.db, f, "serialization");
-        continue;
-      }
-      if (f.pr) {
-        const first = nextPublished(q, f.project);
-        if (first !== f.job) {
-          observeContention(q.db, f, first ? "serialization" : "clear");
-          continue;
-        }
-      }
-      observeContention(q.db, f, "clear");
+      const schedule = integrationSchedule(q, f);
+      observeContention(q.db, f, schedule.contention);
+      if (schedule.wait) continue;
     }
     if (
       f.stage === "publish" &&
       !f.pr &&
       q.db
         .prepare(
-          "SELECT root,stage FROM deliveries WHERE project=? AND job!=? AND (stage IN ('publishing','merging','sync') OR (?=0 AND stage='ci' AND NOT EXISTS(SELECT 1 FROM controls WHERE name IN ('freeze:'||deliveries.root,'assignment-pause:'||deliveries.root,'assignment-cancel:'||deliveries.root,'assignment-pending:'||deliveries.root))))",
+          `SELECT root,stage FROM deliveries WHERE project=? AND job!=? AND
+           (stage IN ('publishing','sync') OR (?=0 AND (stage='merging' OR
+           (?=0 AND stage='ci' AND NOT EXISTS(SELECT 1 FROM controls WHERE name IN
+           ('freeze:'||deliveries.root,'assignment-pause:'||deliveries.root,
+            'assignment-cancel:'||deliveries.root,'assignment-pending:'||deliveries.root))))))`,
         )
         .all(
           f.project,
           f.job,
+          Number(
+            configuredRoute(f.project)?.mode === "native" &&
+              !integrationBusy(q, f.project, null, "native"),
+          ),
           Number(
             managedRepair(q, f.project, f.root) &&
               !blocked(q, f.project, f.root),
@@ -3294,32 +3320,45 @@ export function advance(
       f.stage !== "repair"
     )
       continue;
-    if (f.stage === "merging" && entry(q, f.project)?.job === f.job) {
+    if (f.stage === "merging" && entry(q, f.project, f.job)) {
       try {
         if (
           !measure(q.db, f.job, "poll", () =>
-            reconcileEntry(q, f.project, github(f.project, active)),
+            reconcileEntry(q, f.project, github(f.project, active), f.job),
           ) &&
-          Date.now() - f.updated > 15 * 60000
+          Date.now() - f.updated > 15 * 60000 &&
+          entry(q, f.project, f.job)
         ) {
           uncertain(q, f.job);
           observeExpiry(q.db, f.job, "merging", f.updated);
         }
       } catch {
-        uncertain(q, f.job);
+        if (entry(q, f.project, f.job)) uncertain(q, f.job);
       }
       continue;
     }
     if (f.stage === "publishing" || f.stage === "merging") {
       if (Date.now() - f.updated > 15 * 60000) {
-        save(q, "ambiguous:" + f.job, "yes");
-        stage(
-          q,
-          f,
-          "held",
-          "Interrupted GitHub write. Inspect branch " + f.branch,
-        );
-        observeExpiry(q.db, f.job, f.stage, f.updated);
+        const interrupted = f.stage;
+        q.tx(() => {
+          if (
+            !q.db
+              .prepare(
+                "SELECT 1 FROM deliveries WHERE job=? AND stage=? AND updated=?",
+              )
+              .get(f.job, interrupted, f.updated) ||
+            (interrupted === "merging" && entry(q, f.project, f.job))
+          )
+            return;
+          save(q, "ambiguous:" + f.job, "yes");
+          stage(
+            q,
+            f,
+            "held",
+            "Interrupted GitHub write. Inspect branch " + f.branch,
+          );
+          observeExpiry(q.db, f.job, interrupted, f.updated);
+        });
       }
       continue;
     }
@@ -3359,15 +3398,12 @@ export function advance(
         .get(f.job) as Flow | undefined;
       if (!live || live.stage === "held" || live.stage === "merged") continue;
       if (e instanceof TargetHold && live.stage === "ci") continue;
-      if (e instanceof MergeConflict && live.pr) {
-        holdConflict(q, live);
+      if (live.stage === "merging" && entry(q, live.project, live.job)) {
+        uncertain(q, live.job);
         continue;
       }
-      if (
-        live.stage === "merging" &&
-        entry(q, live.project)?.job === live.job
-      ) {
-        uncertain(q, live.job);
+      if (e instanceof MergeConflict && live.pr) {
+        holdConflict(q, live);
         continue;
       }
       const writing = live.stage === "publishing" || live.stage === "merging";

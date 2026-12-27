@@ -800,7 +800,7 @@ test("pause, stop, freeze, integration ownership and stale snapshots prevent ret
   });
   assert.equal(control(q, "freeze:" + root), original);
   q.db.prepare("DELETE FROM controls WHERE name=?").run("freeze:" + root);
-  q.db.exec("CREATE TABLE merge_entries(project,job,payload)");
+
   q.db
     .prepare("INSERT INTO merge_entries VALUES(?,?,?)")
     .run(project, job, JSON.stringify({ root }));
