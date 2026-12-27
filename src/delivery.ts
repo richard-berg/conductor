@@ -548,6 +548,7 @@ export function repair(
   f: Flow,
   feedback: string,
   patch: string,
+  reserve?: (next: Task) => void,
 ) {
   const hold = maintenanceBlock(t, f.root);
   if (hold) throw Error(hold);
@@ -580,6 +581,9 @@ export function repair(
     priority: 0,
   };
   q.tx(() => {
+    // A directed supervisor can bind the current correction to this exact
+    // successor in the same transaction that charges the repair.
+    reserve?.(next);
     if (q.db.prepare("SELECT 1 FROM jobs WHERE id=?").get(next.id))
       throw Error("Repair ID collision");
     if (

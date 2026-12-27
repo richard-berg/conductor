@@ -3,7 +3,19 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { snapshots } from "../src/candidates.ts";
-import { eligible, flow, onOutcome, save, target } from "../src/delivery.ts";
+import {
+  eligible,
+  flow,
+  onOutcome,
+  repair,
+  save,
+  target,
+} from "../src/delivery.ts";
+import { holdDeclinedCommand } from "../src/command-hold.ts";
+import { CommandDeclined } from "../src/host.ts";
+import { resolvePanel } from "../src/quality.ts";
+import { history, reviewPin, storeInput } from "../src/review-history.ts";
+import type { Task } from "../src/policy.ts";
 import {
   advanceDirectedDraft,
   registerDirectedReview,
@@ -47,6 +59,7 @@ function pilot(ctx: TestContext) {
   const repository = "richard-berg/conductor";
   const receipt: DraftReceipt = {
     id: "approved-draft",
+    publisher: { appId: 1, installationId: 2, slug: "publisher" },
     repository,
     job: t.id,
     requirements: t.brief!.hash,
@@ -89,8 +102,19 @@ function pilot(ctx: TestContext) {
     );
   let pull: Pull | undefined;
   const head = "b".repeat(40);
+  const revised = "c".repeat(40);
+  let update: DraftReceipt | undefined;
+  const feedback = "The dashboard loses its heading after a refresh.";
+  const correction = {
+    id: "approved-correction",
+    job: t.id,
+    head,
+    feedback: digest("architecture review: " + feedback),
+    repair: true as const,
+  };
   const host: DraftHost = {
-    current: () => receipt,
+    current: (id) => (id === t.id ? receipt : update),
+    correction: () => correction,
     repo: repo.cwd,
     detail: () => issue,
     openPulls: () =>
@@ -105,7 +129,7 @@ function pilot(ctx: TestContext) {
           ]
         : [],
     trustedTip: () => base,
-    publisherApp: () => ({ appId: 1, installationId: 2, slug: "publisher" }),
+    publisherApp: () => ({ ...receipt.publisher }),
     guards: () => {},
     reviewContext: () => "verified",
     api<T>(path: string, method = "GET", body?: unknown): T {
@@ -115,14 +139,23 @@ function pilot(ctx: TestContext) {
         assert.equal(claim(), undefined);
         s.effect(path, body);
         if (path === "git/refs") return {} as T;
-        if (path === "graphql")
+        if (path === "graphql") {
+          const input = (
+            body as { variables: { input: { expectedHeadOid: string } } }
+          ).variables.input;
+          assert.equal(input.expectedHeadOid, pull?.head.sha ?? base);
+          if (pull) pull.head.sha = revised;
           return {
             data: {
               createCommitOnBranch: {
-                commit: { oid: head, tree: { oid: tree } },
+                commit: {
+                  oid: pull ? revised : head,
+                  tree: { oid: pull ? update!.tree : tree },
+                },
               },
             },
           } as T;
+        }
         if (path === "pulls") {
           const p = body as {
             title: string;
@@ -131,13 +164,13 @@ function pilot(ctx: TestContext) {
             base: string;
             draft: boolean;
           };
-          const repo = { full_name: repository };
+          const repo = { full_name: repository, id: 1511736007 };
           pull = {
             ...p,
             number: 33,
             state: "open",
             merged: false,
-            user: { login: "publisher[bot]" },
+            user: { login: "publisher[bot]", type: "Bot" },
             base: { repo, ref: p.base, sha: base },
             head: { repo, ref: p.head, sha: head },
             labels: [],
@@ -153,10 +186,12 @@ function pilot(ctx: TestContext) {
       if (path.startsWith("pulls?")) return (pull ? [pull] : []) as T;
       if (path === "pulls/33") return pull as T;
       if (path === "git/commits/" + head) return { tree: { sha: tree } } as T;
-      if (path === "pulls/33/reviews") {
-        assert.equal(claim(), undefined);
+      if (path === "git/commits/" + revised)
+        return { tree: { sha: update!.tree } } as T;
+      if (path === "pulls/33/files?per_page=100")
+        return [{ filename: file }] as T;
+      if (/^(issues|pulls)\/33\/(comments|reviews)\?per_page=100$/.test(path))
         return [] as T;
-      }
       throw Error("Unexpected GitHub call " + path);
     },
   };
@@ -167,14 +202,329 @@ function pilot(ctx: TestContext) {
     claim,
     receipt,
     host,
+    meter,
+    revised,
+    correction,
+    repo,
+    patch,
+    requestRepair() {
+      const q = s.q;
+      for (const row of q.db
+        .prepare("SELECT task FROM jobs WHERE json_extract(task,'$.subject')=?")
+        .all(t.id)) {
+        const audit: Task = JSON.parse(String(row.task));
+        const fix = audit.specialist === "architecture";
+        q.recordLocal(audit, "scripted reviewer");
+        storeInput(q, t, audit, {
+          verdict: fix ? "changes" : "complete",
+          disposition: fix ? "repair" : "operator",
+          review: {
+            findings: fix
+              ? [
+                  {
+                    id: "heading-refresh",
+                    kind: "acceptance",
+                    severity: "major",
+                    scope: "assignment",
+                    evidence: feedback,
+                    impact: "The operator cannot identify the active table.",
+                    resolution: "Keep both headings visible after a refresh.",
+                  },
+                ]
+              : [],
+            resolved: [],
+          },
+        });
+        q.db
+          .prepare("INSERT INTO panel_results VALUES(?,?,?,?,?)")
+          .run(
+            audit.id,
+            t.id,
+            audit.specialist!,
+            fix ? "repair" : "complete",
+            fix ? feedback : "No issues detected.",
+          );
+        resolvePanel(q, t.id);
+      }
+      assert.equal(flow(q, t)?.stage, "repair");
+    },
+    verify(build: Task, publish = true) {
+      rememberBuild(s.q, build);
+      writeFileSync(
+        join(repo.cwd, file),
+        "// heading regression after refresh\n",
+      );
+      repo.git("add", file);
+      const bytes = repo.git("diff", "--cached", base) + "\n";
+      const commit = snapshots(build, false, repo.cwd).save(bytes);
+      recordExport(s.q, build, bytes);
+      update = {
+        ...receipt,
+        id: "approved-update",
+        job: build.id,
+        commit,
+        tree: repo.git("rev-parse", commit + "^{tree}"),
+        patch: digest(bytes),
+        previous: { job: t.id, pr: 33, head, correction: correction.id },
+      };
+      s.q.finish(
+        build,
+        "premium-1",
+        "review",
+        "verified",
+        1,
+        meter,
+        undefined,
+        s.now,
+        () =>
+          registerDirectedReview(
+            s.q,
+            build,
+            bytes,
+            publish ? update : undefined,
+          ),
+      );
+      return update;
+    },
     head,
     issue,
     get pull() {
       return pull!;
     },
-    advance: () => advanceDirectedDraft(s.q, t.id, host),
+    advance: (id = t.id) => advanceDirectedDraft(s.q, id, host),
   };
 }
+
+function repairing(ctx: TestContext) {
+  const x = pilot(ctx);
+  x.finish(x.receipt);
+  x.advance();
+  x.requestRepair();
+  x.advance();
+  x.s.restart();
+  x.advance();
+  const build = x.claim();
+  assert.equal(build?.kind, "build");
+  assert.equal(flow(x.s.q, build!)?.attempt, 1);
+  return { ...x, build: build!, revise: () => x.advance(build!.id) };
+}
+
+test("#7 updates the original draft before fresh independent review", (ctx) => {
+  const x = repairing(ctx);
+  const update = x.verify(x.build);
+  assert.equal(x.claim(), undefined);
+  x.s.restart();
+  x.revise();
+  x.revise();
+  const f = flow(x.s.q, x.build)!;
+  assert.equal(f.stage, "review");
+  assert.equal(f.head, x.revised);
+  assert.equal(f.pr, 33);
+  assert.equal(f.tree, update.tree);
+  assert.equal(f.attempt, 1);
+  assert.equal(
+    x.s.q.db
+      .prepare("SELECT count(*) n FROM revisions WHERE root=? AND pr=33")
+      .get(x.t.id)?.n,
+    2,
+  );
+  const previous = history(x.s.q, x.t.id)[0]!.pin;
+  const current = reviewPin(x.s.q, x.build);
+  assert.equal(previous.head, x.head);
+  assert.equal(current.head, x.revised);
+  assert.equal(current.patch, update.patch);
+  assert.notEqual(current.revision, previous.revision);
+  assert.equal(x.claim()?.subject, x.build.id);
+  assert.ok(!eligible(x.s.q, x.build, f));
+  assert.deepEqual(
+    x.s.effects.map((e) => e.kind),
+    ["git/refs", "graphql", "pulls", "graphql"],
+  );
+  assert.doesNotMatch(
+    JSON.stringify(x.s.effects),
+    /approved-update|after a refresh|Private report/,
+  );
+});
+
+test("private #7 repair keeps its independent review and cannot opt into publication", (ctx) => {
+  const x = pilot(ctx);
+  x.finish();
+  x.requestRepair();
+  x.advance();
+  const f = flow(x.s.q, x.t)!;
+  repair(x.s.q, x.t, f, f.feedback!, x.patch);
+  const build = x.claim()!;
+  assert.throws(() => x.verify(build), /same-draft/);
+  x.verify(build, false);
+  x.s.restart();
+  x.advance(build.id);
+  assert.equal(flow(x.s.q, build)?.pr, null);
+  assert.equal(x.claim()?.subject, build.id);
+  assert.deepEqual(x.s.effects, []);
+});
+
+test("a draft grant alone, changed findings or revoked permission cannot spend a repair", (ctx) => {
+  const x = pilot(ctx);
+  x.finish(x.receipt);
+  x.advance();
+  x.requestRepair();
+  x.host.correction = () => undefined;
+  assert.throws(x.advance, /correction permission/);
+  x.host.correction = () => ({ ...x.correction, feedback: "other" });
+  assert.throws(x.advance, /correction permission/);
+  x.host.correction = () => (x.s.q.db.isTransaction ? undefined : x.correction);
+  assert.throws(x.advance, /permission changed/);
+  x.host.correction = () => x.correction;
+  x.host.trustedTip = () => "d".repeat(40);
+  assert.throws(x.advance, /Main advanced/);
+  x.host.trustedTip = () => x.t.base;
+  x.pull.head.sha = "e".repeat(40);
+  assert.throws(x.advance, /ownership/);
+  x.pull.head.sha = x.head;
+  save(x.s.q, "veto:" + x.t.id, "stop");
+  x.s.restart();
+  assert.throws(x.advance, /veto/);
+  assert.equal(flow(x.s.q, x.t)?.attempt, 0);
+  assert.equal(x.claim(), undefined);
+  assert.equal(x.s.effects.length, 3);
+});
+
+test("an unrelated main change after verification preserves the repair without updating the draft", (ctx) => {
+  const x = repairing(ctx);
+  const update = x.verify(x.build);
+  const tip = x.repo.commit("unrelated guidance", x.t.base);
+  x.host.trustedTip = () => tip;
+  assert.throws(x.revise, /Main advanced/);
+  x.s.restart();
+  assert.throws(x.revise, /Main advanced/);
+  const f = flow(x.s.q, x.build)!;
+  assert.equal(f.head, x.head);
+  assert.equal(f.attempt, 1);
+  assert.equal(f.digest, update.patch);
+  assert.equal(
+    snapshots(x.build, false, x.repo.cwd).inspect().commit,
+    update.commit,
+  );
+  assert.equal(x.claim(), undefined);
+  assert.equal(x.s.effects.length, 3);
+});
+
+test("a declined repair command stays held across duplicate events and restart", (ctx) => {
+  const x = repairing(ctx);
+  holdDeclinedCommand(
+    x.s.q,
+    x.build,
+    "premium-1",
+    x.meter,
+    new CommandDeclined(1),
+  );
+  x.s.restart();
+  x.advance();
+  x.revise();
+  const f = flow(x.s.q, x.build)!;
+  assert.equal(f.stage, "held");
+  assert.equal(f.attempt, 1);
+  assert.equal(x.claim(), undefined);
+  assert.equal(x.s.effects.length, 3);
+});
+
+test("repair needs fresh draft and CI permission and the pinned App and repository", (ctx) => {
+  const x = repairing(ctx);
+  const update = x.verify(x.build);
+  const original = { ...x.host };
+  x.host.current = () => x.receipt;
+  assert.throws(x.revise, /permission/);
+  x.host.current = () => ({ ...update, ci: false }) as unknown as DraftReceipt;
+  assert.throws(x.revise, /permission/);
+  x.host.current = original.current;
+  x.host.publisherApp = () => ({ ...x.receipt.publisher, installationId: 3 });
+  assert.throws(x.revise, /identity/);
+  x.host.publisherApp = original.publisherApp;
+  x.pull.head.repo.id = 3;
+  assert.throws(x.revise, /identity/);
+  x.pull.head.repo.id = 1511736007;
+  x.pull.user.login = "other[bot]";
+  assert.throws(x.revise, /ownership/);
+  x.pull.user.login = "publisher[bot]";
+  x.pull.draft = false;
+  assert.throws(x.revise, /ownership/);
+  assert.equal(x.claim(), undefined);
+  assert.equal(x.s.effects.length, 3);
+});
+
+test("new operator feedback during preflight and a persisted feedback hold fence the repair", (ctx) => {
+  const x = repairing(ctx);
+  x.verify(x.build);
+  const api = x.host.api;
+  let submitted = false;
+  x.host.api = <T>(path: string, method?: string, body?: unknown) => {
+    if (path.startsWith("pulls/33/files")) submitted = true;
+    if (submitted && path.startsWith("pulls/33/reviews"))
+      return [
+        {
+          id: 47,
+          user: { login: "richard-berg", id: operator, type: "User" },
+          state: "CHANGES_REQUESTED",
+          commit_id: x.head,
+          body: "Check both headings.",
+        },
+      ] as T;
+    return api<T>(path, method, body);
+  };
+  assert.throws(x.revise, /feedback/);
+  assert.equal(x.s.effects.length, 3);
+  save(x.s.q, "feedback:" + x.t.id, x.head);
+  x.s.restart();
+  x.host.api = api;
+  assert.throws(x.revise, /feedback/);
+  assert.equal(x.claim(), undefined);
+  assert.equal(flow(x.s.q, x.build)?.attempt, 1);
+  assert.equal(x.s.effects.length, 3);
+});
+
+test("lost confirmation reconciles the acknowledged repair once after a pause and restart", (ctx) => {
+  const x = repairing(ctx);
+  x.verify(x.build);
+  const api = x.host.api;
+  x.host.api = <T>(path: string, method?: string, body?: unknown) => {
+    if (path === "pulls/33" && x.pull.head.sha === x.revised)
+      throw Error("lost confirmation");
+    return api<T>(path, method, body);
+  };
+  assert.throws(x.revise, /lost confirmation/);
+  assert.equal(flow(x.s.q, x.build)?.stage, "publishing");
+  save(x.s.q, "freeze:" + x.t.id, "pause");
+  x.s.restart();
+  x.host.api = api;
+  assert.throws(x.revise, /freeze/);
+  x.s.q.db.prepare("DELETE FROM controls WHERE name=?").run("freeze:" + x.t.id);
+  x.pull.head.sha = "e".repeat(40);
+  assert.throws(x.revise, /ownership/);
+  assert.equal(x.claim(), undefined);
+  x.pull.head.sha = x.revised;
+  x.revise();
+  x.revise();
+  assert.equal(flow(x.s.q, x.build)?.head, x.revised);
+  assert.equal(x.claim()?.subject, x.build.id);
+  assert.equal(x.s.effects.length, 4);
+});
+
+test("a lost commit response cannot adopt a matching tree or repeat the mutation", (ctx) => {
+  const x = repairing(ctx);
+  x.verify(x.build);
+  const api = x.host.api;
+  x.host.api = <T>(path: string, method?: string, body?: unknown) => {
+    const response = api<T>(path, method, body);
+    if (path === "graphql") throw Error("lost commit response");
+    return response;
+  };
+  assert.throws(x.revise, /lost commit response/);
+  x.s.restart();
+  assert.throws(x.revise, /Unconfirmed branch/);
+  assert.equal(x.claim(), undefined);
+  assert.equal(flow(x.s.q, x.build)?.head, x.head);
+  assert.equal(x.s.effects.length, 4);
+});
 
 test("#7 stays private across duplicate events and restart without a trusted draft receipt", (ctx) => {
   const x = pilot(ctx);
