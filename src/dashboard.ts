@@ -169,16 +169,27 @@ export function snapshot(q: Queue, now = Date.now(), minutes = 1440) {
     rows(`SELECT j.id AS job,j.project,j.status,j.lane AS account,p.phase,j.started,
    coalesce(json_extract(j.task,'$.specialist'),CASE WHEN json_extract(j.task,'$.planning') THEN 'planner' ELSE json_extract(j.task,'$.kind') END) AS role
    FROM jobs j LEFT JOIN pulses p ON p.id=j.id WHERE j.status IN ('running','verifying') ORDER BY j.started,j.rowid`);
-  const upNext = q.preview(now).map(({ task: t, wait }) => ({
-    job: t.id,
-    project: t.project,
-    role: t.specialist ?? (t.planning ? "planner" : t.kind),
-    wait: paused
-      ? "Supervisor paused"
-      : service === "draining"
-        ? "Release handoff"
-        : wait,
-  }));
+  const upNext = q
+    .preview(now)
+    .map(({ task: t, wait, reason, proposed, restriction }) => ({
+      scheduling:
+        paused || service === "draining" || wait
+          ? undefined
+          : proposed === null
+            ? "Proposed hold · " + restriction
+            : (q.impactScheduling ? "Rank " : "Proposed rank ") +
+              proposed +
+              " · " +
+              reason,
+      job: t.id,
+      project: t.project,
+      role: t.specialist ?? (t.planning ? "planner" : t.kind),
+      wait: paused
+        ? "Supervisor paused"
+        : service === "draining"
+          ? "Release handoff"
+          : wait,
+    }));
   const report = morningSummary(q, now, since, -1);
   const links = assignmentIssues(q);
   const view = {

@@ -1,6 +1,7 @@
 import { isolatedEngine, autonomy, observer } from "./registry.ts";
 import { checkPilot, pilotProject } from "./pilot-scope.ts";
 import { discoveryAllowed, maintenanceBlock } from "./scope.ts";
+import { rankQueue } from "./ranking.ts";
 import { capacityOrder } from "./capacity.ts";
 import { conflicts } from "./risk.ts";
 import { DatabaseSync } from "node:sqlite";
@@ -22,7 +23,9 @@ import {
 } from "./policy.ts";
 export class Queue {
   db: DatabaseSync;
-  constructor(path: string) {
+  readonly impactScheduling: boolean;
+  constructor(path: string, impactScheduling = false) {
+    this.impactScheduling = impactScheduling;
     this.db = new DatabaseSync(path);
     this.db.exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;
  CREATE TABLE IF NOT EXISTS meter_status(lane TEXT PRIMARY KEY, verified INTEGER, checked INTEGER NOT NULL, problem TEXT);
@@ -506,7 +509,7 @@ export class Queue {
         onlyJob,
         readyBuilds,
       )) {
-        if (!option.claim) continue;
+        if (!("claim" in option)) continue;
         const t = option.task,
           { lane, m, weekly, short } = option.claim;
         this.reserveTurn(t.id, lane, m, now, weekly, short);
@@ -515,7 +518,12 @@ export class Queue {
             "UPDATE jobs SET status='running',lane=?,started=? WHERE id=?",
           )
           .run(lane, now, t.id);
-        this.event(t.id, "claimed " + lane);
+        this.event(
+          t.id,
+          "claimed " +
+            lane +
+            (this.impactScheduling ? " · " + option.reason : ""),
+        );
         this.record(t.id, "running");
         return { task: t, lane, before: m };
       }
@@ -541,10 +549,22 @@ export class Queue {
           };
         return validReading(m, lane, now) ? [this.placement(lane, m, now)] : [];
       });
-    return Array.from(
-      this.choices(candidates, now, true),
-      ({ task, wait }) => ({ task, wait }),
-    ).sort((a, b) => Number(!!a.wait) - Number(!!b.wait));
+    const rows = Array.from(this.choices(candidates, now, true));
+    const positions = new Map(
+      rows
+        .filter((r) => !r.wait && !r.restriction)
+        .sort((a, b) => a.order - b.order)
+        .map((r, i) => [r.task.id, i + 1]),
+    );
+    return rows
+      .map(({ task, wait, reason, restriction }) => ({
+        task,
+        wait,
+        reason,
+        restriction,
+        proposed: positions.get(task.id) ?? null,
+      }))
+      .sort((a, b) => Number(!!a.wait) - Number(!!b.wait));
   }
   private *choices(
     candidates: ReturnType<Queue["placement"]>[],
@@ -580,15 +600,28 @@ export class Queue {
             j.rowid`,
       )
       .all();
-    for (const t of capacityOrder(
+    const baseline = capacityOrder(
       this,
       queued.map((row) => JSON.parse(String(row.task)) as Task),
       now,
-    )) {
+    );
+    const choices =
+      preview || this.impactScheduling
+        ? rankQueue(this, baseline, now)
+        : baseline.map((task, order) => ({
+            task,
+            order,
+            reason: "",
+            restriction: null,
+          }));
+    for (const choice of choices) {
+      const t = choice.task;
       if (!preview) checkTask(t);
       if (onlyJob !== undefined && t.id !== onlyJob) continue;
       if (t.kind === "build" && readyBuilds && !readyBuilds.has(t.id)) continue;
       const blocked = () => {
+        if (this.impactScheduling && choice.restriction)
+          return choice.restriction;
         const hold = this.maintenanceHold(t);
         if (hold) return hold;
         if (
@@ -661,7 +694,7 @@ export class Queue {
       };
       const wait = blocked();
       if (wait) {
-        if (preview) yield { task: t, wait };
+        if (preview) yield { ...choice, wait };
         continue;
       }
       let best:
@@ -701,10 +734,10 @@ export class Queue {
         }
         if (preview || estimated === 1) break;
       }
-      if (best) yield { task: t, wait: null, claim: best };
+      if (best) yield { ...choice, wait: null, claim: best };
       else if (preview)
         yield {
-          task: t,
+          ...choice,
           wait: t.lane
             ? "Waiting for " + t.lane
             : "Waiting for profile capacity",

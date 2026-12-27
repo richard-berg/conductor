@@ -803,6 +803,8 @@
       title.append(ref ? github.destination(repo, ref, boardNumber) : item.job);
       box.append(meta, title);
       const details = context(box, item, ref, repo, boardNumber, expanded);
+      if (!active && item.scheduling)
+        caption.append(el("span", item.scheduling));
       box.append(caption);
       if (details) box.append(details);
       return box;
