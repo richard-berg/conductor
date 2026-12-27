@@ -1,99 +1,390 @@
 <!doctype html>
-<html lang="en"><head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Assignment controls · Conductor</title>
-<style>
-body{max-width:62rem;margin:2rem auto;padding:0 1rem;font:16px/1.5 system-ui;color:#193047;background:#f5f7fa;overflow-wrap:anywhere}
-a{color:#145887}article,aside{margin:1rem 0;padding:1.25rem;border:1px solid #cbd7e2;border-radius:.6rem;background:white}
-input,textarea,button{font:inherit;padding:.55rem;border:1px solid #789;border-radius:.3rem;max-width:100%;box-sizing:border-box}
-input[type=text]{width:75%}textarea{display:block;width:100%;margin:.5rem 0}
-button{color:white;background:#105b80;cursor:pointer}button:disabled{opacity:.65}button.cancel{background:#923b35}
-summary,label{cursor:pointer}pre{white-space:pre-wrap}h2{font-size:1.15rem}section{border-top:1px solid #d5dfe9;padding:1rem 0}p{margin:.6rem 0}
-</style></head><body>
-<nav><a href="/">Dashboard</a> · <a href="/inbox">Inbox</a></nav>
-<h1>Assignment controls</h1>
-<form id="open"><label for="item">Issue or PR link, assignment or receipt</label><br>
-<input type="text" required id="item" autocomplete="off"> <button>Inspect</button></form>
-<aside id="message" role="status">Inspect a change to see its current permissions and available actions.</aside>
-<main id="cards"></main>
-<script nonce="NONCE_VALUE">
-"use strict";
-const token=document.currentScript.nonce;
-const headers={"X-Control":token,"X-Protocol":"1"};
-const $=id=>document.getElementById(id);
-const labels={changes:"Request changes",pause:"Pause",resume:"Resume",cancel:"Cancel assignment",approve:"Approve readiness",extra:"Allow one more repair",retry:"Retry",inspect:"Release inspection stop"};
-function node(tag,text){const el=document.createElement(tag);el.textContent=text;return el}
-function details(card,title,data){
- const section=node("details","");section.append(node("summary",title),node("pre",JSON.stringify(data,null,2)));card.append(section)
-}
-let generation=0;
-function showReceipt(box,r){
- const link=node("a",r.id);link.href="/assignments#"+r.id;
- box.append(node("p",labels[r.action]+" · "+r.state+" · "+r.release+" · "+new Date(r.updated).toLocaleString()),link,node("p",r.next));
- details(box,"Request and revision",r);
-}
-function render(item,path,version){
- const card=node("article",""),v=item.decision;
- card.append(node("h2",v.target.repository+" · "+item.root+" · "+v.stage),node("p",item.objective),
- node("p",v.next.owner+" · "+v.next.action),node("p","Scope · "+(v.target.paths.join(", ")||"See approved requirements")),
- node("p","Base "+v.candidate.base+" · "+(v.target.pr?"PR #"+v.target.pr+" · "+v.target.deliveryHead:"No PR")),
- node("p","Patch "+(v.candidate.patch||"not yet recorded")+(item.commit?" · Commit "+item.commit:"")),
- node("p","Repairs spent "+v.repairs.spent+" · ordinary "+v.repairs.ordinary+" · maximum "+v.repairs.ceiling),
- node("p",(item.inspection?"Stop for my review required. ":"")+(v.local?"Private work stays private. ":"")+(v.human?"Manual merge required.":"")));
- for(const r of item.receipts)if(r)showReceipt(card,r);
- for(const b of v.blockers)card.append(node("p",b.owner+" · "+b.resolution));
- if(item.findings.length||item.reports.length)details(card,"Review findings and evidence",{findings:item.findings,reports:item.reports});
- details(card,"Decision, schedule and history",v);
- for(const {action,effect} of item.options){
-   const section=node("section",""),btn=node("button",labels[action]),text=node("textarea",""),stop=node("input","");
-   section.append(node("p",effect));
-   if(action==="changes"){
-     text.maxLength=3000;text.rows=4;text.placeholder="Describe the correction within the approved scope";text.setAttribute("aria-label","Correction");
-     stop.type="checkbox";stop.disabled=item.inspection;stop.checked=item.inspection;
-     const label=node("label","");label.append(stop," Stop for my review before readiness and merge");
-     section.append(text,label,node("p",""));
-   }
-   btn.className=action;
-   btn.onclick=async()=>{
-     if(version!==generation)return;
-     if(action==="changes"&&!text.value.trim()){text.focus();return}
-     const key=crypto.randomUUID();
-     btn.disabled=true;
-     $("message").textContent="Recording request "+key;
-     try{
-       const response=await fetch(path,{method:"POST",redirect:"error",signal:AbortSignal.timeout(2000),
-         headers:{...headers,"X-Request":key,"X-Source":"dashboard","Content-Type":"application/json"},
-         body:JSON.stringify({root:item.root,selection:item.selection,action,feedback:text.value.trim(),stop:stop.checked&&!stop.disabled})});
-       const r=await response.json();
-       if(version!==generation)return;
-       if(r.protocol!==1||response.status>=500)throw Error();
-       if(!response.ok){$("message").textContent=r.error+" Inspect again to refresh.";return}
-       $("message").replaceChildren();showReceipt($("message"),r);
-       await inspectItem(true);
-     }catch{if(version===generation)$("message").textContent="Outcome unknown. Inspect this retry key before repeating the request. "+key;}
-   };
-   section.append(btn);card.append(section);
- }
- $("cards").append(card)
-}
-async function inspectItem(keep=false){
- const version=++generation;
- $("cards").replaceChildren();
- const input=$("item").value.trim();
- const url=/^https:\/\/github\.com\/([a-z0-9-]+\/[a-z0-9-]+\/(?:issues|pull)\/[1-9]\d*)\/?$/.exec(input);
- if(!url&&!/^[-a-z0-9]{1,80}$/.test(input)){$("message").textContent="Use a GitHub issue or PR link, assignment or receipt.";return}
- const receipt=/^[a-f0-9]{64}$|^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(input);
- const path="/api/v1/"+(receipt?"assignment-receipts/":"assignments/")+(url?url[1]:input);
- try{
-   const response=await fetch(path,{headers,redirect:"error",signal:AbortSignal.timeout(2000)});
-   const result=await response.json();if(version!==generation)return;
-   if(!response.ok||result.protocol!==1){$("message").textContent=result.error||"Check the assignment link.";return}
-   if(receipt){$("message").replaceChildren();showReceipt($("message"),result);const link=node("a","Inspect current assignment");link.href="/assignments#"+result.root;$("cards").append(link);return}
-   if(!keep)$("message").textContent=result.release+" · "+(result.choices.length===1?"Choose an action below to record a request.":"Multiple assignments. Select the intended change below.");
-   for(const item of result.choices)render(item,path,version);
- }catch{if(!keep&&version===generation)$("message").textContent="Supervisor unavailable. Refresh the page. No request sent."}
-}
-$("open").onsubmit=e=>{e.preventDefault();history.replaceState(null,"","#"+encodeURIComponent($("item").value.trim()));inspectItem()};
-function linked(){if(location.hash){$("item").value=decodeURIComponent(location.hash.slice(1));inspectItem()}}
-window.onhashchange=linked;linked();
-</script></body></html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Assignment controls · Conductor</title>
+    <style>
+      body {
+        max-width: 62rem;
+        margin: 2rem auto;
+        padding: 0 1rem;
+        font: 16px/1.5 system-ui;
+        color: #193047;
+        background: #f5f7fa;
+        overflow-wrap: anywhere;
+      }
+      a {
+        color: #145887;
+      }
+      article,
+      aside {
+        margin: 1rem 0;
+        padding: 1.25rem;
+        border: 1px solid #cbd7e2;
+        border-radius: 0.6rem;
+        background: white;
+      }
+      input,
+      textarea,
+      button {
+        font: inherit;
+        padding: 0.55rem;
+        border: 1px solid #789;
+        border-radius: 0.3rem;
+        max-width: 100%;
+        box-sizing: border-box;
+      }
+      input[type="text"] {
+        width: 75%;
+      }
+      textarea {
+        display: block;
+        width: 100%;
+        margin: 0.5rem 0;
+      }
+      button {
+        color: white;
+        background: #105b80;
+        cursor: pointer;
+      }
+      button:disabled {
+        opacity: 0.65;
+      }
+      button.cancel {
+        background: #923b35;
+      }
+      summary,
+      label {
+        cursor: pointer;
+      }
+      pre {
+        white-space: pre-wrap;
+      }
+      h2 {
+        font-size: 1.15rem;
+      }
+      section {
+        border-top: 1px solid #d5dfe9;
+        padding: 1rem 0;
+      }
+      p {
+        margin: 0.6rem 0;
+      }
+    </style>
+  </head>
+  <body>
+    <nav><a href="/">Dashboard</a> · <a href="/inbox">Inbox</a></nav>
+    <h1>Assignment controls</h1>
+    <form id="open">
+      <label for="item">Issue or PR link, assignment or receipt</label><br />
+      <input type="text" required id="item" autocomplete="off" />
+      <button>Inspect</button>
+    </form>
+    <aside id="message" role="status">
+      Inspect a change to see its current permissions and available actions.
+    </aside>
+    <main id="cards"></main>
+    <script nonce="NONCE_VALUE">
+      "use strict";
+      const token = document.currentScript.nonce;
+      const headers = { "X-Control": token, "X-Protocol": "1" };
+      const $ = (id) => document.getElementById(id);
+      const labels = {
+        changes: "Request changes",
+        pause: "Pause",
+        resume: "Resume",
+        cancel: "Cancel assignment",
+        approve: "Approve readiness",
+        extra: "Allow one more repair",
+        retry: "Retry",
+        inspect: "Release inspection stop",
+      };
+      function node(tag, text) {
+        const el = document.createElement(tag);
+        el.textContent = text;
+        return el;
+      }
+      function details(card, title, data) {
+        const section = node("details", "");
+        section.append(
+          node("summary", title),
+          node("pre", JSON.stringify(data, null, 2)),
+        );
+        card.append(section);
+      }
+      let generation = 0;
+      // A second frame gives the browser a paint opportunity. Exclude replaced
+      // messages and background tabs. Timing entries contain no operator data.
+      function measureAcknowledgement(start, outcome) {
+        const box = $("message"),
+          marker = box.firstChild;
+        if (document.visibilityState !== "visible" || !marker) return;
+        const target = box.firstElementChild || box;
+        target.scrollIntoView({ block: "nearest", inline: "nearest" });
+        const visible = () => {
+          if (
+            document.visibilityState !== "visible" ||
+            box.firstChild !== marker
+          )
+            return false;
+          const rect = target.getBoundingClientRect();
+          const viewport = window.visualViewport;
+          const top = viewport?.offsetTop ?? 0;
+          const left = viewport?.offsetLeft ?? 0;
+          return (
+            rect.width > 0 &&
+            rect.height > 0 &&
+            rect.top >= top &&
+            rect.left >= left &&
+            rect.bottom <= top + (viewport?.height ?? window.innerHeight) &&
+            rect.right <= left + (viewport?.width ?? window.innerWidth)
+          );
+        };
+        requestAnimationFrame(() => {
+          if (!visible()) return;
+          requestAnimationFrame(() => {
+            if (visible())
+              performance.measure("assignment-" + outcome, { start });
+          });
+        });
+      }
+      function showReceipt(box, r) {
+        const link = node("a", r.id);
+        link.href = "/assignments#" + r.id;
+        box.append(
+          node(
+            "p",
+            labels[r.action] +
+              " · " +
+              r.state +
+              " · " +
+              r.release +
+              " · " +
+              new Date(r.updated).toLocaleString(),
+          ),
+          link,
+          node("p", r.next),
+        );
+        details(box, "Request and revision", r);
+      }
+      function render(item, path, version) {
+        const card = node("article", ""),
+          v = item.decision;
+        card.append(
+          node("h2", v.target.repository + " · " + item.root + " · " + v.stage),
+          node("p", item.objective),
+          node("p", v.next.owner + " · " + v.next.action),
+          node(
+            "p",
+            "Scope · " +
+              (v.target.paths.join(", ") || "See approved requirements"),
+          ),
+          node(
+            "p",
+            "Base " +
+              v.candidate.base +
+              " · " +
+              (v.target.pr
+                ? "PR #" + v.target.pr + " · " + v.target.deliveryHead
+                : "No PR"),
+          ),
+          node(
+            "p",
+            "Patch " +
+              (v.candidate.patch || "not yet recorded") +
+              (item.commit ? " · Commit " + item.commit : ""),
+          ),
+          node(
+            "p",
+            "Repairs spent " +
+              v.repairs.spent +
+              " · ordinary " +
+              v.repairs.ordinary +
+              " · maximum " +
+              v.repairs.ceiling,
+          ),
+          node(
+            "p",
+            (item.inspection ? "Stop for my review required. " : "") +
+              (v.local ? "Private work stays private. " : "") +
+              (v.human ? "Manual merge required." : ""),
+          ),
+        );
+        for (const r of item.receipts) if (r) showReceipt(card, r);
+        for (const b of v.blockers)
+          card.append(node("p", b.owner + " · " + b.resolution));
+        if (item.findings.length || item.reports.length)
+          details(card, "Review findings and evidence", {
+            findings: item.findings,
+            reports: item.reports,
+          });
+        details(card, "Decision, schedule and history", v);
+        for (const { action, effect } of item.options) {
+          const section = node("section", ""),
+            btn = node("button", labels[action]),
+            text = node("textarea", ""),
+            stop = node("input", "");
+          section.append(node("p", effect));
+          if (action === "changes") {
+            text.maxLength = 3000;
+            text.rows = 4;
+            text.placeholder =
+              "Describe the correction within the approved scope";
+            text.setAttribute("aria-label", "Correction");
+            stop.type = "checkbox";
+            stop.disabled = item.inspection;
+            stop.checked = item.inspection;
+            const label = node("label", "");
+            label.append(
+              stop,
+              " Stop for my review before readiness and merge",
+            );
+            section.append(text, label, node("p", ""));
+          }
+          btn.className = action;
+          btn.onclick = async (event) => {
+            const started = event.timeStamp;
+            if (version !== generation) return;
+            if (action === "changes" && !text.value.trim()) {
+              text.focus();
+              return;
+            }
+            const key = crypto.randomUUID();
+            btn.disabled = true;
+            $("message").textContent = "Recording request " + key;
+            try {
+              const response = await fetch(path, {
+                method: "POST",
+                redirect: "error",
+                signal: AbortSignal.timeout(2000),
+                headers: {
+                  ...headers,
+                  "X-Request": key,
+                  "X-Source": "dashboard",
+                  "Content-Type": "application/json",
+                },
+                body: JSON.stringify({
+                  root: item.root,
+                  selection: item.selection,
+                  action,
+                  feedback: text.value.trim(),
+                  stop: stop.checked && !stop.disabled,
+                }),
+              });
+              const r = await response.json();
+              if (version !== generation) return;
+              if (r.protocol !== 1 || response.status >= 500) throw Error();
+              if (!response.ok) {
+                $("message").textContent =
+                  r.error + " Inspect again to refresh.";
+                measureAcknowledgement(started, "refused");
+                return;
+              }
+              if (
+                !r.id ||
+                r.root !== item.root ||
+                r.selection !== item.selection ||
+                r.action !== action
+              )
+                throw Error();
+              $("message").replaceChildren();
+              showReceipt($("message"), r);
+              measureAcknowledgement(started, "acknowledged");
+              await inspectItem(true);
+            } catch {
+              if (version === generation)
+                $("message").textContent =
+                  "Outcome unknown. Inspect this retry key before repeating the request. " +
+                  key;
+            }
+          };
+          section.append(btn);
+          card.append(section);
+        }
+        $("cards").append(card);
+      }
+      async function inspectItem(keep = false) {
+        const version = ++generation;
+        $("cards").replaceChildren();
+        const input = $("item").value.trim();
+        const url =
+          /^https:\/\/github\.com\/([a-z0-9-]+\/[a-z0-9-]+\/(?:issues|pull)\/[1-9]\d*)\/?$/.exec(
+            input,
+          );
+        if (!url && !/^[-a-z0-9]{1,80}$/.test(input)) {
+          $("message").textContent =
+            "Use a GitHub issue or PR link, assignment or receipt.";
+          return;
+        }
+        const receipt =
+          /^[a-f0-9]{64}$|^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(
+            input,
+          );
+        const path =
+          "/api/v1/" +
+          (receipt ? "assignment-receipts/" : "assignments/") +
+          (url ? url[1] : input);
+        try {
+          const response = await fetch(path, {
+            headers,
+            redirect: "error",
+            signal: AbortSignal.timeout(2000),
+          });
+          const result = await response.json();
+          if (version !== generation) return;
+          if (!response.ok || result.protocol !== 1) {
+            if (!keep)
+              $("message").textContent =
+                result.error || "Check the assignment link.";
+            else
+              $("cards").append(
+                node(
+                  "p",
+                  "Request receipt retained. Inspect again to refresh the assignment.",
+                ),
+              );
+            return;
+          }
+          if (receipt) {
+            $("message").replaceChildren();
+            showReceipt($("message"), result);
+            const link = node("a", "Inspect current assignment");
+            link.href = "/assignments#" + result.root;
+            $("cards").append(link);
+            return;
+          }
+          if (!keep)
+            $("message").textContent =
+              result.release +
+              " · " +
+              (result.choices.length === 1
+                ? "Choose an action below to record a request."
+                : "Multiple assignments. Select the intended change below.");
+          for (const item of result.choices) render(item, path, version);
+        } catch {
+          if (!keep && version === generation)
+            $("message").textContent =
+              "Supervisor unavailable. Refresh the page. No request sent.";
+        }
+      }
+      $("open").onsubmit = (e) => {
+        e.preventDefault();
+        history.replaceState(
+          null,
+          "",
+          "#" + encodeURIComponent($("item").value.trim()),
+        );
+        inspectItem();
+      };
+      function linked() {
+        if (location.hash) {
+          $("item").value = decodeURIComponent(location.hash.slice(1));
+          inspectItem();
+        }
+      }
+      window.onhashchange = linked;
+      linked();
+    </script>
+  </body>
+</html>

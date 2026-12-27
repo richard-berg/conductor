@@ -1384,6 +1384,12 @@ If an unrelated dependency update changed the installation fingerprint, a manual
 
 A repeat returns the prior pass only if its recorded inputs still match the current checks. Inspect the diagnostic job's `tests.log` if the inputs changed, the earlier result lacks an input record or the run failed or was interrupted. The command grants no PR update or delivery approval. Review remains a separate decision.
 
+### Assignment controls and responsiveness
+
+Open [Assignment controls](http://127.0.0.1:43127/assignments) and inspect the issue, PR or assignment. Select an offered effect against the displayed revision. A recorded request can still be waiting for eligibility checks. Use the receipt to inspect its outcome. If the connection drops, look up the retry key before repeating the action. An unavailable supervisor cannot confirm whether a submitted request committed.
+
+See [assignment responsiveness qualification](assignment-latency.md) for the disposable paused-supervisor trial, latency budgets and separate browser measurements. Existing GitHub command handling remains in effect pending cutover.
+
 ### Project pause and resume receipts
 
 On Project status, use the button for the selected project. From an interactive
