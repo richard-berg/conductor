@@ -189,6 +189,7 @@ for (const outcome of [
       await import(source("inflight"));
     const {
       dashboard,
+      snapshot,
       supervisorDashboard,
     }: typeof import("../src/dashboard.ts") = await import(source("dashboard"));
     q = new InstalledQueue(file);
@@ -412,7 +413,12 @@ for (const outcome of [
       token = (await (await request("/")).text()).match(/nonce="(\w+)"/)![1]!;
     }
     await start(1);
-    assert.equal((await get("/state")).reverifyProtocol, 1);
+    const running = await get("/state?minutes=60");
+    assert.equal(running.reverifyProtocol, 1);
+    assert.equal(running.version, first);
+    assert.equal(running.commit, "a".repeat(40));
+    const other = { release: next, paused: false, delivery: true };
+    assert.equal(snapshot(q, Date.now(), 60, other).commit, undefined);
     const offer = await get(path);
     assert.equal(offer.release, first);
     const headers = {
