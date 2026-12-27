@@ -1,3 +1,4 @@
+import { requireClear } from "./denials.ts";
 import { queueProblem, type QueueRule } from "./queue-policy.ts";
 import { route, type Route, nativeState, enqueue } from "./native-queue.ts";
 import { activity, operator, untracked } from "./discussion.ts";
@@ -32,6 +33,13 @@ export type Entry = {
   tree: string;
   digest: string;
   at: number;
+  // Manual Conductor handoff. This reservation can only be observed.
+  handoff?: {
+    topic: string;
+    publisher: string;
+    receipt: string;
+    evidence: string;
+  };
 };
 function reservations(q: Queue, project: string, job?: string) {
   if (!q.hasTable("merge_entries")) return [];
@@ -156,7 +164,10 @@ function ejected(q: Queue, e: Entry) {
       "native-ejected:" + e.repository + ":" + e.pr + ":" + e.head,
     );
 }
-function verifyCandidate(e: Entry, api: Endpoint) {
+export function verifyCandidate(
+  e: Pick<Entry, "project" | "branch" | "mode" | "base" | "head">,
+  api: Endpoint,
+) {
   const required = spec(e.project).checks;
   const rules = api<QueueRule[]>(
     "rules/branches/" + encodeURIComponent(e.branch),
@@ -192,6 +203,7 @@ function verifyCandidate(e: Entry, api: Endpoint) {
     throw Error(
       "Required combined candidate checks changed. Inspect current head CI",
     );
+  return page.check_runs;
 }
 // A newer head does not clear an operator comment. Only count feedback,
 // never the publisher's review receipts or an operational command.
@@ -211,8 +223,14 @@ function checkTarget(q: Queue, project: string, root: string) {
   if (blocked(q, project, root))
     throw new TargetHold("Target integration held");
 }
-function reserve(q: Queue, e: Entry, allowed: () => boolean) {
+export function reserveIntegration(q: Queue, e: Entry, allowed: () => boolean) {
   q.tx(() => {
+    if (
+      (e.project === "conductor") !== !!e.handoff ||
+      (e.handoff && e.mode !== "managed")
+    )
+      throw Error("Expected protected Conductor handoff");
+    requireClear(q, e.project, e.root, "merge");
     if (mergeFeedback(q, e.root, e.head))
       throw Error("Inspect outstanding PR feedback before integration");
     const permitted = allowed();
@@ -227,12 +245,21 @@ function reserve(q: Queue, e: Entry, allowed: () => boolean) {
       q.paused(e.project) ||
       !q.db
         .prepare(
-          `UPDATE deliveries SET stage='merging',updated=? WHERE stage='ci' AND job=? AND root=? AND project=? AND head=? AND tree=? AND digest=? AND pr=?
+          `UPDATE deliveries SET stage='merging',updated=? WHERE stage=? AND job=? AND root=? AND project=? AND head=? AND tree=? AND digest=? AND pr=?
  AND NOT EXISTS(SELECT 1 FROM controls WHERE name IN ('freeze:'||deliveries.root,'ambiguous:'||deliveries.job,'local:'||deliveries.root))
  AND NOT EXISTS(SELECT 1 FROM merge_entries WHERE job=deliveries.job)`,
         )
-        .run(e.at, e.job, e.root, e.project, e.head, e.tree, e.digest, e.pr)
-        .changes
+        .run(
+          e.at,
+          e.handoff ? "held" : "ci",
+          e.job,
+          e.root,
+          e.project,
+          e.head,
+          e.tree,
+          e.digest,
+          e.pr,
+        ).changes
     )
       throw Error("Integration paused or admission changed");
     q.db
@@ -240,7 +267,11 @@ function reserve(q: Queue, e: Entry, allowed: () => boolean) {
       .run(e.project, e.job, JSON.stringify(e));
     q.event(
       e.job,
-      "Admitted " + e.mode + " candidate " + e.head + " on " + e.base,
+      (e.handoff ? "Awaiting operator squash of" : "Admitted " + e.mode) +
+        " candidate " +
+        e.head +
+        " on " +
+        e.base,
     );
   });
 }
@@ -260,6 +291,10 @@ function complete(
     throw Error("Queue result missing on target");
   q.tx(() => {
     release(q, e, payload, "merged");
+    if (e.handoff)
+      q.db
+        .prepare("INSERT INTO controls VALUES(?,?)")
+        .run("protected-result:" + e.job, JSON.stringify({ entry: e, sha }));
     q.notice(
       e.job,
       "Merged reviewed patch " +
@@ -274,6 +309,7 @@ function complete(
 }
 type Remote = Pull & {
   merge_commit_sha: string;
+  merged_by?: { id: number; login: string; type: string };
   head: { repo: { id: number } };
   base: { repo: { id: number } };
 };
@@ -300,6 +336,9 @@ export function integrate(
   now: number,
   policy: Route = route(t.project),
 ) {
+  if (t.project === "conductor")
+    throw Error("Conductor requires a protected operator squash");
+  requireClear(q, t.project, t.root, "merge");
   const target = targetFor(t.project);
   checkTarget(q, t.project, t.root);
   if (!target || !t.head || !t.pr || !t.tree || t.draft || !digest)
@@ -341,7 +380,7 @@ export function integrate(
       throw Error("PR mergeability changed");
     const items = activity(live, api, true);
     api.prepareWrite?.();
-    reserve(q, e, () => {
+    reserveIntegration(q, e, () => {
       if (untracked(q, t, items).length)
         throw Error("Unprocessed GitHub feedback");
       return allowed();
@@ -404,13 +443,32 @@ export function reconcileEntry(
   const reservation = pending[0];
   if (!reservation) return;
   const { value: e, payload } = reservation;
+  if (
+    project !== e.project ||
+    (project === "conductor") !== !!e.handoff ||
+    (e.handoff && e.mode !== "managed")
+  )
+    throw Error("Missing protected integration evidence");
   if (!owns(q, e, payload)) throw Error("Merge reservation changed");
   const p = api<Remote>("pulls/" + e.pr);
   const changed = e.mode === "native" && p.head.sha !== e.head;
   // A replacement head can corroborate removal of the old revision only.
   // Never adopt it as the reviewed candidate or accept its merge result.
-  const observed = changed ? { ...e, head: p.head.sha } : e;
-  same(observed, p);
+  const observedEntry = changed ? { ...e, head: p.head.sha } : e;
+  same(observedEntry, p);
+  if (
+    e.handoff &&
+    (p.head.ref !== e.handoff.topic ||
+      p.user.type !== "Bot" ||
+      p.user.login !== e.handoff.publisher ||
+      (p.merged &&
+        (p.draft !== false ||
+          p.merged_by?.id !== operator ||
+          p.merged_by.login !== "richard-berg" ||
+          p.merged_by.type !== "User" ||
+          !/^[a-f0-9]{40}$/.test(p.merge_commit_sha))))
+  )
+    throw Error("Inspect operator squash identity");
   if (e.mode === "native") {
     if (changed)
       q.tx(() => {
@@ -426,7 +484,7 @@ export function reconcileEntry(
       return p.merge_commit_sha;
     }
     if (p.merged !== false) throw Error("Unconfirmed native merge state");
-    const node = nativeState(api, observed);
+    const node = nativeState(api, observedEntry);
     if (!p.node_id || node.id !== p.node_id)
       throw Error("Native PR identity changed");
     const removed = node.timelineItems.nodes[0];

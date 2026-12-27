@@ -4,13 +4,26 @@ import {
   observer,
   projects as registrations,
 } from "./registry.ts";
-import { checkPilot, isConductorReport, pilotProject } from "./pilot-scope.ts";
+import {
+  checkPilot,
+  directedBuild,
+  isConductorReport,
+  pilotProject,
+} from "./pilot-scope.ts";
+import { recoveryRestrictions } from "./recovery-restrictions.ts";
 import { discoveryAllowed, maintenanceBlock } from "./scope.ts";
-import { rankQueue } from "./ranking.ts";
+import { rankQueue, rankingScans, type intakeReservations } from "./ranking.ts";
 import { capacityOrder } from "./capacity.ts";
 import { parallelBoard, jobLimit, projectWait } from "./risk.ts";
 import { DatabaseSync } from "node:sqlite";
-import { admitWriter } from "./writer.ts";
+import { admitWriter, selectedRelease } from "./writer.ts";
+import {
+  admitOutcome,
+  capacityWait,
+  installOutcomes,
+  measureAsync,
+  type Successor,
+} from "./outcomes.ts";
 import {
   checkTask,
   eligible,
@@ -91,14 +104,14 @@ function pendingView(db: DatabaseSync) {
 
 export class Queue {
   db: DatabaseSync;
-  readonly impactScheduling: boolean;
+  private readonly impactOverride: boolean | undefined;
   readonly readOnly: boolean;
   constructor(
     path: string,
-    impactScheduling = false,
+    impactScheduling?: boolean,
     { readOnly = false } = {},
   ) {
-    this.impactScheduling = impactScheduling;
+    this.impactOverride = impactScheduling;
     this.readOnly = readOnly;
     this.db = readOnly
       ? new DatabaseSync(path, { readOnly: true })
@@ -163,14 +176,16 @@ export class Queue {
           "ALTER TABLE merge_entries RENAME TO merge_entries_legacy",
         );
       this.db.exec(`CREATE TABLE IF NOT EXISTS merge_entries(
-        project TEXT NOT NULL, job TEXT PRIMARY KEY NOT NULL, payload TEXT NOT NULL);
-        CREATE UNIQUE INDEX IF NOT EXISTS merge_entry_pr ON merge_entries(
-          project,json_extract(payload,'$.pr'))`);
+        project TEXT NOT NULL, job TEXT PRIMARY KEY NOT NULL, payload TEXT NOT NULL)`);
       if (legacy)
         this.db.exec(`INSERT INTO merge_entries(project,job,payload)
           SELECT project,job,payload FROM merge_entries_legacy;
           DROP TABLE merge_entries_legacy`);
+      this.db
+        .exec(`CREATE UNIQUE INDEX IF NOT EXISTS merge_entry_pr ON merge_entries(
+        project,json_extract(payload,'$.pr'))`);
     });
+    installOutcomes(this.db, selectedRelease());
     const sql = pendingView(this.db);
     if (
       this.db
@@ -182,6 +197,29 @@ export class Queue {
       this.tx(() =>
         this.db.exec("DROP VIEW IF EXISTS pending_notices; " + sql),
       );
+  }
+  // The long-lived dashboard and short-lived intake and dispatch processes
+  // share one rollout decision. A comparison fixture can pin either policy.
+  get impactScheduling() {
+    return (
+      this.impactOverride ??
+      !!this.db
+        .prepare(
+          "SELECT 1 FROM controls WHERE name='impact-scheduling' AND value='on'",
+        )
+        .get()
+    );
+  }
+  setImpactScheduling(enabled: boolean) {
+    this.tx(() => {
+      const mode = enabled ? "on" : "off";
+      this.db
+        .prepare(
+          "INSERT OR REPLACE INTO controls VALUES('impact-scheduling',?)",
+        )
+        .run(mode);
+      this.event("impact-scheduling", mode);
+    });
   }
   // Optional feature tables may not exist yet on a fresh installation.
   hasTable(name: string) {
@@ -204,10 +242,10 @@ export class Queue {
   }
   // Check inside the same write transaction that reserves the assignment.
   // Frozen work releases its place only once the worker has stopped.
-  boardWait(t: Task) {
-    const peers = this.db
+  boardWait(t: Task, reservations?: ReturnType<typeof intakeReservations>) {
+    const rows = this.db
       .prepare(
-        `SELECT task FROM jobs j WHERE project=? AND (
+        `SELECT task,status FROM jobs j WHERE project=? AND (
           status IN ('running','verifying') OR (
             status IN ('queued','review','waiting') AND json_extract(task,'$.work')='issue'
             AND NOT EXISTS (SELECT 1 FROM deliveries d JOIN controls c ON c.name='freeze:'||d.root
@@ -215,7 +253,42 @@ export class Queue {
           ))`,
       )
       .all(t.project)
-      .map((row) => JSON.parse(String(row.task)) as Task);
+      .map((row) => ({
+        status: row.status,
+        peer: JSON.parse(String(row.task)) as Task,
+      }));
+    const blockedParents = new Set<string>();
+    if (reservations?.blockedReviews.size) {
+      for (const { status, peer } of rows)
+        if (
+          status === "review" &&
+          peer.kind === "build" &&
+          peer.work === "issue" &&
+          peer.issue !== undefined &&
+          reservations.blockedReviews.has(peer.issue)
+        )
+          blockedParents.add(peer.id);
+    }
+    const peers = rows.flatMap(({ status, peer }) => {
+      if (status === "review" && blockedParents.has(peer.id)) return [];
+      if (status === "queued" && peer.work === "issue") {
+        if (
+          peer.kind === "build" &&
+          peer.issue !== undefined &&
+          reservations &&
+          !reservations.eligible.has(peer.issue)
+        )
+          return [];
+        const parent = peer.subject ?? peer.parent;
+        if (
+          (peer.kind === "review" || peer.specialist) &&
+          parent &&
+          blockedParents.has(parent)
+        )
+          return [];
+      }
+      return [peer];
+    });
     return projectWait(t, peers);
   }
   release(t: Task, lane: Lane, now = Date.now()) {
@@ -235,7 +308,9 @@ export class Queue {
       .prepare("INSERT INTO events VALUES(?,?,?)")
       .run(Date.now(), job, detail);
   }
-  add(task: Task, retryOf?: string) {
+  add(task: Task, retryOf?: string, successor?: Successor): void {
+    if (!this.db.isTransaction)
+      return this.tx(() => this.add(task, retryOf, successor));
     checkTask(task);
     if (observer(task.project)) throw Error("Project is observation only");
     if (task.project === pilotProject) checkPilot(this, task, retryOf);
@@ -250,6 +325,12 @@ export class Queue {
         "INSERT INTO jobs(id,project,task,priority,status) VALUES(?,?,?,?,'queued')",
       )
       .run(task.id, task.project, JSON.stringify(task), task.priority);
+    admitOutcome(
+      this.db,
+      task,
+      successor ??
+        (retryOf ? { previous: retryOf, reason: "retry" } : undefined),
+    );
     this.event(task.id, "queued");
     this.record(task.id, "queued");
   }
@@ -651,7 +732,7 @@ export class Queue {
   route(
     readings: { lane: Lane; m: Meter }[],
     now = Date.now(),
-    onlyJob?: string,
+    onlyJob?: string | ReadonlySet<string>,
     readyBuilds?: ReadonlySet<string>,
   ) {
     return this.tx(() => {
@@ -670,6 +751,7 @@ export class Queue {
         candidates,
         now,
         false,
+        this.impactScheduling,
         onlyJob,
         readyBuilds,
       )) {
@@ -684,9 +766,7 @@ export class Queue {
           .run(lane, now, t.id);
         this.event(
           t.id,
-          "claimed " +
-            lane +
-            (this.impactScheduling ? " · " + option.reason : ""),
+          "claimed " + lane + (option.reason ? " · " + option.reason : ""),
         );
         this.record(t.id, "running");
         return { task: t, lane, before: m };
@@ -696,7 +776,7 @@ export class Queue {
 
   // Use cached readings and known image waits for display only. Dispatch
   // still probes profiles and images before reserving a turn in SQLite.
-  preview(now: number) {
+  preview(now: number, impact = this.impactScheduling) {
     const candidates = this.db
       .prepare(
         `SELECT w.lane,w.reading,w.owner,m.verified FROM workers w
@@ -713,7 +793,7 @@ export class Queue {
           };
         return validReading(m, lane, now) ? [this.placement(lane, m, now)] : [];
       });
-    const rows = Array.from(this.choices(candidates, now, true));
+    const rows = Array.from(this.choices(candidates, now, true, impact));
     const positions = new Map(
       rows
         .filter((r) => !r.wait && !r.restriction)
@@ -734,7 +814,8 @@ export class Queue {
     candidates: ReturnType<Queue["placement"]>[],
     now: number,
     preview: boolean,
-    onlyJob?: string,
+    impact: boolean,
+    onlyJob?: string | ReadonlySet<string>,
     readyBuilds?: ReadonlySet<string>,
   ) {
     const busy = this.db
@@ -752,46 +833,114 @@ export class Queue {
     // Spread equal fits first. A busy account remains available to other jobs.
     candidates.sort((a, b) => load(a.lane) - load(b.lane));
     const running = busy.map((b) => JSON.parse(String(b.task)) as Task);
-    // Board priorities run through 5. A generated repair or review inherits
-    // priority zero, but should follow board builds and precede routine audits.
+    // Keep the cached graph only for the legacy order. Otherwise stale
+    // impact could still win a tie after the fresh graph dropped its boost.
     const queued = this.db
       .prepare(
-        `SELECT j.task FROM jobs j LEFT JOIN jobs parent ON parent.id=json_extract(j.task,'$.subject')
-         LEFT JOIN issue_impact x ON x.project=j.project AND x.issue=coalesce(json_extract(j.task,'$.issue'),json_extract(parent.task,'$.issue'))
-         WHERE j.status='queued' ORDER BY
+        `SELECT j.task,j.priority,j.rowid AS arrival,coalesce(x.downstream,0) AS downstream,
             CASE WHEN coalesce(json_extract(j.task,'$.work'),json_extract(parent.task,'$.work')) IN ('maintenance','initiative')
-                 THEN max(j.priority,6) ELSE j.priority END,
-            j.priority, coalesce(x.downstream,0) DESC,
+                 THEN max(j.priority,6) ELSE j.priority END AS band
+         FROM jobs j LEFT JOIN jobs parent ON parent.id=json_extract(j.task,'$.subject')
+         LEFT JOIN issue_impact x ON x.project=j.project AND x.issue=coalesce(json_extract(j.task,'$.issue'),json_extract(parent.task,'$.issue'))
+         WHERE j.status='queued' ORDER BY band,j.priority,
             CASE WHEN j.priority>0 THEN coalesce((SELECT max(k.started) FROM jobs k WHERE k.project=j.project AND k.priority=j.priority),0) ELSE 0 END,
             j.rowid`,
       )
-      .all();
-    const baseline = capacityOrder(
-      this,
-      queued.map((row) => JSON.parse(String(row.task)) as Task),
-      now,
-    );
-    const choices =
-      preview || this.impactScheduling
-        ? rankQueue(this, baseline, now)
-        : baseline.map((task, order) => ({
-            task,
-            order,
-            reason: "",
-            restriction: null,
-          }));
+      .all()
+      .map((row) => ({
+        band: Number(row.band),
+        priority: Number(row.priority),
+        arrival: Number(row.arrival),
+        downstream: Number(row.downstream),
+        task: JSON.parse(String(row.task)) as Task,
+      }));
+    const context = preview || impact ? rankingScans(this, now) : undefined;
+    // The SQL seed also sorts on persisted priority. Rebuild that seed
+    // only for the trial when an expired promotion changed a band.
+    const trialOrder = () => {
+      const adjusted = queued.map((row) => {
+        const priority = context?.expiredPriority(row.task);
+        return priority === undefined || priority === row.priority
+          ? row
+          : { ...row, priority, band: priority };
+      });
+      if (adjusted.every((row, i) => row === queued[i])) return queued;
+      const turn = this.db.prepare(
+        "SELECT coalesce(max(started),0) AS last FROM jobs WHERE project=? AND priority=?",
+      );
+      return adjusted
+        .map((row) => ({
+          ...row,
+          last:
+            row.priority > 0
+              ? Number(turn.get(row.task.project, row.priority)!.last)
+              : 0,
+        }))
+        .sort(
+          (a, b) =>
+            a.band - b.band ||
+            a.priority - b.priority ||
+            a.last - b.last ||
+            a.arrival - b.arrival,
+        );
+    };
+    const baseline = (legacy: boolean) => {
+      const rows = legacy
+        ? queued.toSorted(
+            (a, b) =>
+              a.band - b.band ||
+              a.priority - b.priority ||
+              b.downstream - a.downstream,
+          )
+        : trialOrder();
+      return capacityOrder(
+        this,
+        rows.map(({ task }) => task),
+        now,
+      );
+    };
+    const ranked = context
+      ? rankQueue(this, baseline(false), now, context)
+      : [];
+    const proposal = new Map(ranked.map((r) => [r.task.id, r]));
+    const choices = impact
+      ? ranked
+      : baseline(true).map(
+          (task, order) =>
+            proposal.get(task.id) ?? {
+              task,
+              order,
+              reason: "",
+              restriction: null,
+            },
+        );
+    // Preserve the cycle's original follow-up order in baseline mode. Read
+    // the rollout once, inside this claim, even when the new-work window
+    // closes while a different connection changes the setting.
+    if (!impact && onlyJob && typeof onlyJob !== "string") {
+      const order = new Map([...onlyJob].map((id, i) => [id, i]));
+      choices.sort(
+        (a, b) =>
+          (order.get(a.task.id) ?? order.size) -
+          (order.get(b.task.id) ?? order.size),
+      );
+    }
     for (const choice of choices) {
       const t = choice.task;
       if (!preview) checkTask(t);
-      if (onlyJob !== undefined && t.id !== onlyJob) continue;
+      if (
+        typeof onlyJob === "string"
+          ? t.id !== onlyJob
+          : onlyJob && (t.kind !== "review" || !onlyJob.has(t.id))
+      )
+        continue;
       if (t.kind === "build" && readyBuilds && !readyBuilds.has(t.id)) continue;
       const blocked = () => {
-        if (this.impactScheduling && choice.restriction)
-          return choice.restriction;
+        if (impact && choice.restriction) return choice.restriction;
         const hold = this.maintenanceHold(t);
         if (hold) return hold;
         if (
-          preview &&
+          (preview || (impact && !readyBuilds)) &&
           t.kind === "build" &&
           this.db
             .prepare("SELECT 1 FROM controls WHERE name=?")
@@ -817,6 +966,17 @@ export class Queue {
             )
         )
           return "Waiting for draft or operator";
+        if (directedBuild(t)) {
+          const job = t.subject ?? t.parent ?? t.id;
+          const root = this.db
+            .prepare("SELECT root FROM deliveries WHERE job=?")
+            .get(job)?.root;
+          if (
+            recoveryRestrictions(this.db, t.project, String(root ?? job), job)
+              .length
+          )
+            return "Directed assignment restricted";
+        }
         if (replaying.has(t.project)) return "Waiting for integration";
         const wait = projectWait(t, running);
         if (wait) return wait;
@@ -860,6 +1020,16 @@ export class Queue {
         if (full) return "Worker limit";
       };
       const wait = blocked();
+      if (!preview && wait)
+        capacityWait(
+          this.db,
+          t.id,
+          [
+            "Worker limit",
+            "Project build limit",
+            "Private engine busy",
+          ].includes(wait),
+        );
       if (wait) {
         if (preview) yield { ...choice, wait };
         continue;
@@ -907,6 +1077,7 @@ export class Queue {
         }
         if (preview || estimated === 1) break;
       }
+      if (!preview && !best) capacityWait(this.db, t.id, true);
       if (best) yield { ...choice, wait: null, claim: best };
       else if (preview)
         yield {
@@ -976,7 +1147,7 @@ export class Queue {
     const timer = setInterval(pulse, 15000);
     let passed = false;
     try {
-      await check(t);
+      await measureAsync(this.db, t.id, "offline", () => check(t));
       passed = true;
     } finally {
       clearInterval(timer);

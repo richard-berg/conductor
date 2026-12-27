@@ -199,8 +199,9 @@ test("release selection survives contention, moved main and interruption on both
   assert.equal(selected(old), previous);
   const staged = run(undefined, "-StageOnly");
   assert.match(staged, /^20261227-120000-[0-9a-f]{8}$/);
+  run(/No prior selection/, "-Rollback", staged);
   linkSync(database, alias);
-  run(/regular file with a single link/, "-Rollback", staged);
+  run(/regular file with a single link/, "-Rollback", previous);
   unlinkSync(alias);
   assert.deepEqual(log("prepared"), [previous]);
   assert.deepEqual(log("started"), [previous]);

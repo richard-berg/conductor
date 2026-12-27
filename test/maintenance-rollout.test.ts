@@ -12,7 +12,7 @@ const release = { version, source: { commit, dirty: false } };
 function state() {
   const q = new Queue(":memory:");
   try {
-    return { version, projects: snapshot(q).projects };
+    return { version, commit, projects: snapshot(q).projects };
   } finally {
     q.db.close();
   }
@@ -68,6 +68,9 @@ test("legacy dashboards, unexpected or duplicate projects and drift cannot certi
 });
 test("reject release and dashboard skew, an unclean source or an unrelated commit", () => {
   const s = state();
+  for (const stale of ["", "b".repeat(40)])
+    assert.ok(compareRollout({ ...s, commit: stale }, version, release, commit).length);
+  assert.ok(compareRollout({ version, projects: s.projects }, version, release, commit).length);
   assert.ok(compareRollout(s, "other", release, commit).length);
   assert.ok(
     compareRollout(s, version, { ...release, version: "other" }, commit).length,

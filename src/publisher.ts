@@ -370,9 +370,14 @@ export function github(
   };
   return Object.assign(send, { prepareWrite });
 }
-export function inspect(t: Target, api: Endpoint, previousBase?: string) {
+export function inspect(
+  t: Target,
+  api: Endpoint,
+  previousBase?: string,
+  expectedAuthor?: string,
+) {
   const p = api<Pull>("pulls/" + t.pr);
-  return inspectResponse(t, api, p, previousBase);
+  return inspectResponse(t, api, p, previousBase, expectedAuthor);
 }
 
 // GitHub can acknowledge the new commit before pulls/{number} shows it.
@@ -563,11 +568,23 @@ export function merge(t: Target, api: Endpoint) {
     throw Error("Merged revision needs immediate operator inspection");
   return result.sha;
 }
-export function syncBranch(t: Target, api: Endpoint, previousBase?: string) {
-  if (conflicting(inspect(t, api, previousBase))) throw new MergeConflict();
+export function syncBranch(
+  t: Target,
+  api: Endpoint,
+  previousBase?: string,
+  expectedAuthor?: string,
+) {
+  if (conflicting(inspect(t, api, previousBase, expectedAuthor)))
+    throw new MergeConflict();
   api("pulls/" + t.pr + "/update-branch", "PUT", { expected_head_sha: t.head });
 }
-export function confirmSync(t: Target, expectedTree: string, api: Endpoint) {
+export function confirmSync(
+  t: Target,
+  expectedTree: string,
+  api: Endpoint,
+  expectedAuthor?: string,
+  observedBase?: () => string,
+) {
   const p = api<Pull>("pulls/" + t.pr);
   if (p.head.sha === t.head) return;
   const commit = api<{ tree: { sha: string }; parents: { sha: string }[] }>(
@@ -580,6 +597,15 @@ export function confirmSync(t: Target, expectedTree: string, api: Endpoint) {
     commit.parents[1]?.sha !== t.base
   )
     throw Error("Updated branch does not match verified integration");
-  inspect({ ...t, head: p.head.sha, tree: expectedTree }, api);
+  // The merge parents prove the reserved effect against t.base. The PR's
+  // moving base ref is independently checked against the current trusted tip.
+  // Callers without a trusted read retain the original strict base check.
+  const base = observedBase ? observedBase() : t.base;
+  inspect(
+    { ...t, base, head: p.head.sha, tree: expectedTree },
+    api,
+    undefined,
+    expectedAuthor,
+  );
   return p.head.sha;
 }
