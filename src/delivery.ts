@@ -1290,7 +1290,7 @@ const actions = {
   merge:
     "CI passed. The operator must check the required approvals and merge this revision manually.",
   ejected:
-    "Integration stopped. The operator must inspect the required checks before requesting /conductor review on this revision.",
+    "The merge queue removed this revision. The operator must inspect the required checks and any conflicts before deciding whether to request /conductor review.",
   imported:
     "The original review is preserved. The operator must review this imported PR before manual merge. Use /conductor review to request fresh verification.",
   resolved: "The previous request for this revision is no longer pending.",
@@ -1591,6 +1591,41 @@ export function ingestFeedback(
     }
   });
 }
+// The native queue records a removal before the next discussion poll.
+// Keep that receipt intact for the admission guard, even after a reply.
+function reportEjection(
+  q: Queue,
+  f: Flow,
+  dest: Target,
+  p: import("./publisher.ts").Pull,
+) {
+  const head = f.head;
+  if (!head || p.state !== "open" || p.head.sha !== head || dest.draft) return;
+  const id = f.root + ":" + head;
+  const removal = control(q, "ejected:" + id);
+  const key = "ejection-notice:" + id;
+  if (!removal || removal === "closed" || control(q, key)) return;
+  assertPull({ ...dest, base: p.base.sha }, p);
+  q.tx(() => {
+    if (
+      control(q, "freeze:" + f.root) ||
+      control(q, "ambiguous-notice:" + f.root) ||
+      control(q, "pr-action:" + f.root) ||
+      !q.db
+        .prepare(
+          "SELECT 1 FROM deliveries WHERE root=? AND job=? AND head=? AND pr=? AND stage='held' AND updated=?",
+        )
+        .get(f.root, f.job, head, f.pr, f.updated)
+    )
+      return;
+    if (
+      q.db
+        .prepare("INSERT OR IGNORE INTO controls VALUES(?,?)")
+        .run(key, removal).changes
+    )
+      integrationNotice(q, f.root, head, { mode: "native", kind: "ejected" });
+  });
+}
 export function poll(
   q: Queue,
   t: Task,
@@ -1632,6 +1667,7 @@ export function poll(
     queueNotice(q, f.root, "approve");
     save(q, "waiting:" + f.root, f.head!);
   }
+  if (!dirty && f.stage === "held" && active()) reportEjection(q, f, dest, p);
   const cache = "seen:" + f.root;
   const marker = JSON.stringify([
     p.updated_at,
