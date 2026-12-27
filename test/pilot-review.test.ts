@@ -1,0 +1,99 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { Queue } from "../src/state.ts";
+import { assignment, admit } from "../src/pilot.ts";
+import { rememberBuild, recordExport } from "../src/inflight.ts";
+import { registerBuildReview, flow } from "../src/delivery.ts";
+import { stopPanel } from "../src/quality.ts";
+import { requestPilotReview, reviewedPilotBase } from "../src/pilot-review.ts";
+import { compatibleBase, type Issue } from "../src/intake.ts";
+import { digest } from "../src/publisher.ts";
+
+const issue: Issue = {
+  number: 34,
+  author: { login: "richard-berg" },
+  editor: null,
+  lastEditedAt: null,
+  title: "Dashboard",
+  body: "Fix the dashboard",
+  state: "OPEN",
+  labels: { nodes: [], totalCount: 0 },
+  assignees: { totalCount: 0 },
+  closedByPullRequestsReferences: { totalCount: 0 },
+};
+const old = "a".repeat(40),
+  base = "b".repeat(40);
+const build = assignment(issue, old);
+test("a failed pilot fetch before review can request one exact replay without another edit", (ctx) => {
+  const q = new Queue(":memory:");
+  ctx.after(() => q.db.close());
+  admit(q, build, "operator");
+  q.db.exec("UPDATE jobs SET status='running'");
+  rememberBuild(q, build);
+  const patch = "saved",
+    hash = digest(patch);
+  recordExport(q, build, patch);
+  q.db.exec("UPDATE jobs SET status='review'");
+  registerBuildReview(q, build, patch, true);
+  stopPanel(q, build.id);
+  const request = (h = hash, active = () => true) =>
+    requestPilotReview(q, build.id, h, base, active, () => {});
+  assert.throws(() => request());
+  const panel = String(
+    q.db
+      .prepare(
+        "SELECT id FROM jobs WHERE json_extract(task,'$.specialist')='security'",
+      )
+      .get()?.id,
+  );
+  q.db
+    .prepare("UPDATE jobs SET reason=? WHERE id=?")
+    .run(
+      "Command failed: git fetch --no-write-fetch-head --depth=1 https://github.com/richard-berg/conductor.git refs/heads/main",
+      panel,
+    );
+  assert.throws(() => request("c".repeat(64)));
+  assert.throws(() => request(hash, () => false));
+  q.record(panel, "model");
+  assert.throws(() => request(), /checkout/);
+  q.db.prepare("DELETE FROM history WHERE job=? AND phase='model'").run(panel);
+  const hold = "review-hold:" + build.id;
+  q.db.prepare("INSERT INTO controls VALUES(?,?)").run(hold, "veto");
+  assert.throws(() => request());
+  q.db.prepare("DELETE FROM controls WHERE name=?").run(hold);
+  assert.equal(flow(q, build)?.stage, "held");
+  assert.equal(request().attempt, 0);
+  assert.equal(flow(q, build)?.stage, "refresh");
+  assert.throws(() => request());
+  q.db.exec("UPDATE deliveries SET stage='replaying'");
+  assert.throws(() => reviewedPilotBase(q, build, old), /moved/);
+  assert.equal(reviewedPilotBase(q, build, base), base);
+  assert.equal(flow(q, build)?.digest, hash);
+  assert.equal(
+    q.db.prepare("SELECT count(*) n FROM jobs WHERE status='queued'").get()?.n,
+    0,
+  );
+});
+
+test("the exact review pin accepts only unrelated supervisor TypeScript churn", () => {
+  const check = (path: string, pin?: string) =>
+    compatibleBase(
+      build,
+      base,
+      (_, sha) => sha + "\t" + path,
+      () => "same",
+      pin,
+    );
+  assert.throws(() => check("src/main.ts"));
+  assert.throws(() => check("src/main.ts", old));
+  check("src/main.ts", base);
+  for (const file of [
+    ...build.paths,
+    "validation/save.ps1",
+    "src/issues.js",
+    "projects/conductor.json",
+    "AGENTS.md",
+    "tsconfig.json",
+  ])
+    assert.throws(() => check(file, base));
+});

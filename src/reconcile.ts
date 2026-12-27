@@ -12,6 +12,7 @@ import {
   recordExport,
 } from "./inflight.ts";
 import { pinPilot } from "./pilot-scope.ts";
+import { reviewedPilotBase } from "./pilot-review.ts";
 import { compatibleBase } from "./intake.ts";
 import { restored } from "./recovery.ts";
 import { execFileSync } from "node:child_process";
@@ -169,7 +170,13 @@ export async function reconcile(q: Queue, active: () => boolean) {
         .get("intent:" + previous.id);
     if (inflight) {
       checkIntent(q, previous);
-      compatibleBase(previous, base);
+      compatibleBase(
+        previous,
+        base,
+        undefined,
+        undefined,
+        reviewedPilotBase(q, previous, base),
+      );
     } else if (previous.project === "conductor")
       throw Error("Missing original pilot intent. Reassess the assignment.");
     const t = refreshed(
@@ -284,6 +291,7 @@ export async function reconcile(q: Queue, active: () => boolean) {
         throw Error("Recovery paused");
       if (inflight) {
         checkIntent(q, previous);
+        reviewedPilotBase(q, previous, base);
         pinPilot(q, previous, t);
       }
       q.add(t, previous.id);
