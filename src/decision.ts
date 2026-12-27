@@ -396,6 +396,10 @@ function project(
           : "Readiness requires approval on an identified draft revision.",
         ["ready"],
       );
+    if(input.productFeedback.stopped)
+      block("feedback-stop","supervisor",input.productFeedback.changes.find(r=>r.reason)?.reason ?? "Reconcile the published review before continuing.",["edit",...delivery]);
+    if(input.productFeedback.rereview)
+      block("operator-rereview","operator","Re-review the corrected PR revision.",["ready","merge"]);
     if (input.feedback)
       block("feedback", "operator", "Reconcile outstanding feedback.", [
         "merge",

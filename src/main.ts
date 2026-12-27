@@ -251,7 +251,7 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
       t.kind === "build" ? timer(db.db, t.id, "provisioning") : undefined;
     const executeModel = async (worker?: string) => {
       provisioned?.(true);
-      if (t.boardDigest || t.finding) current(db, t);
+      if (t.boardDigest || t.finding || flow(db, t)?.pr) current(db, t);
       if (t.kind === "review") checkEvidence(db, t);
       checkExtraDispatch(db, t);
       const effort = modelEffort(db, t);

@@ -190,6 +190,10 @@ export class Queue {
  CREATE TABLE IF NOT EXISTS revisions(root TEXT,job TEXT,head TEXT,base TEXT,tree TEXT,pr INTEGER,created INTEGER,PRIMARY KEY(root,head));
  CREATE INDEX IF NOT EXISTS revision_job ON revisions(job);
  CREATE TABLE IF NOT EXISTS discussion(root TEXT,head TEXT,kind TEXT,id INTEGER,actor INTEGER,hash TEXT,body TEXT,outcome TEXT,PRIMARY KEY(root,kind,id));
+ CREATE TABLE IF NOT EXISTS feedback_versions(version INTEGER PRIMARY KEY,root TEXT NOT NULL,item TEXT NOT NULL,head TEXT NOT NULL,observed INTEGER NOT NULL,evidence TEXT NOT NULL);
+ CREATE INDEX IF NOT EXISTS feedback_item ON feedback_versions(root,item,version);
+ CREATE TABLE IF NOT EXISTS feedback_clearances(version INTEGER NOT NULL,source TEXT NOT NULL,actor INTEGER NOT NULL,at INTEGER NOT NULL,head TEXT NOT NULL,PRIMARY KEY(version,source));
+ CREATE TABLE IF NOT EXISTS feedback_requests(root TEXT NOT NULL,review INTEGER NOT NULL,head TEXT NOT NULL,phase TEXT NOT NULL,reason TEXT,writer TEXT,corrected TEXT,PRIMARY KEY(root,review));
  CREATE TABLE IF NOT EXISTS deliveries(root TEXT PRIMARY KEY,project TEXT NOT NULL,job TEXT UNIQUE NOT NULL,stage TEXT NOT NULL,attempt INTEGER DEFAULT 0,branch TEXT UNIQUE NOT NULL,pr INTEGER,head TEXT,tree TEXT,digest TEXT,feedback TEXT,updated INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS notices(id INTEGER PRIMARY KEY,job TEXT,detail TEXT,time INTEGER,seen INTEGER DEFAULT 0,notified INTEGER DEFAULT 0);
  CREATE INDEX IF NOT EXISTS notice_source_time ON notices(job,time);
@@ -977,7 +981,7 @@ export class Queue {
         if (
           this.db
             .prepare(
-              "SELECT 1 FROM deliveries d WHERE d.job=? AND ((? AND d.stage!='review') OR EXISTS(SELECT 1 FROM controls WHERE name='freeze:'||d.root))",
+              "SELECT 1 FROM deliveries d WHERE d.job=? AND ((? AND d.stage!='review') OR EXISTS(SELECT 1 FROM controls WHERE name IN ('freeze:'||d.root,'feedback-stop:'||d.root,'feedback-incomplete:'||d.root)))",
             )
             .get(
               t.subject ?? t.parent ?? t.id,

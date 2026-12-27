@@ -6,6 +6,7 @@ import { digest } from "./publisher.ts";
 import { checkTask, localOnly, type Task } from "./policy.ts";
 import { control, requiresHuman } from "./delivery.ts";
 import { mergeFeedback } from "./integration.ts";
+import { productFeedback } from "./product-feedback.ts";
 import { panel, risk } from "./risk.ts";
 import { recoveryRestrictions } from "./recovery-restrictions.ts";
 import { discoveryAllowed } from "./scope.ts";
@@ -377,10 +378,10 @@ export function evidence(q: Queue, root: string, now: number) {
     !!d?.head && control(q, "feedback:" + root) === d.head;
   const feedback = mergeFeedback(q, root, d?.head ?? "");
   let draft: ReturnType<typeof directedReceipt>;
-  if(directedBuild(t)){
+  if (directedBuild(t)) {
     try {
-      draft=directedReceipt(q,root);
-      if(!draft) restrictions.push("invalid-assignment");
+      draft = directedReceipt(q, root);
+      if (!draft) restrictions.push("invalid-assignment");
     } catch {
       restrictions.push("invalid-assignment");
     }
@@ -425,11 +426,16 @@ export function evidence(q: Queue, root: string, now: number) {
     approval,
     readinessFeedback,
     feedback,
-    ...(draft ? {directed:draft} : {}),
+    productFeedback: productFeedback(q, root, d?.head ?? ""),
+    ...(draft ? { directed: draft } : {}),
     local,
     stage: d?.stage ?? String(row.status),
     updated: d?.updated ?? row.ended ?? null,
-    repairs: { spent: d?.attempt ?? 0, ordinary: draft?.permissions.repairs ?? 2, ceiling: draft?.permissions.repairs ?? ceiling },
+    repairs: {
+      spent: d?.attempt ?? 0,
+      ordinary: draft?.permissions.repairs ?? 2,
+      ceiling: draft?.permissions.repairs ?? ceiling,
+    },
     jobs,
     findings,
     reviews,
