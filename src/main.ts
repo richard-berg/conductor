@@ -10,6 +10,7 @@ import { captureBlocked } from "./partial.ts";
 import { bindFiles } from "./scope.ts";
 import { treeAt } from "./intake.ts";
 import { checkTask } from "./policy.ts";
+import { collectIncidental, processFindings } from "./tickets.ts";
 import { replenish } from "./reserve.ts";
 import { recoverBoardPreflight, resumeBoard } from "./board-recovery.ts";
 import { finishExtension } from "./extension.ts";
@@ -211,6 +212,17 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
         conflicts ? seedConflict(db, t, conflicts) : [],
       );
     else await executeModel();
+    if (t.project !== "conductor") {
+      try {
+        const { incidental } = JSON.parse(
+          readFileSync(join(reports(t.id), "answer.json"), "utf8"),
+        );
+        if (Array.isArray(incidental) && incidental.length)
+          collectIncidental(db, t, incidental, treeAt(t.project, t.base));
+      } catch {
+        db.event(t.id, "Unable to validate incidental findings");
+      }
+    }
     after = await probe(db.home(lane));
     if (!validReading(after, lane, Date.now()))
       throw Error("Unexpected usage reading after job");
@@ -803,7 +815,10 @@ async function main() {
   }
   if (command === "strategize") {
     if (!stopped()) {
-      if (!arg) replenish(db);
+      if (!arg) {
+        replenish(db);
+        processFindings(db, () => !stopped());
+      }
       strategize(db, arg);
     }
     return;

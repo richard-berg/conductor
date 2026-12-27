@@ -267,9 +267,15 @@ apply. The dashboard shows maintenance alongside autonomy and automatic delivery
 | `automatic` | Enabled | Requires a confirmed issue and existing safeguards |
 
 **Rollout status.** This first stage supports the default-off migration.
-Opted-in scans retain validated findings locally in Plans as `awaiting issue`.
-GitHub filing and confirmation are pending, so neither opt-in currently
-starts unsolicited builds. Leave registrations unset until the operator
+Workers report unrelated defects in the separate `incidental` field without
+expanding their scope. For active product repositories, supported incidental
+findings can be filed in every mode, independently of code delivery. The
+supervisor needs Issues write permission on the dedicated GitHub App. It
+requests an issue-only token, checks existing issues, pull requests and
+local assignments, then records `filing` before writing. A lost response
+allows only reconciliation against the App's exact issue title and body.
+Inspect an unresolved filing in GitHub before intervention. No Ready label
+or board assignment is added. Neither opt-in starts builds from filing alone. Leave registrations unset until the operator
 chooses a level for each project in [#26](https://github.com/richard-berg/conductor/issues/26).
 
 Approved board work, explicit goals and their verification, review and

@@ -28,7 +28,7 @@ export function author() {
   const app = publisherApp();
   return app ? app.slug + "[bot]" : "richard-berg";
 }
-export function publisherEnvironment(project: Project) {
+export function publisherEnvironment(project: Project, issuesOnly = false) {
   const app = publisherApp();
   if (!app) throw Error("GitHub App required for automated writes");
   try {
@@ -70,19 +70,27 @@ export function publisherEnvironment(project: Project) {
       "app/installations/" + app.installationId + "/access_tokens",
       {
         repositories: [project],
-        permissions: {
-          contents: "write",
-          pull_requests: "write",
-          ...(autonomy(project) === "autonomous" ? { issues: "write" } : {}),
-        },
+        permissions: issuesOnly
+          ? { issues: "write" }
+          : {
+              contents: "write",
+              pull_requests: "write",
+              ...(autonomy(project) === "autonomous"
+                ? { issues: "write" }
+                : {}),
+            },
       },
     );
     if (
       !token.token ||
       token.repositories?.length !== 1 ||
       token.repositories[0].full_name !== "richard-berg/" + project ||
-      token.permissions.contents !== "write" ||
-      token.permissions.pull_requests !== "write"
+      (issuesOnly
+        ? token.permissions.issues !== "write" ||
+          token.permissions.contents === "write" ||
+          token.permissions.pull_requests === "write"
+        : token.permissions.contents !== "write" ||
+          token.permissions.pull_requests !== "write")
     )
       throw Error();
     return { ...env(), GH_TOKEN: String(token.token) };

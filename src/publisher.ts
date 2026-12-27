@@ -290,11 +290,19 @@ export type Endpoint = <T>(path: string, method?: string, body?: unknown) => T;
 export function github(
   project: Task["project"],
   active: () => boolean,
+  issuesOnly = false,
 ): Endpoint {
   let writes: NodeJS.ProcessEnv | undefined;
   return <T>(path: string, method = "GET", body?: unknown): T => {
     if (!active()) throw Error("Delivery paused");
-    if (method !== "GET" && !writes) writes = publisherEnvironment(project);
+    if (
+      issuesOnly &&
+      method !== "GET" &&
+      (path !== "issues" || method !== "POST")
+    )
+      throw Error("Expected issue creation");
+    if (method !== "GET" && !writes)
+      writes = publisherEnvironment(project, issuesOnly);
     if (!active()) throw Error("Delivery paused");
     const url =
       path === "graphql" || path === "user"
