@@ -141,7 +141,7 @@ export function openInitiative(
   if (
     t.work !== "initiative" ||
     !idea ||
-    productHold(q,t,root) ||
+    productHold(q, t, root) ||
     !discoveryAllowed(t.project, t.work) ||
     !spec(t.project).automaticDelivery ||
     idea.goal !== spec(t.project).productGoal
@@ -246,6 +246,8 @@ function beginPublication(
     )
       throw Error("Publication paused for operator review");
     for (const op of operations) requireClear(q, f.project, f.root, op);
+    if (f.root.startsWith("main-fix-") && blocked(q, f.project, f.root))
+      throw Error("Main repair permission changed");
     stage(q, f, "publishing");
   });
 }
@@ -652,7 +654,7 @@ export function repair(
   patch: string,
   reserve?: (next: Task) => void,
 ) {
-  const hold = productHold(q,t,f.root) ?? maintenanceBlock(t, f.root);
+  const hold = productHold(q, t, f.root) ?? maintenanceBlock(t, f.root);
   if (hold) throw Error(hold);
   if (!f.digest || digest(patch) !== f.digest || !feedback.trim())
     throw Error("Missing repair evidence");
@@ -726,6 +728,7 @@ export function repair(
         .run(t.id, f.digest, "extra-repair:" + f.root).changes
     )
       throw Error("Extra repair already consumed");
+    checkRepair(q, f.project, f.root, next.paths, patch);
     q.add(next, t.id, {
       previous: t.id,
       reason: "repair",
@@ -1125,7 +1128,7 @@ function deliveryPolicy(q: Queue, t: Task, f: Flow) {
     !localOnly(t) &&
     control(q, "local:" + f.root) === undefined &&
     risk(t) !== "R4" &&
-    !productHold(q,t,f.root) &&
+    !productHold(q, t, f.root) &&
     !maintenanceBlock(t, f.root) &&
     discoveryAllowed(t.project, t.work)
   );
@@ -1912,7 +1915,7 @@ export function recheckCI(
     !f.head ||
     !f.tree ||
     !f.digest ||
-    productHold(q,t,f.root) ||
+    productHold(q, t, f.root) ||
     maintenanceBlock(t, f.root) ||
     !discoveryAllowed(t.project, t.work) ||
     t.id !== f.job ||
@@ -2635,7 +2638,7 @@ export function poll(
   active: () => boolean,
   api = github(t.project, active),
 ) {
-  if (productHold(q,t,f.root) || maintenanceBlock(t, f.root)) return;
+  if (productHold(q, t, f.root) || maintenanceBlock(t, f.root)) return;
   const dest = target(q, t, f);
   const p = api<import("./publisher.ts").Pull>("pulls/" + f.pr);
   const currentBase = p.base.sha;
@@ -2768,7 +2771,14 @@ export function advance(
       active() &&
       !q.paused(f.project) &&
       !assignmentBlocked(q, f.root) &&
-      epoch === control(q, "assignment-latest:" + f.root);
+      epoch === control(q, "assignment-latest:" + f.root) &&
+      (!f.root.startsWith("main-fix-") || !blocked(q, f.project, f.root));
+    if (
+      f.root.startsWith("main-fix-") &&
+      !["publishing", "merging", "sync"].includes(f.stage) &&
+      !allowed()
+    )
+      continue;
     if (
       assignmentBlocked(q, f.root) &&
       !["publishing", "merging", "sync"].includes(f.stage)
@@ -2793,7 +2803,11 @@ export function advance(
     ) {
       try {
         feedbackBoundary(q, f.root);
-        io.discussion(q, target(q, JSON.parse(String(row.task)), f), io.github(f.project, active));
+        io.discussion(
+          q,
+          target(q, JSON.parse(String(row.task)), f),
+          io.github(f.project, active),
+        );
         // An unsuccessful read is never fresh evidence on the next pass.
         save(q, "feedback-poll:" + f.root, String(Date.now()));
       } catch {
@@ -2851,7 +2865,8 @@ export function advance(
     }
     // Even polling a draft can send notices or schedule a repair.
     if (
-      (productHold(q,JSON.parse(String(row.task)),f.root) || maintenanceBlock(JSON.parse(String(row.task)), f.root)) &&
+      (productHold(q, JSON.parse(String(row.task)), f.root) ||
+        maintenanceBlock(JSON.parse(String(row.task)), f.root)) &&
       !["publishing", "merging", "replaying"].includes(f.stage)
     )
       continue;

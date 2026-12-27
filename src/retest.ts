@@ -105,6 +105,7 @@ function reviewedHold(
 ) {
   if (
     !spec(project).automaticDelivery ||
+    d.root.startsWith("main-fix-") ||
     d.stage !== "held" ||
     d.head !== p.head.sha ||
     d.branch !== p.head.ref ||
@@ -330,7 +331,8 @@ export function retest(
       const live = api<Pull>("pulls/" + pr);
       if (
         live.number === pr &&
-        (live.state === "closed" || live.base.ref !== t.branch)
+        (live.state === "closed" || live.base.ref !== t.branch) &&
+        current()
       )
         q.db
           .prepare(
@@ -753,7 +755,9 @@ export function retest(
           .get(project, pr, p.head.ref) &&
         record("submitted"),
     );
-    if (!claimed) return;
+    // Revocation after reservation must never issue a PUT. Retain the
+    // conservative receipt for reconciliation rather than retrying it.
+    if (!claimed || !current()) return;
     writes++;
     try {
       api("pulls/" + pr + "/update-branch", "PUT", { expected_head_sha: head });
