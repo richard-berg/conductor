@@ -38,8 +38,13 @@ test("release checks run against a private copy while the original queue stays p
   ])
     cpSync(join(source, name), join(folder, name), { recursive: true });
   const manifest = JSON.stringify({ data, version });
-  // Exercise the simulation in the same manifest-bearing layout as deployment.
-  for (const name of ["scenario.ts", "reverify-request.test.ts"])
+  // Exercise both simulations in the same manifest-bearing layout as deployment.
+  for (const name of [
+    "scenario.ts",
+    "simulation-dashboard.ts",
+    "assignment-latency.test.ts",
+    "reverify-request.test.ts",
+  ])
     cpSync(join(source, "test", name), join(folder, "test", name));
   writeFileSync(join(folder, "release.json"), manifest);
   const probe = join(folder, "test", "probe.test.ts");
