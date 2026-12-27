@@ -7,7 +7,6 @@ import {
   type Effect,
 } from "./denials.ts";
 import { blocked, checkRepair } from "./main-repair.ts";
-import { recoveryRestrictions } from "./recovery-restrictions.ts";
 import {
   entry,
   integrate,
@@ -37,6 +36,7 @@ import {
   productContext,
   productFeedback,
 } from "./product-feedback.ts";
+import { recoveryRestrictions } from "./recovery-restrictions.ts";
 
 import { readFileSync } from "node:fs";
 
@@ -1438,6 +1438,9 @@ function holdUnconfirmedSync(q: Queue, f: Flow) {
 
 const deliveryIO = {
   poll,
+  discussion(q: Queue, dest: Target, api: Endpoint) {
+    refreshDiscussion(q, dest, api("pulls/" + dest.pr), api);
+  },
   trustedTip,
   assertBoardCurrent,
   sealedPatch,
@@ -2822,16 +2825,11 @@ export function advance(
       !freshOnly &&
       Date.now() - Number(control(q, "feedback-poll:" + f.root) ?? 0) >= 60000
     ) {
-      save(q, "feedback-poll:" + f.root, String(Date.now()));
       try {
-        const api = github(f.project, active);
         feedbackBoundary(q, f.root);
-        refreshDiscussion(
-          q,
-          target(q, JSON.parse(String(row.task)), f),
-          api("pulls/" + f.pr),
-          api,
-        );
+        io.discussion(q, target(q, JSON.parse(String(row.task)), f), io.github(f.project, active));
+        // An unsuccessful read is never fresh evidence on the next pass.
+        save(q, "feedback-poll:" + f.root, String(Date.now()));
       } catch {
         q.event(f.job, "Check GitHub discussion before continuing.");
         continue;
