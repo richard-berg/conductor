@@ -2,7 +2,8 @@ import { assignmentBlocked, inspectionRequired } from "./assignment-gates.ts";
 import { requireClear } from "./denials.ts";
 import { queueProblem, type QueueRule } from "./queue-policy.ts";
 import { route, type Route, nativeState, enqueue } from "./native-queue.ts";
-import { activity, operator, untracked } from "./discussion.ts";
+import { operator, refreshDiscussion } from "./discussion.ts";
+import { productFeedback } from "./product-feedback.ts";
 import { blocked } from "./main-repair.ts";
 import { spec } from "./registry.ts";
 import {
@@ -26,6 +27,7 @@ export type Entry = {
   branch: string;
   priorRemoval?: string;
   mode: "managed" | "native";
+  feedbackEnforced?: true;
   job: string;
   root: string;
   pr: number;
@@ -209,13 +211,16 @@ export function verifyCandidate(
 // A newer head does not clear an operator comment. Only count feedback,
 // never the publisher's review receipts or an operational command.
 export function mergeFeedback(q: Queue, root: string, head: string) {
-  return !!q.db
-    .prepare(
-      `SELECT 1 FROM controls WHERE name=? AND value=?
+  return (
+    productFeedback(q, root, head).blocked ||
+    !!q.db
+      .prepare(
+        `SELECT 1 FROM controls WHERE name=? AND value=?
        UNION ALL SELECT 1 FROM discussion WHERE root=? AND outcome='feedback'
        AND (kind='review' OR actor=?) LIMIT 1`,
-    )
-    .get("feedback:" + root, head, root, operator);
+      )
+      .get("feedback:" + root, head, root, operator)
+  );
 }
 // A regression can arrive during preflight. Leave the delivery in CI so
 // verified recovery can resume it through all the normal gates.
@@ -338,6 +343,9 @@ export function integrate(
   allowed: () => boolean,
   now: number,
   policy: Route = route(t.project),
+  // No installed route currently proves atomic enforcement for ordinary
+  // comments. Isolated queue replays supply an enforcing remote.
+  enforced?: (entry: Readonly<Entry>) => boolean,
 ) {
   if (t.project === "conductor")
     throw Error("Conductor requires a protected operator squash");
@@ -373,6 +381,7 @@ export function integrate(
   // Both publishers must inspect discussion after their last remote
   // preflight, including lists whose PR counters still report zero.
   function reserveSubmission(nodeId?: string) {
+    api.prepareWrite?.();
     const live = api<Remote>("pulls/" + e.pr);
     same(e, live);
     assertPull(t, live);
@@ -381,13 +390,16 @@ export function integrate(
     if (conflicting(live)) throw new MergeConflict();
     if (live.mergeable !== true || live.mergeable_state !== "clean")
       throw Error("PR mergeability changed");
-    const items = activity(live, api, true);
-    api.prepareWrite?.();
-    reserveIntegration(q, e, () => {
-      if (untracked(q, t, items).length)
-        throw Error("Unprocessed GitHub feedback");
-      return allowed();
-    });
+    if (refreshDiscussion(q, t, live, api).length)
+      throw Error("Unprocessed GitHub feedback");
+    if (mergeFeedback(q, e.root, e.head))
+      throw Error("Inspect outstanding PR feedback before integration");
+    if (enforced?.(e) !== true)
+      throw Error(
+        "Unattended integration disabled. Verify enforced merge-time feedback protection",
+      );
+    e.feedbackEnforced = true;
+    reserveIntegration(q, e, allowed);
   }
   if (policy.mode === "native") {
     if (
@@ -425,7 +437,15 @@ export function integrate(
   // Only reserve immediately before the one mutation, after publisher.inspect
   // repeats ownership, discussion, tree, mergeability and base checks.
   const sha = merge(t, <T>(path: string, method?: string, body?: unknown) => {
-    if (method && method !== "GET") {
+    if (
+      method &&
+      method !== "GET" &&
+      !(
+        path === "graphql" &&
+        method === "POST" &&
+        (body as { query: string }).query.startsWith("query")
+      )
+    ) {
       if (method !== "PUT" || path !== "pulls/" + e.pr + "/merge")
         throw Error("Unexpected mutation");
       reserveSubmission();
@@ -472,6 +492,37 @@ export function reconcileEntry(
           !/^[a-f0-9]{40}$/.test(p.merge_commit_sha))))
   )
     throw Error("Inspect operator squash identity");
+  // A pre-cutover write may already be irrevocable. Never retry or claim
+  // withdrawal without proof. Keep observing the result even on read errors.
+  if (p.state === "open") {
+    const target: Target = { ...e, branch: p.head.ref };
+    let unsafe = true;
+    try {
+      unsafe =
+        refreshDiscussion(q, target, p, api).length > 0 ||
+        mergeFeedback(q, e.root, e.head);
+    } catch {
+      /* incomplete discussion is a restriction */
+    }
+    if (unsafe || (e.mode === "native" && !e.feedbackEnforced))
+      q.tx(() => {
+        if (
+          q.db
+            .prepare("INSERT OR IGNORE INTO controls VALUES(?,?)")
+            .run("feedback-investigate:" + e.job, "yes").changes
+        )
+          q.notice(
+            e.job,
+            e.handoff
+              ? "Inspect outstanding feedback on PR #" +
+                  e.pr +
+                  " before operator squash."
+              : "Integration already submitted. Inspect PR #" +
+                  e.pr +
+                  " immediately and withdraw any pending queue entry. Withdrawal is unconfirmed.",
+          );
+      });
+  }
   if (e.mode === "native") {
     if (changed)
       q.tx(() => {

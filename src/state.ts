@@ -18,11 +18,13 @@ import { capacityOrder } from "./capacity.ts";
 import { parallelBoard, jobLimit, projectWait } from "./risk.ts";
 import { DatabaseSync } from "node:sqlite";
 import { admitWriter, selectedRelease } from "./writer.ts";
+import { productHold } from "./product-policy.ts";
 import {
   admitOutcome,
   capacityWait,
   installOutcomes,
   measureAsync,
+  observeExpiry,
   type Successor,
 } from "./outcomes.ts";
 import {
@@ -65,16 +67,30 @@ function pendingView(db: DatabaseSync) {
     "'" + prefix + "'||" + repo + "||'/pull/'||d.pr";
   // Match host-generated requests exactly. Other alerts (especially
   // uncertain writes) remain pending even on the same job and PR.
-  const obsolete = [
-    "Review passed. Waiting for operator approval of this draft",
-    "Draft reviewed. Operator controls readiness and merge.",
+  const requests = (details: string[]) =>
+    details.flatMap((detail) =>
+      [personal, active].map((repo) =>
+        url(repo, detail + " https://github.com/"),
+      ),
+    );
+  const approvals = [
+    url(personal),
+    url(active),
+    ...requests([
+      "Review passed. Waiting for operator approval of this draft",
+      "Draft reviewed. Operator controls readiness and merge.",
+    ]),
+  ];
+  const obsolete = requests([
     "Merge conflict with main",
     "CI or mergeability unresolved after six hours",
-  ].flatMap((detail) =>
-    [personal, active].map((repo) =>
-      url(repo, detail + " https://github.com/"),
-    ),
-  );
+  ]);
+  // A recorded decision replaces its host handoff even after acknowledgement.
+  // Never use an arbitrary notice body to infer an assignment outcome.
+  const covered = `(d.stage IN ('merged','closed','superseded')
+    OR EXISTS (SELECT 1 FROM controls c WHERE c.name='rejected:'||d.root AND c.value='yes')
+    OR EXISTS (SELECT 1 FROM inbox_alerts i WHERE i.item=d.root
+      AND (i.current=1 OR i.notice>n.id)))`;
   // holdConflict joins scoped paths with ", ". Keep the URL comparison
   // literal and reject other prose between the prefix and the PR link.
   const conflict = "Merge conflict with main in ";
@@ -84,14 +100,15 @@ function pendingView(db: DatabaseSync) {
     url(repo, " https://github.com/"),
   );
   return `CREATE VIEW pending_notices AS
-    SELECT n.id,n.job,CASE WHEN d.job IS NULL THEN n.detail ELSE ${url(active)} END AS detail,
+    SELECT n.id,coalesce(a.item,n.job) job,CASE WHEN d.job IS NULL OR n.detail NOT IN (${url(personal)},${url(active)}) THEN n.detail ELSE ${url(active)} END AS detail,
            n.time,n.seen,n.notified
     FROM notices n
+    LEFT JOIN inbox_alerts a ON a.notice=n.id
     LEFT JOIN superseded_predecessors p ON p.job=n.job
     LEFT JOIN external_merges m ON m.job=p.successor
     LEFT JOIN deliveries d ON d.job=coalesce(p.successor,n.job)
       AND (p.job IS NULL OR (d.stage='superseded' AND d.pr=m.pr AND d.head=m.recorded_head))
-      AND (n.detail IN (${url(personal)},${url(active)})
+      AND (n.detail IN (${approvals.join(",")})
         OR (d.stage='superseded' AND (n.detail IN (
           'PR identity or reviewed head changed. Inspect PR #'||d.pr,
           'PR #'||d.pr||' reopened for manual review',
@@ -100,7 +117,21 @@ function pendingView(db: DatabaseSync) {
           OR (n.detail GLOB '${conflict}?*' AND ${link}>${conflict.length + 1}
             AND substr(n.detail,${link}) IN (${links.join(",")})
             AND replace(${files},', ','/') NOT GLOB '*[^a-zA-Z0-9_./@+-]*'))))
-    WHERE n.seen=0 AND (d.job IS NULL OR d.stage NOT IN ('merged','closed','superseded'))`;
+    WHERE n.seen=0 AND coalesce(a.current,1)=1
+      AND (d.job IS NULL OR NOT ${covered})
+      AND NOT EXISTS (
+        SELECT 1 FROM jobs j
+        JOIN jobs b ON b.id=coalesce(json_extract(j.task,'$.subject'),json_extract(j.task,'$.parent'))
+          AND b.project=j.project AND json_extract(b.task,'$.kind')='build'
+        JOIN deliveries d ON d.job=b.id AND d.project=b.project
+        WHERE j.id=n.job AND j.status='held'
+          AND json_extract(j.task,'$.kind') IN ('audit','review')
+          AND (
+            ((n.detail=j.reason OR n.detail='Interrupted job held') AND ${covered})
+            OR EXISTS (SELECT 1 FROM notices newer WHERE newer.job=n.job
+              AND newer.time=n.time AND newer.detail=n.detail AND newer.id>n.id)
+          )
+      )`;
 }
 
 export class Queue {
@@ -160,8 +191,15 @@ export class Queue {
  CREATE TABLE IF NOT EXISTS revisions(root TEXT,job TEXT,head TEXT,base TEXT,tree TEXT,pr INTEGER,created INTEGER,PRIMARY KEY(root,head));
  CREATE INDEX IF NOT EXISTS revision_job ON revisions(job);
  CREATE TABLE IF NOT EXISTS discussion(root TEXT,head TEXT,kind TEXT,id INTEGER,actor INTEGER,hash TEXT,body TEXT,outcome TEXT,PRIMARY KEY(root,kind,id));
+ CREATE TABLE IF NOT EXISTS feedback_versions(version INTEGER PRIMARY KEY,root TEXT NOT NULL,item TEXT NOT NULL,head TEXT NOT NULL,observed INTEGER NOT NULL,evidence TEXT NOT NULL);
+ CREATE INDEX IF NOT EXISTS feedback_item ON feedback_versions(root,item,version);
+ CREATE TABLE IF NOT EXISTS feedback_clearances(version INTEGER NOT NULL,source TEXT NOT NULL,actor INTEGER NOT NULL,at INTEGER NOT NULL,head TEXT NOT NULL,PRIMARY KEY(version,source));
+ CREATE TABLE IF NOT EXISTS feedback_requests(root TEXT NOT NULL,review INTEGER NOT NULL,head TEXT NOT NULL,phase TEXT NOT NULL,reason TEXT,writer TEXT,corrected TEXT,PRIMARY KEY(root,review));
  CREATE TABLE IF NOT EXISTS deliveries(root TEXT PRIMARY KEY,project TEXT NOT NULL,job TEXT UNIQUE NOT NULL,stage TEXT NOT NULL,attempt INTEGER DEFAULT 0,branch TEXT UNIQUE NOT NULL,pr INTEGER,head TEXT,tree TEXT,digest TEXT,feedback TEXT,updated INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS notices(id INTEGER PRIMARY KEY,job TEXT,detail TEXT,time INTEGER,seen INTEGER DEFAULT 0,notified INTEGER DEFAULT 0);
+ CREATE INDEX IF NOT EXISTS notice_source_time ON notices(job,time);
+ CREATE TABLE IF NOT EXISTS inbox_alerts(notice INTEGER PRIMARY KEY,item TEXT NOT NULL,signature TEXT NOT NULL,current INTEGER NOT NULL DEFAULT 1,retry INTEGER NOT NULL DEFAULT 0);
+ CREATE UNIQUE INDEX IF NOT EXISTS current_alert ON inbox_alerts(item) WHERE current=1;
  CREATE TABLE IF NOT EXISTS events(time INTEGER,job TEXT,detail TEXT);
 `);
     // Serialize schema inspection and replacement with admission. Preserve
@@ -620,6 +658,9 @@ export class Queue {
     });
   }
   maintenanceHold(t: Task) {
+    return productHold(this, t) ?? this.sourceHold(t);
+  }
+  sourceHold(t: Task) {
     if (t.finding) {
       const row = this.db
         .prepare(
@@ -683,7 +724,9 @@ export class Queue {
         .all();
       for (const row of pending) {
         const t: Task = JSON.parse(String(row.task));
-        const reason = maintenanceBlock(t, String(row.root));
+        const reason =
+          productHold(this, t, String(row.root)) ??
+          maintenanceBlock(t, String(row.root));
         if (!reason || t.id !== row.job) continue;
         this.db
           .prepare("UPDATE deliveries SET stage='held',updated=? WHERE job=?")
@@ -702,12 +745,14 @@ export class Queue {
   private holdInterrupted(now: number) {
     const stale = this.db
       .prepare(
-        "UPDATE jobs SET status='held',ended=?,reason='Interrupted. Inspect checkout before requeue.' WHERE status IN ('running','verifying') AND started<? AND NOT EXISTS (SELECT 1 FROM pulses WHERE pulses.id=jobs.id AND at>?) RETURNING task,lane",
+        "UPDATE jobs SET status='held',ended=?,reason='Interrupted. Inspect checkout before requeue.' WHERE status IN ('running','verifying') AND started<? AND NOT EXISTS (SELECT 1 FROM pulses WHERE pulses.id=jobs.id AND at>?) RETURNING task,lane,started",
       )
       .all(now, now - 90 * 60000, now - 90000);
     for (const row of stale) {
       const task: Task = JSON.parse(String(row.task));
       if (row.lane) this.endTurn(task.id, row.lane as Lane, now);
+      if (typeof row.started === "number")
+        observeExpiry(this.db, task.id, "heartbeat", row.started);
       if (task.kind === "review" && task.parent)
         this.db
           .prepare(
@@ -961,7 +1006,7 @@ export class Queue {
         if (
           this.db
             .prepare(
-              "SELECT 1 FROM deliveries d WHERE d.job=? AND ((? AND d.stage!='review') OR EXISTS(SELECT 1 FROM controls WHERE name='freeze:'||d.root))",
+              "SELECT 1 FROM deliveries d WHERE d.job=? AND ((? AND d.stage!='review') OR EXISTS(SELECT 1 FROM controls WHERE name IN ('freeze:'||d.root,'feedback-stop:'||d.root,'feedback-incomplete:'||d.root)))",
             )
             .get(
               t.subject ?? t.parent ?? t.id,

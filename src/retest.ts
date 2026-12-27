@@ -23,6 +23,7 @@ import {
 export type RetestPolicy = { operatorUpdates: boolean; managed: boolean };
 const uncertainRefresh = "Inspect uncertain refresh or missing checks";
 const changedHead = "Head changed. Reassess current revision";
+const freshFailure = "Inspect fresh PR checks. Run ";
 const waiting = ["submitted", "pending", "managed", "queued", uncertainRefresh];
 const timeout = 30 * 60000;
 type Proof = {
@@ -35,6 +36,7 @@ type Proof = {
   failures: string[];
   root?: string;
   resumed?: boolean;
+  hold?: string;
   tree?: string;
   candidate?: string;
   run?: number;
@@ -91,34 +93,48 @@ function reserved(q: Queue, project: string, pr: number, queue: Route) {
     .get(project, pr, queue.mode);
 }
 
-// Release only an exact reviewed CI hold or refresh a reviewed draft
-// whose human gate remains mandatory. Never consume a repair request.
-function resume(
+// Bind the original reviewed hold before observing fresh checks. A later
+// decision on the same head must never inherit this authorization.
+function reviewedHold(
   q: Queue,
   project: string,
   p: Pull,
   d: Delivery,
   proof: Proof,
   tip: string,
-  now: number,
 ) {
   if (
+    !spec(project).automaticDelivery ||
+    d.stage !== "held" ||
+    d.head !== p.head.sha ||
+    d.branch !== p.head.ref ||
+    proof.root !== d.root ||
+    proof.branch !== p.head.ref ||
+    proof.draft !== p.draft ||
     assignmentBlocked(q, d.root) ||
     inspectionRequired(q, d.root) ||
     recoveryRestrictions(q.db, project, d.root, d.job).length
   )
-    return false;
+    return;
   const signature = digest(
     proof.failures
       .map((name) => JSON.stringify([name, 15368, "failure"]))
       .sort()
       .join(","),
   );
-  const changed = q.db
+  const row = q.db
     .prepare(
-      `UPDATE deliveries SET stage=?,updated=?
-    WHERE project=? AND pr=? AND head=? AND job=? AND root=? AND branch=? AND stage='held'
+      `SELECT deliveries.attempt,e.rowid AS eventId,e.detail,
+      (SELECT task FROM jobs WHERE id=deliveries.job) AS build,
+      (SELECT task FROM jobs WHERE id=deliveries.job||'-review') AS review,
+      (SELECT value FROM controls WHERE name='ci-stop:'||deliveries.job) AS stop,
+      (SELECT value FROM controls WHERE name='human:'||deliveries.root) AS human,
+      (SELECT value FROM controls WHERE name='draft:'||deliveries.root) AS draft
+    FROM deliveries JOIN events e ON e.job=deliveries.job
+    WHERE project=? AND pr=? AND head=? AND deliveries.job=? AND root=? AND branch=? AND stage='held'
     AND updated=? AND digest=? AND tree=? AND feedback IS NULL
+    AND e.time>=deliveries.updated
+    AND e.rowid=(SELECT max(rowid) FROM events WHERE job=deliveries.job)
     AND EXISTS(SELECT 1 FROM jobs j JOIN jobs r ON r.id=j.id||'-review'
       WHERE j.id=deliveries.job AND j.project=deliveries.project AND r.project=j.project
       AND j.status='ready' AND r.status='ready' AND json_extract(j.task,'$.base')<>?
@@ -126,23 +142,22 @@ function resume(
       AND json_extract(j.task,'$.project')=deliveries.project
       AND coalesce(json_extract(j.task,'$.manual'),0)=0
       AND (json_extract(j.task,'$.publish')=1 OR json_extract(j.task,'$.boardDigest') IS NOT NULL))
-    AND ((EXISTS(SELECT 1 FROM events WHERE job=deliveries.job AND time>=deliveries.updated AND detail LIKE 'Inspect CI checks %')
+    AND ((e.detail LIKE 'Inspect CI checks %'
+      AND coalesce((SELECT value FROM controls WHERE name='draft:'||deliveries.root),'no')='no'
       AND EXISTS(SELECT 1 FROM controls WHERE name='ci-stop:'||deliveries.job AND json_extract(value,'$.head')=deliveries.head
         AND json_extract(value,'$.signature')=?)
-      AND NOT EXISTS(SELECT 1 FROM controls WHERE name='human:'||deliveries.root))
+      AND NOT EXISTS(SELECT 1 FROM controls WHERE name='human:'||deliveries.root
+        AND (value IS NOT 'required' OR EXISTS(SELECT 1 FROM controls WHERE name='draft:'||deliveries.root AND value='yes'))))
     OR (EXISTS(SELECT 1 FROM controls WHERE name='draft:'||deliveries.root AND value='yes')
       AND EXISTS(SELECT 1 FROM controls WHERE name='human:'||deliveries.root AND value='required')
-      AND EXISTS(SELECT 1 FROM events WHERE job=deliveries.job AND time>=deliveries.updated
-        AND detail LIKE 'Review passed. Waiting for operator approval of this draft%')
+      AND e.detail LIKE 'Review passed. Waiting for operator approval of this draft%'
       AND NOT EXISTS(SELECT 1 FROM controls WHERE name='ci-stop:'||deliveries.job)))
     AND coalesce((SELECT value FROM controls WHERE name='draft:'||deliveries.root),'no')=?
     AND NOT EXISTS(SELECT 1 FROM controls WHERE name IN ('local:'||deliveries.root,'feedback:'||deliveries.root,
       'requested-repair:'||deliveries.job,'repair-sync:'||deliveries.job,'ejected:'||deliveries.root||':'||deliveries.head))
     AND NOT EXISTS(SELECT 1 FROM discussion WHERE root=deliveries.root AND outcome='feedback' AND (kind='review' OR actor=?))`,
     )
-    .run(
-      p.draft ? "refresh" : "ci",
-      now,
+    .get(
       project,
       p.number,
       p.head.sha,
@@ -156,6 +171,58 @@ function resume(
       signature,
       p.draft ? "yes" : "no",
       operator,
+    );
+  if (!row) return;
+  return digest(
+    JSON.stringify([
+      project,
+      p.number,
+      p.user.id,
+      p.draft,
+      d.root,
+      d.job,
+      d.branch,
+      d.head,
+      d.updated,
+      d.digest,
+      d.tree,
+      tip,
+      row,
+    ]),
+  );
+}
+
+// Recheck the complete hold and consume only its CI stop and stale
+// readiness approval in the same transaction as the retest receipt.
+function resume(
+  q: Queue,
+  project: string,
+  p: Pull,
+  d: Delivery,
+  proof: Proof,
+  tip: string,
+  now: number,
+) {
+  if (!proof.hold || reviewedHold(q, project, p, d, proof, tip) !== proof.hold)
+    return false;
+  const changed = q.db
+    .prepare(
+      `UPDATE deliveries SET stage=?,updated=?
+     WHERE project=? AND pr=? AND head=? AND job=? AND root=? AND branch=?
+     AND stage='held' AND updated=? AND digest=? AND tree=? AND feedback IS NULL`,
+    )
+    .run(
+      p.draft ? "refresh" : "ci",
+      now,
+      project,
+      p.number,
+      p.head.sha,
+      d.job,
+      d.root,
+      p.head.ref,
+      d.updated,
+      d.digest,
+      d.tree,
     );
   if (!changed.changes) return false;
   q.db
@@ -176,15 +243,17 @@ export function retest(
   now: number,
   queue: Route = route(project),
   clock: () => number = () => now,
+  active: () => boolean = () => true,
 ) {
   const t = targetFor(project);
-  if (!t || q.paused(project)) return;
+  if (!t || !active() || q.paused(project)) return;
   const h = health(q, t);
   if (!h || h.status !== "green" || h.open.length || now > h.next) return;
   const tip = h.tip;
   const current = () => {
     const live = health(q, t);
     return (
+      active() &&
       !q.paused(project) &&
       live?.status === "green" &&
       !live.open.length &&
@@ -294,7 +363,18 @@ export function retest(
     const existing = rows(pr);
     const blocks = (r: Row) =>
       waiting.includes(r.status) && (r.proof !== null || r.head === head);
-    const pending = existing.find(blocks);
+    // An updated candidate keeps the original submission key. A later green
+    // attempt can settle its failure receipt, but can never reopen its writer.
+    const samePair = (r: Row) =>
+      r.tip === tip &&
+      (r.head === head ||
+        (r.proof !== null &&
+          (JSON.parse(r.proof) as Proof).candidate === head));
+    const pair = existing.find(samePair);
+    const pending =
+      existing.find(blocks) ??
+      (pair?.status.startsWith(freshFailure) ? pair : undefined);
+    const followUp = pending?.status.startsWith(freshFailure) === true;
     if (pending && !pending.proof) return;
     if (!d && p.user.id !== operator && !pending) return;
     if (d && d.head !== head && !pending) return;
@@ -307,12 +387,29 @@ export function retest(
     if (pending) {
       incident = pending.incident;
       proof = JSON.parse(pending.proof!);
+      if (
+        followUp &&
+        (proof.candidate !== head ||
+          pending.tip !== tip ||
+          !proof.run ||
+          !proof.attempt ||
+          !fresh ||
+          fresh.status !== "completed" ||
+          fresh.conclusion !== "success" ||
+          fresh.id < proof.run ||
+          (fresh.id === proof.run && fresh.run_attempt <= proof.attempt))
+      )
+        return;
     } else {
       if (!prior) return;
       const candidates = byBase.get(prior.base);
       if (!candidates) return;
-      previous = existing.find((r) => r.head === head && r.tip === tip);
-      if (previous && !previous.status.startsWith("Authorize")) return;
+      previous = pair;
+      if (
+        previous &&
+        (previous.head !== head || !previous.status.startsWith("Authorize"))
+      )
+        return;
       const matches = inherited(t, checks, api, prior.run, candidates);
       if (!matches) return;
       incident = matches[0]!.first.id;
@@ -326,6 +423,10 @@ export function retest(
         failures: matches.map((i) => i.job),
         ...(d ? { root: d.root } : {}),
       };
+      if (d) {
+        const hold = reviewedHold(q, project, p, d, proof, tip);
+        if (hold) proof.hold = hold;
+      }
     }
     const original = pending?.head ?? head;
     const expected = pending?.tip ?? tip;
@@ -333,6 +434,7 @@ export function retest(
     // Compare the entire observed receipt inside the write transaction.
     // A delayed poll may never overwrite a newer decision or submit twice.
     const record = (status: string, notify = false) => {
+      if (followUp && status !== "verified") return false;
       const currentRows = rows(pr);
       const before = currentRows.find(
         (r) =>
@@ -345,7 +447,9 @@ export function retest(
         currentRows.some(
           (r) =>
             r !== before &&
-            (blocks(r) || (r.head === original && r.tip === expected)),
+            (blocks(r) ||
+              (r.head === original && r.tip === expected) ||
+              (!pending && samePair(r))),
         )
       )
         return false;
@@ -466,23 +570,26 @@ export function retest(
       return true;
     };
     if (!queueClear() || reserved(q, project, pr, queue)) return;
+    const conclusion = fresh?.conclusion;
     const sameRun = () => {
       const latest = workflows(api, t, head)(p, tip);
       if (!latest) return false;
-      if (fresh)
-        return (
-          !!latest.fresh &&
-          latest.fresh.id === proof.run &&
-          latest.fresh.run_attempt === proof.attempt &&
-          latest.fresh.conclusion === fresh.conclusion
-        );
-      return (
-        !latest.fresh &&
+      const sameSource =
         latest.prior?.base === proof.testedBase &&
         latest.prior.run.id === proof.source &&
         latest.prior.run.run_attempt === proof.sourceAttempt &&
-        latest.prior.run.conclusion === "failure"
-      );
+        latest.prior.run.status === "completed" &&
+        latest.prior.run.conclusion === "failure";
+      if (fresh)
+        return (
+          (!d || proof.resumed || original !== head || sameSource) &&
+          !!latest.fresh &&
+          latest.fresh.id === proof.run &&
+          latest.fresh.run_attempt === proof.attempt &&
+          latest.fresh.status === "completed" &&
+          latest.fresh.conclusion === conclusion
+        );
+      return !latest.fresh && sameSource;
     };
     if (fresh) {
       proof.run = fresh.id;
@@ -494,18 +601,13 @@ export function retest(
         if (pending?.status !== uncertainRefresh) save("pending");
         return;
       }
-      if (fresh.conclusion !== "success") {
-        save("Inspect fresh PR checks. Run " + fresh.id + " on " + head, true);
-        return;
-      }
-      const problem = rulesProblem(api, project, queue);
-      if (problem || !counted(api, checks, fresh)) {
-        save(
-          problem ?? "Inspect required checks for fresh PR run " + fresh.id,
-          true,
-        );
-        return;
-      }
+      const problem =
+        conclusion === "success"
+          ? rulesProblem(api, project, queue)
+          : undefined;
+      const accepted =
+        conclusion === "success" && !problem && counted(api, checks, fresh);
+      // A rerun can supersede either conclusion during discovery or check lookup.
       if (!sameRun()) return;
       const latest = unchanged();
       if (
@@ -513,6 +615,30 @@ export function retest(
         latest.mergeable === false ||
         latest.mergeable_state === "dirty" ||
         !queueClear()
+      )
+        return;
+      if (conclusion !== "success") {
+        save(freshFailure + fresh.id + " on " + head, true);
+        return;
+      }
+      if (!accepted) {
+        save(
+          problem ?? "Inspect required checks for fresh PR run " + fresh.id,
+          true,
+        );
+        return;
+      }
+      // A superseding green can release the original managed hold only.
+      // External, already resumed and updated candidates remain read-only.
+      if (
+        followUp &&
+        d &&
+        !proof.resumed &&
+        original === head &&
+        (!proof.hold ||
+          d.head !== head ||
+          d.stage !== "held" ||
+          proof.draft !== p.draft)
       )
         return;
       if (
@@ -571,7 +697,12 @@ export function retest(
       )
         return;
       q.tx(() => {
-        if (!current() || !canStart() || reserved(q, project, pr, queue))
+        if (
+          !policy.managed ||
+          !current() ||
+          !canStart() ||
+          reserved(q, project, pr, queue)
+        )
           return;
         if (!resume(q, project, p, d, proof, tip, now)) return;
         proof.resumed = true;
@@ -611,6 +742,7 @@ export function retest(
     proof.tree = tree;
     const claimed = q.tx(
       () =>
+        policy.operatorUpdates &&
         current() &&
         canStart() &&
         !reserved(q, project, pr, queue) &&
@@ -665,21 +797,31 @@ export function retest(
   }
 }
 
+export type RetestInputs = {
+  api: Endpoint;
+  queue: Route;
+  clock: () => number;
+};
+
 export function checkRecovered(
   q: Queue,
   project: string,
   policy: RetestPolicy,
   active: () => boolean,
+  inputs?: RetestInputs,
 ) {
   try {
+    if (!active()) return;
+    const clock = inputs ? inputs.clock : Date.now;
     retest(
       q,
       project,
-      github(project, active),
+      inputs ? inputs.api : github(project, active),
       policy,
-      Date.now(),
-      route(project),
-      Date.now,
+      clock(),
+      inputs ? inputs.queue : route(project),
+      clock,
+      active,
     );
   } catch {
     q.event(

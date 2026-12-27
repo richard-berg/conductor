@@ -19,6 +19,8 @@ import {
   checkRelease,
   guestArguments,
   inventory,
+  releaseApproval,
+  releaseDrained,
 } from "../src/release-check.ts";
 import { entry, reconcileEntry, type Entry } from "../src/integration.ts";
 import { operator } from "../src/identity.ts";
@@ -98,6 +100,8 @@ test("raw release export excludes candidate hooks and rejects changed validation
     );
   for (const path of [
     "src/../other",
+    "src/.git/config",
+    "test/NODE_MODULES/fixture.ts",
     "src/AUX.txt",
     "src/abc:extra",
     "src/abc.",
@@ -130,7 +134,8 @@ test("isolated validation supplies only disposable inputs to the pinned offline 
       version,
       data,
       selection: "isolated",
-      source: { commit, dirty: false },
+      privateHostField: data,
+      source: { commit, dirty: false, privateHostField: data },
     }),
   );
   add(join("test", "probe.test.ts"), "throw Error('must never run on host')");
@@ -148,6 +153,15 @@ test("isolated validation supplies only disposable inputs to the pinned offline 
     assert.equal(
       JSON.parse(readFileSync(join(cwd, "release.json"), "utf8")).data,
       "/tmp/data",
+    );
+    assert.deepEqual(
+      JSON.parse(readFileSync(join(cwd, "release.json"), "utf8")),
+      {
+        version,
+        data: "/tmp/data",
+        selection: "isolated",
+        source: { commit, dirty: false },
+      },
     );
     assert.ok(!existsSync(join(cwd, "instructions")));
     assert.ok(existsSync(join(cwd, "test", "probe.test.ts")));
@@ -171,6 +185,9 @@ test("isolated validation supplies only disposable inputs to the pinned offline 
     "--user=nobody",
     "--cap-drop=ALL",
     "--security-opt=no-new-privileges",
+    "--env=HTTP_PROXY=",
+    "--env=https_proxy=",
+    "--env=ALL_PROXY=",
   ])
     assert.ok(args.includes(flag));
   assert.doesNotMatch(
@@ -268,40 +285,48 @@ test("isolated selection rechecks evidence, holds the lock through dashboard con
       reservation.job,
       JSON.stringify(reservation),
     );
-    const before = snapshot();
-    const result = spawnSync(
-      "pwsh",
-      [
-        "-NoProfile",
-        "-NonInteractive",
-        "-File",
-        join(import.meta.dirname, "release-isolation.ps1"),
-        "-Node",
-        process.execPath,
-      ],
-      {
-        cwd: root,
-        encoding: "utf8",
-        timeout: 45000,
-        windowsHide: true,
-        env: {
-          PATH: process.env.PATH,
-          PATHEXT: process.env.PATHEXT,
-          ComSpec: process.env.ComSpec,
-          WINDIR: process.env.WINDIR,
-          SystemRoot: process.env.SystemRoot,
-          HOME: root,
-          USERPROFILE: root,
-          TMP: root,
-          TEMP: root,
-          TMPDIR: root,
-          LOCALAPPDATA: root,
-          APPDATA: root,
-          POWERSHELL_TELEMETRY_OPTOUT: "1",
-          POWERSHELL_UPDATECHECK: "Off",
+    const active = snapshot();
+    const runSelection = (trial: string) =>
+      spawnSync(
+        "pwsh",
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-File",
+          join(import.meta.dirname, "release-isolation.ps1"),
+          "-Trial",
+          trial,
+          "-Node",
+          process.execPath,
+        ],
+        {
+          cwd: root,
+          encoding: "utf8",
+          timeout: 120000,
+          windowsHide: true,
+          env: {
+            PATH: process.env.PATH,
+            PATHEXT: process.env.PATHEXT,
+            ComSpec: process.env.ComSpec,
+            WINDIR: process.env.WINDIR,
+            SystemRoot: process.env.SystemRoot,
+            HOME: root,
+            USERPROFILE: root,
+            TMP: root,
+            TEMP: root,
+            TMPDIR: root,
+            LOCALAPPDATA: root,
+            APPDATA: root,
+            POWERSHELL_TELEMETRY_OPTOUT: "1",
+            POWERSHELL_UPDATECHECK: "Off",
+          },
         },
-      },
-    );
+      );
+    const data = join(root, "data");
+    assert.throws(() => releaseDrained(data));
+    writeFileSync(join(data, "STOP"), "");
+    assert.throws(() => releaseDrained(data), /Active jobs/);
+    const result = runSelection("blocked");
     if (
       process.platform === "linux" &&
       result.error &&
@@ -311,6 +336,17 @@ test("isolated selection rechecks evidence, holds the lock through dashboard con
       return t.skip("PowerShell unavailable in offline worker");
     assert.ifError(result.error);
     assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.deepEqual(snapshot(), active);
+    assert.ok(!existsSync(join(data, "supervisor-home.txt")));
+    // Only the fixture's job owners finish work. The selector cannot do so.
+    q.db.exec("UPDATE jobs SET status='complete' WHERE id='busy'");
+    assert.throws(() => releaseDrained(data), /Active jobs/);
+    q.db.exec("UPDATE jobs SET status='complete' WHERE id='verify'");
+    releaseDrained(data);
+    const before = snapshot();
+    const selected = runSelection("suite");
+    assert.ifError(selected.error);
+    assert.equal(selected.status, 0, selected.stdout + selected.stderr);
     assert.deepEqual(snapshot(), before);
     // Recover a consistent private snapshot with the real reconciliation path.
     // The simulated squash already landed before the launcher was interrupted.
@@ -345,6 +381,69 @@ test("isolated selection rechecks evidence, holds the lock through dashboard con
       ],
       ["compare/" + landed + "...main", { merge_base_commit: { sha: landed } }],
     ]);
+    // Lose a real process during the remote reads. No merge call is permitted.
+    const interruptedRead = spawnSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `
+      import { Queue } from ${JSON.stringify(new URL("../src/state.ts", import.meta.url).href)};
+      import { reconcileEntry } from ${JSON.stringify(new URL("../src/integration.ts", import.meta.url).href)};
+      const q = new Queue(${JSON.stringify(copy)});
+      let read = false;
+      reconcileEntry(q, "conductor", (key, method) => {
+        if (method && method !== "GET") throw Error("Unexpected write");
+        if (!read && key === "pulls/22") {
+          read = true;
+          return ${JSON.stringify(replies.get("pulls/22"))};
+        }
+        if (read && key === ${JSON.stringify("git/commits/" + landed)}) process.exit(79);
+        throw Error("Unexpected recovery read");
+      });
+    `,
+      ],
+      {
+        cwd: root,
+        encoding: "utf8",
+        windowsHide: true,
+        timeout: 15000,
+        env: {
+          SystemRoot: process.env.SystemRoot,
+          HOME: root,
+          USERPROFILE: root,
+          LOCALAPPDATA: root,
+          APPDATA: root,
+          TMP: root,
+          TEMP: root,
+          TMPDIR: root,
+        },
+      },
+    );
+    assert.ifError(interruptedRead.error);
+    assert.equal(interruptedRead.status, 79, interruptedRead.stderr);
+    const retained = new Queue(copy);
+    try {
+      assert.deepEqual(entry(retained, reservation.project), reservation);
+      assert.equal(
+        retained.db.prepare("SELECT stage FROM deliveries").get()?.stage,
+        "merging",
+      );
+      assert.equal(
+        retained.db
+          .prepare("SELECT count(*) AS n FROM notices WHERE job='done'")
+          .get()?.n,
+        0,
+      );
+      assert.equal(
+        retained.db
+          .prepare("SELECT 1 FROM controls WHERE name='protected-result:done'")
+          .get(),
+        undefined,
+      );
+    } finally {
+      retained.db.close();
+    }
     for (const expected of [landed, undefined]) {
       const restarted = new Queue(copy);
       try {
@@ -394,6 +493,50 @@ test("isolated selection rechecks evidence, holds the lock through dashboard con
       }
     }
     assert.equal(replies.size, 0);
+    const base = join(root, "selection");
+    const current = () =>
+      readFileSync(join(base, "current.txt"), "utf8").trim();
+    const prior = current();
+    const crash = runSelection("crash");
+    assert.ifError(crash.error);
+    assert.notEqual(crash.status, 0);
+    const interrupted = current();
+    assert.notEqual(interrupted, prior);
+    assert.ok(existsSync(join(base, `pending-${interrupted}.json`)));
+    assert.ok(!existsSync(join(base, `selected-${interrupted}.json`)));
+    assert.deepEqual(snapshot(), before);
+    // A new pending job must survive reselecting the interrupted version and
+    // returning to the first release. Never restore an earlier queue backup.
+    q.db.exec(
+      "INSERT INTO jobs(id,project,task,priority,status) VALUES('later','fixture','{}',1,'queued')",
+    );
+    const continued = snapshot();
+    const recovery = runSelection("resume");
+    assert.ifError(recovery.error);
+    assert.equal(recovery.status, 0, recovery.stdout + recovery.stderr);
+    assert.ok(existsSync(join(base, `selected-${interrupted}.json`)));
+    assert.ok(!existsSync(join(base, `pending-${interrupted}.json`)));
+    assert.equal(
+      current(),
+      readFileSync(join(root, "first-version"), "utf8").trim(),
+    );
+    assert.deepEqual(snapshot(), continued);
+    assert.throws(() => new Queue(file), /Use the selected Conductor release/);
+    const reopened = new Queue(file, undefined, { readOnly: true });
+    try {
+      assert.deepEqual(
+        reopened.db.prepare("SELECT * FROM jobs ORDER BY 1").all(),
+        continued[0],
+      );
+      assert.deepEqual(entry(reopened, reservation.project), reservation);
+      assert.deepEqual(
+        reopened.db.prepare("SELECT * FROM integrations ORDER BY 1").all(),
+        continued[1],
+      );
+    } finally {
+      reopened.db.close();
+    }
+    assert.ok(existsSync(join(data, "STOP")));
   } finally {
     q.db.close();
   }
@@ -452,4 +595,38 @@ test("dashboard keeps the running revision even if the manifest changes on disk"
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(JSON.parse(result.stdout), { version, commit });
+});
+
+test("independent release approval binds the tools, main, image, attempt and action", (t) => {
+  const root = fixture(t);
+  const tools = "a".repeat(40);
+  const file = join(root, "release-approval.txt");
+  const line = `activate 1511736007 main ${tools} ${commit} ${image} 51/3`;
+  const check = (action = "activate") =>
+    releaseApproval(root, tools, commit, image, "51/3", action);
+  assert.throws(() => check());
+  for (const invalid of [
+    line.replace("1511736007", "1511736008"),
+    line.replace("main", "topic"),
+    line.replace(tools, "b".repeat(40)),
+    line.replace(commit, "e".repeat(40)),
+    line.replace(image, "sha256:" + "f".repeat(64)),
+    line.replace("51/3", "51/4"),
+    line + "\n" + line,
+    line + " extra",
+    line.replace("activate", "stage"),
+  ]) {
+    writeFileSync(file, invalid);
+    assert.throws(() => check(), /approval/);
+  }
+  check("stage");
+  writeFileSync(file, line + "\r\n");
+  check();
+  check("stage");
+  assert.throws(() => check("rollback"));
+  assert.throws(() =>
+    releaseApproval(root, commit, commit, image, "51/3", "activate"),
+  );
+  linkSync(file, join(root, "alias"));
+  assert.throws(() => check());
 });

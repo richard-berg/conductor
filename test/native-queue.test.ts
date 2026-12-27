@@ -151,10 +151,20 @@ for (const outcome of ["ejected", "merged", "changed", "incident"])
         .run(project, head, s.now);
       assert.equal(route(project).mode, "managed");
       const send = () =>
-        integrate(s.q, d, api, "job", "digest", () => true, s.now, {
-          mode: "native",
-          groupChecks: config.checks,
-        });
+        integrate(
+          s.q,
+          d,
+          api,
+          "job",
+          "digest",
+          () => true,
+          s.now,
+          {
+            mode: "native",
+            groupChecks: config.checks,
+          },
+          () => true,
+        );
       assert.throws(send, /organization/);
       remote.owner.__typename = "Organization";
       p.mergeable = false;
@@ -211,7 +221,18 @@ for (const outcome of ["ejected", "merged", "changed", "incident"])
         };
         for (managed of [true, false]) {
           const submit = managed
-            ? () => integrate(s.q, d, api, "job", "digest", () => true, s.now)
+            ? () =>
+                integrate(
+                  s.q,
+                  d,
+                  api,
+                  "job",
+                  "digest",
+                  () => true,
+                  s.now,
+                  undefined,
+                  () => true,
+                )
             : send;
           // Health changes after all remote preflight reads, just before reservation.
           api.prepareWrite = () => {
@@ -239,6 +260,7 @@ for (const outcome of ["ejected", "merged", "changed", "incident"])
         assert.throws(send, TargetHold);
         assert.deepEqual(entry(s.q, project), reserved);
         assert.equal(s.effects.length, 1);
+        assert.equal(reserved.feedbackEnforced, true);
         assert.equal(
           s.q.db.prepare("SELECT count(*) n FROM notices").get()?.n,
           3,
@@ -319,7 +341,18 @@ for (const outcome of ["ejected", "merged", "changed", "incident"])
             .prepare("UPDATE deliveries SET stage='ci' WHERE job='job'")
             .run();
           assert.throws(
-            () => integrate(s.q, d, api, "job", "digest", () => true, s.now),
+            () =>
+              integrate(
+                s.q,
+                d,
+                api,
+                "job",
+                "digest",
+                () => true,
+                s.now,
+                undefined,
+                () => true,
+              ),
             /ejected/,
           );
           assert.equal(entry(s.q, project), undefined);
@@ -538,7 +571,17 @@ test("native peers survive migration, fail together and require a newly reviewed
       api,
       root,
       send: () =>
-        integrate(s.q, d, api, job, "digest", () => true, s.now, policy),
+        integrate(
+          s.q,
+          d,
+          api,
+          job,
+          "digest",
+          () => true,
+          s.now,
+          policy,
+          () => true,
+        ),
       poll: () => reconcileEntry(s.q, project, api, job),
       wait: (mode: "native" | "managed") =>
         integrationWait(s.q, { project, job, pr }, mode),
@@ -599,7 +642,7 @@ test("native peers survive migration, fail together and require a newly reviewed
       return [
         {
           id: 42,
-          user: b.p.user,
+          user: {id: 8123001, type: "User", login: "independent-reviewer"},
           body: "Check the mapping",
           created_at: new Date(s.now).toISOString(),
         },
