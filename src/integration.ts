@@ -1,3 +1,4 @@
+import { queueProblem, type QueueRule } from "./queue-policy.ts";
 import { route, type Route, nativeState, enqueue } from "./native-queue.ts";
 import { activity, operator, untracked } from "./discussion.ts";
 import { blocked } from "./main-repair.ts";
@@ -39,40 +40,13 @@ export function entry(q: Queue, project: string): Entry | undefined {
     .get(project);
   return row ? JSON.parse(String(row.payload)) : undefined;
 }
-type Rule = {
-  type: string;
-  parameters?: {
-    strict_required_status_checks_policy: boolean;
-    required_status_checks: { context: string; integration_id: number }[];
-  };
-};
 function verifyCandidate(e: Entry, api: Endpoint) {
   const required = spec(e.project).checks;
-  const rules = api<Rule[]>("rules/branches/" + encodeURIComponent(e.branch));
-  if (rules.some((r) => r.type === "merge_queue") !== (e.mode === "native"))
-    throw Error("Queue rule mismatch. Reconcile queue mode before submitting");
-  const strict = rules
-    .filter(
-      (r) =>
-        r.type === "required_status_checks" &&
-        (e.mode === "native" ||
-          r.parameters?.strict_required_status_checks_policy === true),
-    )
-    .flatMap((r) => r.parameters!.required_status_checks);
-  if (
-    !required.length ||
-    required.some(
-      (context) =>
-        !strict.some(
-          (c) => c.context === context && c.integration_id === 15368,
-        ),
-    )
-  )
-    throw Error(
-      "Require strict up-to-date Actions checks on " +
-        e.branch +
-        " before managed integration",
-    );
+  const rules = api<QueueRule[]>(
+    "rules/branches/" + encodeURIComponent(e.branch),
+  );
+  const problem = queueProblem(e.project, e.mode, rules);
+  if (problem) throw Error(problem);
   // A head containing the current tip is itself the combined candidate.
   if (e.mode === "managed") {
     const comparison = api<{ merge_base_commit: { sha: string } }>(

@@ -685,15 +685,16 @@ async function main() {
   }
   if (command === "check-github") {
     const report = githubReport();
-    console.table(
-      report.map(({ project, failures, manual }) => ({
-        project,
-        branchRules:
-          failures.join(". ") ||
-          (manual ? "Classic protection requires approval" : "OK"),
-      })),
-    );
-    if (report.some((r) => r.failures.length || r.manual)) process.exitCode = 1;
+    for (const { project, failures, manual, queue, queueProblem } of report) {
+      console.log(project + " · " + (queue ?? "no route"));
+      if (!failures.length && !manual && !queueProblem)
+        console.log("  Branch and queue rules match");
+      if (queueProblem) console.log("  " + queueProblem);
+      for (const failure of failures) console.log("  " + failure);
+      if (manual) console.log("  Classic protection requires approval");
+    }
+    if (report.some((r) => r.failures.length || r.manual || r.queueProblem))
+      process.exitCode = 1;
     return;
   }
   if (command === "openrouter") {
