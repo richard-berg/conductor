@@ -1,3 +1,4 @@
+import { recoverTargets, blocked, effort, authority } from "./main-repair.ts";
 import { mainReport } from "./watch-main.ts";
 import { requestPilot, scanPilots } from "./pilot.ts";
 import { buildImage } from "../adapters/images.ts";
@@ -148,6 +149,8 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
   try {
     if (!conflicts) refreshBrief(db, t);
     if (!t.boardDigest) assertCurrent(t);
+    if (t.id.startsWith("main-fix-") && blocked(db, t.project, t.id))
+      throw Error("Recovery no longer authorized");
     checkout(t);
     const executeModel = async (worker?: string) => {
       if (t.boardDigest) current(db, t);
@@ -829,7 +832,15 @@ async function main() {
   }
   if (command === "main-health") {
     console.log(
-      JSON.stringify(mainReport(db, arg === "--poll" && !stopped()), null, 2),
+      JSON.stringify(
+        mainReport(db, arg === "--poll" && !stopped()).map((row) => ({
+          ...row,
+          protect: authority(row.project).protect,
+          recovery: effort(db, row.project),
+        })),
+        null,
+        2,
+      ),
     );
     return;
   }
@@ -848,6 +859,7 @@ async function main() {
     const enabled = () =>
       !stopped() && existsSync(intakeFlag) && Date.now() - start < 5 * 60000;
     recoverBoardPreflight(db, () => enabled() && active());
+    recoverTargets(db, () => enabled() && active());
     if (enabled()) intake(db, enabled);
     const path = join(data, "backlog.json");
     let lastScan = NaN;
