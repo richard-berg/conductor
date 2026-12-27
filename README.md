@@ -4,6 +4,9 @@ Conductor runs a queue of Codex jobs across GitHub repositories. A Windows
 supervisor schedules work, checks changes in isolated Linux workers and
 coordinates review, pull requests and delivery.
 
+See the [Conductor vocabulary](AGENTS.md#conductor-vocabulary) for how
+objectives, assignments, jobs and pull requests fit together.
+
 ## Try it locally
 
 Use PowerShell 7.4+, Git, Node 24.21.0 (`.node-version`), pnpm and Python
