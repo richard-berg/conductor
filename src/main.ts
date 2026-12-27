@@ -11,9 +11,7 @@ import { pythonProject, projectNames } from "./registry.ts";
 import { collectSessions } from "./sessions.ts";
 import { collectWorkspace } from "./openrouter.ts";
 import { captureBlocked } from "./partial.ts";
-import { bindFiles } from "./scope.ts";
 import { treeAt } from "./intake.ts";
-import { checkTask } from "./policy.ts";
 import { commission } from "./commission.ts";
 import { collectIncidental, processFindings } from "./tickets.ts";
 import { replenish } from "./reserve.ts";
@@ -43,7 +41,12 @@ import {
 import { reconcile, adopt } from "./reconcile.ts";
 import { planned, registerGoal, strategize } from "./planner.ts";
 import { qualityContext, challenge, finishPanel } from "./quality.ts";
-import { rememberBuild, recordExport, staleBuild } from "./inflight.ts";
+import {
+  bindOutput,
+  rememberBuild,
+  recordExport,
+  staleBuild,
+} from "./inflight.ts";
 import { readBrief } from "./projects.ts";
 import { flow } from "./delivery.ts";
 import {
@@ -221,14 +224,7 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
           const { edits } = JSON.parse(
             readFileSync(join(reports(t.id), "answer.json"), "utf8"),
           );
-          const bound = bindFiles(t, edits, treeAt(t.project, t.base));
-          checkTask(bound);
-          const updated = db.db
-            .prepare(
-              "UPDATE jobs SET task=? WHERE id=? AND task=? AND status='running'",
-            )
-            .run(JSON.stringify(bound), t.id, JSON.stringify(t));
-          if (updated.changes !== 1) throw Error("Lost build reservation");
+          const bound = bindOutput(db, t, edits, treeAt(t.project, t.base));
           Object.assign(t, bound);
         }
         exportWorker(t, work(t.id), worker, conflicts);

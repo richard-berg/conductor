@@ -3,7 +3,7 @@ import { checkTask, type Task } from "./policy.ts";
 import { pilotKey } from "./pilot-scope.ts";
 import { digest, sealedPatch } from "./publisher.ts";
 import { control, flow, onOutcome, save } from "./delivery.ts";
-import { discoveryAllowed } from "./scope.ts";
+import { bindFiles, discoveryAllowed } from "./scope.ts";
 import { deferRefresh } from "./replay.ts";
 
 function authority(q: Queue, t: Task) {
@@ -20,6 +20,10 @@ function authority(q: Queue, t: Task) {
     !discoveryAllowed(t.project, t.work) ||
     (t.project === "conductor" && !pilot) ||
     control(q, "freeze:" + root) ||
+    control(q, "review-hold:" + t.id) ||
+    [root, t.id].some(
+      (id) => control(q, "veto:" + id) || control(q, "rejected:" + id),
+    ) ||
     control(q, "ambiguous:" + t.id) ||
     control(q, "superseded:" + t.id) ||
     control(q, "partial:" + t.id)
@@ -48,15 +52,47 @@ export function rememberBuild(q: Queue, t: Task) {
   if (row?.task !== JSON.stringify(t)) throw Error("Build reservation changed");
   save(q, "intent:" + t.id, JSON.stringify({ task: t, ...authority(q, t) }));
 }
+// Product repairs inherit the prior file list as context. A successful
+// writer still reports its entire change, including any new regression
+// tests. Bind that list once, before export, without changing the grant.
+export function bindOutput(q: Queue, t: Task, edits: unknown, tree: string) {
+  const bound = bindFiles(t, edits, tree);
+  checkTask(bound);
+  return q.tx(() => {
+    checkIntent(q, t);
+    const key = "binding:" + t.id;
+    if (
+      control(q, key) ||
+      control(q, "export:" + t.id) ||
+      (t.paths.length &&
+        flow(q, t)?.stage !== "repairing" &&
+        JSON.stringify(bound) !== JSON.stringify(t))
+    )
+      throw Error("Build output already bound or inactive");
+    const task = JSON.stringify(bound);
+    if (
+      !q.db
+        .prepare(
+          "UPDATE jobs SET task=? WHERE id=? AND task=? AND status='running'",
+        )
+        .run(task, t.id, JSON.stringify(t)).changes
+    )
+      throw Error("Lost build reservation");
+    save(q, key, digest(task));
+    return bound;
+  });
+}
 export function checkIntent(q: Queue, t: Task) {
   const entry = control(q, "intent:" + t.id);
   if (!entry) throw Error("Missing dispatch intent. Reassess the assignment.");
   const { task, ...pin } = JSON.parse(entry);
+  const binding = control(q, "binding:" + t.id);
   const bound =
-    t.work && !task.paths.length
+    t.work && (binding || !task.paths.length)
       ? { ...task, paths: t.paths, ...(t.create ? { create: t.create } : {}) }
       : task;
   if (
+    (binding && binding !== digest(JSON.stringify(t))) ||
     JSON.stringify(bound) !== JSON.stringify(t) ||
     JSON.stringify(authority(q, t)) !== JSON.stringify(pin)
   )
@@ -80,7 +116,12 @@ export function staleBuild(q: Queue, t: Task, patch: string) {
     String(q.db.prepare("SELECT task FROM jobs WHERE id=?").get(job)?.task),
   );
   const f = flow(q, build);
-  if (control(q, "single:" + job)) return false;
+  if (
+    control(q, "single:" + job) ||
+    control(q, "review-hold:" + job) ||
+    control(q, "freeze:" + (f?.root ?? job))
+  )
+    return false;
   if (f?.stage === "refresh" && !patch) return true;
   if (f && f.stage !== (patch ? "repairing" : "review")) return false;
   if (!f?.pr) {
