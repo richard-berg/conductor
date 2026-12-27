@@ -23,6 +23,21 @@ const hash = (s: string) => createHash("sha256").update(s).digest("hex");
 function incidentId(project: string, i: Incident) {
   return hash(JSON.stringify([project, i.first.id, i.first.attempt, i.key]));
 }
+// Consume the full run and optional attempt numbers before comparing URLs.
+const runReference =
+  /https:\/\/github\.com\/[\w-]+\/[\w.-]+\/actions\/runs\/\d+(?:\/attempts\/\d+)?/g;
+function incidentLinks(i: Incident) {
+  const links = new Set<string>();
+  for (const link of [
+    i.first.link,
+    i.last.link,
+    ...(i.intermediateLinks ?? []),
+  ]) {
+    links.add(link);
+    links.add(link.replace(/\/attempts\/\d+$/, ""));
+  }
+  return links;
+}
 type Effort = {
   incident: string;
   reason: string;
@@ -226,32 +241,32 @@ export function coordinate(
     if (!e.root && task) {
       // Match every failed run, including those replayed before the first coordination.
       // Keep linked jobs until they finish, but check paths against the current grant.
-      const matches = q.db
+      const links = incidentLinks(i);
+      const previous = new Set(e.linkedJobs);
+      const linkedJobs: string[] = [];
+      let match: string | undefined;
+      for (const job of q.db
         .prepare(
-          `SELECT id, (EXISTS(
-             SELECT 1 FROM json_each(?) WHERE instr(jobs.task,value)
-           ) OR
-             id IN (SELECT value FROM json_each(?))) AS linked
-           FROM jobs WHERE project=? AND status NOT IN ('complete','closed')
-           AND json_extract(task,'$.kind')='build'
-           AND (linked OR EXISTS(
+          `SELECT id, task, EXISTS(
              SELECT 1 FROM json_each(jobs.task,'$.paths') p
              WHERE p.value COLLATE NOCASE IN (SELECT value FROM json_each(?))
-           ))`,
+           ) AS overlap
+           FROM jobs WHERE project=? AND status NOT IN ('complete','closed')
+           AND json_extract(task,'$.kind')='build'`,
         )
-        .all(
-          JSON.stringify([
-            i.first.link,
-            i.last.link,
-            ...(i.intermediateLinks ?? []),
-          ]),
-          JSON.stringify(e.linkedJobs ?? []),
-          project,
-          JSON.stringify(task.paths),
-        );
-      e.linkedJobs = matches.filter((m) => m.linked).map((m) => String(m.id));
-      if (matches[0]) {
-        reason = "Inspect matching job " + matches[0].id;
+        .iterate(JSON.stringify(task.paths), project)) {
+        const id = String(job.id);
+        const linked =
+          previous.has(id) ||
+          String(job.task)
+            .match(runReference)
+            ?.some((url) => links.has(url));
+        if (linked) linkedJobs.push(id);
+        if (linked || job.overlap) match ??= id;
+      }
+      e.linkedJobs = linkedJobs;
+      if (match !== undefined) {
+        reason = "Inspect matching job " + match;
         task = undefined;
       }
     }
