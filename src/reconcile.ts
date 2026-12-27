@@ -8,10 +8,12 @@ import { snapshots } from "./candidates.ts";
 import {
   checkIntent,
   interruptedExport,
+  interruptedDraftPin,
   rememberBuild,
   recordExport,
 } from "./inflight.ts";
-import { directedBuild, pinPilot } from "./pilot-scope.ts";
+import { directedBuild, permitsDraftReplay, pinPilot } from "./pilot-scope.ts";
+import { recoveryRestrictions } from "./recovery-restrictions.ts";
 import { checkDraftReplay, verifiedDraft } from "./live-draft.ts";
 import { reviewedPilotBase } from "./pilot-review.ts";
 import { compatibleBase } from "./intake.ts";
@@ -37,6 +39,7 @@ import {
   carryRepair,
   revisedDraft,
   holdConflict,
+  control,
   flow,
   onOutcome,
   current,
@@ -149,14 +152,73 @@ const replayIO = {
   },
 };
 
+// Recheck the original evidence at reservation and completion. Once the
+// delivery moves, the successor's own intent guards its live permissions.
+function checkInterruptedDraft(
+  q: Queue,
+  previous: Task,
+  owner: Task,
+  hash: string,
+) {
+  const f = flow(q, owner);
+  const saved = JSON.parse(control(q, "export:" + previous.id) ?? "null");
+  const reserving = owner.id === previous.id;
+  if (
+    !f ||
+    f.job !== owner.id ||
+    f.project !== previous.project ||
+    f.root !== "draft-dashboard-" + previous.brief?.issue ||
+    f.pr !== null ||
+    f.head !== null ||
+    f.tree !== null ||
+    f.stage !== (reserving ? "replaying" : "repairing") ||
+    f.digest !== (reserving ? hash : null) ||
+    !permitsDraftReplay(q, previous) ||
+    control(q, "interrupted:" + previous.id) !== "reserved" ||
+    control(q, "interrupted-draft:" + previous.id) !==
+      interruptedDraftPin(q, previous, f) ||
+    saved?.task !== digest(JSON.stringify(previous)) ||
+    saved.patch !== hash ||
+    !q.db
+      .prepare(
+        `SELECT 1 FROM jobs j WHERE j.id=? AND j.project=? AND j.task=?
+      AND j.status='held' AND j.reason='Interrupted. Inspect checkout before requeue.'
+      AND NOT EXISTS (SELECT 1 FROM jobs r WHERE r.id=j.id||'-review' OR json_extract(r.task,'$.subject')=j.id)
+      AND NOT EXISTS (SELECT 1 FROM revisions WHERE root=?)`,
+      )
+      .get(previous.id, previous.project, JSON.stringify(previous), f.root) ||
+    [
+      "restore:",
+      "correction:",
+      "directed-head:",
+      "directed-sync:",
+      "directed-draft:",
+    ].some((prefix) => control(q, prefix + previous.id) !== undefined) ||
+    recoveryRestrictions(q.db, f.project, f.root, previous.id).length ||
+    recoveryRestrictions(q.db, f.project, f.root, owner.id).length
+  )
+    throw Error(
+      "Interrupted draft identity or authority changed. Inspect the saved candidate.",
+    );
+  if (reserving) checkIntent(q, previous);
+  return saved;
+}
+
+type ReplayIO = typeof replayIO & {
+  readTree?: Parameters<typeof compatibleBase>[2];
+  readInstallation?: Parameters<typeof compatibleBase>[3];
+  assertCurrent?: typeof assertCurrent;
+  snapshot?: (t: Task) => { commit: string; tree: string; patch: string };
+};
+
 export async function reconcile(
   q: Queue,
   active: () => boolean,
-  io = replayIO,
+  io: ReplayIO = replayIO,
 ) {
   if (!active()) return;
   q.holdMaintenance(Date.now());
-  interruptedExport(q);
+  interruptedExport(q, io.sealedPatch);
   // Only image preflight can enter this state, before replay creates a checkout.
   q.db
     .prepare(
@@ -224,16 +286,24 @@ export async function reconcile(
         .prepare("SELECT 1 FROM controls WHERE name=?")
         .get("intent:" + previous.id);
     const directed = directedBuild(previous);
-    if (directed && (recovery || feedback || previous.base === base))
+    const interrupted =
+      inflight && control(q, "interrupted:" + previous.id) === "reserved";
+    const sameDraft = directed && previous.base === base;
+    if (directed && (recovery || feedback || (sameDraft && !interrupted)))
       throw Error("Expected a clean directed replay on a new base");
+    const source = sameDraft
+      ? checkInterruptedDraft(q, previous, previous, f.digest!)
+      : undefined;
+    const inspectSnapshot =
+      io.snapshot ?? ((task: Task) => snapshots(task, false).inspect());
     if (inflight || directed) {
       if (directed) checkDraftReplay(q, previous);
       else checkIntent(q, previous);
       compatibleBase(
         previous,
         base,
-        undefined,
-        undefined,
+        io.readTree,
+        io.readInstallation,
         reviewedPilotBase(q, previous, base),
       );
     } else if (previous.project === "conductor")
@@ -252,10 +322,7 @@ export async function reconcile(
     const t = refreshed(
       recovery ? restored(previous, recovery) : replaySource,
       base,
-      (inflight &&
-        q.db
-          .prepare("SELECT value FROM controls WHERE name=?")
-          .get("interrupted:" + previous.id)?.value === "reserved") ||
+      interrupted ||
         (!!f.pr &&
           q.db
             .prepare("SELECT value FROM controls WHERE name=?")
@@ -271,7 +338,7 @@ export async function reconcile(
       t.id += "-retry-" + attempt;
     const gate = () => {
       if (t.boardDigest) io.assertBoardCurrent(t, f);
-      else assertCurrent(t);
+      else (io.assertCurrent ?? assertCurrent)(t);
     };
     gate();
     if (
@@ -286,6 +353,19 @@ export async function reconcile(
     )
       return holdConflict(q, replaying);
     const original = io.sealedPatch(previous, f.digest!);
+    if (sameDraft) {
+      const snapshot = inspectSnapshot(previous);
+      if (
+        !original ||
+        digest(original) !== f.digest ||
+        snapshot.patch !== original ||
+        ((source.commit !== undefined || source.tree !== undefined) &&
+          (source.commit !== snapshot.commit || source.tree !== snapshot.tree))
+      )
+        throw Error(
+          "Interrupted draft snapshot changed. Inspect the original export.",
+        );
+    }
     const ready = io.prepare(q, t, true);
     if (ready === "needs reviewed validation image") {
       q.db
@@ -350,6 +430,16 @@ export async function reconcile(
       });
     };
     const register = () => {
+      if (sameDraft) {
+        checkInterruptedDraft(q, previous, previous, f.digest!);
+        if (
+          t.id === previous.id ||
+          control(q, "export:" + t.id) !== undefined ||
+          control(q, "intent:" + t.id) !== undefined ||
+          q.db.prepare("SELECT 1 FROM jobs WHERE id=?").get(t.id)
+        )
+          throw Error("Interrupted draft successor already exists");
+      }
       if (
         revised &&
         JSON.stringify(revisedDraft(q, previous, replaying)) !==
@@ -437,6 +527,24 @@ export async function reconcile(
                 JSON.stringify(revised))
           )
             throw Error("Revised draft evidence changed during verification");
+          if (sameDraft) {
+            checkInterruptedDraft(q, previous, t, f.digest!);
+            const saved = JSON.parse(control(q, "export:" + t.id) ?? "null");
+            const snapshot = inspectSnapshot(t);
+            if (
+              saved?.task !== digest(JSON.stringify(t)) ||
+              saved.patch !== f.digest ||
+              snapshot.patch !== original ||
+              (source.tree !== undefined && snapshot.tree !== source.tree) ||
+              ((saved.commit !== undefined || saved.tree !== undefined) &&
+                (saved.commit !== snapshot.commit ||
+                  saved.tree !== snapshot.tree))
+            )
+              throw Error(
+                "Reverified draft identity changed. Inspect the saved candidate.",
+              );
+            return verifiedDraft(q, t, actual, undefined, () => snapshot);
+          }
           if (directed) return verifiedDraft(q, t, actual);
           if (f.pr) carryRepair(q, f, t, actual);
           onOutcome(q, t, "review", actual);

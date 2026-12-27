@@ -141,7 +141,7 @@ export function openInitiative(
   if (
     t.work !== "initiative" ||
     !idea ||
-    productHold(q,t,root) ||
+    productHold(q, t, root) ||
     !discoveryAllowed(t.project, t.work) ||
     !spec(t.project).automaticDelivery ||
     idea.goal !== spec(t.project).productGoal
@@ -321,7 +321,12 @@ function priorPin(q: Queue, f: Flow) {
 export function current(
   q: Queue,
   t: Task,
-  io = { assertBoardCurrent, inspect, github },
+  io: {
+    assertBoardCurrent: typeof assertBoardCurrent;
+    inspect: typeof inspect;
+    github: typeof github;
+    assertCurrent?: typeof assertCurrent;
+  } = { assertBoardCurrent, inspect, github },
 ) {
   const f = flow(q, t);
   const build: Task = t.subject
@@ -343,7 +348,7 @@ export function current(
       throw Error("Revised implementation authority changed");
   }
   if (build.boardDigest) io.assertBoardCurrent(build, f);
-  else assertCurrent(build);
+  else (io.assertCurrent ?? assertCurrent)(build);
   if (f?.pr) {
     const pull = io.inspect(
       target(q, build, f),
@@ -652,7 +657,7 @@ export function repair(
   patch: string,
   reserve?: (next: Task) => void,
 ) {
-  const hold = productHold(q,t,f.root) ?? maintenanceBlock(t, f.root);
+  const hold = productHold(q, t, f.root) ?? maintenanceBlock(t, f.root);
   if (hold) throw Error(hold);
   if (!f.digest || digest(patch) !== f.digest || !feedback.trim())
     throw Error("Missing repair evidence");
@@ -1125,7 +1130,7 @@ function deliveryPolicy(q: Queue, t: Task, f: Flow) {
     !localOnly(t) &&
     control(q, "local:" + f.root) === undefined &&
     risk(t) !== "R4" &&
-    !productHold(q,t,f.root) &&
+    !productHold(q, t, f.root) &&
     !maintenanceBlock(t, f.root) &&
     discoveryAllowed(t.project, t.work)
   );
@@ -1912,7 +1917,7 @@ export function recheckCI(
     !f.head ||
     !f.tree ||
     !f.digest ||
-    productHold(q,t,f.root) ||
+    productHold(q, t, f.root) ||
     maintenanceBlock(t, f.root) ||
     !discoveryAllowed(t.project, t.work) ||
     t.id !== f.job ||
@@ -2635,7 +2640,7 @@ export function poll(
   active: () => boolean,
   api = github(t.project, active),
 ) {
-  if (productHold(q,t,f.root) || maintenanceBlock(t, f.root)) return;
+  if (productHold(q, t, f.root) || maintenanceBlock(t, f.root)) return;
   const dest = target(q, t, f);
   const p = api<import("./publisher.ts").Pull>("pulls/" + f.pr);
   const currentBase = p.base.sha;
@@ -2793,7 +2798,11 @@ export function advance(
     ) {
       try {
         feedbackBoundary(q, f.root);
-        io.discussion(q, target(q, JSON.parse(String(row.task)), f), io.github(f.project, active));
+        io.discussion(
+          q,
+          target(q, JSON.parse(String(row.task)), f),
+          io.github(f.project, active),
+        );
         // An unsuccessful read is never fresh evidence on the next pass.
         save(q, "feedback-poll:" + f.root, String(Date.now()));
       } catch {
@@ -2851,7 +2860,8 @@ export function advance(
     }
     // Even polling a draft can send notices or schedule a repair.
     if (
-      (productHold(q,JSON.parse(String(row.task)),f.root) || maintenanceBlock(JSON.parse(String(row.task)), f.root)) &&
+      (productHold(q, JSON.parse(String(row.task)), f.root) ||
+        maintenanceBlock(JSON.parse(String(row.task)), f.root)) &&
       !["publishing", "merging", "replaying"].includes(f.stage)
     )
       continue;
