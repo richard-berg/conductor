@@ -3,6 +3,7 @@ import type { Finding } from "./benefit.ts";
 import type { Task } from "./policy.ts";
 import { identities } from "./repository-identity.ts";
 import { spec } from "./registry.ts";
+import { cantoriPolicy, cantoriWork } from "./risk.ts";
 import type { Queue } from "./state.ts";
 import { decisionHistory, type Entry, type Topic } from "./decision-history.ts";
 import { operator } from "./identity.ts";
@@ -12,7 +13,9 @@ export const fingerprint = (value: unknown) =>
 // Keep policy and recovery on the same requirements pin.
 export function decisionScope(t: Task, root: string) {
   const registration = spec(t.project);
-  const policy = fingerprint(registration);
+  const policy = fingerprint(
+    cantoriWork(t) ? [registration, cantoriPolicy] : registration,
+  );
   const issue = t.issue ?? t.brief?.issue ?? null;
   const requirements =
     t.boardDigest ?? t.brief?.hash ?? fingerprint([t.objective, t.paths]);
