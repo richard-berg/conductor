@@ -46,7 +46,7 @@ function project(
     ["closed", "merged", "superseded"].includes(stage) ||
     restrictions.includes("superseded");
   const active = jobs.filter((j) =>
-    ["queued", "running", "verifying"].includes(String(j.status)),
+    ["waiting", "queued", "running", "verifying"].includes(String(j.status)),
   );
   const deliveryPhase = [
     "draft",
@@ -295,7 +295,9 @@ function project(
       block(
         "in-flight",
         "supervisor",
-        "Observe existing work. Do not start competing work.",
+        active.some((job) => job.status === "waiting")
+          ? "Wait for the reserved infrastructure retry."
+          : "Observe existing work. Do not start competing work.",
         ["edit", "verify", "review"],
       );
     if (input.human)
@@ -305,14 +307,14 @@ function project(
         "Manual merge required even after approval.",
         ["merge"],
       );
-    if ((input.human || input.feedback) && !input.approval)
+    if ((input.human || input.readinessFeedback) && !input.approval)
       block(
         "approval",
         "operator",
         target.pr && input.candidate.recorded
           ? "Review the exact draft revision before readiness."
           : "Readiness requires approval on an identified draft revision.",
-        ["ready", "merge"],
+        ["ready"],
       );
     if (input.feedback)
       block("feedback", "operator", "Reconcile outstanding feedback.", [
@@ -437,6 +439,7 @@ function recommend(blockers: Blocker[], operations: Assessment[]) {
       ].includes(b.id),
     ) ??
     blockers.find((b) => b.id.startsWith("question:")) ??
+    blockers.find((b) => b.id === "image") ??
     blockers.find((b) => b.id === "in-flight") ??
     blockers.find((b) => b.id === "feedback") ??
     (assessment && { owner: "supervisor", resolution: assessment.next }) ??

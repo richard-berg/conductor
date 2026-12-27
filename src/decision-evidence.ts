@@ -3,6 +3,7 @@ import { spec } from "./registry.ts";
 import { digest } from "./publisher.ts";
 import { checkTask, localOnly, type Task } from "./policy.ts";
 import { control, requiresHuman } from "./delivery.ts";
+import { mergeFeedback } from "./integration.ts";
 import { panel, risk } from "./risk.ts";
 import { recoveryRestrictions } from "./recovery-restrictions.ts";
 import { discoveryAllowed } from "./scope.ts";
@@ -291,7 +292,11 @@ export function evidence(q: Queue, root: string, now: number) {
     candidate.patch === d.digest &&
     control(q, "approved:" + root) === [d.head, base, d.digest].join(":")
   );
-  const feedback = has("feedback:" + root);
+  // Draft readiness checks this head only. The integration gate also
+  // retains operator comments and independent reviews across revisions.
+  const readinessFeedback =
+    !!d?.head && control(q, "feedback:" + root) === d.head;
+  const feedback = mergeFeedback(q, root, d?.head ?? "");
   const local =
     has("local:" + root) ||
     !(t.publish || t.boardDigest) ||
@@ -327,6 +332,7 @@ export function evidence(q: Queue, root: string, now: number) {
     specialists: panel(t),
     human,
     approval,
+    readinessFeedback,
     feedback,
     local,
     stage: d?.stage ?? String(row.status),
@@ -348,6 +354,7 @@ export function evidence(q: Queue, root: string, now: number) {
       ].includes(String(row.reason)),
     imageWait:
       d?.stage === "image-wait" ||
+      (row.status === "queued" && has("blocked:" + id)) ||
       (row.status === "held" &&
         row.reason === "needs reviewed validation image"),
     unresolvedFindings: latest

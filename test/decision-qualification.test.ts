@@ -3,6 +3,9 @@ import assert from "node:assert/strict";
 import { scenario } from "./scenario.ts";
 import { decision } from "../src/decision.ts";
 import { decisionResponse } from "../src/decision-api.ts";
+import { control, flow, ingestFeedback } from "../src/delivery.ts";
+import { operator } from "../src/identity.ts";
+import { deferInfrastructure, wakeRetries } from "../src/preflight.ts";
 import { refreshed } from "../src/reconcile.ts";
 import { schedulePanel, stopPanel, holdReview } from "../src/quality.ts";
 import type { Task } from "../src/policy.ts";
@@ -83,6 +86,84 @@ test("a reserved infrastructure successor replaces only its linked attempt", (t)
   assert.equal(result.body.scheduled, true);
 });
 
+test("a deferred repair stays scheduled through backoff, restart and wake-up", (t) => {
+  const s = scenario(t);
+  const q = s.q;
+  q.add(build);
+  q.db
+    .prepare(
+      "INSERT INTO deliveries(root,job,project,stage,attempt,branch,updated) VALUES(?,?,?,'repairing',1,'retry',?)",
+    )
+    .run(build.id, build.id, build.project, s.now);
+  const lane = "premium-1";
+  const meter = {
+    owner: lane,
+    at: s.now,
+    windows: [
+      {
+        windowDurationMins: 10080,
+        usedPercent: 5,
+        resetsAt: s.now / 1000 + 157 * 3600,
+      },
+    ],
+  };
+  q.connect(lane, meter, s.now);
+  assert.equal(q.claim(lane, meter, s.now)?.id, build.id);
+  const failure = "Command failed: docker inspect";
+  q.finish(build, lane, "held", failure, 0, meter, meter, s.now, () => {
+    assert.ok(deferInfrastructure(q, build, failure));
+  });
+  s.restart();
+  const read = () => decision(s.q, build.id, context)!;
+  const retry = read();
+  assert.notEqual(retry.target.attempt, build.id);
+  assert.equal(retry.scheduled, true);
+  assert.equal(retry.active[0]?.status, "waiting");
+  assert.equal(retry.repairs.spent, 1);
+  assert.ok(
+    retry.operations
+      .find((o) => o.operation === "edit")
+      ?.reasons.includes("in-flight"),
+  );
+  const due = Number(
+    s.q.db
+      .prepare("SELECT value FROM controls WHERE name=?")
+      .get("after:" + retry.target.attempt)?.value,
+  );
+  wakeRetries(s.q, due - 1);
+  assert.equal(read().active[0]?.status, "waiting");
+  wakeRetries(s.q, due);
+  assert.equal(read().active[0]?.status, "queued");
+  assert.equal(read().scheduled, true);
+});
+
+test("dispatch leaves queued work scheduled while the validation image is missing", async (t) => {
+  const s = scenario(t);
+  s.q.add(build);
+  const read = () => decision(s.q, build.id, context)!;
+  await s.workers(1, () => false);
+  assert.deepEqual(s.effects, []);
+  s.restart();
+  const waiting = read();
+  assert.equal(waiting.scheduled, true);
+  assert.equal(waiting.active[0]?.status, "queued");
+  assert.ok(control(s.q, "blocked:" + build.id));
+  assert.equal(waiting.imageWait, true);
+  assert.equal(waiting.next.owner, "image maintainer");
+  assert.ok(
+    waiting.operations
+      .find((o) => o.operation === "edit")
+      ?.reasons.includes("image"),
+  );
+  s.reply(build.id, "held");
+  await s.workers(1, () => true);
+  assert.equal(control(s.q, "blocked:" + build.id), undefined);
+  assert.equal(s.effects.length, 1);
+  assert.equal(read().scheduled, false);
+  assert.equal(read().imageWait, false);
+  assert.ok(!read().blockers.some((b) => b.id === "image"));
+});
+
 test("Tactus #71 writer hold has no evidence of a product answer or a reviewer veto", (t) => {
   const { q } = scenario(t);
   q.add(build);
@@ -151,6 +232,76 @@ function draft(t: test.TestContext) {
     .run(build.id, build.id, head, build.base, tree, s.now);
   return s;
 }
+
+for (const [kind, actor, blocksMerge] of [
+  ["issue", operator + 1, false],
+  ["inline", operator, true],
+  ["review", operator + 1, true],
+] as const)
+  test(
+    "readiness and merge after a new head with " + kind + " feedback",
+    (t) => {
+      const s = draft(t);
+      const { q } = s;
+      const f = flow(q, build)!;
+      const time = new Date(s.now).toISOString();
+      ingestFeedback(
+        q,
+        build,
+        f,
+        { ...f, base: build.base, draft: true },
+        build.base,
+        0,
+        [
+          {
+            kind,
+            c: {
+              id: 1,
+              user: {
+                id: actor,
+                type: "User",
+                login: actor === operator ? "richard-berg" : "reviewer",
+              },
+              body: "private observation",
+              created_at: time,
+              updated_at: time,
+              commit_id: head,
+            },
+          },
+        ],
+        () => true,
+      );
+      const reasons = (name: string) =>
+        decision(s.q, build.id, context)!.operations.find(
+          (o) => o.operation === name,
+        )!.reasons;
+      assert.ok(reasons("ready").includes("approval"));
+      assert.ok(reasons("merge").includes("feedback"));
+      q.db
+        .prepare("INSERT INTO controls VALUES(?,?)")
+        .run("approved:" + build.id, [head, build.base, patch].join(":"));
+      assert.ok(!reasons("ready").includes("approval"));
+      assert.ok(reasons("merge").includes("feedback"));
+      const nextHead = "f".repeat(40);
+      q.db.prepare("UPDATE deliveries SET head=?").run(nextHead);
+      q.db
+        .prepare("INSERT INTO revisions VALUES(?,?,?,?,?,159,?)")
+        .run(build.id, build.id, nextHead, build.base, tree, s.now);
+      s.restart();
+      assert.equal(decision(s.q, build.id, context)!.approval, false);
+      assert.ok(!reasons("ready").includes("approval"));
+      assert.equal(reasons("merge").includes("feedback"), blocksMerge);
+      s.q.db
+        .prepare("DELETE FROM controls WHERE name=?")
+        .run("feedback:" + build.id);
+      assert.equal(reasons("merge").includes("feedback"), blocksMerge);
+      assert.ok(
+        !JSON.stringify(decision(s.q, build.id, context)).includes(
+          "private observation",
+        ),
+      );
+    },
+  );
 test("Tactus #159 failed replay keeps the prior draft distinct from the unverified attempt", (t) => {
   const s = draft(t);
   const next = refreshed(build, "f".repeat(40));
