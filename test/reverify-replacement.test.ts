@@ -133,6 +133,12 @@ new file mode 100644
       assert.deepEqual(flow(s.q, t), held);
       assert.equal(s.q.status().find((r) => r.id === id)?.status, "verifying");
       assert.equal(control(s.q, "interrupted:" + id), "inspect");
+      assert.deepEqual(JSON.parse(control(s.q, "export:" + id)!), {
+        task: digest(JSON.stringify(t)),
+        patch: digest(saved.patch),
+        commit: saved.commit,
+        tree: saved.tree,
+      });
       return patch;
     },
   };
@@ -261,6 +267,7 @@ test("changed inputs, restrictions and failed registration never leak a partial 
     "bytes",
     "commit",
     "tree",
+    "export",
     "image",
     "board",
     "pause",
@@ -272,7 +279,7 @@ test("changed inputs, restrictions and failed registration never leak a partial 
     "release",
     "registration",
   ]) {
-    const { s, id, t, run, live, saved, pause } = fixture(ctx);
+    const { s, id, t, run, live, saved, pause, calls } = fixture(ctx);
     const { q } = s;
     const original = live.verify;
     live.verify = async (...args) => {
@@ -280,6 +287,10 @@ test("changed inputs, restrictions and failed registration never leak a partial 
       if (race === "bytes") return patch + "changed";
       if (race === "commit" || race === "tree")
         live.inspect = () => ({ ...saved, [race]: "1".repeat(40) });
+      if (race === "export")
+        q.db.exec(
+          "UPDATE controls SET value=json_remove(value,'$.commit','$.tree') WHERE name GLOB 'export:*'",
+        );
       if (race === "image") live.image = () => ({ ...images, id: "changed" });
       if (race === "board")
         live.current = () => {
@@ -310,15 +321,47 @@ test("changed inputs, restrictions and failed registration never leak a partial 
     assert.equal(flow(q, t)?.digest, null, race);
     assert.equal(q.status().length, 3, race);
     assert.equal(q.status()[0]?.status, "held", race);
-    assert.equal(control(q, "interrupted:" + id), undefined, race);
+    if (race === "commit" || race === "tree" || race === "export") {
+      s.restart();
+      assert.equal(control(s.q, "interrupted:" + id), "inspect", race);
+      live.verify = original;
+      await assert.rejects(run(), /Inspect the interrupted verification/);
+      assert.equal(calls.filter((x) => x === "verify").length, 1);
+      assert.equal(flow(s.q, t)?.stage, "held");
+      assert.deepEqual(s.q.preview(Date.now()), []);
+    } else assert.equal(control(q, "interrupted:" + id), undefined, race);
+  }
+});
+
+test("a failed suite pins the replacement before a retry can substitute the same bytes", async (ctx) => {
+  for (const field of ["commit", "tree"]) {
+    const { s, id, t, held, live, saved, run, calls } = fixture(ctx);
+    const original = live.verify;
+    live.verify = async (...args) => {
+      await original(...args);
+      throw Error(failure);
+    };
+    await assert.rejects(run(), /Offline proposal/);
+    s.restart();
+    const sealed = control(s.q, "export:" + id);
+    live.verify = original;
+    live.inspect = () => ({ ...saved, [field]: "1".repeat(40) });
+    await assert.rejects(run(), /identity changed/);
+    assert.equal(control(s.q, "export:" + id), sealed);
+    assert.equal(control(s.q, "interrupted:" + id), "inspect");
+    assert.equal(calls.filter((x) => x === "verify").length, 1);
+    assert.deepEqual(flow(s.q, t), held);
+    assert.deepEqual(s.q.preview(Date.now()), []);
   }
 });
 
 test("bad saved bytes or another suite failure leave the export available only for explicit retry", async (ctx) => {
   const { s, t, held, live, saved, run, calls } = fixture(ctx, "initial");
   assert.equal(held.attempt, 0);
+  const legacy = control(s.q, "export:" + t.id);
   live.inspect = () => ({ ...saved, patch: "different" });
   await assert.rejects(run(), /sealed export/);
+  assert.equal(control(s.q, "export:" + t.id), legacy);
   assert.deepEqual(calls, []);
   live.inspect = () => saved;
   const original = live.verify;

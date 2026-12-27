@@ -1,7 +1,7 @@
 import { snapshots } from "./candidates.ts";
 import { decision } from "./decision.ts";
 import { assignmentRoots } from "./decision-api.ts";
-import { control, flow, registerBuildReview, stage } from "./delivery.ts";
+import { control, flow, registerBuildReview, save, stage } from "./delivery.ts";
 import { checkIntent } from "./inflight.ts";
 import { assertBoardCurrent, checkSavedImage, trackedIssue } from "./intake.ts";
 import { UncertainGuest, type GuestImages } from "./linux.ts";
@@ -164,9 +164,11 @@ export async function reverifyReplacement(
   active: () => boolean,
   live = checks,
 ) {
+  const exportKey = "export:" + id;
   let reserved: ReturnType<typeof replacement>;
+  let sealed: string;
   let patch = "",
-    uncertain = false,
+    needsInspection = false,
     draft = false;
   const observe = () => {
     if (!active()) throw Error("Board recovery paused");
@@ -175,20 +177,41 @@ export async function reverifyReplacement(
     return replacement(q, id, release);
   };
   const unchanged = () => {
-    if (observe().pin !== reserved.pin)
+    if (control(q, exportKey) !== sealed || observe().pin !== reserved.pin)
       throw Error("Replacement changed during verification");
   };
   await q.reverify(
     id,
     async (t) => {
       const saved = live.inspect(t);
+      const { commit, tree } = saved;
+      const assertIdentity = (other: { commit: string; tree: string }) => {
+        if (other.commit !== commit || other.tree !== tree) {
+          needsInspection = true;
+          throw Error(
+            "Saved replacement identity changed. Inspect the export.",
+          );
+        }
+      };
+      const exported = JSON.parse(sealed);
+      const legacy =
+        exported.commit === undefined && exported.tree === undefined;
+      if (!legacy) assertIdentity(exported);
       if (
         !saved.patch ||
         saved.patch.length > 80000 ||
         digest(saved.patch) !== reserved.hash ||
-        ![saved.commit, saved.tree].every((v) => /^[a-f0-9]{40}$/.test(v))
+        ![commit, tree].every((v) => /^[a-f0-9]{40}$/.test(v))
       )
         throw Error("Saved replacement differs from sealed export");
+      // inspect checked the parent. Bind the matching export once under the
+      // reservation, before any verifier can fail and leave it open to retry.
+      if (legacy)
+        q.tx(() => {
+          unchanged();
+          sealed = JSON.stringify({ ...exported, commit, tree });
+          save(q, exportKey, sealed);
+        });
       const validate = () => {
         const images = live.image(t, new Map(reserved.approvals));
         live.current(t, reserved.f);
@@ -199,7 +222,7 @@ export async function reverifyReplacement(
       try {
         patch = await live.verify(t, saved.patch, images);
       } catch (error) {
-        uncertain = error instanceof UncertainGuest;
+        needsInspection = error instanceof UncertainGuest;
         throw error;
       }
       if (patch !== saved.patch)
@@ -207,11 +230,10 @@ export async function reverifyReplacement(
       q.tx(unchanged);
       const fresh = validate();
       const after = live.inspect(t);
+      assertIdentity(after);
       if (
         fresh.id !== images.id ||
         fresh.engine !== images.engine ||
-        after.commit !== saved.commit ||
-        after.tree !== saved.tree ||
         after.patch !== patch
       )
         throw Error("Saved replacement or verification inputs changed");
@@ -237,10 +259,11 @@ export async function reverifyReplacement(
           .prepare("INSERT INTO controls VALUES(?,?)")
           .run("interrupted:" + id, "inspect");
         reserved = observe();
+        sealed = control(q, exportKey)!;
       },
       settle(passed) {
-        if (uncertain) return;
         if (passed) unchanged();
+        else if (needsInspection || control(q, exportKey) !== sealed) return;
         if (
           !q.db
             .prepare("DELETE FROM controls WHERE name=? AND value='inspect'")
