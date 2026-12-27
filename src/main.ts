@@ -32,6 +32,7 @@ import {
   wakeRetries,
 } from "./preflight.ts";
 import { authorizeRepair, seedExtraRepair } from "./extra-repair.ts";
+import { checkReplay } from "./failed-replay.ts";
 import { prepareRecovery, reverifySaved } from "./recovery.ts";
 import {
   conflictFiles,
@@ -759,6 +760,21 @@ async function main() {
     );
     if (!count || (arg === "--all" && count !== lanes.length))
       process.exitCode = 1;
+    return;
+  }
+  if (command === "check-replay") {
+    if (!arg || process.argv.length !== 7)
+      throw Error("Use check-replay JOB PR_HEAD PATCH_SHA256 MAIN_SHA");
+    console.log(
+      await checkReplay(
+        db,
+        arg,
+        process.argv[4]!,
+        process.argv[5]!,
+        process.argv[6]!,
+        () => !stopped(),
+      ),
+    );
     return;
   }
   if (command === "reverify" && arg) {

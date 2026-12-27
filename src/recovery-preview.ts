@@ -373,6 +373,20 @@ export function proposal(item: Item, remote: Evidence = { state: "unknown" }) {
       "Recheck " + (remote.inputs ?? "approved inputs and offline image"),
       "prerequisites",
     );
+  if (item.artifact === "unverified replay" && remote.state === "draft")
+    return plan(
+      "investigate",
+      "engineering",
+      "Inspect failed tests and run check-replay on the exact draft",
+      "offline verification",
+    );
+  if (item.artifact === "unconfirmed replay")
+    return plan(
+      "investigate",
+      "engineering",
+      "Compare failed replay with recorded draft and verify missing evidence",
+      "offline verification",
+    );
   if (item.delivery?.pr)
     return plan(
       "investigate",

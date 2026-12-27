@@ -25,6 +25,12 @@ export async function reverifySaved(
   active: () => boolean,
   check = verifySaved,
 ) {
+  if (
+    q.db
+      .prepare("SELECT 1 FROM integrations WHERE job=? AND mode='diagnostic'")
+      .get(id)
+  )
+    throw Error("Diagnostic only. Inspect the original draft.");
   const enabled = active();
   let patch = "";
   let draft = false;
