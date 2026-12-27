@@ -119,17 +119,11 @@ function sources(q: Queue) {
       text: `Revision · ${job} · PR #${v.pr} · ${v.head}`,
     });
   }
-  // After an interrupted replay the owning delivery can point to either
-  // endpoint. Follow recorded edges in both directions from known owners.
+  // A later repair can move the delivery off both endpoints of a replay.
+  // Collect the whole attempt graph before following it from known owners.
   const related = new Map<string, string[]>();
   const successor = new Map<string, string>();
-  for (const row of q.db
-    .prepare("SELECT job,previous,mode FROM integrations")
-    .all()) {
-    const job = String(row.job),
-      prior = String(row.previous);
-    if (!jobs.has(job) || jobs.get(job)?.project !== jobs.get(prior)?.project)
-      continue;
+  function relate(job: string, prior: string) {
     for (const [from, to] of [
       [job, prior],
       [prior, job],
@@ -137,19 +131,17 @@ function sources(q: Queue) {
       if (!related.has(from)) related.set(from, []);
       related.get(from)!.push(to);
     }
+  }
+  for (const row of q.db
+    .prepare("SELECT job,previous,mode FROM integrations")
+    .all()) {
+    const job = String(row.job),
+      prior = String(row.previous);
+    if (!jobs.has(job) || jobs.get(job)?.project !== jobs.get(prior)?.project)
+      continue;
+    relate(job, prior);
     if (row.mode === "diagnostic") successor.set(job, prior);
     else successor.set(prior, job);
-  }
-  // Map iteration visits newly attached attempts too. Never overwrite an
-  // existing delivery or revision binding, even if the records form a cycle.
-  for (const [id, root] of roots) {
-    for (const neighbor of related.get(id) ?? []) {
-      if (
-        !roots.has(neighbor) &&
-        groups.get(root)?.project === jobs.get(neighbor)?.project
-      )
-        roots.set(neighbor, root);
-    }
   }
   for (const r of q.db
     .prepare(
@@ -174,11 +166,24 @@ function sources(q: Queue) {
       (repair || retry) &&
       old?.kind === "build" &&
       next?.kind === "build" &&
+      old.project === next.project &&
       old.issue === next.issue &&
-      order.get(old.id)! < order.get(next.id)! &&
-      !successor.has(old.id)
-    )
-      successor.set(old.id, next.id);
+      order.get(old.id)! < order.get(next.id)!
+    ) {
+      relate(next.id, old.id);
+      if (!successor.has(old.id)) successor.set(old.id, next.id);
+    }
+  }
+  // Map iteration visits newly attached attempts too. Never overwrite an
+  // existing delivery or revision binding, even if the records form a cycle.
+  for (const [id, root] of roots) {
+    for (const neighbor of related.get(id) ?? []) {
+      if (
+        !roots.has(neighbor) &&
+        groups.get(root)?.project === jobs.get(neighbor)?.project
+      )
+        roots.set(neighbor, root);
+    }
   }
   function resolve(id: string) {
     const seen = new Set<string>();
@@ -385,8 +390,8 @@ function assignment(q: Queue, v: DecisionView, t: Task, g: Group, now: number) {
   };
 }
 
-// Acknowledgement is relevant only to unmatched notices. A recorded hold,
-// open incident or pending write has its own resolution condition.
+// A recorded hold, open incident or pending write has its own resolution
+// condition. An unread alert can also require inspection during execution.
 function sourceStatus(id: string, g: Group, data: ReturnType<typeof sources>) {
   const job = data.jobs.get(id),
     proposal = data.proposals.get(id);
@@ -405,6 +410,12 @@ function sourceStatus(id: string, g: Group, data: ReturnType<typeof sources>) {
     }
   } else if (job?.status === "held") {
     action = "Inspect the held job and its recorded reason.";
+  } else if (
+    job &&
+    g.unread &&
+    ["waiting", "queued", "running", "verifying", "review"].includes(job.status)
+  ) {
+    action = "Inspect the alert and the current job status.";
   } else if (incident) {
     action = "Inspect the open target failure in main-health.";
   } else if (
@@ -467,6 +478,24 @@ async function snapshot(queue: Queue, context: Context, now: number) {
       const v = data.assignments.has(id)
         ? decision(q, id, context, now)
         : undefined;
+      // sources inserts deliveries before standalone jobs. A parentless
+      // scope audit appears in a delivery's decision only after validation
+      // of its control, attempt, base and patch. Fold in its notices too.
+      for (const job of v?.jobs ?? []) {
+        const key = String(job.id);
+        if (
+          job.kind !== "audit" ||
+          !key.startsWith("scope-") ||
+          data.jobs.get(key)?.parent ||
+          data.assignments.has(key)
+        )
+          continue;
+        const audit = data.groups.get(key);
+        if (!audit) continue;
+        g.history = g.history.concat(audit.history);
+        g.unread += audit.unread;
+        data.groups.delete(key);
+      }
       // PR freshness, verified closure and recovery eligibility can change
       // with time alone. Unknown recovery evidence must be reread.
       const checked = date(v?.pull?.checked);
@@ -516,6 +545,8 @@ export async function inbox(q: Queue, context: Context, now = Date.now()) {
 
 // One private snapshot per dashboard. Compare data_version on the same
 // connection for other writers and total_changes for this supervisor.
+// Even a supervisor heartbeat invalidates the snapshot. This helps closely
+// spaced reads, while normal minute polls still pay for a full history scan.
 // Capture before reading so a concurrent commit invalidates the next poll.
 export function inboxReader(q: Queue) {
   const version = q.db.prepare(

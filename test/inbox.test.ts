@@ -8,6 +8,7 @@ import { inbox, inboxReader } from "../src/inbox.ts";
 import { decision } from "../src/decision.ts";
 import { decisionRecorder } from "../src/decision-recorder.ts";
 import { interruptedExport } from "../src/inflight.ts";
+import { finishExtension } from "../src/extension.ts";
 import { observe } from "../src/main-health.ts";
 import { targetFor } from "../src/watch-main.ts";
 import type { Task } from "../src/policy.ts";
@@ -50,19 +51,20 @@ test("filing stays with its project until reconciliation, independently of notic
   assert.equal((await read()).project, build.project);
 });
 
+const planningAudit: Task = {
+  id: "audit",
+  project: build.project,
+  kind: "audit",
+  base: build.base,
+  priority: 1,
+  paths: [],
+  planning: true,
+  objective: "Check coverage",
+};
+
 test("standalone held jobs survive acknowledgement and include silent policy holds", async (t) => {
   const { q, now } = scenario(t);
-  for (const id of ["audit", "policy"])
-    q.add({
-      id,
-      project: build.project,
-      kind: "audit",
-      base: build.base,
-      priority: 1,
-      paths: [],
-      planning: true,
-      objective: "Check coverage",
-    });
+  for (const id of ["audit", "policy"]) q.add({ ...planningAudit, id });
   q.db.exec("UPDATE jobs SET status='held',reason='Policy hold'");
   q.notice("audit", "Audit interrupted");
   const read = async () =>
@@ -75,6 +77,70 @@ test("standalone held jobs survive acknowledgement and include silent policy hol
   assert.deepEqual(await read(), ["audit", "policy"]);
   q.db.exec("UPDATE jobs SET status='complete'");
   assert.deepEqual(await read(), []);
+});
+
+test("an unread stale heartbeat stays current while a standalone audit is reserved", async (t) => {
+  const { q, now } = scenario(t);
+  q.add(planningAudit);
+  q.db
+    .prepare("INSERT INTO pulses VALUES('audit',?,'working',123)")
+    .run(now - 180001);
+  q.notice(
+    "audit",
+    "Heartbeat is stale. Worker remains reserved until recovery.",
+  );
+  const read = async (status: string) => {
+    q.db.prepare("UPDATE jobs SET status=? WHERE id='audit'").run(status);
+    const [row] = await inbox(q, context, now);
+    assert.ok(row);
+    assert.equal(row.unread, 1);
+    assert.equal(row.stage, status);
+    return row.category;
+  };
+  assert.equal(await read("running"), "Investigate");
+  assert.equal(await read("verifying"), "Investigate");
+  assert.equal(await read("complete"), "History");
+});
+
+test("a failed scope audit belongs only to the delivery with the matching patch", async (t) => {
+  const { q, now } = scenario(t);
+  q.add(build);
+  const audit = { ...planningAudit, id: "scope-check", priority: 0 };
+  q.add(audit);
+  const digest = "d".repeat(64);
+  q.db
+    .prepare(
+      "INSERT INTO deliveries(root,project,job,stage,branch,digest,updated) VALUES(?,?,?,'scope','fixture',?,?)",
+    )
+    .run(build.id, build.project, build.id, digest, now);
+  q.db
+    .prepare("INSERT INTO controls VALUES(?,?)")
+    .run(
+      audit.id,
+      JSON.stringify({ job: build.id, digest, file: "sibling.ts" }),
+    );
+  q.db.exec(`UPDATE jobs SET status='ready' WHERE id='proposal';
+    UPDATE jobs SET status='held',reason='Command declined' WHERE id='scope-check'`);
+  q.notice(audit.id, "Earlier audit warning");
+  finishExtension(q, audit, "");
+  const rows = await inbox(q, context, now);
+  assert.deepEqual(
+    rows.map((r) => r.id),
+    [build.id],
+  );
+  assert.equal(rows[0]!.stage, "held");
+  assert.notEqual(rows[0]!.category, "History");
+  assert.equal(rows[0]!.unread, 2);
+  assert.match(JSON.stringify(rows[0]!.history), /Command declined/);
+  assert.match(JSON.stringify(rows[0]!.history), /Earlier audit warning/);
+  q.db.exec(
+    "UPDATE deliveries SET digest='different'; UPDATE notices SET seen=1",
+  );
+  const separate = await inbox(q, context, now);
+  assert.equal(
+    separate.find((r) => r.id === audit.id)?.category,
+    "Investigate",
+  );
 });
 
 test("abandoned replays and their notices follow the restored delivery through restart", async (t) => {
@@ -95,6 +161,28 @@ test("abandoned replays and their notices follow the restored delivery through r
   assert.equal(rows[0]!.stage, "refresh");
   assert.equal(rows[0]!.unread, 1);
   assert.match(JSON.stringify(rows[0]!.history), /Interrupted during replay/);
+});
+
+test("an abandoned replay stays with the assignment across a retry and another repair", async (t) => {
+  const s = scenario(t);
+  const { q } = s;
+  for (const id of ["a", "b", "c", "d", "e"]) q.add({ ...build, id });
+  q.db.exec(`UPDATE jobs SET status='held' WHERE id!='e';
+    INSERT INTO deliveries(root,project,job,stage,branch,updated) VALUES('a','cantori-attendance','e','repairing','fixture',1000);
+    INSERT INTO integrations VALUES('c','b','first','replay'),('d','b','retry','replay')`);
+  q.event("b", "Bounded repair of a");
+  q.event("e", "Bounded repair of d");
+  q.notice("c", "Interrupted during replay");
+  s.restart();
+  const rows = await inbox(s.q, context, s.now);
+  assert.deepEqual(
+    rows.map((r) => r.id),
+    ["a"],
+  );
+  assert.equal(rows[0]!.unread, 1);
+  assert.match(JSON.stringify(rows[0]!.history), /build · c · held/);
+  assert.match(JSON.stringify(rows[0]!.history), /Interrupted during replay/);
+  assert.match(JSON.stringify(rows[0]!.evidence), /attempt e/);
 });
 
 test("exact host notice keys retain registered projects, including target recovery", async (t) => {
