@@ -49,8 +49,7 @@ export function publisherApp(): Installation | undefined {
   if (!existsSync(file)) return;
   return checkedApp(JSON.parse(readFileSync(file, "utf8")));
 }
-export function author() {
-  const app = publisherApp();
+export function author(app = publisherApp()) {
   return app ? app.slug + "[bot]" : "richard-berg";
 }
 export function publisherEnvironment(project: Project, issuesOnly = false) {

@@ -746,10 +746,15 @@ export function reportBlockers(
   }
   save(q, "reported:" + t.id, f.head!);
 }
-export function validatePatch(t: Task, patch: string) {
-  reviewContext({ ...t, kind: "review", parent: t.id, id: t.id + "-review" });
+export function validatePatch(
+  t: Task,
+  patch: string,
+  context = reviewContext,
+  repo?: string,
+) {
+  context({ ...t, kind: "review", parent: t.id, id: t.id + "-review" });
   checkPrivateMaterial(t, patch);
-  return candidate(t, patch);
+  return candidate(t, patch, repo);
 }
 export function checkPrivateMaterial(t: Task, patch: string) {
   // Graph mock routes contain a URL segment that resembles a macOS home.
