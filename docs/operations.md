@@ -266,7 +266,7 @@ apply. The dashboard shows maintenance alongside autonomy and automatic delivery
 | `report` | Enabled | Requires independent approval |
 | `automatic` | Enabled | Requires a confirmed issue and existing safeguards |
 
-**Rollout status.** This first stage supports the default-off migration.
+**Filing and approval**
 Workers report unrelated defects in the separate `incidental` field without
 expanding their scope. For active product repositories, supported incidental
 findings can be filed in every mode, independently of code delivery. The
@@ -275,7 +275,19 @@ requests an issue-only token, checks existing issues, pull requests and
 local assignments, then records `filing` before writing. A lost response
 allows only reconciliation against the App's exact issue title and body.
 Inspect an unresolved filing in GitHub before intervention. No Ready label
-or board assignment is added. Neither opt-in starts builds from filing alone. Leave registrations unset until the operator
+or board assignment is added.
+
+In `automatic`, a confirmed, unchanged App issue can start a maintenance
+build when intake is enabled, dependencies are closed, no conflicting PR
+exists and the project passes normal validation. To approve an App issue as
+ordinary work in any mode, apply the Ready label personally. On projects
+with a board also set Ready and Agent. Conductor checks who applied the
+current label and rechecks authorization before work and delivery. Extra
+labels, edits and incomplete evidence stop this path. An untouched queued
+build can gain approved priority without a duplicate assignment. Prior
+execution and explicit holds require separate reconciliation.
+
+Leave registrations unset until the operator
 chooses a level for each project in [#26](https://github.com/richard-berg/conductor/issues/26).
 
 Approved board work, explicit goals and their verification, review and

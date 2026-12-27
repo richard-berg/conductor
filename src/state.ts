@@ -372,6 +372,18 @@ export class Queue {
     });
   }
   maintenanceHold(t: Task) {
+    if (t.finding) {
+      const row = this.db
+        .prepare(
+          "SELECT plan FROM proposals WHERE project=? AND id=? AND state='assigned'",
+        )
+        .get(t.project, t.finding);
+      if (
+        !row ||
+        (!t.specialist && JSON.parse(String(row.plan)).issue !== t.issue)
+      )
+        return "Missing confirmed issue";
+    }
     // Old scope reviews and hashed retry IDs may lack the original work type.
     if (!t.work && !t.manual && !t.boardDigest && !t.proposal) {
       const job =

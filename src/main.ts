@@ -11,6 +11,7 @@ import { captureBlocked } from "./partial.ts";
 import { bindFiles } from "./scope.ts";
 import { treeAt } from "./intake.ts";
 import { checkTask } from "./policy.ts";
+import { commission } from "./commission.ts";
 import { collectIncidental, processFindings } from "./tickets.ts";
 import { replenish } from "./reserve.ts";
 import { recoverBoardPreflight, resumeBoard } from "./board-recovery.ts";
@@ -161,7 +162,7 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
       throw Error("Recovery no longer authorized");
     checkout(t);
     const executeModel = async (worker?: string) => {
-      if (t.boardDigest) current(db, t);
+      if (t.boardDigest || t.finding) current(db, t);
       if (t.kind === "review") checkEvidence(db, t);
       const effort = modelEffort(db, t);
       if (worker && effort === "max" && !conflicts)
@@ -815,6 +816,7 @@ async function main() {
       if (!arg) {
         replenish(db);
         processFindings(db, () => !stopped());
+        commission(db, () => !stopped() && existsSync(intakeFlag));
       }
       strategize(db, arg);
     }

@@ -1,5 +1,6 @@
 import { pinPilot } from "./pilot-scope.ts";
 import { checkIntent, rememberBuild } from "./inflight.ts";
+import { observeFinding, verifyFinding } from "./commission.ts";
 import { observation, updateImpact } from "./issues.ts";
 import { pgSetup, dependencyInputs } from "../adapters/legacy-images.ts";
 export { dependencyInputs } from "../adapters/legacy-images.ts";
@@ -38,7 +39,8 @@ export type Issue = {
   title: string;
   body: string;
   state: string;
-  author: { login: string } | null;
+  author: { login: string; __typename?: string } | null;
+  blockedBy?: { totalCount: number; nodes: { state: string }[] };
   editor: { login: string } | null;
   lastEditedAt: string | null;
   labels: { totalCount: number; nodes: { name: string }[] };
@@ -56,7 +58,7 @@ type Pull = {
 };
 
 const query =
-  'query($repo:String!, $n:Int!){repository(owner:"richard-berg",name:$repo){issue(number:$n){number title body state author{login} editor{login} lastEditedAt labels(first:30){totalCount nodes{name}} assignees{totalCount} closedByPullRequestsReferences(first:1){totalCount nodes{number}}}}}';
+  'query($repo:String!, $n:Int!){repository(owner:"richard-berg",name:$repo){issue(number:$n){number title body state author{login __typename} blockedBy(first:50){totalCount nodes{state}} editor{login} lastEditedAt labels(first:30){totalCount nodes{name}} assignees{totalCount} closedByPullRequestsReferences(first:1){totalCount nodes{number}}}}}';
 export function detail(project: Project, n: number): Issue {
   return JSON.parse(
     run("gh", [
@@ -71,7 +73,7 @@ export function detail(project: Project, n: number): Issue {
     ]),
   ).data.repository.issue;
 }
-function openPulls(project: Project): Pull[] {
+export function openPulls(project: Project): Pull[] {
   // Conflicting PRs can remain open indefinitely. Read every page, or fail
   // closed on an incomplete GitHub response before scheduling duplicate work.
   const pages = run("gh", [
@@ -110,24 +112,7 @@ export function trustedTip(project: Project): string {
   return tip.sha;
 }
 
-export function planIssue(
-  project: Project,
-  base: string,
-  row: Row,
-  i: Issue,
-  prs: Pull[],
-): Task | string {
-  if (
-    row.BlockedBy ||
-    row.Issue !== i.number ||
-    row.Title !== i.title ||
-    i.state !== "OPEN" ||
-    i.author?.login !== owner ||
-    (i.lastEditedAt && i.editor?.login !== owner) ||
-    i.assignees.totalCount !== 0
-  )
-    return "blocked, assigned or ownership changed";
-  if (!discoveryAllowed(project, "issue")) return "directed project";
+export function pullConflict(i: Issue, prs: Pull[]) {
   const ref = new RegExp(
     "#" + i.number + "\\b|/issues/" + i.number + "\\b",
     "i",
@@ -164,6 +149,27 @@ export function planIssue(
       ? "existing pull request #" + match.number + " (" + why + ")"
       : "existing pull request";
   }
+}
+export function planIssue(
+  project: Project,
+  base: string,
+  row: Row,
+  i: Issue,
+  prs: Pull[],
+): Task | string {
+  if (
+    row.BlockedBy ||
+    row.Issue !== i.number ||
+    row.Title !== i.title ||
+    i.state !== "OPEN" ||
+    i.author?.login !== owner ||
+    (i.lastEditedAt && i.editor?.login !== owner) ||
+    i.assignees.totalCount !== 0
+  )
+    return "blocked, assigned or ownership changed";
+  if (!discoveryAllowed(project, "issue")) return "directed project";
+  const conflict = pullConflict(i, prs);
+  if (conflict) return conflict;
   const labels = i.labels.nodes.map((l) => l.name).sort();
   if (i.labels.totalCount !== labels.length) return "incomplete labels";
   if (
@@ -226,6 +232,8 @@ export function assertBoardCurrent(
 ) {
   const { project, issue } = task;
   if (!issue) throw Error("Missing board issue");
+  if (task.finding)
+    return verifyFinding(task, observeFinding(project, issue), own);
   const row = boardQueue(project, spec(project).board).find(
     (r) => r.Issue === issue,
   );
@@ -256,7 +264,7 @@ export function assertBoardCurrent(
   );
 }
 
-function trackedIssue(q: Queue, project: Project, n: number) {
+export function trackedIssue(q: Queue, project: Project, n: number) {
   return q.db
     .prepare(
       "SELECT id,status FROM jobs WHERE project=? AND (coalesce(json_extract(task,'$.issue'),json_extract(task,'$.brief.issue'))=? OR (json_extract(task,'$.manual')=1 AND id LIKE project || '-' || ? || '-%')) AND json_extract(task,'$.kind')='build' ORDER BY rowid DESC LIMIT 1",
