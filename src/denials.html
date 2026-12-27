@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta name="referrer" content="no-referrer" />
+  <title>External denials · Conductor</title>
+  <style>
+    body {
+      background: #0d151e;
+      color: #e6edf2;
+      font: 16px/1.55 system-ui;
+      margin: 2rem auto;
+      padding: 0 1rem;
+      max-width: 52rem;
+    }
+    a,
+    output {
+      color: #85ead6;
+    }
+    pre,
+    output {
+      display: block;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    section {
+      border-top: 1px solid #445362;
+      padding: 1rem 0;
+    }
+    select,
+    button {
+      color: inherit;
+      background: #162634;
+      border: 1px solid #647785;
+      padding: 0.6rem;
+      border-radius: 0.4rem;
+      font: inherit;
+      max-width: 100%;
+      margin: 0.4rem 0;
+    }
+    button:enabled {
+      cursor: pointer;
+      color: #85ead6;
+    }
+    button:disabled {
+      opacity: 0.5;
+    }
+  </style>
+  <a id="back" href="/inbox">Back to inbox</a>
+  <h1>External denials</h1>
+  <pre id="summary">Loading…</pre>
+  <section id="controls" hidden>
+    <label for="offers">Available actions</label>
+    <select id="offers"></select>
+    <p id="effect"></p>
+    <button id="submit" disabled>Confirm and record</button>
+  </section>
+  <output id="result" role="status"></output>
+  <button id="refresh">Refresh evidence</button>
+  <section>
+    <h2>Private receipts</h2>
+    <pre id="history"></pre>
+  </section>
+  <script nonce="NONCE_VALUE">
+    const $ = (id) => document.getElementById(id);
+    const headers = { "x-control": document.currentScript.nonce };
+    const root = location.hash.slice(1);
+    const url = "/api/v1/denials/" + root;
+    let view;
+    window.onhashchange = () => location.reload();
+    async function read() {
+      $("controls").hidden = true;
+      $("refresh").disabled = true;
+      $("submit").disabled = true;
+      try {
+        if (!/^[-a-z0-9]{1,80}$/.test(root)) throw Error();
+        $("back").href = "/inbox#" + root;
+        const res = await fetch(url, {
+          headers,
+          redirect: "error",
+          signal: AbortSignal.timeout(3000),
+        });
+        view = await res.json();
+        if (!res.ok || view.protocol !== 1 || view.pin.root !== root)
+          throw Error();
+        $("summary").textContent = view.summary;
+        $("history").textContent =
+          view.denials.history
+            .map((e) =>
+              [
+                new Date(e.at).toLocaleString(),
+                e.operation,
+                e.outcome,
+                e.reason,
+                e.source,
+                e.release,
+                e.head || e.patch || e.base,
+                e.id,
+                e.supersedes && "Supersedes " + e.supersedes,
+              ]
+                .filter(Boolean)
+                .join(" · "),
+            )
+            .join("\n\n") || "No local reports.";
+        $("offers").replaceChildren(
+          new Option("Choose an action", ""),
+          ...view.offers.map((o) => new Option(o.label, o.id)),
+        );
+        $("effect").textContent = "";
+        $("controls").hidden = !view.offers.length;
+      } catch {
+        $("summary").textContent =
+          "Preview unavailable. Return to the inbox and check the selected release.";
+      } finally {
+        $("refresh").disabled = false;
+      }
+    }
+    $("offers").onchange = () => {
+      const offer = view.offers.find((o) => o.id === $("offers").value);
+      $("effect").textContent = offer?.label ?? "";
+      $("submit").disabled = !offer;
+    };
+    $("submit").onclick = async () => {
+      const id = $("offers").value;
+      const offer = view.offers.find((o) => o.id === id);
+      if (!offer) return;
+      const key = crypto.randomUUID();
+      $("controls").hidden = true;
+      $("refresh").disabled = true;
+      $("result").textContent = "Recording request " + key;
+      try {
+        const res = await fetch(url, {
+          method: "POST",
+          redirect: "error",
+          signal: AbortSignal.timeout(3000),
+          headers: {
+            ...headers,
+            ...(offer.supersedes
+              ? { "x-clearance": "checked-and-reconciled" }
+              : {}),
+            "x-protocol": "1",
+            "x-request": key,
+            "x-source": "dashboard",
+            "x-selection": id,
+            "x-issued": String(view.issued),
+          },
+        });
+        const body = await res.json();
+        if (
+          body.protocol !== 1 ||
+          (res.ok ? body.id !== id : ![400, 403, 409].includes(res.status))
+        )
+          throw Error();
+        $("result").textContent = res.ok
+          ? [
+              body.outcome,
+              body.operation,
+              body.release,
+              body.id,
+              body.next,
+            ].join(" · ")
+          : body.error;
+      } catch {
+        $("result").textContent =
+          "Outcome unknown. Check private receipts before retrying. Request " +
+          key +
+          " · Expected receipt " +
+          id;
+      }
+      await read();
+    };
+    $("refresh").onclick = read;
+    read();
+  </script>
+</html>

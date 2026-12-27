@@ -188,6 +188,16 @@ can stay paused during validation. The separate SQLite integrity check opens
 the configured database read-only. These checks still run under the operator's
 account, so only run reviewed code.
 
+For isolated validation, use a separate clean, independently trusted tools
+worktree and `./deploy.ps1 -ApprovedCommit SHA -ImageId sha256:DIGEST`.
+The operator approves both the exact current main commit and immutable
+image. Keep the candidate commit available in the trusted repository's
+object database. The exporter compares verification inputs with raw Git
+blobs at the tools commit. Checkout line endings do not affect this check.
+Changed inputs require separate review. The ordinary operator deployment
+path still executes checkout-controlled validation on the host. Routine
+qualification is read-only and grants no integration or release permission.
+
 A busy lock or stale SHA leaves the selected release unchanged. Verify the
 selected version against the dashboard at `http://127.0.0.1:43127/state`.
 Allow a supervisor tick and launcher startup for the switch. The first
@@ -254,17 +264,49 @@ an open file handle. The presence of `deploy.lock` alone does not indicate
 an active deployment. Leave the lock and pointer alone. A staged directory
 or `pointer-*.tmp` file does not establish which version was selected.
 
-Before pointer replacement the prior selection remains in effect. After
-replacement the new version can be selected even if the launcher handoff
-never finished. Check the scheduled task and compare the dashboard version
-with the selected manifest. Read the source commit from that manifest.
-If the supervisor is down,
-the operator can still inspect the files and run the release script from
-a trusted checkout. Recheck current main before retrying a deployment.
-Before rollback, confirm the earlier version can read the current queue and
-artifacts. SQLite integrity alone cannot establish schema compatibility.
-If selection or compatibility is unclear, stop and investigate. Do not
-replay jobs or integrations to recover a launcher handoff.
+Before pointer replacement the prior selection remains in effect. A new
+selection writes `pending-VERSION.json` after the final checks and closes
+it before replacing the pointer. Only a matching `current.txt` proves that
+an interrupted selection crossed that boundary. The next serialized
+activation or rollback finishes that receipt as `selected-VERSION.json`
+before changing the pointer again. Stage-only inspection leaves it intact.
+A pending receipt for any other version grants no rollback permission.
+Never rename receipts, edit the pointer or synthesize missing evidence.
+
+**Operator recovery without a running supervisor**
+
+1. Inspect `%LOCALAPPDATA%\Conductor\current.txt`, the selected directory
+   under `releases`, its manifest, inventory and selection receipt. Check
+   `data/supervisor-home.txt` against the installation and inspect the
+   Windows scheduled task and surviving children. Keep dispatch paused
+   and let active writers drain. Preserve private state and evidence.
+2. From a clean trusted tools worktree, use
+   `./deploy.ps1 -Rollback VERSION -StageOnly` to validate a previously
+   selected compatible version, including the current version after an
+   interrupted handoff. Only the operator may run
+   `./deploy.ps1 -Rollback VERSION` to select it and request launcher startup.
+   For a fresh deployment, recheck current main and repeat the authorized
+   deployment procedure. A version with a selection field and no valid
+   receipt from either supported location requires investigation.
+3. Check the scheduled task and `http://127.0.0.1:43127/state?minutes=60`.
+   Confirm the selected version, exact manifest commit and `readOnly: false`.
+   For a legacy dashboard lacking a commit, verify the SHA manually.
+   A timeout or mismatch leaves handoff unconfirmed. Inspect the pointer
+   again before acting. Never replay jobs or integrations to recover startup.
+
+**State compatibility**
+
+Activation and rollback retain the same state directory, SQLite queue,
+job and assignment records, artifacts, publication evidence and installation
+binding. Neither operation reverses migrations or external writes. Before
+switching versions, review schema and artifact changes in both directions.
+Check the proposed version against a protected disposable copy of a consistent
+state backup, including pending work, holds and uncertain integrations.
+SQLite integrity alone cannot establish compatibility. Drain all writers
+before a switch to older locking behavior. If compatibility is uncertain,
+keep dispatch paused and investigate a compatible release. Restoring an old
+queue can lose newer work or duplicate remote effects and requires separate
+operator reconciliation.
 
 Run `node --test test/release-selection.test.ts test/release-check.test.ts`
 with PowerShell 7.4+ for the disposable checks. The selection test uses
@@ -275,9 +317,9 @@ operator rollback. It compares job and integration rows and counts simulated
 launcher handoffs. Linux workers without PowerShell skip the selection test.
 
 Remaining work for [#22](https://github.com/richard-berg/conductor/issues/22)
-includes independent trust and host isolation, qualification of the real
-archive and Windows task handoff, supervisor drain and restart, running SHA
-confirmation, cross-version state compatibility and proof against duplicate
+includes qualification of the isolated path and Windows task handoff,
+real supervisor drain and restart, live running SHA confirmation,
+cross-version state compatibility testing and proof against duplicate
 remote integrations. The fixture covers process interruption. Power loss
 and main movement after the final remote read remain outside its scope.
 
@@ -462,6 +504,10 @@ the file list. The **Pull requests** table shows only numbered PRs.
 **Changes without a recorded PR** shows local work, review and publication
 status. **Execution** links each job to its issue and PR when known.
 
+On **Throughput & queueing**, **Worker profiles** stays below both job
+lists as jobs start and finish. It shows each profile's name and current
+status on every refresh, or a message when no profiles are configured.
+
 Select the **i** beside a table title to see what it measures
 and how to use it. Each table filters and sorts all matching rows before
 showing ten per page. Search with space-separated terms, click a column
@@ -484,8 +530,15 @@ once a minute while the supervisor is enabled, even with an empty queue.
   pinned. Conductor then marks the original delivery superseded and records
   the external head, merge commit and time separately. It gives neither
   head credit for a verified delivery. A freeze or pending integration
-  prevents supersession. For an uncertain write, check the original head's
-  reviews and comments in GitHub against the publisher and expected content.
+  prevents supersession.
+
+  Supersession retires obsolete requests for the same delivery and PR,
+  including requests from earlier recorded revisions when a repair
+  published a new head. The original notices, reviews and receipts remain
+  in history. Unrelated alerts and unresolved safety holds stay visible.
+  For an uncertain write, check the reviews and comments on the revision
+  identified in the investigation. Check across revisions if the head is
+  uncertain. Match the publisher and expected content in GitHub.
   Keep the marker until the evidence or an explicit operator decision
   resolves it. Do not repeat the write. Closed requests are checked every
   15 minutes for seven days in case they reopen. An open PR returns to
@@ -876,41 +929,100 @@ the repository and known dependent projects.
 
 ### Comparing impact scheduling
 
-Up next keeps the current dispatch order. **Proposed rank** uses the same
-eligibility checks, cached worker readings and known validation waits.
+By default, **Up next** keeps the existing dispatch order. **Proposed rank**
+shows the trial order using cached worker readings and known validation waits.
+**Proposed hold** identifies a job the trial would skip.
 Only eligible jobs receive a position. Fresh dispatch checks still decide
 whether a worker can run. A blocked item keeps its wait reason. The issue
 view shows downstream impact even for work awaiting investigation or an
 operator, with links to affected issues and the next action.
 
-The candidate puts a confirmed incident's own repair first, followed by
-explicit board P0 and priority-zero directed requests. After 24 hours in
-queue, other approved turns compete oldest first behind those two groups.
-Next come issues affecting at least three distinct downstream objectives,
-reviews and first repairs, then other product work. Repeat repairs get no
-additional completion boost. Ties preserve existing capacity order.
+Impact scheduling puts a confirmed incident's authorized repair first.
+Board P0 and explicit priority-zero build and audit requests get a 24-hour
+head start. A generated review or repair priority alone grants no urgency.
+After 24 hours of waiting, eligible product work goes ahead of later
+urgent arrivals. Urgent requests win an exact tie.
+Next come assignments affecting at least three distinct downstream issues,
+reviews and first repairs, then other product work. Verification already
+reserved by a build continues in place. For equal substantial
+impact, more immediate unlocks win. Repeat repairs follow other routine
+product work until they age or qualify independently for higher priority.
+For routine work at equal priority, intake and dispatch both prefer
+more downstream issues. Remaining ties preserve capacity order.
 Proactive maintenance always uses spare capacity under the existing policy
 and weights. Queue age uses the first recorded enqueue of this job. Missing
-history adds no age. A failed or overdue intake scan cannot supply P0 or
-dependency boosts.
+history adds no age. A successful scan stays fresh through four minutes
+after the next scheduled scan, unless intake invalidates it earlier.
+Fresh board priorities apply at the next claim without rewriting the
+assignment. When a scan expires, routine ordering drops its admission-time
+unlock promotion, including from the capacity tie breaker. Only fresh scans
+can supply board P0 urgency, downstream boosts or
+a hold for leaving Ready. Recorded closure, open dependencies and incomplete
+lists still block tracked work across failed scans, omissions and restarts
+until intake sees the issue clear.
 
-Potential impact counts distinct reachable issues, including backlog
-items. A diamond counts its shared descendant once. Different roots can
+Before applying its per-project limit, intake orders unblocked Ready
+items using the current board and recent observations from other projects.
+It records a separate wait for items skipped by the limit or a busy
+project. A failed scan, blocker or departure from Ready resets that wait.
+Only a fresh full board can release an ineligible queued build's intake
+reservation. A review and its parent also yield intake when that board
+shows an open dependency on the reviewed issue. Omission alone preserves
+review reservations. Running, verifying and waiting jobs retain their
+reservations. Dispatch
+checks worker compatibility, overlap, pauses, quota and capacity again
+inside the claim transaction. After the new-work deadline, only reviews of
+builds finished by that cycle can compete during its remaining review window.
+
+The graph uses repository and issue number as the available proxy for
+an objective. Potential impact counts distinct reachable issues, including
+backlog items. A diamond counts its shared descendant once. Different roots can
 overlap, so never sum those numbers. Immediate impact counts Ready items
 losing their final known open dependency. It excludes incomplete lists,
 cycles through the parent and missing parents. Validation, approval,
 worker availability and other gates can still block those issues.
 
-The comparison is observation only in the supervisor. Run
-`node --test test/priority.test.ts` for a disposable trial of both policies.
+The private inbox shows **Board dependency** sources even before admission.
+Inspect the owner and next step for a missing prerequisite, cycle, readiness
+decision or validation problem. Existing assignments retain separate
+histories and decisions. A source creates no assignment, notice or approval.
+Stale observations remain visible for investigation. Only fresh edges count
+toward immediate impact and dispatch rank.
+
+Run `node --test test/priority.test.ts` for a disposable trial of both policies.
 The six-minute fixture supplies verified outcomes for each distinct
 objective, including work admitted as dependencies close. It reports
 cumulative minutes waiting for a first turn through the end of the window
 (including open waits), admissions, idle worker minutes and objectives
-waiting the entire window. A job finishing alone is insufficient evidence
-of delivery in production. Before activating this policy broadly, compare
-the same measures over matching periods using [#13](https://github.com/richard-berg/conductor/issues/13)
-verified outcomes and open waits. Keep missing outcomes unclassified.
+waiting the entire window.
+
+The five-minute replay runs the dispatcher with one simulated worker, a
+project pause, an aged assignment and a PR in review. Each fixture objective
+requires one verified merge. The [#13 report](objective-report.md) supplies
+first recorded merges and build queue waits. The fixture separately measures
+review wait and idle time. Removing a matching revision removes merge credit.
+
+| Five-minute replay | Baseline | Impact |
+| --- | ---: | ---: |
+| First recorded merges | 2 | 3 |
+| Total wait including open waits (minutes) | 16 | 15 |
+| Idle worker minutes | 1 | 1 |
+| Waiting the whole window | 2 | 1 |
+
+These are synthetic outcomes. Before broader activation, compare equal
+windows on the same authorized offline backup. Check first recorded merges,
+open waits, unknown intervals and issues waiting the full period. Establish
+actual objective completion separately when outcomes span issues or PRs.
+Use independent worker availability evidence to assess idle capacity and
+distinguish eligible work passed over from time spent blocked. Leave missing
+outcomes and unobserved capacity unknown.
+
+For an operator-approved trial, `node src/main.ts impact-scheduling on`
+applies the order to subsequent intake passes and worker claims. **Up next**
+shows **Rank** and claims record the reason. The setting persists in the
+queue across restarts. Check it with `node src/main.ts status` and restore
+the baseline with `node src/main.ts impact-scheduling off`. Changing the
+order grants no permissions and leaves running work in place.
 
 ### Dedicated publisher
 

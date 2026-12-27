@@ -7,7 +7,7 @@ import { work } from "./projects.ts";
 import { sealedPatch } from "./publisher.ts";
 import type { Task } from "./policy.ts";
 import type { Queue } from "./state.ts";
-import { candidate, digest } from "./publisher.ts";
+import { candidate, checkPartialReplay, digest } from "./publisher.ts";
 
 // Only an unmerged index identifies a content conflict. Missing objects,
 // policy failures and malformed exports must never dispatch a repair.
@@ -75,7 +75,7 @@ export function replayPatch(
         "--diff-filter=AM",
         next.base,
       );
-      if (partial) candidate(next, partial, cwd);
+      if (partial) checkPartialReplay(next, partial, cwd, files);
       return { patch, files, partial };
     }
     const merged = git(
@@ -196,7 +196,7 @@ export function retryConflict(
   if (!row?.feedback) return false;
   const next = { ...t, id: "refresh-" + digest(t.id + ":retry").slice(0, 28) };
   reserveConflict(q, String(row.root), next, files, now);
-  q.add(next);
+  q.add(next, undefined, {previous:t.id,reason:"retry"});
   q.db
     .prepare("INSERT INTO controls SELECT ?,value FROM controls WHERE name=?")
     .run("correction:" + next.id, "correction:" + t.id);

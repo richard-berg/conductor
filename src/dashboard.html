@@ -126,6 +126,7 @@
       text-decoration-color: currentColor;
     }
     #status {
+      overflow-wrap: anywhere;
       font-size: 13px;
     }
     #focus {
@@ -510,25 +511,10 @@
     #stats .tile {
       min-width: 0;
     }
-    #focus section:first-child {
-      display: flex;
-      flex-direction: column;
-    }
     #profiles {
-      border-top: 1px solid #283c4a;
-      margin-top: auto;
-      padding: 15px 20px 19px;
       display: grid;
-      grid-template-columns: repeat(3, minmax(0, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr));
       gap: 9px;
-    }
-    #profiles h3 {
-      grid-column: 1/-1;
-      margin: 0 0 3px;
-      color: #a3becd;
-      letter-spacing: 0.09em;
-      text-transform: uppercase;
-      font-size: 11px;
     }
     #profiles div {
       background: #182b3b;
@@ -547,9 +533,6 @@
     }
 
     @media (max-width: 850px) {
-      #profiles {
-        display: none;
-      }
       #focus {
         grid-template-columns: minmax(0, 1fr);
       }
@@ -602,13 +585,16 @@
       <section aria-labelledby="liveHeading">
         <h2 id="liveHeading">Building now <b id="liveCount">–</b></h2>
         <div id="live"></div>
-        <div id="profiles"></div>
       </section>
       <section aria-labelledby="nextHeading">
         <h2 id="nextHeading">Up next <b id="nextCount">–</b></h2>
         <div id="next"></div>
       </section>
     </div>
+    <section aria-labelledby="profilesHeading">
+      <h2 id="profilesHeading">Worker profiles</h2>
+      <div id="profiles"></div>
+    </section>
     <div id="capacity"></div>
     <div id="stats" class="row"></div>
     <small id="sampling"></small>
@@ -862,29 +848,18 @@
             : "No workers running.",
       );
       fill("next", s.upNext, "No jobs queued." + wake);
-      const profileBox = $("profiles");
-      profileBox.hidden = s.activeWork.length > 2 || s.accounts.length === 0;
-      profileBox.style.display = profileBox.hidden ? "none" : "";
-      profileBox.replaceChildren(
-        el("h3", "Worker profiles"),
-        ...s.accounts.map((a) => {
-          const node = el("div");
-
-          node.append(
-            el("small", a.lane),
-            el(
-              "strong",
-              a.status,
-              a.status === "busy"
-                ? "running"
-                : a.status === "ready"
-                  ? "ready"
-                  : "held",
-            ),
-          );
-          return node;
-        }),
-      );
+    }
+    function workerProfiles(s) {
+      const cards = s.accounts.map(({ lane, status }) => {
+        const node = el("div");
+        const color =
+          status === "busy" ? "running" : status === "ready" ? "ready" : "held";
+        node.append(el("small", lane), el("strong", status, color));
+        return node;
+      });
+      if (!cards.length)
+        cards.push(el("small", "No worker profiles configured."));
+      $("profiles").replaceChildren(...cards);
       const available = s.accounts.filter((a) => a.status === "ready").length;
       const exhausted = s.accounts.filter(
         (a) => a.status === "exhausted",
@@ -1362,6 +1337,13 @@
       ]);
       renderPanel(() => focusWork(s));
       renderPanel(
+        () => workerProfiles(s),
+        () => {
+          $("profiles").textContent = "Could not render worker profiles.";
+          $("capacity").textContent = "";
+        },
+      );
+      renderPanel(
         () => {
           $("sampling").textContent =
             "Active or queued counts minutes with running work or a build reserve, across " +
@@ -1503,7 +1485,7 @@
         const focusKey = focused?.href || focused?.getAttribute("aria-label");
         lastWindow = renderSnapshot(s) ? (s.now - s.since) / 60000 : undefined;
         $("status").textContent = [
-          s.version,
+          s.commit ? s.version + " · " + s.commit : s.version,
           s.readOnly
             ? "Draining · Read-only" + (s.paused ? " · Paused" : "")
             : s.paused

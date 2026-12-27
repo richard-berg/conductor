@@ -7,6 +7,7 @@ import { branch, pythonProject, spec } from "./registry.ts";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { snapshots } from "./candidates.ts";
+import { checkMigrationExport, checkReplayMigrations } from "./migrations.ts";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -30,7 +31,7 @@ export type Candidate = {
 };
 // Reconstruct from the verified bytes in a private index. Never stage a worktree,
 // trust current file contents, or send Git credentials to product code.
-export function candidate(t: Task, patch: string, cwd = work(t.id)): Candidate {
+function reconstruct(t: Task, patch: string, cwd: string) {
   checkTask(t);
   if (t.kind !== "build" || !patch || patch.length > 80000)
     throw Error("Invalid publication");
@@ -116,6 +117,26 @@ export function candidate(t: Task, patch: string, cwd = work(t.id)): Candidate {
       throw Error("Expected UTF-8 source");
     return { path, contents: bytes.toString("base64") };
   });
+  const paths = additions.map((a) => a.path);
+  const read = (path: string) =>
+    Buffer.from(additions.find((a) => a.path === path)!.contents, "base64");
+  return { git, additions, paths, read };
+}
+
+// A conflict seed can be checked but must never produce a candidate tree.
+export function checkPartialReplay(
+  t: Task,
+  patch: string,
+  cwd: string,
+  conflicts: string[],
+): void {
+  const { paths, read } = reconstruct(t, patch, cwd);
+  checkReplayMigrations(t, paths, read, cwd, conflicts);
+}
+
+export function candidate(t: Task, patch: string, cwd = work(t.id)): Candidate {
+  const { git, additions, paths, read } = reconstruct(t, patch, cwd);
+  checkMigrationExport(t, paths, read, cwd);
   return { tree: git(["write-tree"]).toString().trim(), additions };
 }
 export type Check = {
@@ -349,9 +370,14 @@ export function github(
   };
   return Object.assign(send, { prepareWrite });
 }
-export function inspect(t: Target, api: Endpoint, previousBase?: string) {
+export function inspect(
+  t: Target,
+  api: Endpoint,
+  previousBase?: string,
+  expectedAuthor?: string,
+) {
   const p = api<Pull>("pulls/" + t.pr);
-  return inspectResponse(t, api, p, previousBase);
+  return inspectResponse(t, api, p, previousBase, expectedAuthor);
 }
 
 // GitHub can acknowledge the new commit before pulls/{number} shows it.
@@ -542,11 +568,23 @@ export function merge(t: Target, api: Endpoint) {
     throw Error("Merged revision needs immediate operator inspection");
   return result.sha;
 }
-export function syncBranch(t: Target, api: Endpoint, previousBase?: string) {
-  if (conflicting(inspect(t, api, previousBase))) throw new MergeConflict();
+export function syncBranch(
+  t: Target,
+  api: Endpoint,
+  previousBase?: string,
+  expectedAuthor?: string,
+) {
+  if (conflicting(inspect(t, api, previousBase, expectedAuthor)))
+    throw new MergeConflict();
   api("pulls/" + t.pr + "/update-branch", "PUT", { expected_head_sha: t.head });
 }
-export function confirmSync(t: Target, expectedTree: string, api: Endpoint) {
+export function confirmSync(
+  t: Target,
+  expectedTree: string,
+  api: Endpoint,
+  expectedAuthor?: string,
+  observedBase?: () => string,
+) {
   const p = api<Pull>("pulls/" + t.pr);
   if (p.head.sha === t.head) return;
   const commit = api<{ tree: { sha: string }; parents: { sha: string }[] }>(
@@ -559,6 +597,15 @@ export function confirmSync(t: Target, expectedTree: string, api: Endpoint) {
     commit.parents[1]?.sha !== t.base
   )
     throw Error("Updated branch does not match verified integration");
-  inspect({ ...t, head: p.head.sha, tree: expectedTree }, api);
+  // The merge parents prove the reserved effect against t.base. The PR's
+  // moving base ref is independently checked against the current trusted tip.
+  // Callers without a trusted read retain the original strict base check.
+  const base = observedBase ? observedBase() : t.base;
+  inspect(
+    { ...t, base, head: p.head.sha, tree: expectedTree },
+    api,
+    undefined,
+    expectedAuthor,
+  );
   return p.head.sha;
 }
