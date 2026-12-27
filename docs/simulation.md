@@ -30,6 +30,15 @@ second argument to simulate an unavailable prerequisite. Inspect the
 worker effects for the selected lane, job and base. See scenario.test.ts
 for the pre-publication recovery and duplicate pilot events.
 
+For a lost squash reply, reuse `managedCandidate(s)` from
+`test/managed-incident.ts`. In `test/integration.test.ts` the replay queues
+the open PR before `send()` changes it. Each `s.reply` saves a snapshot,
+so a delayed open response can arrive between duplicate merged responses.
+A temporary SQLite trigger aborts the merge notice insert during
+`reconcileEntry`. Restart drops the trigger. Check that the same candidate
+remains reserved while another project runs, then confirm that retrying
+reconciliation records the merge once without another GitHub write.
+
 Other examples include pilot.test.ts (#7 interrupted by #28 and #29),
 harness.test.ts (Cantori #46), integration.test.ts and main-health.test.ts
 (Honest Onions #600 and #624), retest.test.ts (#636), replacement.test.ts
