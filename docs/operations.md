@@ -810,7 +810,12 @@ also require Issues write permission for initiating product work.
 Run `node src/main.ts check-github` as the operator. This read-only diagnostic
 checks effective rules for `main`, `conductor/health-check` and
 `renovate/all-minor-patch` in registered projects. It reads matching
-rulesets and classic approval requirements and exits nonzero on drift or
+rulesets and classic approval requirements. The queue diagnostic checks the
+registered route against the effective merge queue rule. Managed queues
+require strict up-to-date protection for every configured Actions context.
+An unconfigured route is expected for the private Conductor pilot until
+protected cutover. This diagnostic reports integration prerequisites separately
+from draft publication eligibility. The command exits nonzero on drift or
 insufficient visibility. It doesn't
 create branches, merge PRs or inspect deployment environments. Scheduled
 workers have no GitHub credentials.
