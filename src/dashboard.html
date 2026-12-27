@@ -1481,7 +1481,9 @@
       try {
         const response = await fetch(
           "/state?minutes=" + dashboardWindow.minutes,
+          { headers: { "x-control": "NONCE_VALUE" } },
         );
+        if (response.status === 403 && id === request) return location.reload();
         if (!response.ok) throw Error();
         s = await response.json();
       } catch {

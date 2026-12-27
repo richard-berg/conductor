@@ -242,6 +242,7 @@ async function refresh() {
       headers: { "x-control": token },
       signal: AbortSignal.timeout(15000),
     });
+    if (response.status === 403) return location.reload();
     if (!response.ok) throw Error();
     const data = await response.json();
     if (!Number.isSafeInteger(data.now) || !Array.isArray(data.rows))

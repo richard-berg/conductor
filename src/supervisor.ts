@@ -1,200 +1,28 @@
-import { consumeWakeups } from "./issues.ts";
-import { sample, writeReport } from "./report.ts";
-import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { fork } from "node:child_process";
 import { join } from "node:path";
-import { data, root, node, stopFile, env } from "./host.ts";
-import { jobLimit } from "./risk.ts";
-import { cutoff } from "./policy.ts";
-import { Queue } from "./state.ts";
-import { dashboard } from "./dashboard.ts";
-import { notify } from "./notify.ts";
-import { boundState, installed, selectedRelease } from "./writer.ts";
-const q = new Queue(join(data, "conductor.sqlite"));
-const server = dashboard(q, undefined, currentRelease);
-const children = new Map<string, ReturnType<typeof spawn>>();
-const clock = new Map<string, number>();
-let draining = false;
-let nextProbe = 0;
-let disconnected = false;
-const pulse = q.db.prepare("INSERT OR REPLACE INTO pulses VALUES(?,?,?,?)");
-function closeDashboard() {
-  clearInterval(interval);
-  server.close(() => q.db.close());
-  // A partial HTTP request must not hold the launcher after the last child.
-  setImmediate(() => server.closeAllConnections());
-}
-function currentRelease() {
-  if (disconnected) return;
-  const version = selectedRelease();
-  if (version) return version;
-  if (!installed && !boundState(data)) return "development";
+import { installed, root } from "./writer.ts";
 
-  // Selection loss is terminal, even if the pointer subsequently moves back.
-  // Keep only the admitted children's watchdogs and the read-only listener.
-  disconnected = true;
-  clearInterval(interval);
-  q.db.exec("PRAGMA query_only=ON");
-  if (!children.size) closeDashboard();
-}
-function launch(key: string, command: string, period: number, minutes: number) {
-  if (
-    children.has(key) ||
-    (clock.get(key) ?? 0) > Date.now() ||
-    !currentRelease()
-  )
-    return;
-  const child = spawn(node, ["src/main.ts", command], {
-    env: env(),
+// The hash-checking Windows launcher waits for this entry point. Keep
+// watchdogs in the scheduler so they can outlive dashboard ownership.
+if (installed && import.meta.main) {
+  const scheduler = fork(join(root, "src/scheduler.ts"), {
     cwd: root,
+    // On Windows libuv otherwise terminates the process tree on parent exit.
+    detached: true,
+    execArgv: [],
     windowsHide: true,
-    stdio: "ignore",
+    stdio: ["ignore", "ignore", "inherit", "ipc"],
   });
-  children.set(key, child);
-  clock.set(key, Date.now() + period);
-  const watchdog = setTimeout(() => {
-    if (child.exitCode === null && child.pid) {
-      if (currentRelease())
-        q.notice(
-          key,
-          "Worker exceeded its time limit. Inspect the job and Docker resources.",
-        );
-      child.kill();
-    }
-  }, minutes * 60000);
-  child.on("error", () => {
-    if (currentRelease()) q.notice(key, "Cannot launch supervisor child");
+  scheduler.once("exit", (code) => {
+    process.exitCode = code ?? 1;
   });
-  child.on("close", (code) => {
-    clearTimeout(watchdog);
-    children.delete(key);
-    if (disconnected) {
-      if (!children.size) closeDashboard();
-      return;
-    }
-    if (!currentRelease()) return;
-    if (command === "work") {
-      if (code === 0) {
-        clock.set(key, 0);
-        nextProbe = 0;
-      } else {
-        clock.set(key, Date.now() + (code === 3 ? 30000 : 60000));
-        if (code === 3) nextProbe = Date.now() + 30000;
-      }
-    }
-    if (code !== 0 && code !== 3) q.event(key, "Child exited " + code);
+  scheduler.once("message", (message) => {
+    if (message !== "released") return;
+    scheduler.disconnect();
+    scheduler.unref();
   });
+  for (const signal of ["SIGINT", "SIGTERM"] as const)
+    process.on(signal, () => scheduler.kill(signal));
+} else {
+  await import("./scheduler.ts");
 }
-let nextAlert = 0;
-function step() {
-  const now = Date.now();
-  const version = currentRelease();
-  if (!version) return;
-  if (now >= cutoff) draining = true;
-  pulse.run(
-    "@supervisor",
-    now,
-    draining ? "draining" : existsSync(stopFile) ? "paused" : "online",
-    process.pid,
-  );
-  if (draining) {
-    if (!children.size) closeDashboard();
-    return;
-  }
-  if (existsSync(stopFile)) return;
-  if (now >= nextAlert) {
-    nextAlert = now + 30000;
-    q.recover(now);
-    for (const row of q.db
-      .prepare(
-        "SELECT id FROM pulses WHERE id NOT LIKE '@%' AND at<? AND id IN (SELECT id FROM jobs WHERE status IN ('running','verifying'))",
-      )
-      .all(now - 180000)) {
-      const key = "stalled:" + row.id;
-      if (!clock.has(key)) {
-        q.notice(
-          String(row.id),
-          "Heartbeat is stale. Worker remains reserved until recovery.",
-        );
-        clock.set(key, now);
-      }
-    }
-    try {
-      sample(q, now);
-      if ((clock.get("report") ?? 0) <= now) {
-        writeReport(q);
-        clock.set("report", now + 300000);
-      }
-    } catch {
-      q.event("report", "Report update failed");
-    }
-    notify(q);
-  }
-  if (
-    installed &&
-    !q.db
-      .prepare("SELECT 1 FROM controls WHERE name=?")
-      .get("observed-upgrade:" + version)
-  )
-    launch("recovery", "observe-upgrade", 300000, 8);
-  launch("meters", "meters", 60000, 1);
-  launch("sessions", "sessions", 300000, 3);
-  launch("openrouter", "openrouter", 300000, 3);
-  if (
-    q.db
-      .prepare(
-        "SELECT 1 FROM deliveries WHERE stage IN ('held','closed') AND pr IS NOT NULL LIMIT 1",
-      )
-      .get()
-  )
-    launch("handoffs", "handoffs", 60000, 2);
-  launch("integration", "integrate", 45000, 12);
-  if (!currentRelease()) return;
-  if (!children.has("discovery") && consumeWakeups(q))
-    clock.delete("discovery");
-  launch("discovery", "discover", 180000, 12);
-  launch("planner", "strategize", 300000, 10);
-  launch("refresh", "refresh", 60000, 40);
-  const rows = q.db
-    .prepare(
-      `SELECT j.status,count(*) AS n FROM jobs j WHERE j.status IN ('running','verifying')
-       OR (j.status='queued' AND j.project NOT IN (SELECT project FROM paused_projects)
-       AND NOT EXISTS (SELECT 1 FROM jobs p WHERE p.status!='complete'
-           AND json_extract(p.task,'$.subject')=json_extract(j.task,'$.parent'))
-       AND (json_extract(j.task,'$.subject') IS NULL OR EXISTS (
-           SELECT 1 FROM jobs b WHERE b.id=json_extract(j.task,'$.subject') AND b.status='review')))
-       GROUP BY j.status`,
-    )
-    .all();
-  const count = (s: string) => Number(rows.find((r) => r.status === s)?.n ?? 0);
-  const workers = [...children.keys()].filter((k) =>
-    k.startsWith("worker-"),
-  ).length;
-  // Avoid a storm of simultaneous probes. Atomic claims remain in SQLite.
-  if (
-    now >= nextProbe &&
-    count("queued") &&
-    count("running") + count("verifying") < jobLimit &&
-    workers <
-      Math.min(
-        jobLimit,
-        count("running") + count("verifying") + count("queued"),
-      )
-  ) {
-    const key = Array.from({ length: jobLimit }, (_, i) => "worker-" + i).find(
-      (k) => !children.has(k) && (clock.get(k) ?? 0) <= now,
-    );
-    if (key) launch(key, "work", 10000, 85);
-  }
-}
-const interval = setInterval(step, 3000);
-server.once("listening", step);
-server.on("error", (e) => {
-  if (currentRelease()) q.event("supervisor", e.message);
-  clearInterval(interval);
-  process.exitCode = 1;
-});
-for (const signal of ["SIGINT", "SIGTERM"] as const)
-  process.on(signal, () => {
-    draining = true;
-  });

@@ -136,7 +136,7 @@ import { recheckHeld, openHeld } from "./backfill.ts";
 import { notify } from "./notify.ts";
 import { githubReport } from "./github.ts";
 import { decisionCli } from "./decision-cli.ts";
-import { admitWriter } from "./writer.ts";
+import { admitWriter, installed } from "./writer.ts";
 if (process.argv[2] === "decision")
   process.exit(await decisionCli(process.argv.slice(3)));
 const [command = "status", arg] = process.argv.slice(2);
@@ -158,7 +158,9 @@ function stopped() {
 }
 function tick(limit = 1, start = Date.now()) {
   return dispatch(db, {
-    stopped,
+    // A probe can span a release switch. Leave new claims to the selected
+    // scheduler, but let execute finish a turn it already owns.
+    stopped: () => stopped() || (installed && !selectedRelease()),
     read: probe,
     imageReady: (t) => dispatchImageReady(db, t),
     execute,

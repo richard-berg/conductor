@@ -52,7 +52,9 @@ test("search reaches older notices and keeps project, page and detail across fai
   }));
   let broken = false;
   let poll!: () => Promise<void>;
-  const location = { hash: "" };
+  let expired = false;
+  let reloads = 0;
+  const location = { hash: "", reload: () => reloads++ };
   const window = { scrollTo() {}, onhashchange() {} };
   runInNewContext(
     readFileSync(new URL("../src/inbox.js", import.meta.url), "utf8"),
@@ -71,7 +73,8 @@ test("search reaches older notices and keeps project, page and detail across fai
         poll = fn;
       },
       fetch: async () => ({
-        ok: true,
+        ok: !expired,
+        status: expired ? 403 : 200,
         json: async () => ({
           now: 1000,
           repositories: { one: "org/one", two: "org/two" },
@@ -110,4 +113,8 @@ test("search reaches older notices and keeps project, page and detail across fai
   broken = false;
   await poll();
   assert.match(get("item").text(), /Old private notice/);
+  assert.equal(reloads, 0);
+  expired = true;
+  await poll();
+  assert.equal(reloads, 1);
 });
