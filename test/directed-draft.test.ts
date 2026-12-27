@@ -10,7 +10,7 @@ import {
   type DraftReceipt,
   type DraftHost,
 } from "../src/directed-draft.ts";
-import { author, operator } from "../src/identity.ts";
+import { operator } from "../src/identity.ts";
 import { recordExport, rememberBuild } from "../src/inflight.ts";
 import { admit, assignment } from "../src/pilot.ts";
 import { digest, type Pull } from "../src/publisher.ts";
@@ -93,7 +93,17 @@ function pilot(ctx: TestContext) {
     current: () => receipt,
     repo: repo.cwd,
     detail: () => issue,
-    openPulls: () => [],
+    openPulls: () =>
+      pull
+        ? [
+            {
+              number: pull.number,
+              headRefName: pull.head.ref,
+              title: pull.title,
+              body: pull.body,
+            },
+          ]
+        : [],
     trustedTip: () => base,
     publisherApp: () => ({ appId: 1, installationId: 2, slug: "publisher" }),
     guards: () => {},
@@ -127,7 +137,7 @@ function pilot(ctx: TestContext) {
             number: 33,
             state: "open",
             merged: false,
-            user: { login: author() },
+            user: { login: "publisher[bot]" },
             base: { repo, ref: p.base, sha: base },
             head: { repo, ref: p.head, sha: head },
             labels: [],
@@ -225,7 +235,7 @@ test("#7 confirms one linked managed draft before specialist dispatch and stops 
   assert.equal(flow(q, x.t)?.stage, "local");
 });
 
-test("lost draft response reconciles only the acknowledged head after restart", (ctx) => {
+function lostReply(ctx: TestContext) {
   const x = pilot(ctx);
   x.finish(x.receipt);
   const api = x.host.api;
@@ -236,6 +246,15 @@ test("lost draft response reconciles only the acknowledged head after restart", 
   };
   assert.throws(x.advance, /lost response/);
   x.s.restart();
+  return x;
+}
+
+test("lost draft response reconciles only the supervisor App's acknowledged head", (ctx) => {
+  const x = lostReply(ctx);
+  x.pull.user.login = "richard-berg";
+  assert.throws(x.advance, /ownership/);
+  assert.equal(x.claim(), undefined);
+  x.pull.user.login = "publisher[bot]";
   x.pull.head.sha = "e".repeat(40);
   assert.throws(x.advance, /ownership/);
   assert.equal(x.claim(), undefined);
@@ -243,6 +262,40 @@ test("lost draft response reconciles only the acknowledged head after restart", 
   x.advance();
   assert.equal(flow(x.s.q, x.t)?.pr, 33);
   assert.ok(x.claim()?.specialist);
+  assert.equal(x.s.effects.length, 3);
+});
+
+test("a competing reference after a lost reply keeps specialists blocked across restart", (ctx) => {
+  const x = lostReply(ctx);
+  const own = x.host.openPulls;
+  for (const other of [
+    { number: 34, headRefName: "other" },
+    { number: 34, headRefName: x.pull.head.ref },
+    { number: x.pull.number, headRefName: "other" },
+  ]) {
+    x.host.openPulls = (project) => [
+      ...own(project),
+      { ...other, title: "Another fix", body: "Refs #7" },
+    ];
+    assert.throws(x.advance, /Competing/);
+    assert.equal(x.claim(), undefined);
+    assert.equal(flow(x.s.q, x.t)?.pr, null);
+  }
+  x.s.restart();
+  x.host.openPulls = own;
+  x.advance();
+  assert.equal(flow(x.s.q, x.t)?.pr, 33);
+  assert.ok(x.claim()?.specialist);
+  assert.equal(x.s.effects.length, 3);
+});
+
+test("fresh publication rechecks the issue after confirming the draft", (ctx) => {
+  const x = pilot(ctx);
+  x.finish(x.receipt);
+  x.host.detail = () =>
+    x.pull ? { ...x.issue, body: "Revised scope" } : x.issue;
+  assert.throws(x.advance, /issue changed/);
+  assert.equal(x.claim(), undefined);
   assert.equal(x.s.effects.length, 3);
 });
 

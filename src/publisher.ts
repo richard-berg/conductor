@@ -184,7 +184,7 @@ export function description(t: Target) {
           : ""),
   };
 }
-export function assertPull(t: Target, p: Pull) {
+export function assertPull(t: Target, p: Pull, expectedAuthor?: string) {
   const repo = "richard-berg/" + t.project;
   const { title, body } = description(t);
   if (
@@ -195,7 +195,7 @@ export function assertPull(t: Target, p: Pull) {
       ? p.user.login !== "richard-berg" ||
         p.user.id !== operator ||
         p.user.type !== "User"
-      : p.user.login !== author()) ||
+      : p.user.login !== (expectedAuthor ?? author())) ||
     p.head.repo.full_name !== repo ||
     p.base.repo.full_name !== repo ||
     p.base.ref !== branch(t.project) ||
@@ -355,6 +355,7 @@ export function inspectPublished(
   wait = (ms: number) => {
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
   },
+  expectedAuthor?: string,
 ) {
   let p = api<Pull>("pulls/" + t.pr);
   for (const ms of [500, 1000, 2000]) {
@@ -365,11 +366,11 @@ export function inspectPublished(
       p.head.sha !== previousHead
     )
       break;
-    assertPull({ ...t, head: previousHead }, p);
+    assertPull({ ...t, head: previousHead }, p, expectedAuthor);
     wait(ms);
     p = api<Pull>("pulls/" + t.pr);
   }
-  return inspectResponse(t, api, p);
+  return inspectResponse(t, api, p, undefined, expectedAuthor);
 }
 
 function inspectResponse(
@@ -377,6 +378,7 @@ function inspectResponse(
   api: Endpoint,
   p: Pull,
   previousBase?: string,
+  expectedAuthor?: string,
 ) {
   // While preparing an update, GitHub can report the previous base SHA
   // on a main-targeting PR. Require an independent current main read.
@@ -393,8 +395,8 @@ function inspectResponse(
         .sha !== t.base
     )
       throw Error("Main advanced during reconciliation");
-    assertPull({ ...t, base: p.base.sha }, p);
-  } else assertPull(t, p);
+    assertPull({ ...t, base: p.base.sha }, p, expectedAuthor);
+  } else assertPull(t, p, expectedAuthor);
   const commit = api<{ tree: { sha: string } }>("git/commits/" + t.head);
   if (
     !t.tree ||

@@ -10,7 +10,7 @@ import {
   target,
   validatePatch,
 } from "./delivery.ts";
-import { operator, type publisherApp } from "./identity.ts";
+import { author, operator, type publisherApp } from "./identity.ts";
 import { checkIntent } from "./inflight.ts";
 import {
   pullConflict,
@@ -192,20 +192,32 @@ export function advanceDirectedDraft(q: Queue, id: string, host: DraftHost) {
     throw Error("Saved candidate changed");
   const change = validatePatch(t, patch, host.reviewContext, host.repo);
   if (change.tree !== tree) throw Error("Reconstructed tree changed");
-  if (!host.publisherApp() || host.api<{ id: number }>("user").id !== operator)
+  const app = host.publisherApp();
+  if (!app || host.api<{ id: number }>("user").id !== operator)
     throw Error("GitHub identity mismatch");
   host.guards(project);
-  const issue = host.detail(project, reference);
-  const fresh = assignment(issue, t.base, !!t.brief!.tables);
-  if (fresh.id !== id || fresh.brief!.hash !== receipt.requirements)
-    throw Error("Directed issue changed");
   const dest = { ...target(q, t, f), copy, reference, draft: true };
+  const checkIssue = (confirmed?: Pull) => {
+    const issue = host.detail(project, reference);
+    const fresh = assignment(issue, t.base, !!t.brief!.tables);
+    if (fresh.id !== id || fresh.brief!.hash !== receipt.requirements)
+      throw Error("Directed issue changed");
+    const others = host
+      .openPulls(project)
+      .filter(
+        (p) =>
+          !confirmed ||
+          p.number !== confirmed.number ||
+          p.headRefName !== confirmed.head.ref,
+      );
+    if (dest.issue || pullConflict(issue, others))
+      throw Error("Competing issue link or PR");
+    if (host.trustedTip(project) !== t.base) throw Error("Main advanced");
+  };
   const headKey = "directed-head:" + id;
   let pr: number;
   if (f.stage === "draft") {
-    if (pullConflict(issue, host.openPulls(project)) || dest.issue)
-      throw Error("Competing issue link or PR");
-    if (host.trustedTip(project) !== t.base) throw Error("Main advanced");
+    checkIssue();
     q.tx(() => stage(q, check("draft"), "publishing"));
     const api: Endpoint = (path, method, body) => {
       check("publishing");
@@ -230,9 +242,11 @@ export function advanceDirectedDraft(q: Queue, id: string, host: DraftHost) {
     { ...dest, head, tree, pr },
     host.api,
     null,
+    undefined,
+    author(app),
   );
   if (conflicting(confirmed)) throw Error("Draft conflicts with main");
-  if (host.trustedTip(project) !== t.base) throw Error("Main advanced");
+  checkIssue(confirmed);
   q.tx(() => {
     const live = check("publishing");
     save(q, "publication:" + id, JSON.stringify(copy));

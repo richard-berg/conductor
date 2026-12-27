@@ -24,8 +24,7 @@ export function publisherApp(): Installation | undefined {
     throw Error("Invalid publisher settings");
   return a;
 }
-export function author() {
-  const app = publisherApp();
+export function author(app = publisherApp()) {
   return app ? app.slug + "[bot]" : "richard-berg";
 }
 export function publisherEnvironment(project: Project, issuesOnly = false) {
