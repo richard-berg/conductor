@@ -56,7 +56,8 @@ export function previewDirectedRepair(
   const { repository, issue, base } = source;
   if (repository !== spec(pilotProject).repository)
     throw Error("Wrong pilot repository");
-  const expected = assignment(issue, base);
+  const grant = JSON.parse(control(q, pilotKey(issue.number)) ?? "{}");
+  const expected = assignment(issue, base, grant.source === "operator-tables");
   const rows = q.db
     .prepare(
       `SELECT j.task,j.id,d.root FROM jobs j

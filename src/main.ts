@@ -3,7 +3,7 @@ import { entry as integrationEntry } from "./integration.ts";
 import { results as retestResults } from "./retest.ts";
 import { recoverTargets, blocked, effort, authority } from "./main-repair.ts";
 import { mainReport } from "./watch-main.ts";
-import { requestPilot, scanPilots } from "./pilot.ts";
+import { pilotSource, requestPilot, scanPilots } from "./pilot.ts";
 import { buildImage } from "../adapters/images.ts";
 import { summary } from "./report.ts";
 import { projectCheck, onboard } from "./onboarding.ts";
@@ -478,16 +478,10 @@ async function main() {
     return;
   }
   if (command === "pilot") {
-    const scheduled = process.argv[4] === "--scheduled";
-    if (
-      !arg ||
-      !/^[1-9]\d*$/.test(arg) ||
-      process.argv.length !== (scheduled ? 5 : 4)
-    )
-      throw Error("Use pilot ISSUE [--scheduled]");
+    if (!arg || !/^[1-9]\d*$/.test(arg)) throw Error("Expected issue number");
     console.log(
       JSON.stringify(
-        requestPilot(db, Number(arg), scheduled ? "schedule" : "operator"),
+        requestPilot(db, Number(arg), pilotSource(process.argv.slice(4))),
       ),
     );
     return;

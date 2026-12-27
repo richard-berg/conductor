@@ -480,8 +480,13 @@ operator issue and verified main are required. The host pins the body and
 base. Changes require reassessment. A label or board placement alone
 cannot commission work.
 
-The only exports are `src/dashboard.html`, `src/dashboard-help.js` and a
-new `test/dashboard-issue-N.test.ts` for issue N. Keep access controls and
+By default the host exports only `src/dashboard.html`, `src/dashboard-help.js`
+and a new `test/dashboard-issue-N.test.ts` for issue N. For a table change
+the operator can run `node src/main.ts pilot N --tables` on first assignment.
+This also permits edits to `src/issues.js`, `src/table-tools.js` and the
+existing `test/dashboard-issue-7.test.ts`. Only the new issue test can be
+created. Comments, schedules and retries cannot expand the grant.
+Keep access controls and
 live operations outside this scope. The supervisor verifies the candidate
 offline and schedules architecture, security and final review. Inspect
 the exact reviewed digest, run browser checks separately and keep the

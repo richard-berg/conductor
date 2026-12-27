@@ -240,7 +240,9 @@ export function jobPrompt(t: Task, cwd: string, context: string) {
         : t.project === "conductor"
           ? "Use only worker linux_shell in offline Linux /source. Edit only " +
             t.paths.join(", ") +
-            ". Create the listed test. Run the targeted regression before and after the fix and run node node_modules/typescript/bin/tsc --noEmit and node --test 'test/*.test.ts'. Return empty edits. The host exports only the approved paths."
+            ". Create only " +
+            t.create!.join(", ") +
+            ". Preserve existing tests. Run the targeted regression before and after the fix and run node node_modules/typescript/bin/tsc --noEmit and node --test 'test/*.test.ts'. Return empty edits. The host exports only the approved paths."
           : historicalPrompt(t)
       : t.planning ||
           t.specialist ||
