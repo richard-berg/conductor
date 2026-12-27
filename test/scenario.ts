@@ -1,3 +1,5 @@
+import { dispatch } from "../src/dispatch.ts";
+import type { Lane, Meter } from "../src/policy.ts";
 import type { TestContext } from "node:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -56,6 +58,52 @@ export function scenario(t: TestContext) {
     effect(kind: string, value: unknown) {
       record("!" + kind);
       effects.push({ kind, at: now, value: structuredClone(value) });
+    },
+    async workers(
+      limit: number,
+      imageReady: Parameters<typeof dispatch>[1]["imageReady"] = () => true,
+    ) {
+      const meter = (lane: Lane): Meter => ({
+        owner: lane,
+        at: now,
+        windows: [
+          {
+            windowDurationMins: 10080,
+            usedPercent: 5,
+            resetsAt: Math.floor(now / 1000) + 157 * 3600,
+          },
+        ],
+      });
+      for (const lane of ["premium-1", "premium-2"] as const) {
+        if (!q.routes()?.includes(lane)) q.connect(lane, meter(lane), now);
+      }
+      return dispatch(q, {
+        clock: () => now,
+        deadline: now + 60000,
+        limit,
+        stopped: () => false,
+        imageReady,
+        read: async (lane) => meter(lane),
+        execute: async (task, lane, before) => {
+          this.effect("worker", { id: task.id, lane, base: task.base });
+          const status = this.take<"held" | "complete">(task.id);
+          if (status !== "held" && status !== "complete")
+            throw Error("Expected scripted worker outcome");
+          // Let dispatch claim other eligible work before finishing this turn.
+          await Promise.resolve();
+          q.finish(
+            task,
+            lane,
+            status,
+            "synthetic worker",
+            1,
+            before,
+            meter(lane),
+            now,
+          );
+          return task.id + " " + status;
+        },
+      });
     },
     repo() {
       const cwd = mkdtempSync(join(root, "git-"));

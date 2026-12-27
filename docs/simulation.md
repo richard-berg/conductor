@@ -21,3 +21,16 @@ and Linux checks discover every top-level `test/*.test.ts`.
   Never import the CLI or use a real publisher, credentials, workers,
   installed state or sleeps. The last 32 steps appear in test diagnostics.
   Actual GitHub rule enforcement still needs an authorized canary.
+
+Use `s.reply(jobId, "held")` or `s.reply(jobId, "complete")` and
+`await s.workers(limit)` for scripted worker outcomes on two synthetic
+profiles. This runs dispatch, scheduling, capacity, reservation and finish
+against the scenario database. Pass an image-readiness predicate as the
+second argument to simulate an unavailable prerequisite. Inspect the
+worker effects for the selected lane, job and base. See scenario.test.ts
+for the pre-publication recovery and duplicate pilot events.
+
+Other examples include pilot.test.ts (#7 interrupted by #28 and #29),
+harness.test.ts (Cantori #46), integration.test.ts and main-health.test.ts
+(Honest Onions #600 and #624), retest.test.ts (#636), replacement.test.ts
+(Tactus #71) and prerequisites.test.ts (#122 and #150).
