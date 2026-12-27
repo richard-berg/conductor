@@ -9,6 +9,7 @@ import { github, type Endpoint, type Check } from "./publisher.ts";
 export type RetestPolicy = { operatorUpdates: boolean; managed: boolean };
 type Repo = { id: number; full_name: string };
 type Pull = {
+  changed_files: number;
   number: number;
   state: string;
   draft: boolean;
@@ -177,8 +178,8 @@ export function retest(
         !signal ||
         run.jobs[incident.job] !== "failure" ||
         JSON.stringify([incident.job, signal]) !== incident.key ||
-        Object.entries(run.jobs).some(
-          ([name, result]) => name !== incident.job && result === "failure",
+        spec(project).checks.some(
+          (name) => name !== incident.job && run.jobs[name] !== "success",
         )
       )
         continue;
@@ -187,6 +188,7 @@ export function retest(
       .prepare("SELECT * FROM deliveries WHERE project=? AND pr=?")
       .get(project, pr);
     if (!d && p.user.id !== operator) continue;
+    if (d && d.head !== head && !pending) continue;
     if (pending && original !== head) {
       const commit = api<{ parents: { sha: string }[] }>("git/commits/" + head);
       if (
@@ -204,7 +206,14 @@ export function retest(
         save("pending");
         continue;
       }
-      if (fresh.conclusion === "success" && counted(api, project, head))
+      if (
+        fresh.conclusion === "success" &&
+        counted(api, project, head) &&
+        api<{ sha: string }>("commits/" + encodeURIComponent(t.branch)).sha ===
+          tip &&
+        health(q, t)?.status === "green" &&
+        health(q, t)?.tip === tip
+      )
         save("verified");
       else save("Inspect fresh PR checks", true);
       continue;
@@ -297,6 +306,31 @@ export function retest(
       live.user.id !== operator ||
       live.head.ref === t.branch ||
       live.head.ref.startsWith("conductor/")
+    )
+      continue;
+    // Updating an operator branch triggers automation. Require a complete
+    // diff and keep workflow or local action changes under manual control.
+    const files = api<{ filename: string; previous_filename?: string }[]>(
+      "pulls/" + pr + "/files?per_page=100",
+    );
+    if (
+      !files.length ||
+      files.length !== live.changed_files ||
+      files.some((f) =>
+        [f.filename, f.previous_filename ?? ""].some((name) =>
+          /^\.github\/(?:workflows|actions)\//i.test(name),
+        ),
+      )
+    ) {
+      save(
+        "Check workflow changes or incomplete file inventory manually",
+        true,
+      );
+      continue;
+    }
+    if (
+      api<{ sha: string }>("commits/" + encodeURIComponent(t.branch)).sha !==
+      tip
     )
       continue;
     const claimed = q.tx(

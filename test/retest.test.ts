@@ -43,8 +43,9 @@ test("retest inherited #636 and managed CI only, once after restart", (t) => {
       ],
       s.now,
     );
-  const pulls = Array.from({ length: 6 }, (_, i) => ({
+  const pulls = Array.from({ length: 7 }, (_, i) => ({
     number: 636 + i,
+    changed_files: 1,
     user: { id: operator },
     draft: false,
     state: "open",
@@ -95,6 +96,14 @@ test("retest inherited #636 and managed CI only, once after restart", (t) => {
       throw Error("lost response");
     }
     if (path.startsWith("pulls?")) return pulls as T;
+    if (path.includes("/files?"))
+      return [
+        {
+          filename: path.includes("/642/")
+            ? ".github/workflows/ci.yml"
+            : "src/example.ts",
+        },
+      ] as T;
     if (path.startsWith("pulls/"))
       return pulls[Number(path.split("/")[1]) - 636] as T;
     if (path.startsWith("actions/workflows"))
@@ -114,7 +123,9 @@ test("retest inherited #636 and managed CI only, once after restart", (t) => {
     }
     if (path.includes("annotations"))
       return [
-        Number(path.split("/")[1]) >= 500 ? { ...note, start_line: 69 } : note,
+        Math.floor(Number(path.split("/")[1]) / 100) === 5
+          ? { ...note, start_line: 69 }
+          : note,
       ] as T;
     if (path === "commits/main") return { sha: tip } as T;
     if (path === "git/commits/" + updated)
@@ -177,6 +188,11 @@ test("retest inherited #636 and managed CI only, once after restart", (t) => {
   runs.unshift(fresh(0, updated));
   poll();
   assert.equal(s.effects.length, 1);
+  assert.ok(
+    results(s.q, project).some(
+      (r) => r.pr === 642 && String(r.status).includes("workflow"),
+    ),
+  );
   assert.equal(
     results(s.q, project).filter((r) => r.status === "verified").length,
     2,
