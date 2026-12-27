@@ -42,6 +42,7 @@ function project(
 ) {
   const { target, stage, jobs, restrictions } = input;
   const retired =
+    input.observedClosed ||
     ["closed", "merged", "superseded"].includes(stage) ||
     restrictions.includes("superseded");
   const active = jobs.filter((j) =>
@@ -88,7 +89,11 @@ function project(
   const uncertain =
     restrictions.some((r) =>
       ["ambiguous", "integration pending", "unknown integration"].includes(r),
-    ) || ["publishing", "merging", "sync"].includes(stage);
+    ) ||
+    ["publishing", "merging", "sync"].includes(stage) ||
+    (stage === "held" &&
+      input.pull?.state === "closed" &&
+      !input.observedClosed);
   if (uncertain)
     block(
       "reconcile",
@@ -99,7 +104,9 @@ function project(
     block(
       "retired",
       "supervisor",
-      "Inspect history only. This attempt has ended.",
+      input.observedClosed
+        ? "The last verified PR observation was closed. Inspect history only."
+        : "Inspect history only. This attempt has ended.",
     );
   else {
     if (context.paused)
@@ -118,7 +125,9 @@ function project(
           block(
             rule,
             "operator",
-            "Resolve the explicit veto independently of any product answer.",
+            input.reviewerBlocked
+              ? "Inspect the blocked review. Preserve the veto until independently resolved."
+              : "Resolve the explicit veto independently of any product answer.",
           );
           break;
         case "review-hold":
@@ -152,6 +161,7 @@ function project(
           );
           break;
         case "export-mismatch":
+        case "incomplete-delivery":
         case "invalid-assignment":
           block(
             rule,
@@ -222,11 +232,13 @@ function project(
       block(
         "verification",
         "engineering",
-        "Investigate failed verification on the saved revision.",
+        input.replaySource
+          ? "Investigate failed replay verification. Compare the saved bytes with the prior draft before any retry."
+          : "Investigate failed verification on the saved revision.",
         ["review", ...delivery],
       );
     for (const job of jobs) {
-      if (job.status === "held" && job.specialist)
+      if (job.status === "held" && job.specialist && !job.reportedBlocker)
         block(
           "specialist:" + job.id,
           "engineering",
@@ -243,6 +255,19 @@ function project(
         "engineering",
         "Resolve independent findings on this revision.",
         delivery,
+      );
+    if (
+      input.workerBlocked &&
+      !questions.length &&
+      !input.recovery &&
+      !input.unresolvedFindings &&
+      !input.imageWait
+    )
+      block(
+        "unclassified-worker-hold",
+        "supervisor",
+        "Inspect the worker report and current requirements. The hold alone cannot establish a product answer.",
+        ["edit", ...delivery],
       );
     if (
       input.pull &&
@@ -284,7 +309,9 @@ function project(
       block(
         "approval",
         "operator",
-        "Review the exact draft revision before readiness.",
+        target.pr && input.candidate.recorded
+          ? "Review the exact draft revision before readiness."
+          : "Readiness requires approval on an identified draft revision.",
         ["ready", "merge"],
       );
     if (input.feedback)
@@ -307,7 +334,7 @@ function project(
       block(
         "candidate",
         "engineering",
-        "Establish a complete candidate and its evidence.",
+        "Check whether complete candidate evidence exists.",
         ["verify", "review", ...delivery],
       );
     if (target.pr && !input.candidate.recorded)
@@ -319,11 +346,21 @@ function project(
   const operations = assess(input, blockers);
   const needsDecision =
     !retired && questions.some((q) => q.state === "pending");
+  const questionStatus = retired
+    ? "retired"
+    : needsDecision
+      ? "pending"
+      : questions.some((q) => q.state === "scope changed")
+        ? "scope changed"
+        : questions.length
+          ? "resolved"
+          : "unrecorded";
   const next = recommend(blockers, operations);
   return {
     version: 1 as const,
     next,
     needsDecision,
+    questionStatus,
     scheduled,
     retired,
     context,
@@ -366,8 +403,8 @@ function assess(input: Evidence, blockers: Blocker[]) {
       stage !== "held" ||
       target.pr ||
       input.candidate.patch ||
-      input.candidate.head ||
-      input.candidate.tree
+      target.deliveryHead ||
+      target.deliveryTree
     )
       reasons.push("ineligible recovery target");
     if (input.recovery.state !== "pending")
@@ -401,7 +438,11 @@ function recommend(blockers: Blocker[], operations: Assessment[]) {
     ) ??
     blockers.find((b) => b.id.startsWith("question:")) ??
     blockers.find((b) => b.id === "in-flight") ??
+    blockers.find((b) => b.id === "feedback") ??
     (assessment && { owner: "supervisor", resolution: assessment.next }) ??
+    blockers.find(
+      (b) => b.id === "unclassified-worker-hold" || b.id.startsWith("scope:"),
+    ) ??
     blockers.find((b) =>
       ["engineering", "image maintainer"].includes(b.owner),
     ) ??

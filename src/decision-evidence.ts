@@ -23,6 +23,22 @@ type Delivery = {
   attempt: number;
 };
 
+// Older unpublished repairs have no revision row. Match the exact host
+// reservation and both build records, never a title or a job-name prefix.
+export function previousAttempt(q: Queue, id: string) {
+  return !!q.db
+    .prepare(
+      `SELECT 1 FROM jobs j JOIN jobs n ON n.project=j.project
+    AND n.rowid>j.rowid AND json_extract(n.task,'$.kind')='build'
+    AND coalesce(json_extract(n.task,'$.issue'),json_extract(n.task,'$.brief.issue'))
+        IS coalesce(json_extract(j.task,'$.issue'),json_extract(j.task,'$.brief.issue'))
+    JOIN events e ON (e.job=n.id AND e.detail='Bounded repair of '||j.id)
+      OR (e.job=j.id AND e.detail='Infrastructure retry '||n.id||' reserved without another repair')
+    WHERE j.id=? LIMIT 1`,
+    )
+    .get(id);
+}
+
 // requestReplacement permits reassessing one receipt under its original
 // limits. Only replaceBoard can prove that the plan and saved bytes match.
 function recovery(q: Queue, t: Task, now: number) {
@@ -81,7 +97,8 @@ export function evidence(q: Queue, root: string, now: number) {
         .prepare(
           "SELECT 1 FROM deliveries WHERE job=? UNION SELECT 1 FROM revisions WHERE job=?",
         )
-        .get(root, root))
+        .get(root, root)) ||
+    (!d && previousAttempt(q, root))
   )
     return;
   let valid = true;
@@ -116,6 +133,10 @@ export function evidence(q: Queue, root: string, now: number) {
     attempt: id,
     issue,
     pr: d?.pr ?? null,
+    // Keep the observation version sensitive to movement even when it
+    // cannot be attributed to this attempt.
+    deliveryHead: d?.head ?? null,
+    deliveryTree: d?.tree ?? null,
     requirements,
     scope,
     paths: t.paths,
@@ -123,6 +144,8 @@ export function evidence(q: Queue, root: string, now: number) {
   const has = (key: string) =>
     !!q.db.prepare("SELECT 1 FROM controls WHERE name=?").get(key);
   const restrictions = recoveryRestrictions(q.db, project, root, id);
+  if (d && !d.pr && (d.head || d.tree))
+    restrictions.push("incomplete-delivery");
   if (!valid) restrictions.push("invalid-assignment");
   if (q.paused(project)) restrictions.push("project-pause");
   if (q.maintenanceHold(t) || !discoveryAllowed(project, t.work))
@@ -136,7 +159,11 @@ export function evidence(q: Queue, root: string, now: number) {
     restrictions.push("diagnostic");
   if (has("ci-stop:" + id)) restrictions.push("ci-stop");
   if (
-    [root, id].some((job) => control(q, "review-hold:" + job) === "veto") &&
+    [root, id].some((job) =>
+      ["veto", "Explicit reviewer veto"].includes(
+        control(q, "review-hold:" + job) ?? "",
+      ),
+    ) &&
     !restrictions.includes("veto")
   )
     restrictions.push("veto");
@@ -144,10 +171,21 @@ export function evidence(q: Queue, root: string, now: number) {
   const jobs = q.db
     .prepare(
       `SELECT id,status,ended,json_extract(task,'$.specialist') AS specialist,
-    json_extract(task,'$.kind') AS kind, reason='Independent test failed. Inspect challenge.log' AS failedTest
+    json_extract(task,'$.kind') AS kind, reason='Independent test failed. Inspect challenge.log' AS failedTest,
+    reason='Worker reported a blocker. See result.md' AS reportedBlocker
     FROM jobs WHERE project=? AND (id=? OR json_extract(task,'$.subject')=? OR json_extract(task,'$.parent')=?) ORDER BY id`,
     )
     .all(project, id, id, id);
+  // Legacy reviewer blocks predate review-hold. Preserve the restriction
+  // without interpreting the body or treating a blocked writer as a veto.
+  const reviewerBlocked = jobs.some(
+    (j) =>
+      j.status === "held" &&
+      j.reportedBlocker &&
+      (j.kind === "review" || (j.kind === "audit" && j.specialist)),
+  );
+  if (reviewerBlocked && !restrictions.includes("veto"))
+    restrictions.push("veto");
   const findings = q.db
     .prepare(
       "SELECT job,role,decision FROM panel_results WHERE subject=? ORDER BY job",
@@ -172,17 +210,55 @@ export function evidence(q: Queue, root: string, now: number) {
     q.db
       .prepare("SELECT state,checked,verified FROM pull_status WHERE job=?")
       .get(id) ?? null;
-  const recorded = !!(
+  const revision =
     d?.head &&
     d.tree &&
     d.pr &&
     [d.head, d.tree].every((v) => /^[0-9a-f]{40}$/.test(v)) &&
     q.db
       .prepare(
-        "SELECT 1 FROM revisions WHERE root=? AND job=? AND base=? AND head=? AND tree=? AND pr=?",
+        `SELECT v.job,v.base,v.created FROM revisions v JOIN jobs j ON j.id=v.job
+         WHERE v.root=? AND v.head=? AND v.tree=? AND v.pr=? AND j.project=?
+         AND v.base=json_extract(j.task,'$.base')`,
       )
-      .get(root, id, base, d.head, d.tree, d.pr)
+      .get(root, d.head, d.tree, d.pr, project);
+  const recorded = !!revision && revision.job === id && revision.base === base;
+  const observedClosed = !!(
+    recorded &&
+    revision &&
+    d?.stage === "held" &&
+    pull?.state === "closed" &&
+    typeof pull.checked === "number" &&
+    pull.checked > 0 &&
+    pull.checked <= now &&
+    pull.checked === pull.verified &&
+    typeof revision.created === "number" &&
+    pull.checked >= Math.max(d.updated, revision.created)
   );
+  // A failed refresh retains the original published head in deliveries.
+  // Do not pair that head with the new attempt's base or grant approval.
+  const replay =
+    revision &&
+    !recorded &&
+    d?.stage === "held" &&
+    !d.digest &&
+    q.db
+      .prepare(
+        "SELECT digest FROM integrations WHERE job=? AND previous=? AND mode='replay'",
+      )
+      .get(id, revision.job!);
+  const replaySource =
+    replay &&
+    typeof replay.digest === "string" &&
+    /^[0-9a-f]{64}$/.test(replay.digest)
+      ? {
+          attempt: revision.job,
+          base: revision.base,
+          head: d?.head,
+          tree: d?.tree,
+          patch: replay.digest,
+        }
+      : null;
   let exported: string | null = null;
   if (has("export:" + id)) {
     try {
@@ -201,8 +277,8 @@ export function evidence(q: Queue, root: string, now: number) {
   }
   const candidate = {
     base,
-    head: d?.head ?? null,
-    tree: d?.tree ?? null,
+    head: recorded ? target.deliveryHead : null,
+    tree: recorded ? target.deliveryTree : null,
     patch: d?.digest && /^[0-9a-f]{64}$/.test(d.digest) ? d.digest : exported,
     exported,
     recorded,
@@ -240,6 +316,12 @@ export function evidence(q: Queue, root: string, now: number) {
   return {
     target,
     candidate,
+    replaySource,
+    observedClosed,
+    reviewerBlocked,
+    workerBlocked:
+      row.status === "held" &&
+      row.reason === "Worker reported a blocker. See result.md",
     policy,
     risk: risk(t),
     specialists: panel(t),

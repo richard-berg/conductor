@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { root, data, stopFile } from "./host.ts";
 import { projects } from "./registry.ts";
 import { decision } from "./decision.ts";
+import { previousAttempt } from "./decision-evidence.ts";
 import type { Queue } from "./state.ts";
 
 function select(q: Queue, selector: string) {
@@ -14,8 +15,8 @@ function select(q: Queue, selector: string) {
   const [, project, kind, number] = match;
   const sql =
     kind === "pull"
-      ? "SELECT root FROM deliveries WHERE project=? AND pr=?"
-      : `SELECT coalesce(d.root,j.id) root FROM jobs j
+      ? "SELECT root,job FROM deliveries WHERE project=? AND pr=?"
+      : `SELECT coalesce(d.root,j.id) root,d.job FROM jobs j
      LEFT JOIN deliveries d ON d.job=j.id AND d.project=j.project
      WHERE j.project=? AND json_extract(j.task,'$.kind')='build'
      AND coalesce(json_extract(j.task,'$.issue'),json_extract(j.task,'$.brief.issue'))=?
@@ -26,6 +27,7 @@ function select(q: Queue, selector: string) {
   return q.db
     .prepare(sql + " ORDER BY root")
     .all(project!, Number(number))
+    .filter((r) => r.job !== null || !previousAttempt(q, String(r.root)))
     .map((r) => String(r.root));
 }
 

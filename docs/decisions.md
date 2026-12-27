@@ -19,15 +19,20 @@ ownership from a title or select the newest job.
 - `revision` hashes the local observation including version, release,
   policy, requirements, target, gates and private history. It is a
   freshness check for recording a decision. Never use it as a grant.
-- `needsDecision` counts only pending product questions. Inspect
-  `blockers` for independent vetoes, engineering work and delivery gates.
-  A closed assignment keeps history. Uncertain writes still need reconciliation.
+- `needsDecision` indicates a pending product question. A `questionStatus`
+  of `unrecorded` means the journal cannot establish an answer. Inspect
+  `blockers` for independent reviewer vetoes, engineering work and delivery
+  gates. A verified closure on the recorded revision can retire the displayed
+  actions while the stored stage remains held. Uncertain writes still need
+  reconciliation.
 - `operations` explains each restriction. Inspection is allowed. An
   eligible bounded recovery receipt can permit the supervisor to reassess
   that receipt. The actual replacement still requires all live checks.
   Unknown execution authority never permits dispatch. `scheduled` reflects
   recorded job and delivery phases. A due receipt is separate.
-- `candidate` describes recorded hashes. The endpoint runs no Git, GitHub,
+- `candidate` describes hashes bound to the current attempt. A failed
+  replay can retain a separate `replaySource` for the earlier draft.
+  The endpoint runs no Git, GitHub,
   image or verifier checks. `approval` describes a recorded exact readiness
   approval. Merge permissions and manual requirements remain separate.
 - Treat the response as private. `receipts` reports accepted historical
@@ -61,5 +66,5 @@ question count. Empty or inconsistent history returns null.
    enabling execution controls. Extend outcome reporting to admission,
    recovery, reopening and verified completion.
 
-Run `node --test test/decision.test.ts test/review-history.test.ts` for
+Run `node --test test/decision*.test.ts test/review-history.test.ts` for
 the synthetic replays, private dashboard and CLI checks.
