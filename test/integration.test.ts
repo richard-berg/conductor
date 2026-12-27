@@ -18,7 +18,6 @@ test("an acknowledged squash outside the target stays reserved until ancestry is
 
 test("lost squash reply survives interrupted reconciliation and a stale open PR after restart", async (t) => {
   const s = scenario(t);
-  t.mock.method(Date, "now", () => s.now);
   const { p, api, project, send, fixed, landed, advance } = managedCandidate(s);
   const pull = "pulls/" + p.number;
   const read: Endpoint = <T>(path: string, method?: string) => {

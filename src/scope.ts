@@ -1,4 +1,5 @@
 import { productSensitive } from "../adapters/review.ts";
+import { journal, migrationSQL } from "../adapters/migrations.ts";
 import { autonomy, maintenance, spec, type Project } from "./registry.ts";
 import type { Task } from "./policy.ts";
 
@@ -121,19 +122,47 @@ export function bindFiles(t: Task, edits: unknown, tree: string): Task {
     return e.path as string;
   });
   validateFiles(paths);
+  const tactus = t.project === "tactus";
   const entries = new Map<string, string>();
   for (const line of tree.split("\0")) {
     const path = line.split("\t")[1];
-    if (path) entries.set(path.toLowerCase(), line);
+    if (path) {
+      const key = path.toLowerCase();
+      if (
+        tactus &&
+        key === journal &&
+        entries.has(key) &&
+        paths.includes(journal)
+      )
+        throw Error("Ambiguous pinned migration journal");
+      entries.set(key, line);
+    }
   }
   const create: string[] = [];
   for (const p of paths) {
     const line = entries.get(p.toLowerCase());
-    if (!line) create.push(p);
+    if (line === undefined) create.push(p);
     else if (!line.startsWith("100644 blob ") || !line.endsWith("\t" + p))
       throw Error("Expected pinned regular file");
-    if (!create.includes(p) && /(^|\/)migrations?\//i.test(p))
+    if (tactus && p.toLowerCase() === journal) {
+      // Provisional only. The host checks the append against the base blob
+      // once it has the exported bytes, independently of the worker report.
+      if (
+        p !== journal ||
+        !line ||
+        !/^100644 blob [0-9a-f]{40}\t/.test(line) ||
+        !paths.some(migrationSQL)
+      )
+        throw Error("Expected the pinned Tactus journal and new SQL files");
+    } else if (line && /(^|\/)migrations?\//i.test(p))
       throw Error("Landed migrations are immutable");
   }
+  if (
+    tactus &&
+    entries.has(journal) &&
+    paths.some(migrationSQL) &&
+    !paths.includes(journal)
+  )
+    throw Error("Missing Tactus migration journal append");
   return { ...t, paths, create };
 }

@@ -1,3 +1,4 @@
+import { requireClear } from "./denials.ts";
 import { queueProblem, type QueueRule } from "./queue-policy.ts";
 import { route, type Route, nativeState, enqueue } from "./native-queue.ts";
 import { activity, operator, untracked } from "./discussion.ts";
@@ -91,14 +92,23 @@ export function mergeFeedback(q: Queue, root: string, head: string) {
     )
     .get("feedback:" + root, head, root, operator);
 }
+// A regression can arrive during preflight. Leave the delivery in CI so
+// verified recovery can resume it through all the normal gates.
+export class TargetHold extends Error {}
+function checkTarget(q: Queue, project: string, root: string) {
+  if (blocked(q, project, root))
+    throw new TargetHold("Target integration held");
+}
 function reserve(q: Queue, e: Entry, allowed: () => boolean) {
   q.tx(() => {
-    assertReviewAllowed(q,e);
+    requireClear(q, e.project, e.root, "merge");
+    assertReviewAllowed(q, e);
     if (mergeFeedback(q, e.root, e.head))
       throw Error("Inspect outstanding PR feedback before integration");
+    const permitted = allowed();
+    checkTarget(q, e.project, e.root);
     if (
-      !allowed() ||
-      blocked(q, e.project, e.root) ||
+      !permitted ||
       q.paused(e.project) ||
       entry(q, e.project) ||
       !q.db
@@ -182,10 +192,11 @@ export function integrate(
   now: number,
   policy: Route = route(t.project),
 ) {
+  requireClear(q, t.project, t.root, "merge");
   const target = targetFor(t.project);
+  checkTarget(q, t.project, t.root);
   if (
     !target ||
-    blocked(q, t.project, t.root) ||
     !t.head ||
     !t.pr ||
     !t.tree ||
@@ -208,7 +219,7 @@ export function integrate(
     digest,
     at: now,
   };
-  assertReviewAllowed(q,e);
+  assertReviewAllowed(q, e);
   const p = api<Remote>("pulls/" + e.pr);
   same(e, p);
   verifyCandidate(e, api);
@@ -287,7 +298,7 @@ export function reconcileEntry(q: Queue, project: string, api: Endpoint) {
     if (node.mergeQueueEntry) {
       const status = node.mergeQueueEntry.state;
       const hold = blocked(q, e.project, e.root);
-      if (hold || status === "UNMERGEABLE") {
+      if (status === "UNMERGEABLE") {
         q.tx(() => {
           if (
             q.db
@@ -296,9 +307,21 @@ export function reconcileEntry(q: Queue, project: string, api: Endpoint) {
           )
             q.notice(
               e.job,
-              hold
-                ? "Target incident during native wait. Operator should inspect in-flight entry"
-                : "Combined candidate failing or conflicting. Inspect queue checks",
+              "Combined candidate failing or conflicting. Inspect queue checks",
+            );
+        });
+      } else if (hold) {
+        // The incident already alerts the operator. Keep the reservation
+        // until GitHub confirms integration or removal.
+        q.tx(() => {
+          if (
+            q.db
+              .prepare("INSERT OR IGNORE INTO controls VALUES(?,?)")
+              .run("native-hold:" + e.job, status).changes
+          )
+            q.event(
+              e.job,
+              "Target incident during native wait. Inspect in-flight entry",
             );
         });
       }

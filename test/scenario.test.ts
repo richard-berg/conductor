@@ -36,6 +36,8 @@ test("two project dispatches and Honest Onions #637 pre-publication recovery", a
   s.reply(job.id, "held");
   s.reply(audit.id, "complete");
   await s.workers(2);
+  const firstFinish = s.trace.findIndex((line) => line.includes(" finish "));
+  assert.ok(firstFinish > s.trace.lastIndexOf("0 !worker"));
   assert.equal(
     new Set(s.effects.map((e) => (e.value as { lane: string }).lane)).size,
     2,
@@ -446,4 +448,25 @@ test("New work CLI can cancel a reopened pending Start", async (t) => {
   assert.equal(workReceipt(s.q, starting.id)?.state, "cancelled");
   assert.equal(pendingWork(s.q), undefined);
   assert.equal(s.q.status().length, 0);
+});
+
+test("the scenario clock controls durable history across restarts", (t) => {
+  const s = scenario(t);
+  const start = s.now;
+  s.q.record("one", "running");
+  s.advance(125);
+  s.q.event("one", "verified");
+  s.restart();
+  s.advance(375);
+  s.q.notice("one", "review");
+  const last = (sql: string) => s.q.db.prepare(sql).get()?.at;
+  assert.equal(last("SELECT at FROM history WHERE job='one'"), start);
+  assert.equal(
+    last("SELECT time AS at FROM events WHERE detail='verified'"),
+    start + 125,
+  );
+  assert.equal(
+    last("SELECT time AS at FROM notices WHERE job='one'"),
+    start + 500,
+  );
 });

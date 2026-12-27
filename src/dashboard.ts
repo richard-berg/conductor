@@ -12,6 +12,7 @@ import { selectedRelease } from "./upgrade.ts";
 import { installed } from "./writer.ts";
 import { newWorkApi } from "./new-work-api.ts";
 import { readHandoffs } from "./operator-queue.ts";
+import { denialResponse } from "./denial-api.ts";
 import { decisionResponse } from "./decision-api.ts";
 import { inboxReader } from "./inbox.ts";
 import type { Context } from "./decision.ts";
@@ -478,6 +479,7 @@ export function dashboard(
           req.url === "/projects" ||
           req.url === "/new-work" ||
           req.url === "/inbox" ||
+          req.url === "/denials" ||
           req.url === "/activity" ||
           (requests && req.url === "/reverify"))
       ) {
@@ -486,15 +488,17 @@ export function dashboard(
           readFileSync(
             join(
               root,
-              req.url === "/inbox"
-                ? "src/inbox.html"
-                : req.url === "/new-work"
-                  ? "src/new-work.html"
-                : req.url === "/reverify"
-                  ? "src/reverify.html"
-                  : req.url === "/activity"
-                    ? "src/activity.html"
-                    : "src/dashboard.html",
+              req.url === "/denials"
+                ? "src/denials.html"
+                : req.url === "/inbox"
+                  ? "src/inbox.html"
+                  : req.url === "/new-work"
+                    ? "src/new-work.html"
+                    : req.url === "/reverify"
+                      ? "src/reverify.html"
+                      : req.url === "/activity"
+                        ? "src/activity.html"
+                        : "src/dashboard.html",
             ),
             "utf8",
           ).replaceAll("NONCE_VALUE", nonce),
@@ -553,13 +557,15 @@ export function dashboard(
       // checkout must not silently drop a stale owner, including on POST.
       let path = req.url ?? "";
       if (path === "/api/v1/new-work" || path.startsWith("/api/v1/new-work/")) {
-        const result=await newWorkApi(q,req,control,nonce,()=>installed?selected():undefined);
-        res.writeHead(result.status,{"Content-Type":"application/json"});
+        const result = await newWorkApi(q, req, control, nonce, () =>
+          installed ? selected() : undefined,
+        );
+        res.writeHead(result.status, { "Content-Type": "application/json" });
         res.end(JSON.stringify(result.body));
         return;
       }
       const qualified =
-        /^\/api\/v1\/(decisions|reverify)\/([a-z0-9-]{1,39})\/([a-z][a-z0-9-]{0,35})\/(issues|pull)\/([1-9]\d{0,8})$/.exec(
+        /^\/api\/v1\/(decisions|reverify|denials)\/([a-z0-9-]{1,39})\/([a-z][a-z0-9-]{0,35})\/(issues|pull)\/([1-9]\d{0,8})$/.exec(
           path,
         );
       if (qualified) {
@@ -571,6 +577,31 @@ export function dashboard(
         )
           return reject();
         path = "/api/v1/" + action + "/" + project + "/" + kind + "/" + number;
+      }
+      const denials = "/api/v1/denials/";
+      if (path.startsWith(denials)) {
+        const result = denialResponse(
+          q,
+          path.slice(denials.length),
+          req.method ?? "",
+          req.headers,
+          nonce,
+          "http://" + address,
+          () => {
+            const release = selected();
+            if (release)
+              return (
+                context() ?? {
+                  release,
+                  paused: existsSync(stopFile),
+                  delivery: existsSync(join(data, "delivery")),
+                }
+              );
+          },
+        );
+        res.writeHead(result.status, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(result.body));
+        return;
       }
       const reverify =
         /^\/api\/v1\/reverify\/([a-z][a-z0-9-]{0,35}\/issues\/[1-9]\d{0,8})$/.exec(
