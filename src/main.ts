@@ -4,7 +4,7 @@ import {
   processAssignments,
 } from "./assignment-execution.ts";
 import { taskBlocked } from "./assignment-gates.ts";
-import { measure, measureAsync, timer } from "./outcomes.ts";
+import { measure, measureAsync, measureModel, timer } from "./outcomes.ts";
 import { jobLimit } from "./risk.ts";
 import { configuredRoute } from "./native-queue.ts";
 import { entry as integrationEntry } from "./integration.ts";
@@ -242,10 +242,12 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
           .run("single:" + t.id, "yes");
       rememberBuild(db, t);
     }
-    if (!conflicts) refreshBrief(db, t);
-    if (!t.boardDigest) assertCurrent(t);
-    if (t.id.startsWith("main-fix-") && blocked(db, t.project, t.id))
-      throw Error("Recovery no longer authorized");
+    measure(db.db, t.id, "preflight", () => {
+      if (!conflicts) refreshBrief(db, t);
+      if (!t.boardDigest) assertCurrent(t);
+      if (t.id.startsWith("main-fix-") && blocked(db, t.project, t.id))
+        throw Error("Recovery no longer authorized");
+    });
     measure(db.db, t.id, "checkout", () => checkout(t));
     const provisioned =
       t.kind === "build" ? timer(db.db, t.id, "provisioning") : undefined;
@@ -278,10 +280,8 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
         .prepare("INSERT OR REPLACE INTO controls VALUES(?,?)")
         .run("effort:" + t.id, effort);
       try {
-        const startup = timer(db.db, t.id, "startup");
-        let execution: ReturnType<typeof timer> | undefined;
-        try {
-          tokens = await runCodex(
+        tokens = await measureModel(db.db, t.id, (started) =>
+          runCodex(
             t,
             work(t.id),
             reports(t.id),
@@ -289,31 +289,24 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
             db.home(lane),
             worker,
             effort,
-            () => {
-              startup(true);
-              execution = timer(db.db, t.id, "model");
-            },
-          );
-          execution?.(true);
-        } catch (error) {
-          if (execution) execution(false);
-          else startup(false);
-          throw error;
-        }
+            started,
+          ),
+        );
       } catch (e) {
         if (worker) captureBlocked(db, t, worker, e, conflicts);
         throw e;
       }
-      if (worker) {
-        if (t.work && !conflicts) {
-          const { edits } = JSON.parse(
-            readFileSync(join(reports(t.id), "answer.json"), "utf8"),
-          );
-          const bound = bindOutput(db, t, edits, treeAt(t.project, t.base));
-          Object.assign(t, bound);
-        }
-        exportWorker(t, work(t.id), worker, conflicts);
-      }
+      if (worker)
+        measure(db.db, t.id, "export", () => {
+          if (t.work && !conflicts) {
+            const { edits } = JSON.parse(
+              readFileSync(join(reports(t.id), "answer.json"), "utf8"),
+            );
+            const bound = bindOutput(db, t, edits, treeAt(t.project, t.base));
+            Object.assign(t, bound);
+          }
+          exportWorker(t, work(t.id), worker, conflicts);
+        });
     };
     if (t.kind === "build") {
       try {
@@ -337,10 +330,14 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
         db.event(t.id, "Unable to validate incidental findings");
       }
     }
-    after = await probe(db.home(lane));
-    if (!validReading(after, lane, Date.now()))
-      throw Error("Unexpected usage reading after job");
-    db.refresh(lane, after);
+    after = await measureAsync(db.db, t.id, "meter", async () => {
+      const reading = await probe(db.home(lane));
+      after = reading;
+      if (!validReading(reading, lane, Date.now()))
+        throw Error("Unexpected usage reading after job");
+      db.refresh(lane, reading);
+      return reading;
+    });
     if (t.kind === "build" || t.specialist === "challenge") {
       db.release(t, lane);
       phase = "verification";

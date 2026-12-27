@@ -24,6 +24,7 @@ import {
   capacityWait,
   installOutcomes,
   measureAsync,
+  observeExpiry,
   type Successor,
 } from "./outcomes.ts";
 import {
@@ -722,12 +723,14 @@ export class Queue {
   private holdInterrupted(now: number) {
     const stale = this.db
       .prepare(
-        "UPDATE jobs SET status='held',ended=?,reason='Interrupted. Inspect checkout before requeue.' WHERE status IN ('running','verifying') AND started<? AND NOT EXISTS (SELECT 1 FROM pulses WHERE pulses.id=jobs.id AND at>?) RETURNING task,lane",
+        "UPDATE jobs SET status='held',ended=?,reason='Interrupted. Inspect checkout before requeue.' WHERE status IN ('running','verifying') AND started<? AND NOT EXISTS (SELECT 1 FROM pulses WHERE pulses.id=jobs.id AND at>?) RETURNING task,lane,started",
       )
       .all(now, now - 90 * 60000, now - 90000);
     for (const row of stale) {
       const task: Task = JSON.parse(String(row.task));
       if (row.lane) this.endTurn(task.id, row.lane as Lane, now);
+      if (typeof row.started === "number")
+        observeExpiry(this.db, task.id, "heartbeat", row.started);
       if (task.kind === "review" && task.parent)
         this.db
           .prepare(
