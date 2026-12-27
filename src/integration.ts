@@ -1,3 +1,5 @@
+import { route, type Route, nativeState, enqueue } from "./native-queue.ts";
+import { inspect } from "./publisher.ts";
 import { blocked } from "./main-repair.ts";
 import { spec } from "./registry.ts";
 import {
@@ -11,10 +13,11 @@ import type { Queue } from "./state.ts";
 import { targetFor } from "./watch-main.ts";
 import { wakeIntake } from "./issues.ts";
 
-type Entry = {
+export type Entry = {
   project: string;
   repository: number;
   branch: string;
+  priorRemoval?: string;
   mode: "managed" | "native";
   job: string;
   root: string;
@@ -44,13 +47,14 @@ type Rule = {
 function verifyCandidate(e: Entry, api: Endpoint) {
   const required = spec(e.project).checks;
   const rules = api<Rule[]>("rules/branches/" + encodeURIComponent(e.branch));
-  if (rules.some((r) => r.type === "merge_queue"))
-    throw Error("Native queue present. Reconcile queue mode before submitting");
+  if (rules.some((r) => r.type === "merge_queue") !== (e.mode === "native"))
+    throw Error("Queue rule mismatch. Reconcile queue mode before submitting");
   const strict = rules
     .filter(
       (r) =>
         r.type === "required_status_checks" &&
-        r.parameters?.strict_required_status_checks_policy === true,
+        (e.mode === "native" ||
+          r.parameters?.strict_required_status_checks_policy === true),
     )
     .flatMap((r) => r.parameters!.required_status_checks);
   if (
@@ -68,11 +72,15 @@ function verifyCandidate(e: Entry, api: Endpoint) {
         " before managed integration",
     );
   // A head containing the current tip is itself the combined candidate.
-  const comparison = api<{ merge_base_commit: { sha: string } }>(
-    "compare/" + e.base + "..." + e.head,
-  );
-  if (comparison.merge_base_commit.sha !== e.base)
-    throw Error("Rebuild combined candidate on current base and repeat review");
+  if (e.mode === "managed") {
+    const comparison = api<{ merge_base_commit: { sha: string } }>(
+      "compare/" + e.base + "..." + e.head,
+    );
+    if (comparison.merge_base_commit.sha !== e.base)
+      throw Error(
+        "Rebuild combined candidate on current base and repeat review",
+      );
+  }
   const page = api<{ total_count: number; check_runs: Check[] }>(
     "commits/" + e.head + "/check-runs?per_page=100",
   );
@@ -172,6 +180,7 @@ export function integrate(
   digest: string,
   allowed: () => boolean,
   now: number,
+  policy: Route = route(t.project),
 ) {
   const target = targetFor(t.project);
   if (
@@ -189,7 +198,7 @@ export function integrate(
     project: t.project,
     repository: target.repositoryId,
     branch: target.branch,
-    mode: "managed",
+    mode: policy.mode,
     job,
     root: t.root,
     pr: t.pr,
@@ -207,6 +216,34 @@ export function integrate(
     e.base
   )
     throw Error("Main advanced");
+  if (policy.mode === "native") {
+    if (
+      spec(e.project).checks.some((name) => !policy.groupChecks.includes(name))
+    )
+      throw Error("Verify required merge_group workflows before activation");
+    const live = inspect(t, api);
+    if (
+      live.mergeable !== true ||
+      !live.node_id ||
+      live.mergeable_state !== "clean"
+    )
+      throw Error("Check native queue conflict or protection");
+    const node = nativeState(api, e);
+    if (node.id !== live.node_id || node.isInMergeQueue)
+      throw Error("Reconcile existing native queue entry");
+    const prior = node.timelineItems.nodes[0];
+    if (
+      prior?.beforeCommit?.oid === e.head ||
+      q.db
+        .prepare("SELECT 1 FROM controls WHERE name=?")
+        .get("ejected:" + e.root + ":" + e.head)
+    )
+      throw Error("Queue ejected this revision. Inspect before a new review");
+    if (prior) e.priorRemoval = prior.id;
+    reserve(q, e, allowed);
+    enqueue(api, e, node.id);
+    return;
+  }
   // Only reserve immediately before the one mutation, after publisher.inspect
   // repeats ownership, discussion, tree, mergeability and base checks.
   const sha = merge(t, <T>(path: string, method?: string, body?: unknown) => {
@@ -225,6 +262,70 @@ export function reconcileEntry(q: Queue, project: string, api: Endpoint) {
   if (!e) return;
   const p = api<Remote>("pulls/" + e.pr);
   same(e, p);
+  if (e.mode === "native") {
+    if (p.merged && p.state === "closed" && p.merge_commit_sha) {
+      const result = api<{ merge_base_commit: { sha: string } }>(
+        "compare/" + p.merge_commit_sha + "..." + encodeURIComponent(e.branch),
+      );
+      if (result.merge_base_commit.sha !== p.merge_commit_sha)
+        throw Error("Queue result missing on target");
+      complete(q, e, p.merge_commit_sha);
+      return p.merge_commit_sha;
+    }
+    const node = nativeState(api, e);
+    const removed = node.timelineItems.nodes[0];
+    if (node.mergeQueueEntry) {
+      const status = node.mergeQueueEntry.state;
+      const hold = blocked(q, e.project, e.root);
+      if (hold || status === "UNMERGEABLE") {
+        q.tx(() => {
+          if (
+            q.db
+              .prepare("INSERT OR IGNORE INTO controls VALUES(?,?)")
+              .run("native-watch:" + e.job, status).changes
+          )
+            q.notice(
+              e.job,
+              hold
+                ? "Target incident during native wait. Operator should inspect in-flight entry"
+                : "Combined candidate failing or conflicting. Inspect queue checks",
+            );
+        });
+      }
+      return "waiting";
+    }
+    if (p.state === "closed" || (removed && removed.id !== e.priorRemoval)) {
+      q.tx(() => {
+        if (
+          !q.db
+            .prepare(
+              "DELETE FROM merge_entries WHERE project=? AND job=? AND payload=?",
+            )
+            .run(e.project, e.job, JSON.stringify(e)).changes ||
+          !q.db
+            .prepare(
+              "UPDATE deliveries SET stage='held',updated=? WHERE job=? AND stage='merging' AND head=?",
+            )
+            .run(Date.now(), e.job, e.head).changes
+        )
+          throw Error("Queue ownership changed");
+        q.db
+          .prepare("DELETE FROM controls WHERE name=?")
+          .run("approved:" + e.root);
+        q.db
+          .prepare("INSERT OR REPLACE INTO controls VALUES(?,?)")
+          .run("ejected:" + e.root + ":" + e.head, removed?.id ?? "closed");
+        q.notice(
+          e.job,
+          "Native queue ejected or closed PR #" +
+            e.pr +
+            ". Inspect checks and conflicts before a new review",
+        );
+      });
+      return "ejected";
+    }
+    return;
+  }
   if (!p.merged || p.state !== "closed" || !p.merge_commit_sha) return;
   const commit = api<{ tree: { sha: string }; parents: { sha: string }[] }>(
     "git/commits/" + p.merge_commit_sha,

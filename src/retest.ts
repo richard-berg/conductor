@@ -1,3 +1,4 @@
+import { route, nativeState } from "./native-queue.ts";
 import type { Queue } from "./state.ts";
 import { health, targetKey, type Incident } from "./main-health.ts";
 import { targetFor, evidence, type Summary } from "./watch-main.ts";
@@ -237,6 +238,23 @@ export function retest(
     if (!live.mergeable) {
       save("Resolve conflict separately", true);
       continue;
+    }
+    if (route(project).mode === "native") {
+      const node = nativeState(api, {
+        project,
+        repository: t.repositoryId,
+        pr,
+        head,
+        branch: t.branch,
+      });
+      if (node.isInMergeQueue) {
+        save("pending");
+        continue;
+      }
+      if (node.timelineItems.nodes[0]?.beforeCommit?.oid === head) {
+        save("Inspect prior ejection before refreshing", true);
+        continue;
+      }
     }
     if (d) {
       if (!policy.managed || d.head !== head || d.branch !== live.head.ref)
