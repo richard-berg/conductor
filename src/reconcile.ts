@@ -12,6 +12,7 @@ import {
   recordExport,
 } from "./inflight.ts";
 import { pinPilot } from "./pilot-scope.ts";
+import { reviewedPilotBase } from "./pilot-review.ts";
 import { compatibleBase } from "./intake.ts";
 import { restored } from "./recovery.ts";
 import { execFileSync } from "node:child_process";
@@ -108,6 +109,18 @@ export function adopt(q: Queue, id: string) {
     q.db.prepare("INSERT INTO controls VALUES(?,?)").run("local:" + id, "true");
   });
 }
+// The export record makes these bytes recoverable even if verification is
+// interrupted. Enforce a pinned replay before creating that record.
+export function recordReplayExport(
+  q: Queue,
+  t: Task,
+  bytes: string,
+  pinned: string | undefined,
+) {
+  if (pinned !== undefined && pinned !== bytes)
+    throw Error("Replayed patch changed. Inspect the original export.");
+  recordExport(q, t, bytes);
+}
 export async function reconcile(q: Queue, active: () => boolean) {
   if (!active()) return;
   q.holdMaintenance(Date.now());
@@ -169,7 +182,13 @@ export async function reconcile(q: Queue, active: () => boolean) {
         .get("intent:" + previous.id);
     if (inflight) {
       checkIntent(q, previous);
-      compatibleBase(previous, base);
+      compatibleBase(
+        previous,
+        base,
+        undefined,
+        undefined,
+        reviewedPilotBase(q, previous, base),
+      );
     } else if (previous.project === "conductor")
       throw Error("Missing original pilot intent. Reassess the assignment.");
     const t = refreshed(
@@ -284,6 +303,7 @@ export async function reconcile(q: Queue, active: () => boolean) {
         throw Error("Recovery paused");
       if (inflight) {
         checkIntent(q, previous);
+        reviewedPilotBase(q, previous, base);
         pinPilot(q, previous, t);
       }
       q.add(t, previous.id);
@@ -323,7 +343,7 @@ export async function reconcile(q: Queue, active: () => boolean) {
           current(q, t);
           materialize();
           actual = await verify(t, undefined, undefined, (bytes) =>
-            recordExport(q, t, bytes),
+            recordReplayExport(q, t, bytes, inflight ? original : undefined),
           );
           if (inflight && actual !== original)
             throw Error("Replayed patch changed. Inspect the original export.");

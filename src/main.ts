@@ -917,6 +917,21 @@ async function main() {
     return;
   }
   if (command === "reconcile" && arg) {
+    if (process.argv[4] === "--retry-review" && process.argv.length === 7) {
+      const { requestPilotReview } = await import("./pilot-review.ts");
+      console.log(
+        requestPilotReview(
+          db,
+          arg,
+          process.argv[5]!,
+          process.argv[6]!,
+          () => !stopped() && deliveryEnabled(),
+        ),
+      );
+      return;
+    }
+    if (process.argv.length !== 4)
+      throw Error("Use reconcile JOB [--retry-review PATCH_SHA256 MAIN_SHA]");
     adopt(db, arg);
     return;
   }

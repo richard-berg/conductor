@@ -583,6 +583,10 @@ export function repair(
     )
       throw Error("Extra repair already consumed");
     q.add(next, t.id);
+    if (t.project === "conductor" && t.brief)
+      q.db
+        .prepare("INSERT INTO controls VALUES(?,?)")
+        .run("pilot-repair-parent:" + next.id, t.id);
     const r = q.db
       .prepare(
         "UPDATE deliveries SET job=?,stage='repairing',attempt=attempt+1,digest=NULL,feedback=?,updated=? WHERE job=? AND stage=? AND attempt=? AND attempt<4 AND digest=? AND head IS ? AND tree IS ?",

@@ -323,6 +323,7 @@ export function compatibleBase(
   base: string,
   tree = treeAt,
   key = fingerprint,
+  reviewedPilot?: string,
 ) {
   const previous = tree(t.project, t.base),
     next = tree(t.project, base);
@@ -337,6 +338,13 @@ export function compatibleBase(
             path,
           ) ||
           (t.project === "conductor" &&
+            // Only an explicit review retry can accept unrelated supervisor
+            // TypeScript changes on that exact tip. Keep all other inputs.
+            !(
+              t.brief &&
+              reviewedPilot === base &&
+              /^src\/[^/]+\.ts$/.test(path)
+            ) &&
             /^(?:src\/|adapters\/|validation\/|projects\/conductor\.json$)/.test(
               path,
             )))
