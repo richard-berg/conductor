@@ -26,3 +26,32 @@ release script may activate a version. Leave rollback to the operator.
 Keep product requirements in the relevant project's issues and private
 work orders in `data/manifests/`.
 Keep run notes and historical inputs under ignored `data/`.
+
+# Conductor vocabulary
+
+Use these terms consistently in issues, designs, operator messages and reports.
+When describing an action, name its target, the states in which it applies and
+what changes on success. Distinguish permission to act from work actually queued.
+
+- **Objective** — The product outcome to achieve. One objective can require
+  several independently scoped assignments.
+- **Source** — A record describing possible work, such as an issue, failed CI
+  run, maintenance proposal or private brief. A source can predate authorization.
+- **Assignment** — A scoped instruction Conductor has accepted to implement a
+  change in one project under recorded permissions. It can be queued, active,
+  held or finished. It may have no GitHub issue or PR.
+- **Attempt** — One try at implementing or revising an assignment. It can
+  produce a complete candidate, partial edits or no usable work.
+- **Candidate** — A complete implementation at an exact revision, identified by
+  its base, commit, tree and patch. It can remain private or fail verification.
+- **Pull request (PR)** — A GitHub record that can present successive candidates
+  for review and delivery. A PR can address just part of an issue.
+- **Job** — One scheduled unit of execution, such as a build, audit or security
+  review. A local verifier can be a step within a job. An assignment can span
+  many jobs.
+- **Operator request** — One instruction from the operator, tracked by its
+  receipt and outcome. Several requests can concern the same assignment.
+
+For example, an operator requests reverification of a saved candidate. The
+request succeeds when verification passes. The assignment can still be held
+for security review, and the objective can still require another PR.

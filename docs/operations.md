@@ -2,6 +2,9 @@
 
 Run commands from the repository root. Keep `data/STOP` in place during enrollment.
 
+Use the [Conductor vocabulary](../AGENTS.md#conductor-vocabulary) to distinguish
+an operator request from the assignment and candidate it concerns.
+
 ## Where work belongs
 
 - **Product repositories** own feature requests, bugs, acceptance criteria
