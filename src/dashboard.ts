@@ -11,6 +11,11 @@ import {
 import { selectedRelease } from "./upgrade.ts";
 import { readHandoffs } from "./operator-queue.ts";
 import { decisionResponse } from "./decision-api.ts";
+import {
+  Refused,
+  reverifyRequests,
+  type ReverifyHost,
+} from "./reverify-request.ts";
 import { spec, autonomy, maintenance, projectNames } from "./registry.ts";
 import { workLabel, workDetails } from "./work-label.ts";
 import { nextReserve } from "./reserve.ts";
@@ -378,10 +383,26 @@ export function dashboard(
   selected: () => string | undefined = existsSync(join(root, "release.json"))
     ? selectedRelease
     : () => "development",
+  simulation?: ReverifyHost,
 ) {
+  // No installed write protocol while legacy clients still own live queues.
+  if (simulation && (port !== 0 || existsSync(join(root, "release.json"))))
+    throw Error("Reverification requires an isolated supervisor");
+  const context = () => {
+    const view = simulation?.context();
+    if (view && view.release === selected()) return view;
+  };
+  const requests =
+    simulation &&
+    reverifyRequests(q, {
+      inspect: (task) => simulation.inspect(task),
+      validate: (task) => simulation.validate(task),
+      verify: (task, patch) => simulation.verify(task, patch),
+      context,
+    });
   const activity = activityReader(q, join(data, "runs"));
   const nonce = randomBytes(24).toString("hex");
-  return createServer((req, res) => {
+  const server = createServer(async (req, res) => {
     const address = "127.0.0.1:" + (port || req.socket.localPort);
     res.setHeader("Cache-Control", "no-store");
     res.setHeader(
@@ -421,16 +442,21 @@ export function dashboard(
       }
       if (
         req.method === "GET" &&
-        (req.url === "/" || req.url === "/projects" || req.url === "/activity")
+        (req.url === "/" ||
+          req.url === "/projects" ||
+          req.url === "/activity" ||
+          (requests && req.url === "/reverify"))
       ) {
         res.setHeader("Content-Type", "text/html; charset=utf-8");
         res.end(
           readFileSync(
             join(
               root,
-              req.url === "/activity"
-                ? "src/activity.html"
-                : "src/dashboard.html",
+              req.url === "/reverify"
+                ? "src/reverify.html"
+                : req.url === "/activity"
+                  ? "src/activity.html"
+                  : "src/dashboard.html",
             ),
             "utf8",
           ).replaceAll("NONCE_VALUE", nonce),
@@ -455,7 +481,10 @@ export function dashboard(
         res.end(
           JSON.stringify(
             state
-              ? snapshot(q, Date.now(), Number(state[1] ?? 1440))
+              ? {
+                  ...snapshot(q, Date.now(), Number(state[1] ?? 1440)),
+                  reverifyProtocol: requests ? 1 : undefined,
+                }
               : {
                   ...activity(),
                   accounts: subscriptions(q, Date.now()),
@@ -472,11 +501,73 @@ export function dashboard(
         );
         return;
       }
+      const reverify =
+        /^\/api\/v1\/reverify\/([a-z][a-z0-9-]{0,35}\/issues\/[1-9]\d{0,8})$/.exec(
+          req.url ?? "",
+        );
+      const request =
+        /^\/api\/v1\/requests\/([a-f0-9]{64}|[a-f0-9-]{36})$/.exec(
+          req.url ?? "",
+        );
+      if (requests && (reverify || request)) {
+        if (
+          (req.method !== "GET" &&
+            req.headers.origin !== "http://" + address) ||
+          req.headers["x-control"] !== nonce
+        )
+          return reject();
+        res.setHeader("Content-Type", "application/json");
+        if (req.method === "POST" && req.headers["x-protocol"] !== "1") {
+          res.statusCode = 400;
+          res.end(
+            JSON.stringify({
+              protocol: 1,
+              error: "Use a compatible v1 client. Refresh the preview.",
+            }),
+          );
+          return;
+        }
+        if (req.method === "GET") {
+          const value = request
+            ? requests.lookup(request[1]!)
+            : await requests.preview(reverify![1]!);
+          if (!value) res.statusCode = 404;
+          res.end(
+            JSON.stringify(value ?? { protocol: 1, error: "Unknown request" }),
+          );
+          return;
+        }
+        const {
+          "x-request": key,
+          "x-source": source,
+          "x-selection": selection,
+        } = req.headers;
+        if (
+          req.method !== "POST" ||
+          !reverify ||
+          req.headers["transfer-encoding"] ||
+          (req.headers["content-length"] ?? "0") !== "0" ||
+          typeof key !== "string" ||
+          !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(key) ||
+          (source !== "dashboard" && source !== "cli") ||
+          typeof selection !== "string" ||
+          !/^[a-f0-9]{64}(?:\.[a-f0-9]{40}){2}$/.test(selection)
+        )
+          return reject();
+        const result = requests.submit(reverify[1]!, selection, key, source);
+        res.statusCode = result.state === "recorded" ? 202 : 200;
+        res.end(JSON.stringify(result));
+        return;
+      }
       const decisions = "/api/v1/decisions/";
       if (req.url?.startsWith(decisions)) {
         if (req.method !== "GET" || req.headers["x-control"] !== nonce)
           return reject();
-        const result = decisionResponse(q, req.url.slice(decisions.length));
+        const result = decisionResponse(
+          q,
+          req.url.slice(decisions.length),
+          context(),
+        );
         res.writeHead(result.status, { "Content-Type": "application/json" });
         res.end(JSON.stringify(result.body));
         return;
@@ -543,9 +634,16 @@ export function dashboard(
       }
       res.setHeader("Content-Type", "application/json");
       res.end(JSON.stringify(result));
-    } catch {
+    } catch (error) {
+      if (error instanceof Refused) {
+        res.writeHead(409, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ protocol: 1, error: error.message }));
+        return;
+      }
       res.writeHead(503);
       res.end();
     }
-  }).listen(port, "127.0.0.1");
+  });
+  if (requests) server.once("listening", () => requests.resume());
+  return server.listen(port, "127.0.0.1");
 }

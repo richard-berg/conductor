@@ -760,6 +760,7 @@ export class Queue {
     check: (t: Task) => Promise<void>,
     onPass?: (t: Task) => void,
     register?: () => void,
+    request?: { reserved(): void; settle(passed: boolean): void },
   ) {
     const t = this.tx(() => {
       register?.();
@@ -788,6 +789,7 @@ export class Queue {
         .run(Date.now(), id);
       this.record(id, "verifying");
       this.event(id, "Rechecking saved commit");
+      request?.reserved();
       return t;
     });
     const pulse = () =>
@@ -807,6 +809,7 @@ export class Queue {
         ? "Saved commit verified"
         : "Saved commit verification failed";
       const finish = () => {
+        request?.settle(passed);
         const result = this.db
           .prepare(
             "UPDATE jobs SET status=?,reason=?,ended=? WHERE id=? AND status='verifying' AND task=?",
