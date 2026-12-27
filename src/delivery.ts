@@ -35,7 +35,14 @@ import { discoveryAllowed, maintenanceBlock } from "./scope.ts";
 import { kind } from "./report.ts";
 import { projects } from "./registry.ts";
 import { requestExtension, expanded } from "./extension.ts";
-import { operatorBoundary, risk } from "./risk.ts";
+import {
+  cantoriPolicy,
+  cantoriWork,
+  operatorBoundary,
+  qualifiesCantoriReview,
+  risk,
+  type CantoriReview,
+} from "./risk.ts";
 import { syncBranch, confirmSync } from "./publisher.ts";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -43,7 +50,12 @@ import { join } from "node:path";
 import { data } from "./host.ts";
 import { author, publisherApp, publisherPin } from "./identity.ts";
 import { detail, assertBoardCurrent, trustedTip } from "./intake.ts";
-import { reports, assertCurrent, reviewContext } from "./projects.ts";
+import {
+  reports,
+  assertCurrent,
+  reviewContext,
+  testEvidence,
+} from "./projects.ts";
 import { dispatchDraft } from "./live-draft.ts";
 import { directedBuild } from "./pilot-scope.ts";
 import { checkTask, localOnly, type Task } from "./policy.ts";
@@ -89,6 +101,7 @@ export type Decision = {
   disposition: string;
   report: string;
   publication?: Publication | null;
+  cantori?: CantoriReview | null;
   findings?: import("./discussion.ts").Finding[];
 };
 export function flow(q: Queue, t: Task) {
@@ -349,6 +362,45 @@ export function checkEvidence(q: Queue, t: Task) {
     sealedPatch({ ...t, id: t.parent }, f.digest);
   }
 }
+// Bump when the host qualification rules change independently of registration.
+const reviewPolicy = (t: Task) =>
+  cantoriWork(t) ? cantoriPolicy : "review-policy-v2";
+
+function cantoriSuite(t: Task, job: string) {
+  try {
+    const summary = testEvidence(
+      t.project,
+      readFileSync(join(reports(job), "tests.log"), "utf8"),
+    );
+    return typeof summary === "string" ? summary.trim() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+function screeningPin(t: Task, root: string, patch: string) {
+  return digest(
+    JSON.stringify([
+      reviewPolicy(t),
+      spec(t.project),
+      root,
+      t.parent ?? t.id,
+      t.project,
+      t.base,
+      t.work,
+      t.issue,
+      t.boardDigest,
+      t.brief,
+      t.idea,
+      t.objective,
+      t.paths,
+      t.create,
+      t.manual,
+      t.publish,
+      patch,
+    ]),
+  );
+}
+
 // Called in the same SQLite transaction as the job outcome. There is no sweep
 // of old ready patches and a failed verification can never authorize a write.
 export function onOutcome(
@@ -370,6 +422,12 @@ export function onOutcome(
     if (t.work) {
       if (operatorBoundary(t, patch))
         save(q, "human:" + (f?.root ?? t.id), "required");
+      else if (cantoriWork(t))
+        save(
+          q,
+          "screened:" + t.id,
+          screeningPin(t, f?.root ?? t.id, digest(patch)),
+        );
       else if (risk(t) === "R3") save(q, "screened:" + t.id, digest(patch));
     }
     q.db
@@ -414,6 +472,41 @@ export function onOutcome(
       (decision.disposition === "low-risk" ||
         (decision.disposition === "manual-pr" && (t.work || risk(t) === "R3")))
     ) {
+      if (cantoriWork(t)) {
+        const routine = decision.disposition === "low-risk";
+        if (
+          !f.digest ||
+          t.project !== f.project ||
+          t.parent !== f.job ||
+          t.id !== f.job + "-review" ||
+          (routine &&
+            control(q, "screened:" + f.job) !==
+              screeningPin(t, f.root, f.digest)) ||
+          !qualifiesCantoriReview(
+            t,
+            sealedPatch({ ...t, id: f.job }, f.digest),
+            decision.cantori,
+            cantoriSuite(t, f.job),
+            decision.disposition,
+          )
+        ) {
+          stage(
+            q,
+            f,
+            "held",
+            "Cantori review requires current audience and verification evidence",
+          );
+          return;
+        }
+        if (routine) {
+          save(
+            q,
+            "cantori-qualified:" + f.job,
+            screeningPin(t, f.root, f.digest),
+          );
+          if (risk(t) === "R3") save(q, "routine:" + f.job, f.digest);
+        }
+      }
       // Keep the original public contract through CI corrections and base
       // refreshes. A later review must never bless an external edit on GitHub.
       if (!f.pr) {
@@ -426,6 +519,7 @@ export function onOutcome(
         save(q, "human:" + f.root, "required");
       else if (
         t.work &&
+        !cantoriWork(t) &&
         f.digest &&
         control(q, "screened:" + f.job) === f.digest
       )
@@ -495,6 +589,19 @@ export function onOutcome(
   }
 }
 export function requiresHuman(q: Queue, t: Task, root: string) {
+  if (cantoriWork(t)) {
+    const f = flow(q, t);
+    if (
+      f &&
+      (f.digest || f.head) &&
+      (f.root !== root ||
+        f.job !== t.id ||
+        !f.digest ||
+        control(q, "cantori-qualified:" + f.job) !==
+          screeningPin(t, root, f.digest))
+    )
+      return true;
+  }
   return !!(
     t.manual ||
     risk(t) === "R4" ||
@@ -508,6 +615,95 @@ export function requiresHuman(q: Queue, t: Task, root: string) {
     q.db.prepare("SELECT 1 FROM controls WHERE name=?").get("human:" + root)
   );
 }
+type ReadinessRevision = Pick<
+  Flow,
+  "root" | "project" | "job" | "attempt" | "pr" | "head" | "tree" | "digest"
+>;
+
+// Bind both the assignment and the published revision. A historical receipt
+// remains history when any pin changes. It cannot establish a new grant.
+function readinessPin(q: Queue, t: Task, f: ReadinessRevision) {
+  if (
+    t.kind !== "build" ||
+    t.id !== f.job ||
+    t.project !== f.project ||
+    !f.pr ||
+    !Number.isSafeInteger(f.pr) ||
+    f.pr < 1 ||
+    !Number.isSafeInteger(f.attempt) ||
+    f.attempt < 0 ||
+    !f.head ||
+    !f.tree ||
+    !f.digest ||
+    ![f.head, f.tree, t.base].every((v) => /^[a-f0-9]{40}$/.test(v)) ||
+    !/^[a-f0-9]{64}$/.test(f.digest)
+  )
+    return;
+  const rows = q.db
+    .prepare(
+      `SELECT j.task,d.branch,v.created FROM deliveries d
+    JOIN jobs j ON j.id=d.job AND j.project=d.project
+    JOIN revisions v ON v.root=d.root AND v.job=d.job AND v.head=d.head
+      AND v.tree=d.tree AND v.pr=d.pr AND v.base=?
+    WHERE d.root=? AND d.project=? AND d.job=? AND d.attempt=?
+      AND d.pr=? AND d.head=? AND d.tree=? AND d.digest=?`,
+    )
+    .all(
+      t.base,
+      f.root,
+      f.project,
+      f.job,
+      f.attempt,
+      f.pr,
+      f.head,
+      f.tree,
+      f.digest,
+    );
+  const row = rows[0];
+  if (
+    rows.length !== 1 ||
+    !row ||
+    typeof row.branch !== "string" ||
+    !row.branch ||
+    typeof row.created !== "number" ||
+    !Number.isSafeInteger(row.created) ||
+    row.created < 0
+  )
+    return;
+  try {
+    checkTask(t);
+    if (JSON.stringify(JSON.parse(String(row.task))) !== JSON.stringify(t))
+      return;
+  } catch {
+    return;
+  }
+  return (
+    "readiness-v2:" +
+    digest(
+      JSON.stringify([
+        reviewPolicy(t),
+        spec(t.project),
+        t,
+        f.root,
+        f.job,
+        f.attempt,
+        row.branch,
+        f.pr,
+        f.head,
+        t.base,
+        f.tree,
+        f.digest,
+        row.created,
+      ]),
+    )
+  );
+}
+
+export function readinessApproved(q: Queue, t: Task, f: ReadinessRevision) {
+  const pin = readinessPin(q, t, f);
+  return !!pin && control(q, "approved:" + f.root) === pin;
+}
+
 function safeCI(q: Queue, t: Task, digest: string) {
   return !!q.db
     .prepare("SELECT 1 FROM controls WHERE name=? AND value=?")
@@ -1073,8 +1269,7 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
       if (
         (requiresHuman(q, t, f.root) ||
           control(q, "feedback:" + f.root) === f.head) &&
-        control(q, "approved:" + f.root) !==
-          [f.head, t.base, f.digest].join(":")
+        !readinessApproved(q, t, f)
       ) {
         stage(
           q,
@@ -1441,6 +1636,13 @@ export function ingestFeedback(
     const owner = flow(q, t);
     if (
       !owner ||
+      owner.root !== f.root ||
+      owner.job !== f.job ||
+      owner.project !== f.project ||
+      dest.root !== f.root ||
+      dest.pr !== f.pr ||
+      dest.head !== f.head ||
+      dest.tree !== f.tree ||
       owner.head !== f.head ||
       owner.tree !== f.tree ||
       owner.pr !== f.pr ||
@@ -1488,13 +1690,16 @@ export function ingestFeedback(
           q.db.prepare("DELETE FROM controls WHERE name=?").run(key);
           outcome = "resumed";
         } else if (valid && !dirty && !control(q, key)) {
+          const approval =
+            cmd === "approve" ? readinessPin(q, t, f) : undefined;
           if (
             cmd === "approve" &&
+            approval &&
             !control(q, "partial:" + f.job) &&
             tip === t.base &&
             ["ci", "held", "publish", "review"].includes(f.stage)
           ) {
-            save(q, "approved:" + f.root, [f.head, t.base, f.digest].join(":"));
+            save(q, "approved:" + f.root, approval);
             outcome = "approval recorded";
             if (
               f.stage === "held" &&

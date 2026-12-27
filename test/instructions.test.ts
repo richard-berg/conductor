@@ -122,3 +122,101 @@ test("local replacements require both upstream and local pins", () => {
   assert.equal(checkedGuide(guide, "old", dir), "reviewed\n");
   assert.throws(() => checkedGuide(guide, "other", dir), /changed product/);
 });
+
+test("both Cantori guide slots retain the same bounded policy across roles", (ctx) => {
+  const project = spec("cantori-attendance");
+  const original = project.guidance;
+  assert.deepEqual(original[0]!.sha256, [
+    "4929dbd85d24c2ac584bfba6954dcbaaa3c1cbb666cfb9a73f8e4b5cd92f56cc",
+    "f6fac893fb885133bf400da55425607f0e0f53f6261b299938abdf0010946840",
+  ]);
+  ctx.after(() => {
+    project.guidance = original;
+  });
+  const dir = mkdtempSync(join(tmpdir(), "cantori-guides-"));
+  const file = join(dir, "AGENTS.md");
+  // The upstream bytes are not fixtures. Exercise both positions through
+  // the real hash check with distinct synthetic guide contents.
+  const guides = ["Earlier reviewed guide\n", "Later reviewed guide\n"];
+  project.guidance = [{ ...original[0]!, sha256: guides.map(guideHash) }];
+  for (const guide of guides) {
+    writeFileSync(file, guide.replaceAll("\n", "\r\n"));
+    for (const kind of ["audit", "build", "review"] as const) {
+      const t: Task = {
+        ...task,
+        project: "cantori-attendance",
+        kind,
+        base: "a".repeat(40),
+        ...(kind === "audit" ? {} : { work: "issue" as const }),
+      };
+      const prompt = jobPrompt(t, dir, "");
+      assert.ok(prompt.includes(guide));
+      assert.match(prompt, /authorized internal operators/);
+      assert.match(prompt, /Expanded visibility/);
+      assert.match(prompt, /Never use real member data/);
+      assert.match(prompt, /Never perform live operations/);
+      assert.match(prompt, /public PR text/);
+      assert.match(prompt, /concrete defect against the existing contract/);
+      assert.equal(
+        prompt.includes("private cantori assessment"),
+        kind === "review",
+      );
+      if (kind === "review") {
+        assert.match(prompt, /exact supervisor unit test summary/);
+        assert.match(prompt, /failed or unresolved/);
+        assert.match(prompt, /boundary expanded/);
+        assert.match(
+          prompt,
+          /before broader, after internal-operators, boundary narrowed and manual-pr/,
+        );
+      }
+    }
+  }
+  writeFileSync(file, "Unreviewed audience change");
+  for (const kind of ["audit", "build", "review"] as const)
+    assert.throws(
+      () =>
+        jobPrompt(
+          {
+            ...task,
+            project: "cantori-attendance",
+            kind,
+            base: "a".repeat(40),
+          },
+          dir,
+          "",
+        ),
+      /Review changed product guidance before dispatch: AGENTS\.md/,
+    );
+});
+
+test("Tactus prompts do not inherit Cantori audience policy", (ctx) => {
+  const project = spec("tactus");
+  const original = project.guidance;
+  ctx.after(() => {
+    project.guidance = original;
+  });
+  const dir = mkdtempSync(join(tmpdir(), "tactus-guides-"));
+  const guide = "Tactus fixture\n";
+  project.guidance = [{ path: "AGENTS.md", sha256: [guideHash(guide)] }];
+  writeFileSync(join(dir, "AGENTS.md"), guide);
+  const prompt = jobPrompt(
+    {
+      ...task,
+      project: "tactus",
+      kind: "review",
+      work: "issue",
+      base: "a".repeat(40),
+    },
+    dir,
+    "",
+  );
+  assert.doesNotMatch(
+    prompt,
+    /Cantori privacy|authorized internal operators|cantori assessment/,
+  );
+  assert.match(
+    prompt,
+    /No Markdown, links, issue numbers, mentions, hashes, internal IDs, local paths, personal data/,
+  );
+});

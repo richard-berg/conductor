@@ -2,9 +2,9 @@ import type { Queue } from "./state.ts";
 import { spec } from "./registry.ts";
 import { digest } from "./publisher.ts";
 import { checkTask, localOnly, type Task } from "./policy.ts";
-import { control, requiresHuman } from "./delivery.ts";
+import { control, readinessApproved, requiresHuman } from "./delivery.ts";
 import { mergeFeedback } from "./integration.ts";
-import { panel, risk } from "./risk.ts";
+import { cantoriPolicy, cantoriWork, panel, risk } from "./risk.ts";
 import { recoveryRestrictions } from "./recovery-restrictions.ts";
 import { discoveryAllowed } from "./scope.ts";
 import { reviewRecords } from "./review-history.ts";
@@ -124,7 +124,11 @@ function recovery(q: Queue, t: Task, now: number) {
 // Keep the journal and read-only recovery preview on the same scope pin.
 export function decisionScope(t: Task, root: string) {
   const registration = spec(t.project);
-  const policy = digest(JSON.stringify(registration));
+  const policy = digest(
+    JSON.stringify(
+      cantoriWork(t) ? [registration, cantoriPolicy] : registration,
+    ),
+  );
   const issue = t.issue ?? t.brief?.issue ?? null;
   const requirements =
     t.boardDigest ??
@@ -384,7 +388,8 @@ export function evidence(q: Queue, root: string, now: number) {
     recorded &&
     d?.digest &&
     candidate.patch === d.digest &&
-    control(q, "approved:" + root) === [d.head, base, d.digest].join(":")
+    !restrictions.includes("export-mismatch") &&
+    readinessApproved(q, t, d)
   );
   // Draft readiness checks this head only. The integration gate also
   // retains operator comments and independent reviews across revisions.

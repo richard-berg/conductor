@@ -26,6 +26,7 @@ import {
 } from "./policy.ts";
 import { contextFiles, accept } from "./response.ts";
 import { productGuidance } from "./instructions.ts";
+import { cantoriAudiences, cantoriBoundaries, cantoriWork } from "./risk.ts";
 import { root, data } from "./writer.ts";
 export { root, data };
 export const stopFile = resolve(data, "STOP");
@@ -267,6 +268,21 @@ export function jobPrompt(t: Task, cwd: string, context: string) {
         ]
       : []),
     guidance,
+    ...(t.project === "cantori-attendance"
+      ? [
+          "Cantori privacy and review policy. Use synthetic examples only. Never use real member data in tests, fixtures, reports or public artifacts. Never perform live operations. Keep recipient details out of public PR text, findings and logs. Discovery must establish a concrete defect against the existing contract before proposing a change to operational behavior.",
+          ...(guidance
+            ? [
+                "For a diagnostic already restricted to authorized internal operators, preserving that same approved audience and existing purpose does not by itself require human review. Verify the actual callers, output destination, access controls and data handling against the pinned guide and current change. A filename, reference to personal data, or assertion that output is internal is insufficient. Expanded visibility, new recipients, broader access, changed retention or external effects require human review. Block unresolved policy, missing evidence, real-data use or unsafe disclosure. Preserve independent checks and explicit vetoes.",
+              ]
+            : []),
+          ...(cantoriWork(t) && t.kind === "review"
+            ? [
+                "Complete the private cantori assessment. For approval cite an actual added path and line. Explain the callers, prior and resulting audience, destination, access, purpose, retention and independent checks in your private report. Record both audiences in audienceEvidence. Use boundary unchanged only after verifying all those boundaries. Use internal-diagnostic with internal-operators before and after, synthetic-tests with synthetic-only for wholly synthetic tests, or unaffected with unaffected for other verified changes without diagnostic impact. For a verified reduction from broader visibility to internal operators, use internal-diagnostic, before broader, after internal-operators, boundary narrowed and manual-pr. Distinguish removed behavior and safety comments from introduced behavior. Use manual-pr when a conservative host screen flags an otherwise verified safe change. Expanded visibility requires expanded-visibility, boundary expanded, after broader and mandatory manual-pr review at minimum. Set verification to verified only after independently checking the change and successful supervisor evidence. Copy the exact supervisor unit test summary line into verificationEvidence, excluding surrounding whitespace. Use failed or unresolved for unsuccessful or missing checks. Use uncertain and operator for missing or conflicting evidence. Never approve unsafe disclosure. The assessment grants no permission.",
+              ]
+            : []),
+        ]
+      : []),
     ...(t.kind === "review" || t.specialist === "architecture"
       ? [
           "For tests that impose an undocumented implementation detail, request an in-scope repair only if the assumption invalidates essential evidence. Treat minor test maintainability as advice. For example, check that an unsuccessful read causes no writes without pinning read retry counts. Never infer an unresolved requirement or weaken existing tests.",
@@ -352,6 +368,58 @@ export function runCodex(
       ? ""
       : contextFiles(t.specialist ? { ...t, kind: "review" } : t, cwd);
   const args = codexArgs(t.kind, output, worker, Date.now(), effort);
+  if (cantoriWork(t) && t.kind === "review") {
+    // Only the independent Cantori reviewer receives this additional field.
+    const index = args.indexOf("--output-schema") + 1;
+    const schema = JSON.parse(readFileSync(args[index]!, "utf8"));
+    schema.properties.cantori = {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        rule: {
+          type: "string",
+          enum: [
+            "internal-diagnostic",
+            "synthetic-tests",
+            "unaffected",
+            "expanded-visibility",
+            "uncertain",
+          ],
+        },
+        path: { type: "string" },
+        line: { type: "integer" },
+        audienceEvidence: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            before: { type: "string", enum: cantoriAudiences },
+            after: { type: "string", enum: cantoriAudiences },
+            boundary: {
+              type: "string",
+              enum: cantoriBoundaries,
+            },
+          },
+          required: ["before", "after", "boundary"],
+        },
+        verification: {
+          type: "string",
+          enum: ["verified", "failed", "unresolved"],
+        },
+        verificationEvidence: { type: "string" },
+      },
+      required: [
+        "rule",
+        "path",
+        "line",
+        "audienceEvidence",
+        "verification",
+        "verificationEvidence",
+      ],
+    };
+    schema.required.push("cantori");
+    args[index] = resolve(dir, "cantori-review.schema.json");
+    writeFileSync(args[index]!, JSON.stringify(schema));
+  }
   if (t.kind === "review" || t.planning || t.specialist) {
     if (!/^[a-f0-9]{40}$/.test(t.base)) throw Error("Invalid pin");
     const sourceArgs = JSON.stringify([
