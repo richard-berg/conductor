@@ -7,7 +7,7 @@ import { data, root, node, stopFile, env } from "./host.ts";
 import { jobLimit } from "./risk.ts";
 import { cutoff } from "./policy.ts";
 import { Queue } from "./state.ts";
-import { dashboard } from "./dashboard.ts";
+import { dashboard, supervisorDashboard } from "./dashboard.ts";
 import {
   admitWriter,
   boundState,
@@ -16,19 +16,29 @@ import {
 } from "./writer.ts";
 import { DatabaseSync } from "node:sqlite";
 const q = new Queue(join(data, "conductor.sqlite"));
-const server = dashboard(q, undefined, currentRelease);
 const children = new Map<string, ReturnType<typeof spawn>>();
 const clock = new Map<string, number>();
 let draining = false;
 let nextProbe = 0;
 let disconnected = false;
+let closing = false;
+const supervisor = installed
+  ? supervisorDashboard(q, currentRelease, () => draining || closing)
+  : undefined;
+const server = supervisor?.server ?? dashboard(q, undefined, currentRelease);
 const pulse = q.db.prepare("INSERT OR REPLACE INTO pulses VALUES(?,?,?,?)");
 function closeDashboard() {
+  if (closing) return;
+  closing = true;
   clearInterval(interval);
+  const settled = supervisor?.drain();
   server.close(() => {
-    q.db.close();
+    // Yield the port and the launcher immediately on selection loss. Old
+    // callbacks retain only a read-only handle until heartbeat teardown.
     if (disconnected && import.meta.main && process.connected)
       process.send?.("released");
+    if (settled) void settled.then(() => q.db.close());
+    else q.db.close();
   });
   // A partial HTTP request must not hold the launcher during handoff.
   setImmediate(() => server.closeAllConnections());
@@ -227,11 +237,15 @@ function step() {
     if (key) launch(key, "work", 10000, 85);
   }
 }
-const interval = setInterval(step, 3000);
-server.once("listening", step);
+let interval: NodeJS.Timeout | undefined;
+server.once("listening", () => {
+  if (closing || disconnected) return;
+  interval = setInterval(step, 3000);
+  step();
+});
 server.on("error", (e) => {
   if (currentRelease()) q.event("supervisor", e.message);
-  clearInterval(interval);
+  closeDashboard();
   process.exitCode = 1;
 });
 for (const signal of ["SIGINT", "SIGTERM"] as const)

@@ -34,6 +34,10 @@ type Attestation = {
   candidate: string;
   code: "verified" | "reopened" | "rejected";
 };
+type Assessment = Omit<Attestation, "candidate" | "code"> & {
+  target: string;
+  code: "avoidable" | "necessary";
+};
 
 function valid(value: unknown, max: number) {
   return typeof value === "string" && !!value.trim() && value.length <= max;
@@ -231,55 +235,150 @@ export function decisionRecorder(
   const log = producer(q, context, clock);
   return {
     observe: log.observe,
-    // Retrospective evidence only. This cannot reopen an assignment, authorize
-    // delivery, change a candidate or resolve a decision.
-    attest(token: string, request: Attestation) {
+    attest: outcomeRecorder(q, controlToken, clock).attest,
+    answer(token: string, request: Answer) {
       if (token !== controlToken) throw Error("Unauthenticated decision");
-      const { project, job, previous, id, candidate, code } = request;
+      return log.answer(request);
+    },
+  };
+}
+
+// Evidence affects the outcome journal only. It cannot answer a question,
+// change assignment state, reserve work or authorize delivery.
+export function outcomeRecorder(
+  q: Queue,
+  controlToken: string,
+  clock = Date.now,
+) {
+  if (!/^[a-f0-9]{48}$/.test(controlToken))
+    throw Error("Missing supervisor credential");
+  function authenticate(token: string) {
+    if (token !== controlToken) throw Error("Unauthenticated outcome");
+  }
+  function inspect(project: string, job: string, at: number) {
+    if (
+      !/^[a-z][a-z0-9-]{0,35}$/.test(project) ||
+      !/^[-a-z0-9]{1,80}$/.test(job)
+    )
+      throw Error("Invalid outcome target");
+    const ref = reference(job);
+    const row = objectiveSnapshot(q.db, project, ref, at);
+    const admission = row.history.find(
+      (e) => e.kind === "admission" && e.job === ref && e.role === "build",
+    );
+    const attempt = row.attempts.find((a) => a.ref === ref);
+    if (!admission || !attempt || row.admitted === null || row.counts.unknown)
+      throw Error("Incomplete outcome evidence");
+    const latest = row.history.findLast(
+      (e) =>
+        e.kind === "admission" &&
+        e.role === "build" &&
+        e.assignment === admission.assignment,
+    );
+    const evidence = row.history.findLast(
+      (e) =>
+        e.attempt === ref &&
+        e.candidate !== null &&
+        (e.kind === "delivery" ||
+          (e.kind === "evidence" && e.code === "candidate")),
+    );
+    const escalations = row.history
+      .filter(
+        (e) =>
+          e.job === ref &&
+          e.assignment === admission.assignment &&
+          ((e.kind === "gate" && e.code !== "approved") ||
+            (e.kind === "open" && e.code === "human" && !!e.link)),
+      )
+      .map((e) => {
+        const assessment = row.decisions.get(
+          e.kind === "open" ? e.link! : e.id,
+        );
+        return {
+          id: e.id,
+          code: e.code,
+          classified: assessment === "avoidable" || assessment === "necessary",
+          ...(assessment === "conflict" ? { conflicted: true } : {}),
+        };
+      });
+    return { ref, row, admission, latest, attempt, evidence, escalations };
+  }
+  return {
+    preview(token: string, project: string, job: string) {
+      authenticate(token);
+      const { ref, row, admission, latest, attempt, evidence, escalations } =
+        inspect(project, job, clock());
+      return {
+        protocol: 1,
+        project,
+        job: ref,
+        previous: row.history.at(-1)!.id,
+        state: row.state,
+        work: attempt.work,
+        outcome: attempt.outcome,
+        current: latest === admission,
+        candidate: evidence?.candidate ?? null,
+        escalations,
+      };
+    },
+    attest(
+      token: string,
+      request: Attestation | Assessment,
+      current = () => true,
+    ) {
+      authenticate(token);
+      const { project, job, previous, id, code } = request;
       if (
         !valid(project, 36) ||
         !valid(job, 80) ||
         !valid(id, 500) ||
         typeof previous !== "string" ||
         !/^[a-f0-9]{32}$/.test(previous) ||
-        typeof candidate !== "string" ||
-        !/^[a-f0-9]{64}$/.test(candidate) ||
-        !["verified", "reopened", "rejected"].includes(code)
+        ("target" in request
+          ? typeof request.target !== "string" ||
+            !/^[a-f0-9]{32}$/.test(request.target) ||
+            !["avoidable", "necessary"].includes(code)
+          : typeof request.candidate !== "string" ||
+            !/^[a-f0-9]{64}$/.test(request.candidate) ||
+            !["verified", "reopened", "rejected"].includes(code))
       )
         throw Error("Invalid objective evidence");
       return q.tx(() => {
         const at = clock();
-        const row = objectiveSnapshot(q.db, project, reference(job), at);
-        const ref = reference(job);
-        const attempt = row.attempts.find((a) => a.ref === ref);
-        const admission = row.history.find(
-          (e) => e.kind === "admission" && e.job === ref && e.role === "build",
-        );
-        const latest = row.history.findLast(
-          (e) =>
-            e.kind === "admission" &&
-            e.role === "build" &&
-            e.assignment === admission?.assignment,
-        );
-        const evidence = row.history.findLast(
-          (e) =>
-            e.attempt === ref &&
-            e.candidate !== null &&
-            (e.kind === "delivery" ||
-              (e.kind === "evidence" && e.code === "candidate")),
-        );
+        if (!current()) throw Error("Supervisor release changed");
+        const { row, attempt, admission, latest, evidence, escalations } =
+          inspect(project, job, at);
         if (
-          !attempt ||
-          !admission ||
+          row.history.at(-1)?.id !== previous ||
+          row.history.some(
+            (e) =>
+              (e.kind === "objective" && e.link === reference(id)) ||
+              (e.kind === "classification" && e.candidate === reference(id)),
+          )
+        )
+          throw Error("Stale outcome evidence");
+        if ("target" in request) {
+          if (
+            !escalations.some(
+              (e) => e.id === request.target && !e.classified && !e.conflicted,
+            )
+          )
+            throw Error("Unknown, classified or conflicting escalation");
+          recordOutcome(q.db, job, {
+            kind: "classification",
+            code: request.code,
+            actor: "operator",
+            at,
+            link: request.target,
+            candidate: id,
+          });
+          return;
+        }
+        const { candidate } = request;
+        if (
           latest !== admission ||
           attempt.work === "incident" ||
-          row.admitted === null ||
-          row.counts.unknown ||
-          row.history.at(-1)?.id !== previous ||
-          evidence?.candidate !== reference(candidate) ||
-          row.history.some(
-            (e) => e.kind === "objective" && e.link === reference(id),
-          )
+          evidence?.candidate !== reference(candidate)
         )
           throw Error("Stale objective evidence");
         if (
@@ -293,17 +392,13 @@ export function decisionRecorder(
           throw Error("Invalid objective transition");
         recordOutcome(q.db, job, {
           kind: "objective",
-          code,
+          code: request.code,
           actor: "operator",
           at,
           link: id,
           candidate,
         });
       });
-    },
-    answer(token: string, request: Answer) {
-      if (token !== controlToken) throw Error("Unauthenticated decision");
-      return log.answer(request);
     },
   };
 }

@@ -6,6 +6,7 @@ import { digest, sealedPatch } from "./publisher.ts";
 import { control, flow, onOutcome, save } from "./delivery.ts";
 import { bindFiles, discoveryAllowed } from "./scope.ts";
 import { deferRefresh } from "./replay.ts";
+import { recoveryRestrictions } from "./recovery-restrictions.ts";
 
 function authority(q: Queue, t: Task) {
   const f = flow(q, t);
@@ -149,7 +150,17 @@ export function staleBuild(q: Queue, t: Task, patch: string) {
     String(q.db.prepare("SELECT task FROM jobs WHERE id=?").get(job)?.task),
   );
   const f = flow(q, build);
-  if (directedBuild(t) && !permitsDraftReplay(q, build)) return false;
+  if (
+    (directedBuild(t) || directedBuild(build)) &&
+    !permitsDraftReplay(q, build)
+  )
+    return false;
+  if (
+    build.project === "conductor" &&
+    build.brief &&
+    recoveryRestrictions(q.db, build.project, f?.root ?? job, job).length
+  )
+    return false;
   if (
     control(q, "single:" + job) ||
     control(q, "review-hold:" + job) ||
@@ -158,7 +169,7 @@ export function staleBuild(q: Queue, t: Task, patch: string) {
     return false;
   if (f?.stage === "refresh" && !patch) return true;
   if (f && f.stage !== (patch ? "repairing" : "review")) return false;
-  if (!f?.pr || (directedBuild(t) && patch)) {
+  if (!f?.pr || (directedBuild(build) && patch)) {
     try {
       checkIntent(q, build);
       const exported = JSON.parse(control(q, "export:" + job) ?? "null");

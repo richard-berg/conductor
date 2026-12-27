@@ -9,6 +9,8 @@ import {
   health,
   incidentId,
   alertIncident,
+  targetKey,
+  type Evidence,
   type Incident,
   type Health,
 } from "./main-health.ts";
@@ -18,8 +20,15 @@ import type { Task } from "./policy.ts";
 import type { Queue } from "./state.ts";
 import { github, type Endpoint } from "./publisher.ts";
 import { trustedTip, prepare } from "./intake.ts";
+import { operator } from "./discussion.ts";
 
-type Grant = { signal: string; paths: string[]; expires: number };
+type Grant = {
+  signal: string;
+  paths: string[];
+  expires: number;
+  // An explicit selection restricts this grant to an existing assignment.
+  assignment?: string;
+};
 export type Authority = {
   protect: boolean;
   repair?: Grant;
@@ -50,10 +59,21 @@ function incidentLinks(i: Incident) {
   }
   return links;
 }
+type Recovery = {
+  kind: "automatic" | "operator-assisted" | "external" | "unresolved";
+  evidence: Evidence;
+  root?: string;
+  pr?: number;
+};
+type Competition = string | { reason: string; operatorPR?: number };
 type Effort = {
   incident: string;
   reason: string;
+  before?: Evidence;
   linkedJobs?: string[];
+  operatorRoots?: string[];
+  operatorPRs?: number[];
+  recovery?: Recovery;
   root?: string;
   tip?: string;
   grant?: string;
@@ -68,14 +88,35 @@ function current(q: Queue, project: string) {
   const target = targetFor(project);
   return target && health(q, target);
 }
+function assignmentPin(q: Queue, project: string, root: string) {
+  return q.db
+    .prepare("SELECT value FROM controls WHERE name=?")
+    .get("main-assignment:" + project + ":" + root)?.value;
+}
+// Keep the proof requirement even after a successor replaces the live effort.
+export function managedRepair(q: Queue, project: string, root: string) {
+  return (
+    root.startsWith("main-fix-") ||
+    assignmentPin(q, project, root) !== undefined
+  );
+}
+function ownsRepair(q: Queue, project: string, e: Effort) {
+  if (!e.root) return false;
+  return e.root.startsWith("main-fix-")
+    ? e.root === "main-fix-" + e.incident.slice(0, 24)
+    : !!e.operatorRoots?.includes(e.root) &&
+        assignmentPin(q, project, e.root) === e.incident;
+}
 export function recoveryRoot(q: Queue, project: string) {
   const e = effort(q, project);
-  if (!e?.root) return;
+  if (!e?.root || e.recovery || !ownsRepair(q, project, e)) return;
   const h = current(q, project);
   if (
     h?.status === "red" &&
     h.tip === e.tip &&
     h.open.length === 1 &&
+    classify(h).kind === "regression" &&
+    e.before?.link === h.open[0]!.last.link &&
     e.incident === incidentId(project, h.open[0]!)
   )
     return e.root;
@@ -89,7 +130,7 @@ export function blocked(
 ) {
   const explicit = policy ?? rollout[project];
   policy ??= authority(project);
-  const repair = root.startsWith("main-fix-");
+  const repair = managedRepair(q, project, root);
   if (!repair && !policy.protect) return false;
   const h = current(q, project);
   // Ordinary integration holds start on confirmed failure. Keep stricter
@@ -99,11 +140,99 @@ export function blocked(
   const e = effort(q, project);
   return (
     !policy.protect ||
+    h.at > now ||
+    h.next <= now ||
     !policy.repair ||
     policy.repair.expires <= now ||
+    policy.repair.assignment !==
+      (root.startsWith("main-fix-") ? undefined : root) ||
     e?.grant !== hash(JSON.stringify(policy.repair)) ||
     recoveryRoot(q, project) !== root
   );
+}
+export function requireRepairProof(
+  q: Queue,
+  project: string,
+  root: string,
+  job: string,
+  base: string,
+  patch: string,
+) {
+  if (!managedRepair(q, project, root)) return;
+  const e = effort(q, project);
+  const row = q.db
+    .prepare("SELECT value FROM controls WHERE name=?")
+    .get("main-proof:" + job);
+  const proof = row && JSON.parse(String(row.value));
+  if (
+    !proof ||
+    proof.version !== 2 ||
+    !e?.before ||
+    !ownsRepair(q, project, e) ||
+    e.root !== root ||
+    e.tip !== base ||
+    e.recovery ||
+    proof.root !== root ||
+    proof.project !== project ||
+    proof.subject !== job ||
+    proof.base !== base ||
+    proof.patch !== patch ||
+    !/^[a-f0-9]{64}$/.test(patch) ||
+    proof.beforeStatus !== 1 ||
+    proof.afterStatus !== 0 ||
+    !/^[a-f0-9]{64}$/.test(proof.before) ||
+    !/^[a-f0-9]{64}$/.test(proof.after) ||
+    proof.before === proof.after ||
+    typeof proof.source !== "string" ||
+    !proof.source ||
+    !q.db
+      .prepare(
+        "SELECT 1 FROM panel_results WHERE job=? AND subject=? AND role='challenge' AND decision='complete'",
+      )
+      .get(proof.job, job)
+  )
+    throw Error(
+      "Managed repair lacks independent before/after evidence for this exact candidate",
+    );
+}
+export function changesCoverage(paths: string[], patch: string) {
+  const isFixture = (path: string) =>
+    /(?:^|\/)(?:tests?|__tests__|test_[^/]+\.py)(?:\/|$)|\.(?:test|spec)\.[jt]sx?$/i.test(
+      path,
+    );
+  const hasFixture = paths.some(isFixture);
+  let fixture = hasFixture;
+  let hunk = false;
+  for (const line of patch.split("\n")) {
+    if (line.startsWith("diff --git ")) {
+      hunk = false;
+      const path = paths.find((p) => line === `diff --git a/${p} b/${p}`);
+      fixture = path === undefined ? hasFixture : isFixture(path);
+    }
+    if (line.startsWith("@@ ")) hunk = true;
+    // A tracked test's filename is metadata. Never exempt a line inside a hunk.
+    if (
+      !hunk &&
+      paths.some((p) => line === "--- a/" + p || line === "+++ b/" + p)
+    )
+      continue;
+    // A passing case name cannot establish that its body still runs.
+    // Reject changed control flow and comment delimiters in managed fixtures.
+    if (
+      fixture &&
+      /^[+-].*(?:\b(?:return|break|continue|if|else|elif|switch|case|while|for|try|catch|except|finally|throw|raise|yield|function|def|lambda)\b|=>|&&|\|\||\?|\/\/|\/\*|\*\/|#)/.test(
+        line,
+      )
+    )
+      return true;
+    if (
+      /^[+-].*(?:\b(?:assert|expect|skip|todo|only|xfail|ignore|describe|it|test)\b|@ts-|eslint-disable)/i.test(
+        line,
+      )
+    )
+      return true;
+  }
+  return false;
 }
 export function checkRepair(
   q: Queue,
@@ -112,7 +241,7 @@ export function checkRepair(
   paths: string[],
   patch: string,
 ) {
-  if (!root.startsWith("main-fix-")) return;
+  if (!managedRepair(q, project, root)) return;
   const grant = authority(project).repair;
   if (
     !grant ||
@@ -120,28 +249,502 @@ export function checkRepair(
     !paths.length ||
     paths.some((p) => !grant.paths.includes(p)) ||
     patch.length > 12000 ||
-    /^[+-].*(?:\b(?:assert|expect|skip|todo|only|xfail|ignore|describe|it|test)\b|@ts-|eslint-disable)/im.test(
-      patch,
-    )
+    changesCoverage(paths, patch)
   )
     throw Error("Main repair scope or coverage changed. Inspect incident");
 }
-export function diagnosis(h: Health) {
+export function classify(h: Health) {
+  const result = (
+    kind:
+      | "infrastructure"
+      | "flaky"
+      | "prerequisites"
+      | "ambiguous"
+      | "pending"
+      | "regression",
+    reason: string,
+  ) => ({ kind, reason });
   if (h.status === "unavailable")
-    return "Check GitHub access and CI availability";
-  if (h.status !== "red") return "Wait for current push checks";
-  if (h.scanPage !== undefined) return "Wait for earlier push attempts";
+    return result(
+      "infrastructure",
+      "Check GitHub access and CI availability before diagnosis",
+    );
+  if (h.status !== "red" || h.scanPage !== undefined)
+    return result(
+      "pending",
+      "Wait for current push checks and earlier attempts",
+    );
   if (h.open.length !== 1)
-    return "Separate independent failures before commissioning a repair";
-  const i = h.open[0]!;
-  if (!h.good || h.good === h.tip)
-    return "Check for flaky results and establish a known good baseline";
-  const signal = h.run?.signals?.[i.job];
-  if (!signal || i.key !== JSON.stringify([i.job, signal]))
-    return "Inspect CI infrastructure, prerequisites and missing source annotations";
-  if (i.first.id === i.last.id || i.first.sha === i.last.sha)
-    return "Substantiate failure on a second independent push";
-  return "Review scope and authorize a minimal regression repair";
+    return result(
+      "ambiguous",
+      "Separate independent failures and confirm intended behavior",
+    );
+  const i = h.open[0]!,
+    run = h.run;
+  if (i.barrier === "infrastructure" || run?.jobs[i.job] === "timed_out")
+    return result(
+      "infrastructure",
+      "Inspect runner, service and timeout evidence before any code change",
+    );
+  if (i.barrier === "prerequisites")
+    return result(
+      "prerequisites",
+      "Restore missing dependencies or environment prerequisites and verify the same revision",
+    );
+  if (
+    i.barrier === "flaky" ||
+    h.good === h.tip ||
+    i.first.sha === h.good ||
+    (h.good && i.bases?.includes(h.good))
+  )
+    return result(
+      "flaky",
+      "Conflicting results on unchanged code. Investigate nondeterminism before repair",
+    );
+  if (
+    !h.goodEvidence ||
+    h.goodEvidence.sha !== h.good ||
+    !i.previousGreen ||
+    i.previousGreen.link !== h.goodEvidence.link ||
+    i.first.id <= h.goodEvidence.id
+  )
+    return result(
+      "prerequisites",
+      "Establish a verified earlier green baseline for this workflow",
+    );
+  const signal = run?.signals?.[i.job];
+  if (
+    !run ||
+    run.event !== "push" ||
+    run.sha !== h.tip ||
+    run.id !== i.last.id ||
+    run.attempt !== i.last.attempt ||
+    run.jobs[i.job] !== "failure" ||
+    i.last.sha !== h.tip ||
+    h.evidence?.link !== i.last.link ||
+    !signal ||
+    !/^[a-f0-9]{64}$/.test(signal) ||
+    i.key !== JSON.stringify([i.job, signal])
+  )
+    return result(
+      "ambiguous",
+      "Inspect missing or inconsistent source evidence and confirm intended behavior",
+    );
+  if (i.first.id >= i.last.id || i.first.sha === i.last.sha)
+    return result(
+      "pending",
+      "Substantiate failure on a second independent push",
+    );
+  return result(
+    "regression",
+    "Matching failures on distinct pushes after verified green. Confirm intended behavior and exact repair scope",
+  );
+}
+export function diagnosis(h: Health) {
+  return classify(h).reason;
+}
+
+// A result is attributed only to the verified target commit. A merged
+// delivery, a related issue or a matching path alone proves no recovery.
+export function recordIntegration(
+  q: Queue,
+  e: {
+    project: string;
+    root: string;
+    job: string;
+    head: string;
+    digest: string;
+    base: string;
+    pr: number;
+  },
+  sha: string,
+) {
+  const current = effort(q, e.project);
+  if (
+    !current ||
+    current.recovery ||
+    (current.root !== e.root && !current.operatorRoots?.includes(e.root))
+  )
+    return;
+  q.db.prepare("INSERT OR REPLACE INTO controls VALUES(?,?)").run(
+    "main-result:" + e.project + ":" + e.root,
+    JSON.stringify({
+      incident: current.incident,
+      root: e.root,
+      job: e.job,
+      head: e.head,
+      digest: e.digest,
+      base: e.base,
+      pr: e.pr,
+      sha,
+    }),
+  );
+}
+
+function uncertainWrite(q: Queue, project: string, root: string, job: string) {
+  return (
+    !!q.db
+      .prepare("SELECT 1 FROM controls WHERE name IN (?,?,?,?,?)")
+      .get(
+        "freeze:" + root,
+        "ambiguous:" + job,
+        "ambiguous-notice:" + root,
+        "integration-investigate:" + job,
+        "repair-sync:" + job,
+      ) ||
+    (q.hasTable("merge_entries") &&
+      !!q.db
+        .prepare("SELECT 1 FROM merge_entries WHERE project=? AND job=?")
+        .get(project, job))
+  );
+}
+
+function verifiedClosure(q: Queue, project: string, e: Effort, now: number) {
+  const target = targetFor(project);
+  if (!target) return;
+  const h = health(q, target),
+    run = h?.run;
+  if (
+    !h ||
+    !h.goodEvidence ||
+    h.goodEvidence.sha !== h.good ||
+    h.scanPage !== undefined ||
+    h.at > now ||
+    h.next <= now ||
+    !run ||
+    run.event !== "push" ||
+    run.workflow !== target.workflow ||
+    run.sha !== h.tip ||
+    !h.evidence ||
+    h.evidence.sha !== h.tip ||
+    h.evidence.id !== run.id ||
+    h.evidence.attempt !== run.attempt ||
+    (h.tipAttempt?.sha === h.tip &&
+      (h.tipAttempt.id > run.id ||
+        (h.tipAttempt.id === run.id && h.tipAttempt.attempt > run.attempt)))
+  )
+    return;
+  const green = h.goodEvidence;
+  if (h.status === "green") {
+    if (
+      h.open.length ||
+      h.good !== h.tip ||
+      h.evidence.link !== green.link ||
+      green.id !== run.id ||
+      green.attempt !== run.attempt ||
+      (run.conclusion !== undefined && run.conclusion !== "success") ||
+      !target.jobs.every((job) => run.jobs[job] === "success")
+    )
+      return;
+  } else {
+    // A fresh successor can corroborate a historical closure without ever
+    // clearing the successor's hold. Only #15's recorded green is a boundary.
+    if (
+      h.status !== "red" ||
+      !h.open.length ||
+      !h.open.some(
+        (i) =>
+          i.last.link === h.evidence?.link &&
+          (run.jobs[i.job] === "failure" || run.jobs[i.job] === "timed_out"),
+      ) ||
+      h.open.some(
+        (i) =>
+          incidentId(project, i) === e.incident ||
+          i.previousGreen?.link !== green.link ||
+          i.previousGreen.sha !== green.sha ||
+          i.first.id < green.id ||
+          (i.first.id === green.id && i.first.attempt <= green.attempt),
+      )
+    )
+      return;
+  }
+  for (const row of q.db
+    .prepare(
+      "SELECT incident,recovery FROM incident_history WHERE target=? ORDER BY rowid DESC",
+    )
+    .iterate(targetKey(target))) {
+    const incident: Incident = JSON.parse(String(row.incident));
+    if (incidentId(project, incident) !== e.incident) continue;
+    const recovery: Evidence = JSON.parse(String(row.recovery));
+    if (
+      recovery.id < incident.last.id ||
+      (recovery.id === incident.last.id &&
+        recovery.attempt <= incident.last.attempt) ||
+      recovery.id > green.id ||
+      recovery.at > h.at ||
+      recovery.link !==
+        `https://github.com/${target.repo}/actions/runs/${recovery.id}/attempts/${recovery.attempt}` ||
+      (recovery.id === green.id &&
+        (recovery.attempt > green.attempt || recovery.sha !== green.sha))
+    )
+      return;
+    if (
+      e.before &&
+      (!incidentLinks(incident).has(e.before.link) || e.before.sha !== e.tip)
+    )
+      return;
+    if (
+      e.root &&
+      (!e.tip ||
+        !ownsRepair(q, project, e) ||
+        !e.grant ||
+        (!e.before && ![incident.first.sha, incident.last.sha].includes(e.tip)))
+    )
+      return;
+    return {
+      recovery,
+      status: h.status,
+      tip: h.tip,
+      at: h.at,
+      run: run.id,
+      attempt: run.attempt,
+    };
+  }
+}
+
+// Retire only the local reservation. Leave the remote PR, branch, review
+// evidence, operator controls and all potentially submitted writes intact.
+function retireCI(
+  q: Queue,
+  project: string,
+  e: Effort,
+  recovery: Evidence,
+  now: number,
+) {
+  if (!e.root || !e.tip) return;
+  const d = q.db
+    .prepare(
+      `SELECT d.*,j.task,j.status FROM deliveries d JOIN jobs j ON j.id=d.job AND j.project=d.project
+    WHERE d.project=? AND d.root=? AND d.stage='ci'`,
+    )
+    .get(project, e.root);
+  if (
+    !d ||
+    !d.pr ||
+    !d.head ||
+    !d.tree ||
+    !d.digest ||
+    d.status !== "ready" ||
+    uncertainWrite(q, project, e.root, String(d.job))
+  )
+    return;
+  const task: Task = JSON.parse(String(d.task));
+  if (
+    task.kind !== "build" ||
+    task.project !== project ||
+    task.id !== d.job ||
+    task.base !== e.tip
+  )
+    return;
+  if (
+    q.db
+      .prepare(
+        `UPDATE deliveries SET stage='held',updated=? WHERE project=? AND root=? AND job=? AND stage='ci' AND head=? AND tree=? AND digest=? AND pr=? AND updated=?`,
+      )
+      .run(
+        now,
+        project,
+        e.root,
+        task.id,
+        d.head,
+        d.tree,
+        d.digest,
+        d.pr,
+        d.updated!,
+      ).changes
+  )
+    q.notice(
+      task.id,
+      "Obsolete main repair held after verified target recovery " +
+        recovery.link +
+        ". Operator should inspect PR #" +
+        d.pr +
+        " before closing it. No GitHub write was made.",
+    );
+}
+
+export function settleRecovery(
+  q: Queue,
+  project: string,
+  now: number,
+  api?: Endpoint,
+) {
+  if (q.paused(project)) return;
+  const old = effort(q, project);
+  if (!old) return;
+  const closure = verifiedClosure(q, project, old, now);
+  if (!closure) return;
+  const { recovery } = closure;
+  let operatorPR: number | undefined;
+  let unknownPR = false;
+  if (!old.recovery || old.recovery.kind === "unresolved") {
+    for (const pr of old.operatorPRs ?? []) {
+      if (!api) {
+        unknownPR = true;
+        continue;
+      }
+      try {
+        const p = api<{
+          number: number;
+          user: { id: number };
+          base: { ref: string; repo: { id: number; full_name: string } };
+          merged: boolean;
+          state: string;
+          merge_commit_sha: string | null;
+        }>("pulls/" + pr);
+        const target = targetFor(project)!;
+        if (
+          p.number !== pr ||
+          p.user.id !== operator ||
+          p.base.ref !== target.branch ||
+          p.base.repo.id !== target.repositoryId ||
+          p.base.repo.full_name !== target.repo
+        ) {
+          unknownPR = true;
+          continue;
+        }
+        if (
+          p.merged &&
+          p.state === "closed" &&
+          p.merge_commit_sha === recovery.sha
+        )
+          operatorPR = pr;
+      } catch {
+        unknownPR = true;
+      }
+    }
+  }
+  q.tx(() => {
+    if (
+      q.paused(project) ||
+      JSON.stringify(effort(q, project)) !== JSON.stringify(old) ||
+      JSON.stringify(verifiedClosure(q, project, old, now)) !==
+        JSON.stringify(closure)
+    )
+      return;
+    retireCI(q, project, old, recovery, now);
+    if (old.recovery && old.recovery.kind !== "unresolved") return;
+    let outcome: Recovery = operatorPR
+      ? { kind: "operator-assisted", evidence: recovery, pr: operatorPR }
+      : { kind: unknownPR ? "unresolved" : "external", evidence: recovery };
+    for (const root of new Set([
+      ...(old.operatorRoots ?? []),
+      ...(old.root ? [old.root] : []),
+    ])) {
+      const d = q.db
+        .prepare("SELECT * FROM deliveries WHERE project=? AND root=?")
+        .get(project, root);
+      if (!d) continue;
+      const row = q.db
+        .prepare("SELECT value FROM controls WHERE name=?")
+        .get("main-result:" + project + ":" + root);
+      const receipt = row && JSON.parse(String(row.value));
+      if (
+        d.stage === "merged" &&
+        receipt?.incident === old.incident &&
+        receipt.root === root &&
+        receipt.job === d.job &&
+        receipt.head === d.head &&
+        receipt.digest === d.digest &&
+        receipt.pr === d.pr &&
+        receipt.sha === recovery.sha &&
+        (root !== old.root || receipt.base === old.tip)
+      ) {
+        const assisted =
+          root !== old.root ||
+          !!old.operatorRoots?.includes(root) ||
+          !!q.db
+            .prepare("SELECT 1 FROM controls WHERE name IN (?,?)")
+            .get("human:" + root, "approved:" + root);
+        outcome = {
+          kind: assisted ? "operator-assisted" : "automatic",
+          evidence: recovery,
+          root,
+          pr: Number(d.pr),
+        };
+        break;
+      }
+      if (
+        !operatorPR &&
+        (["merging", "publishing", "sync"].includes(String(d.stage)) ||
+          uncertainWrite(q, project, root, String(d.job)) ||
+          (d.stage === "merged" && !receipt))
+      )
+        outcome = { kind: "unresolved", evidence: recovery };
+    }
+    if (JSON.stringify(old.recovery) === JSON.stringify(outcome)) return;
+    const reason =
+      "Verified recovery on " +
+      recovery.sha +
+      " · " +
+      outcome.kind +
+      " · " +
+      recovery.link;
+    const value = JSON.stringify({ ...old, recovery: outcome, reason });
+    q.db
+      .prepare("INSERT OR REPLACE INTO controls VALUES(?,?)")
+      .run("main-recovery:" + project + ":" + old.incident, value);
+    q.db
+      .prepare("UPDATE controls SET value=? WHERE name=?")
+      .run(value, "main-effort:" + project);
+    q.event("main-" + project, reason);
+    if (
+      old.root &&
+      !old.recovery &&
+      !old.reason.startsWith("Verified recovery") &&
+      closure.status === "green" &&
+      old.tip !== closure.tip
+    )
+      recordOutcome(q.db, old.root, {
+        kind: "objective",
+        code: "target-green",
+        link: old.incident,
+        candidate: closure.tip,
+        actor: "external",
+      });
+  });
+}
+
+function selectedAssignment(
+  q: Queue,
+  project: string,
+  g: Grant,
+  i: Incident,
+  tip: string,
+) {
+  const id = g.assignment;
+  if (
+    !id ||
+    managedRepair(q, project, id) ||
+    uncertainWrite(q, project, id, id)
+  )
+    return;
+  const row = q.db
+    .prepare(
+      `SELECT task FROM jobs WHERE project=? AND id=? AND status='queued'
+    AND NOT EXISTS(SELECT 1 FROM deliveries WHERE root=? OR job=?)
+    AND NOT EXISTS(SELECT 1 FROM controls WHERE name IN (?,?))`,
+    )
+    .get(project, id, id, id, "local:" + id, "superseded:" + id);
+  if (!row) return;
+  const t: Task = JSON.parse(String(row.task));
+  const links = incidentLinks(i);
+  if (
+    t.id !== id ||
+    t.project !== project ||
+    t.kind !== "build" ||
+    t.work !== "goal" ||
+    t.base !== tip ||
+    t.publish !== true ||
+    t.parent ||
+    t.subject ||
+    t.create?.length ||
+    !t.paths.length ||
+    t.paths.some((p) => !g.paths.includes(p)) ||
+    !t.objective.match(runReference)?.some((url) => links.has(url))
+  )
+    return;
+  return t;
 }
 
 export function coordinate(
@@ -149,81 +752,90 @@ export function coordinate(
   project: string,
   policy: Authority,
   now: number,
-  existing: (g: Grant) => string | undefined,
+  existing: (g: Grant) => Competition | undefined,
   eligible: (t: Task) => boolean,
+  api?: Endpoint,
 ) {
   if (!policy.protect || q.paused(project)) return;
   const h = current(q, project);
   const i = h?.open[0];
   if (!h) return;
   if (!i) {
-    const old = effort(q, project);
-    if (
-      old &&
-      h.status === "green" &&
-      old.tip !== h.tip &&
-      !old.reason.startsWith("Verified recovery")
-    ) {
-      const delivered =
-        old.root &&
-        q.db
-          .prepare("SELECT 1 FROM deliveries WHERE root=? AND stage='merged'")
-          .get(old.root);
-      const reason =
-        "Verified recovery on " +
-        h.tip +
-        " after " +
-        (delivered ? "managed integration" : "external or operator action");
-      q.tx(() => {
-        if (
-          q.db
-            .prepare("UPDATE controls SET value=? WHERE name=? AND value=?")
-            .run(
-              JSON.stringify({ ...old, reason }),
-              "main-effort:" + project,
-              JSON.stringify(old),
-            ).changes
-        ) {
-          q.event("main-" + project, reason);
-          const latest = current(q, project);
-          if (
-            old.root &&
-            h.run &&
-            h.run.sha === h.tip &&
-            h.good === h.tip &&
-            latest?.at === h.at &&
-            latest.tip === h.tip &&
-            latest.status === "green" &&
-            latest.run?.id === h.run.id &&
-            latest.run.attempt === h.run.attempt
-          ) {
-            recordOutcome(q.db, old.root, {
-              kind: "objective",
-              code: "target-green",
-              link: old.incident,
-              candidate: h.tip,
-              actor: "external",
-            });
-          }
-        }
-      });
-    }
+    if (h.status === "green") settleRecovery(q, project, now, api);
     return;
   }
   const incident = incidentId(project, i),
     key = "main-effort:" + project;
+  const previous = effort(q, project);
+  if (previous && previous.incident !== incident) {
+    settleRecovery(q, project, now, api);
+    if (
+      q.paused(project) ||
+      JSON.stringify(current(q, project)) !== JSON.stringify(h)
+    )
+      return;
+  }
   const old = effort(q, project);
   let reason = diagnosis(h);
   let task: Task | undefined;
+  let operatorPR: number | undefined;
   const g = policy.repair;
+  const priorOutstanding =
+    old &&
+    old.incident !== incident &&
+    (old.recovery?.kind === "unresolved" ||
+      (old.root &&
+        (!old.recovery ||
+          q.db
+            .prepare(
+              "SELECT 1 FROM deliveries WHERE project=? AND root=? AND stage IN ('ci','publishing','merging','sync')",
+            )
+            .get(project, old.root))));
+  if (priorOutstanding) {
+    // A different failure after integration cannot erase ownership of the
+    // preceding effort or commission a second writer before recovery.
+    q.tx(() => {
+      if (
+        q.paused(project) ||
+        JSON.stringify(current(q, project)) !== JSON.stringify(h) ||
+        JSON.stringify(effort(q, project)) !== JSON.stringify(old)
+      )
+        return;
+      q.db.prepare("UPDATE controls SET value=? WHERE name=?").run(
+        JSON.stringify({
+          ...old,
+          reason:
+            "Operator must reconcile the previous recovery and any reserved write before starting another repair. Current push " +
+            i.last.link,
+        }),
+        key,
+      );
+      for (const open of h.open)
+        alertIncident(q, project, spec(project).branch, open);
+    });
+    return;
+  }
   if (old?.incident === incident && old.root) {
+    const delivery = q.db
+      .prepare("SELECT stage FROM deliveries WHERE project=? AND root=?")
+      .get(project, old.root);
     reason =
-      old.tip !== h.tip
-        ? "Target moved. Inspect existing recovery before any successor"
-        : "Track repair through review, CI and verified push";
+      delivery?.stage === "merged" && h.status === "red"
+        ? "Post-merge target still failing. Operator must inspect " +
+          i.last.link +
+          " before any successor"
+        : old.tip !== h.tip
+          ? "Target moved. Inspect existing recovery before any successor"
+          : classify(h).kind !== "regression" ||
+              old.before?.link !== i.last.link
+            ? "Reassess existing repair. " + diagnosis(h)
+            : "Track repair through review, CI and verified push";
   } else if (
     g &&
     g.expires > now &&
+    h.at <= now &&
+    h.next > now &&
+    classify(h).kind === "regression" &&
     h.status === "red" &&
     h.scanPage === undefined &&
     h.open.length === 1 &&
@@ -241,8 +853,10 @@ export function coordinate(
   ) {
     try {
       const prior = existing(g);
-      if (prior) reason = prior;
-      else {
+      if (prior) {
+        reason = typeof prior === "string" ? prior : prior.reason;
+        if (typeof prior !== "string") operatorPR = prior.operatorPR;
+      } else {
         const candidate: Task = {
           id: "main-fix-" + incident.slice(0, 24),
           project,
@@ -261,8 +875,12 @@ export function coordinate(
             " compared with " +
             h.good,
         };
-        if (eligible(candidate)) {
-          task = candidate;
+        const selected =
+          g.assignment === undefined
+            ? candidate
+            : selectedAssignment(q, project, g, i, h.tip);
+        if (selected && eligible(selected)) {
+          task = selected;
           reason = "Track repair through review, CI and verified push";
         } else
           reason = "Check trusted tip, competing work and verification image";
@@ -274,17 +892,23 @@ export function coordinate(
   }
   q.tx(() => {
     const latest = current(q, project);
-    if (latest?.at !== h.at || latest.tip !== h.tip || q.paused(project))
+    if (JSON.stringify(latest) !== JSON.stringify(h) || q.paused(project))
       return;
     const prior = effort(q, project);
+    if (JSON.stringify(prior) !== JSON.stringify(old)) return;
     const e: Effort =
       prior?.incident === incident ? prior : { incident, reason };
-    if (!e.root && task) {
+    if (operatorPR)
+      e.operatorPRs = [...new Set([...(e.operatorPRs ?? []), operatorPR])];
+    {
+      // Exact evidence links establish an association, never a transfer of
+      // publication authority. Scope overlap only excludes a second writer.
       // Match every failed run, including those replayed before the first coordination.
       // Keep linked jobs until they finish, but check paths against the current grant.
       const links = incidentLinks(i);
       const previous = new Set(e.linkedJobs);
       const linkedJobs: string[] = [];
+      const roots = new Set(e.operatorRoots);
       let match: string | undefined;
       for (const job of q.db
         .prepare(
@@ -295,18 +919,29 @@ export function coordinate(
            FROM jobs WHERE project=? AND status NOT IN ('complete','closed')
            AND json_extract(task,'$.kind')='build'`,
         )
-        .iterate(JSON.stringify(task.paths), project)) {
+        .iterate(JSON.stringify(g?.paths ?? []), project)) {
         const id = String(job.id);
+        const delivery = q.db
+          .prepare("SELECT root FROM deliveries WHERE project=? AND job=?")
+          .get(project, id);
+        const root = String(delivery?.root ?? id);
+        if (root === e.root || managedRepair(q, project, root)) continue;
         const linked =
           previous.has(id) ||
           String(job.task)
             .match(runReference)
             ?.some((url) => links.has(url));
-        if (linked) linkedJobs.push(id);
-        if (linked || job.overlap) match ??= id;
+        if (linked || roots.has(root)) {
+          linkedJobs.push(id);
+          roots.add(root);
+        }
+        if (linked && id === root && id === g?.assignment && task?.id === id)
+          continue;
+        if (linked || roots.has(root) || job.overlap) match ??= id;
       }
       e.linkedJobs = linkedJobs;
-      if (match !== undefined) {
+      e.operatorRoots = [...roots];
+      if (!e.root && match !== undefined) {
         reason = "Inspect matching job " + match;
         task = undefined;
       }
@@ -327,9 +962,21 @@ export function coordinate(
         )
         .get(project);
       if (!conflict) {
-        q.add(task);
+        if (g?.assignment !== undefined) {
+          if (
+            task.id !== g.assignment ||
+            !e.operatorRoots?.includes(task.id) ||
+            JSON.stringify(selectedAssignment(q, project, g, i, h.tip)) !==
+              JSON.stringify(task)
+          )
+            return;
+          q.db
+            .prepare("INSERT INTO controls VALUES(?,?)")
+            .run("main-assignment:" + project + ":" + task.id, incident);
+        } else q.add(task);
         e.root = task.id;
         e.tip = h.tip;
+        e.before = i.last;
         e.grant = hash(JSON.stringify(g));
       } else
         reason = "Check competing project writer before commissioning recovery";
@@ -342,30 +989,46 @@ export function coordinate(
       alertIncident(q, project, spec(project).branch, open);
   });
 }
-function competing(api: Endpoint, g: Grant, link: string) {
+function competing(
+  api: Endpoint,
+  g: Grant,
+  incident: Incident,
+): Competition | undefined {
+  const links = incidentLinks(incident);
   const items = api<
     {
       number: number;
       title: string;
       body: string | null;
       pull_request?: unknown;
+      user?: { id: number };
     }[]
   >("issues?state=open&per_page=100");
   if (items.length >= 100)
     return "Complete issue and PR inventory before recovery";
   for (const item of items) {
     const text = item.title + " " + item.body;
+    const linked = text.match(runReference)?.some((url) => links.has(url));
     const match =
-      text.includes(link) ||
+      linked ||
       g.paths.some((p) => text.includes(p.split("/").at(-1)!)) ||
       /fix.*(?:broken main|main CI)/i.test(item.title);
-    if (match)
-      return (
+    if (match) {
+      const reason =
         "Inspect existing " +
         (item.pull_request ? "PR" : "issue") +
         " #" +
-        item.number
-      );
+        item.number;
+      if (
+        linked &&
+        item.pull_request &&
+        item.user?.id === operator &&
+        Number.isSafeInteger(item.number) &&
+        item.number > 0
+      )
+        return { reason, operatorPR: item.number };
+      return reason;
+    }
     if (item.pull_request) {
       const files = api<{ filename: string }[]>(
         "pulls/" + item.number + "/files?per_page=100",
@@ -405,11 +1068,12 @@ export function recoverTargets(
         project,
         policy,
         inputs ? inputs.clock() : Date.now(),
-        (g) => competing(api, g, h.open[0]!.first.link),
+        (g) => competing(api, g, h.open[0]!),
         (t) =>
           trustedTip(project) === t.base &&
           prepare(q, t, true) === "eligible" &&
           active(),
+        api,
       );
     } catch {
       q.event(

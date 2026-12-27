@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { scenario } from "./scenario.ts";
 import { Queue } from "../src/state.ts";
-import type { Task } from "../src/policy.ts";
+import { lanes, type Task } from "../src/policy.ts";
+import { jobLimit } from "../src/risk.ts";
 import { dashboardScope, pilotKey } from "../src/pilot-scope.ts";
 import {
   capacityWait,
@@ -17,13 +18,21 @@ import {
   type Fact,
 } from "../src/outcomes.ts";
 import { objectiveReport } from "../src/objective-report.ts";
-import { decisionRecorder } from "../src/decision-recorder.ts";
+import {
+  decisionRecorder,
+  observeDecision,
+  outcomeRecorder,
+} from "../src/decision-recorder.ts";
+import { decisionCli } from "../src/decision-cli.ts";
+import { dashboard } from "../src/dashboard.ts";
+import { once } from "node:events";
+import { observeOperatorAction, reference } from "../src/outcomes.ts";
+import { dispatch } from "../src/dispatch.ts";
 import { decision } from "../src/decision.ts";
 import {
   assertCheckoutIdentity,
   checkoutCoordinates,
 } from "../src/projects.ts";
-import { dispatch } from "../src/dispatch.ts";
 import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -628,6 +637,8 @@ test("a shared goal needs explicit reopening and current candidate evidence", (t
   assert.equal(result.totals.completions, 2);
   assert.equal(result.totals.repeatCompletions, 1);
   assert.equal(result.totals.reopenings, 1);
+  assert.equal(result.totals.interventions, 0);
+  assert.equal(result.totals.objectivesWithIntervention, 0);
   assert.doesNotMatch(
     JSON.stringify(result),
     /private-job|initial-proof|fresh-proof|regression|shared-goal/,
@@ -795,6 +806,208 @@ test("proposal state transitions count rejection once at the observed implementa
   );
   s.restart();
   assert.deepEqual(report(s.q.db), result);
+});
+
+test("local evidence CLI authenticates, pins history and classifies a gate without granting work", async (t) => {
+  const q = new Queue(":memory:");
+  let release: string | undefined = "selected-test-release";
+  const server = dashboard(q, 0, () => release);
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((done) => server.close(() => done()));
+    q.db.close();
+  });
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const port = String(address.port);
+  const origin = "http://127.0.0.1:" + port;
+  const selector = project + "/" + build.id;
+  const url = origin + "/api/v1/outcomes/" + selector;
+  q.add(build);
+  status(q, build.id, "running");
+  status(q, build.id, "ready");
+  delivery(q, build, "merged");
+  recordOutcome(q.db, build.id, {
+    kind: "gate",
+    code: "merge",
+    candidate: patch,
+  });
+  const read = () => report(q.db, project, { from: 0, until: Date.now() + 1 });
+  const gate = read().records[0]!.history.at(-1)!.id;
+  const invoke = (args: string[], confirm = async (_prompt: string) => true) =>
+    decisionCli([selector, "--outcome", ...args, "--port", port], confirm);
+  assert.equal((await fetch(url)).status, 403);
+  assert.equal(
+    (
+      await fetch(url, {
+        method: "POST",
+        headers: { origin, "x-control": "a".repeat(48) },
+      })
+    ).status,
+    403,
+  );
+  const page = await (await fetch(origin)).text();
+  const token = /nonce="([a-f0-9]{48})"/.exec(page)![1]!;
+  const headers = { origin, "x-control": token };
+  const preview = await (await fetch(url, { headers })).json();
+  assert.equal(preview.previous, gate);
+  assert.equal(preview.escalations[0].id, gate);
+  assert.doesNotMatch(
+    JSON.stringify(preview),
+    /private-job|unsent-private|bbbbbbbbbbbbbbbb/,
+  );
+  assert.equal((await fetch(url, { method: "POST", headers })).status, 400);
+  assert.equal(
+    await invoke(["verified", patch, "1".repeat(64)], async () => false),
+    0,
+  );
+  assert.equal(read().totals.completions, 0);
+  assert.equal(
+    await invoke(["verified", patch, "1".repeat(64)], async () => {
+      recordOutcome(q.db, build.id, {
+        kind: "evidence",
+        code: "review-passed",
+      });
+      return true;
+    }),
+    1,
+  );
+  assert.equal(read().totals.completions, 0);
+  assert.equal(await invoke(["verified", patch, "1".repeat(64)]), 0);
+  assert.equal(await invoke(["avoidable", gate, "2".repeat(64)]), 0);
+  assert.equal(await invoke(["necessary", gate, "3".repeat(64)]), 1);
+  assert.equal(await invoke(["reopened", patch, "4".repeat(64)]), 0);
+  assert.equal(await invoke(["verified", patch, "5".repeat(64)]), 0);
+  assert.equal(await invoke(["rejected", patch, "6".repeat(64)]), 1);
+  assert.equal(
+    await invoke(["reopened", patch, "7".repeat(64)], async () => {
+      release = "replacement-release";
+      return true;
+    }),
+    1,
+  );
+  const result = read();
+  assert.equal(result.totals.completions, 2);
+  assert.equal(result.totals.repeatCompletions, 1);
+  assert.equal(result.totals.reopenings, 1);
+  assert.equal(result.totals.escalations, 1);
+  assert.equal(result.totals.classified, 1);
+  assert.equal(result.totals.avoidable, 1);
+  assert.equal(result.totals.interventions, 0);
+  assert.equal(result.totals.openWaits, 1);
+  assert.equal(
+    q.db.prepare("SELECT status FROM jobs WHERE id=?").get(build.id)?.status,
+    "ready",
+  );
+  assert.equal(
+    q.db.prepare("SELECT stage FROM deliveries").get()?.stage,
+    "merged",
+  );
+  assert.equal(q.hasTable("decision_events_v1"), false);
+  assert.equal(q.db.prepare("SELECT count(*) n FROM controls").get()?.n, 0);
+  release = undefined;
+  assert.equal((await fetch(url, { method: "POST", headers })).status, 403);
+});
+
+test("maintenance rejection and retrospective assessments are bound to an exact attempt and stream", (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 110 });
+  const q = new Queue(":memory:");
+  t.after(() => q.db.close());
+  const token = "a".repeat(48);
+  const recorder = outcomeRecorder(q, token);
+  const finding = "finding-" + "f".repeat(30);
+  q.db
+    .prepare("INSERT INTO proposals VALUES(?,?,?,?,?,?)")
+    .run(finding, project, build.base, secret, "filed", 110);
+  const task = {
+    ...build,
+    id: "maint-evidence",
+    finding,
+    work: "maintenance" as const,
+  };
+  q.add(task);
+  status(q, task.id, "running");
+  status(q, task.id, "held");
+  q.db
+    .prepare("INSERT INTO controls VALUES(?,?)")
+    .run("export:" + task.id, JSON.stringify({ patch }));
+  recordOutcome(q.db, task.id, { kind: "open", code: "human", link: secret });
+  const view = () => recorder.preview(token, project, task.id);
+  const target = view().escalations[0]!.id;
+  const assess = {
+    project,
+    job: task.id,
+    previous: view().previous,
+    id: "proof-one",
+    target,
+    code: "necessary" as const,
+  };
+  assert.throws(() => recorder.attest("bad", assess));
+  assert.throws(() =>
+    recorder.attest(token, { ...assess, target: "0".repeat(32) }),
+  );
+  assert.throws(() => recorder.attest(token, assess, () => false));
+  recorder.attest(token, assess);
+  assert.throws(() =>
+    recorder.attest(token, {
+      ...assess,
+      previous: view().previous,
+      id: "another-proof",
+    }),
+  );
+  recorder.attest(token, {
+    project,
+    job: task.id,
+    previous: view().previous,
+    id: "rejection-proof",
+    candidate: patch,
+    code: "rejected",
+  });
+  const { totals } = report(q.db);
+  assert.equal(totals.rejectedAfter, 1);
+  assert.equal(totals.classified, 1);
+  assert.equal(totals.avoidable, 0);
+  assert.equal(totals.interventions, 0);
+  assert.equal(totals.openWaits, 1);
+  assert.equal(
+    q.db.prepare("SELECT state FROM proposals").get()?.state,
+    "filed",
+  );
+  assert.equal(q.db.prepare("SELECT status FROM jobs").get()?.status, "held");
+});
+
+test("operator observation rolls back with the reservation and does not count a failed command", (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 110 });
+  const q = new Queue(":memory:");
+  t.after(() => q.db.close());
+  q.add(build);
+  q.add({ ...build, id: "other" });
+  status(q, build.id, "running");
+  status(q, build.id, "held");
+  observeOperatorAction(q.db, build.id, "reverify");
+  status(q, "other", "running");
+  status(q, "other", "held");
+  status(q, "other", "verifying");
+  assert.throws(() =>
+    q.tx(() => {
+      status(q, build.id, "verifying");
+      throw Error("registration failed");
+    }),
+  );
+  assert.equal(report(q.db).totals.interventions, 0);
+  q.tx(() => status(q, build.id, "verifying"));
+  status(q, build.id, "held");
+  status(q, build.id, "verifying");
+  const result = report(q.db);
+  assert.equal(result.totals.interventions, 1);
+  assert.equal(result.totals.objectivesWithIntervention, 1);
+  const fact = result.records
+    .flatMap((r) => r.history)
+    .find((e) => e.kind === "intervention")!;
+  assert.equal(fact.actor, "operator");
+  assert.equal(fact.code, "reverify");
+  assert.equal(fact.job, reference(build.id));
 });
 
 test("startup and model failures retain the original error and exactly one boundary", async (t) => {
@@ -1117,6 +1330,228 @@ test("checkout batches read-only coordinates and rejects changed or ambiguous in
       }),
     /read failed/,
   );
+});
+
+test("a queued image blocker ends a prior capacity wait without a claim", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 110 });
+  const q = new Queue(":memory:");
+  t.after(() => q.db.close());
+  q.add(build);
+  capacityWait(q.db, build.id, true);
+  t.mock.timers.setTime(130);
+  await dispatch(q, {
+    stopped: () => false,
+    deadline: 190,
+    limit: 1,
+    imageReady: () => false,
+    read: async () => {
+      throw Error("unexpected probe");
+    },
+    execute: async () => {
+      throw Error("unexpected claim");
+    },
+  });
+  const result = report(q.db);
+  assert.equal(result.totals.causeMs.worker, 20);
+  assert.equal(result.totals.causeMs.dependency, 70);
+  assert.equal(result.totals.attempts, 0);
+  assert.equal(q.db.prepare("SELECT status FROM jobs").get()?.status, "queued");
+});
+
+test("claiming the last worker slot preserves the competing capacity wait", (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 110 });
+  const q = new Queue(":memory:", false);
+  t.after(() => q.db.close());
+  const other = { ...build, id: "second-job", issue: 72 };
+  for (const task of [build, other]) {
+    q.add(task);
+    capacityWait(q.db, task.id, true);
+  }
+  const occupied = q.db.prepare(
+    "INSERT INTO deliveries(root,project,job,stage,branch,updated) VALUES(?,?,?,'replaying',?,?)",
+  );
+  for (let i = 1; i < jobLimit; i++) {
+    const id = "occupied-" + i;
+    occupied.run(id, id, id, id, Date.now());
+  }
+  t.mock.timers.setTime(130);
+  const lane = lanes[0]!;
+  const m = {
+    owner: "a".repeat(64),
+    at: Date.now(),
+    windows: ([10080] as const).map((windowDurationMins) => ({
+      windowDurationMins,
+      usedPercent: 0,
+      resetsAt: Math.floor(Date.now() / 1000) + windowDurationMins * 60,
+    })),
+  };
+  q.connect(lane, m);
+  const claim = q.route([{ lane, m }]);
+  assert.ok(claim);
+  const waiting = claim.task.id === build.id ? other.id : build.id;
+  assert.equal(
+    q.db.prepare("SELECT status FROM jobs WHERE id=?").get(waiting)?.status,
+    "queued",
+  );
+  assert.deepEqual(
+    q.db
+      .prepare("SELECT job FROM outcome_capacity_v1")
+      .all()
+      .map((r) => r.job),
+    [reference(waiting)],
+  );
+  const result = report(q.db);
+  const waits = result.records
+    .flatMap((r) => r.waits)
+    .filter((x) => x.cause === "worker");
+  assert.equal(waits.length, 2);
+  assert.equal(
+    waits.find((x) => x.attempt === reference(claim.task.id))?.end,
+    130,
+  );
+  const open = waits.find((x) => x.attempt === reference(waiting));
+  assert.equal(open?.end, null);
+  assert.equal(open?.ageMs, 90);
+  assert.equal(result.totals.causeMs.worker, 110);
+  assert.equal(result.totals.attempts, 1);
+});
+
+for (const classification of ["avoidable", "necessary"] as const)
+  test(
+    "historical and answer assessments replay together · " + classification,
+    (t) => {
+      const s = scenario(t);
+      t.mock.timers.enable({ apis: ["Date"], now: 110 });
+      const token = "a".repeat(48);
+      const context = { paused: false, delivery: true, release: secret };
+      const log = () => decisionRecorder(s.q, token, () => context);
+      const evidence = () => outcomeRecorder(s.q, token);
+      const view = () => evidence().preview(token, project, build.id);
+      const request = (id: string) => ({
+        id,
+        root: build.id,
+        revision: decision(s.q, build.id, context)!.revision,
+        source: secret,
+        rationale: secret,
+      });
+      s.q.add(build);
+      const observation = {
+        ...request("question"),
+        topic: {
+          key: "question",
+          behavior: secret,
+          audience: secret,
+          assumptions: secret,
+        },
+        reason: "product-question" as const,
+      };
+      const opened = observeDecision(s.q, context, observation);
+      assert.deepEqual(log().observe(observation), opened);
+      assert.equal(view().escalations.length, 1);
+      assert.equal("answer" in evidence(), false);
+      const target = view().escalations[0]!.id;
+      const base = { project, job: build.id };
+      evidence().attest(token, {
+        ...base,
+        previous: view().previous,
+        id: "assessment",
+        target,
+        code: "avoidable",
+      });
+      s.restart();
+      t.mock.timers.setTime(120);
+      const answer = {
+        ...request("answer"),
+        previous: "question",
+        outcome: "resolved" as const,
+        classification,
+      };
+      log().answer(token, answer);
+      log().answer(token, answer);
+      const conflict = classification === "necessary";
+      const escalation = view().escalations[0]!;
+      assert.equal(escalation.classified, !conflict);
+      assert.equal(escalation.conflicted ?? false, conflict);
+      assert.throws(() =>
+        evidence().attest(token, {
+          ...base,
+          previous: view().previous,
+          id: "third-assessment",
+          target,
+          code: "necessary",
+        }),
+      );
+      status(s.q, build.id, "running");
+      status(s.q, build.id, "ready");
+      delivery(s.q, build, "merged");
+      for (const code of ["verified", "reopened"] as const)
+        evidence().attest(token, {
+          ...base,
+          previous: view().previous,
+          id: code + "-proof",
+          candidate: patch,
+          code,
+        });
+      const result = report(s.q.db);
+      const { totals } = result;
+      assert.equal(totals.unknown, 0);
+      assert.equal(totals.escalations, 1);
+      assert.equal(totals.classified, Number(!conflict));
+      assert.equal(totals.avoidable, Number(!conflict));
+      assert.equal(totals.classificationConflicts, Number(conflict));
+      assert.equal(totals.unclassified, Number(conflict));
+      assert.equal(totals.interventions, 1);
+      assert.equal(totals.causeMs.human, 10);
+      assert.equal(totals.completions, 1);
+      assert.equal(totals.reopenings, 1);
+      assert.equal(
+        result.records[0]!.history.filter((e) => e.kind === "classification")
+          .length,
+        2,
+      );
+      assert.doesNotMatch(
+        JSON.stringify(result),
+        /unsent-private|third-assessment|verified-proof/,
+      );
+      s.restart();
+      assert.deepEqual(report(s.q.db), result);
+      assert.deepEqual(view().escalations[0], escalation);
+    },
+  );
+
+test("all-project trends agree with individual project windows across restart", (t) => {
+  const s = scenario(t);
+  t.mock.timers.enable({ apis: ["Date"], now: 70 });
+  const finding = "finding-" + "e".repeat(30);
+  s.q.db
+    .prepare("INSERT INTO proposals VALUES(?,?,?,?,?,?)")
+    .run(finding, "conductor", build.base, secret, "pending", 70);
+  s.q.add(build);
+  t.mock.timers.setTime(120);
+  status(s.q, build.id, "running");
+  s.q.db
+    .prepare("UPDATE proposals SET state='discarded' WHERE id=?")
+    .run(finding);
+  const read = () => objectiveReport(s.q.db, w).projects;
+  const rows = read();
+  const a = rows.find((r) => r.project === project)!.outcomes!;
+  const b = rows.find((r) => r.project === "conductor")!.outcomes!;
+  assert.deepEqual(a, report(s.q.db));
+  assert.deepEqual(b, report(s.q.db, "conductor"));
+  assert.equal(a.previous!.totals.admissions, 1);
+  assert.equal(a.totals.admissions, 0);
+  assert.equal(a.totals.attempts, 1);
+  assert.equal(a.totals.rejectedBefore, 0);
+  assert.equal(b.previous!.totals.proposals, 1);
+  assert.equal(b.previous!.totals.rejectedBefore, 0);
+  assert.equal(b.totals.rejectedBefore, 1);
+  assert.equal(b.totals.attempts, 0);
+  assert.doesNotMatch(
+    JSON.stringify(rows),
+    /unsent-private|private-job|finding-eeee/,
+  );
+  s.restart();
+  assert.deepEqual(read(), rows);
 });
 
 test("a stop during image preflight prevents probing and claiming work", async (t) => {

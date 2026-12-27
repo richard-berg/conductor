@@ -485,6 +485,16 @@ export function issueStatus(
     )
     .all(JSON.stringify([...links.keys()]));
   const history = new Map<string, typeof jobs>();
+  const receipts = new Map<string, { id: string; state: string; commit: string; next: string }>();
+  for (const row of q.db.prepare(
+    `SELECT name,value FROM controls WHERE name GLOB 'reverify-receipt:*'
+      ORDER BY rowid DESC`,
+  ).all()) {
+    const r = JSON.parse(String(row.value));
+    if (row.name === "reverify-receipt:" + r.id && r.protocol === 1 &&
+      r.action === "reverify" && !receipts.has(r.root))
+      receipts.set(r.root, { id: r.id, state: r.state, commit: r.commit, next: r.next });
+  }
   for (const j of jobs) {
     const project = String(j.project),
       issue = links.get(String(j.id))!;
@@ -501,9 +511,9 @@ export function issueStatus(
           Number(j.updated) >= since)) ||
         (!j.stage &&
           j.status === "held" &&
-          q.db
-            .prepare("SELECT 1 FROM controls WHERE name IN (?,?)")
-            .get("recovery-note:" + j.id, "partial:" + j.id)) ||
+          (receipts.has(String(j.id)) || q.db
+            .prepare("SELECT 1 FROM controls WHERE name IN (?,?,?)")
+            .get("recovery-note:" + j.id, "partial:" + j.id, "export:" + j.id))) ||
         ["queued", "running", "verifying", "review", "waiting"].includes(
           String(j.status),
         ))
@@ -757,6 +767,7 @@ export function issueStatus(
         category,
         detail,
         evidence,
+        reverify: receipts.get(String(j?.id)),
         outside: row.outside,
         last: [...(last.get(id) ?? [])],
         manual,
