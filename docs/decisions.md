@@ -9,6 +9,10 @@ incompatible service errors leave state untouched.
 
 The route is `GET /api/v1/decisions/ROOT`. Link selectors use
 `PROJECT/issues/NUMBER` or `PROJECT/pull/NUMBER` instead of the root.
+The CLI includes the URL owner before the project in link selectors so the
+running dashboard can reject stale or mismatched owners. Direct dashboard
+clients can still use project keys. The same check applies to reverify
+previews and submissions.
 Send the dashboard's `x-control` header. Host and origin checks apply.
 A 404 means no matching assignment. A 409 lists roots for selection.
 Issue lookup uses explicit task issue or brief links. It does not infer
@@ -68,3 +72,59 @@ question count. Empty or inconsistent history returns null.
 
 Run `node --test test/decision*.test.ts test/review-history.test.ts` for
 the synthetic replays, private dashboard and CLI checks.
+
+## Reverify saved commit · isolated #40 slice
+
+The [settled interview](https://github.com/richard-berg/conductor/issues/6#issuecomment-8108088615)
+governs the interaction. The installed supervisor has **no new write route**.
+Only a disposable #38 supervisor on an ephemeral port with injected snapshot,
+validation and verifier dependencies advertises `reverifyProtocol: 1` on
+`/state`. Run `node --test test/reverify-request.test.ts` to exercise it.
+The scenario simulates external observations and verification. It uses the
+actual decision, receipt, job reservation and review registration paths.
+No GitHub comment, issue edit, notification or inspection starts a job.
+
+In that fixture, expand a held issue on Projects, choose **Inspect saved
+commit**, then **Reverify saved commit**. The CLI equivalent is
+`node src/main.ts decision ISSUE_URL --reverify --port PORT` with an
+interactive confirmation. Both show the prior failure, exact revision, scope
+and possible continuation. Only an original board build with a bound export,
+one unambiguous issue, a first verification hold and no delivery or review
+qualifies. An export failure (#99), a sealed pilot review checkout failure
+(#100) and an incomplete resolution (#102) remain separate. A pass can
+reserve review and an already authorized draft. The draft stage is a
+reservation. Only independent publication evidence establishes a PR.
+
+| Request transition | Evidence and effect |
+| --- | --- |
+| Inspect | Authenticated GET of `/api/v1/reverify/PROJECT/issues/NUMBER` uses the decision selector and inspects the saved commit without scheduling work. |
+| Record or refuse | Bodyless POST to the same path requires the dashboard origin and token, protocol 1, displayed selection, local surface and client UUID. Recompute the local decision and pause version inside the short receipt transaction. Changed evidence rejects the selection. |
+| Recorded | The canonical receipt and client link are durable. A repeat from either client resolves to that receipt. Reusing a key for another selection or surface fails. A lost response leaves the outcome unknown. Reload the dashboard item or use `decision KEY --receipt --port PORT` with the UUID or receipt ID. |
+| Running | Resolve separately, refresh authoritative evidence and reserve through #24. Record running in the job transaction. No transaction spans verification. Restart resumes unreserved requests and marks interrupted reservations reconciling for inspection. |
+| Succeeded, failed or superseded | Recheck the same pins, restrictions and current decision. Record the result together with job completion and any review registration. Preflight or reservation failure starts no verifier. Inspect current gates separately from the receipt. |
+
+### Command and hold transition plan
+
+All legacy handling stays in place pending a separate migration decision.
+The table describes local choices after migration. GitHub remains for
+requirements and product review. Never replay historical prose as intent.
+
+| Existing input or state | Local choice and boundary |
+| --- | --- |
+| Issue retry proposal or `reverify JOB` | Reverify saved commit only on the eligible pre-PR hold above. No general diagnostic control or escalation to a repair. |
+| PR review, retry, `recheck-held`, `draft-held`, `recheck-ci` | Inspect evidence, then select eligible draft recovery or CI continuation separately. Preserve dry runs, diagnostic limits and pending writes. |
+| Repair, extra repair, `authorize-repair` | Request changes within scope or allow one more repair only on a fresh, bounded offer. No veto clearance or counter reset. |
+| Hold and resume | Pause saves intent and fences further effects. Resume saved request lifts only that pause. Project and fleet controls keep their own scope. |
+| Approval or `approve-pr` | Confirm one exact readiness decision. Product answers, feedback clearance and merge permission are independent. |
+| Pilot, batch or new work | Preview the plan and separate grants. Stop for my review persists on the assignment through retries and corrections. #41 owns authorized draft publication before specialist review. |
+| Cancel, reject or close | Cancel ends the assignment. Reject records a scoped reason. Verified unmerged closure retires work without setting policy. PR closure is a separate effect. |
+| Changed requirements, missing exports, stale bases, competing work or uncertain writes | Retain holds and evidence. Route to #2 recovery or reconciliation under existing permissions. A passive hold starts nothing. |
+
+Before enabling live requests, isolate legacy writers at the state boundary,
+connect trusted off-thread #24 checks, reconcile uncertain reservations and
+prove responsiveness and interruption cases in #38. Compare proposed and
+observed effects on sanitized state in #37. #8 and #9 own shared inbox and
+quiet notices, #12 scoped decisions, and #13 ordered outcomes beyond the
+existing job events and offline reports. Preserve the queue prerequisites,
+feedback and merge reconciliation gates. #21 integration and #22 activation
+remain independent operator decisions.

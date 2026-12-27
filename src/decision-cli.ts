@@ -1,20 +1,39 @@
-import { projects } from "./registry.ts";
+import { createInterface } from "node:readline/promises";
+
+async function choose(prompt: string) {
+  if (!process.stdin.isTTY) throw Error("Use an interactive terminal.");
+  const cli = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    return /^y(es)?$/i.test((await cli.question(prompt)).trim());
+  } finally {
+    cli.close();
+  }
+}
+
 // Never open a queue, follow redirects, send a user-supplied URL or fall
 // back to checkout policy if the installed dashboard is unavailable.
-export async function decisionCli(args: string[]) {
-  const [target = "", flag, port = "43127"] = args;
-  const link =
-    /^https:\/\/github\.com\/([a-z0-9-]+)\/(([a-z][a-z0-9-]{0,35})\/(?:issues|pull)\/[1-9]\d{0,8})\/?$/.exec(
+export async function decisionCli(args: string[], confirm = choose) {
+  const [target = ""] = args;
+  const reverify = args[1] === "--reverify",
+    receipt = args[1] === "--receipt";
+  const rest = args.slice(reverify || receipt ? 2 : 1);
+  const [flag, port = "43127"] = rest;
+  const match =
+    /^https:\/\/github\.com\/([a-z0-9-]{1,39})\/([a-z][a-z0-9-]{0,35})\/(issues|pull)\/([1-9]\d{0,8})\/?$/.exec(
       target,
     );
+  const selector = match ? match.slice(2).join("/") : target;
   if (
-    (link && projects[link[3]!]?.repository !== link[1] + "/" + link[3]) ||
-    (!link && !/^[-a-z0-9]{1,80}$/.test(target)) ||
-    !(args.length === 1 || (args.length === 3 && flag === "--port")) ||
+    (!match && !/^[-a-z0-9]{1,80}$/.test(target)) ||
+    (reverify && match?.[3] !== "issues") ||
+    (receipt && !/^[a-f0-9-]{36}$|^[a-f0-9]{64}$/.test(target)) ||
+    !(rest.length === 0 || (rest.length === 2 && flag === "--port")) ||
     !/^[1-9]\d{0,4}$/.test(port) ||
     Number(port) > 65535
   ) {
-    console.error("Use decision ROOT_OR_GITHUB_URL [--port PORT]");
+    console.error(
+      "Use decision ROOT_OR_GITHUB_URL, decision ISSUE_URL --reverify or decision KEY --receipt [--port PORT]",
+    );
     return 2;
   }
   const origin = "http://127.0.0.1:" + port;
@@ -22,21 +41,70 @@ export async function decisionCli(args: string[]) {
     redirect: "error" as const,
     signal: AbortSignal.timeout(5000),
   };
+  let retry: string | undefined;
   try {
     const page = await fetch(origin, options);
     const token =
       page.ok && /nonce="([a-f0-9]{48})"/.exec(await page.text())?.[1];
     if (!token) throw Error();
-    const response = await fetch(
-      origin + "/api/v1/decisions/" + (link?.[2] ?? target),
-      {
-        ...options,
-        headers: { origin, "x-control": token },
-      },
-    );
+    const headers = { origin, "x-control": token };
+    const path = receipt ? "requests/" : reverify ? "reverify/" : "decisions/";
+    const url =
+      origin +
+      "/api/v1/" +
+      path +
+      (match ? match[1] + "/" + selector : selector);
+    let response = await fetch(url, { ...options, headers });
     if (![200, 404, 409].includes(response.status)) throw Error();
-    const view = await response.json();
-    if (view.version !== 1) throw Error();
+    let view = await response.json();
+    if ((receipt || reverify ? view.protocol : view.version) !== 1)
+      throw Error();
+    if (reverify && response.ok && !view.state) {
+      if (
+        view.action !== "reverify" ||
+        view.selector !== selector ||
+        !view.selection
+      )
+        throw Error();
+      if (
+        !(await confirm(
+          [
+            target,
+            view.release,
+            "Commit " + view.commit,
+            "Base " + view.base,
+            "Tree " + view.tree,
+            "Patch " + view.patch,
+            ...view.scope,
+            view.failure,
+            view.continuation,
+            "Reverify saved commit? [y/N] ",
+          ].join("\n"),
+        ))
+      )
+        return 0;
+      const offer = view;
+      retry = crypto.randomUUID();
+      response = await fetch(url, {
+        ...options,
+        method: "POST",
+        signal: AbortSignal.timeout(3000),
+        headers: {
+          ...headers,
+          "x-protocol": String(offer.protocol),
+          "x-request": retry,
+          "x-source": "cli",
+          "x-selection": offer.selection,
+        },
+      });
+      view = await response.json();
+      if (
+        view.protocol !== 1 ||
+        (![400, 409].includes(response.status) &&
+          (!response.ok || view.id !== offer.id))
+      )
+        throw Error();
+    }
     await new Promise<void>((resolve) =>
       process.stdout.write(JSON.stringify(view, null, 2) + "\n", () =>
         resolve(),
@@ -45,7 +113,12 @@ export async function decisionCli(args: string[]) {
     return response.ok ? 0 : 1;
   } catch {
     console.error(
-      "Decision unavailable. Check the local dashboard and protocol version.",
+      retry
+        ? "Outcome unknown. Look up with decision " +
+            retry +
+            " --receipt --port " +
+            port
+        : "Decision unavailable. Check the local dashboard and protocol version.",
     );
     return 1;
   }
