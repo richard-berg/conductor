@@ -3,13 +3,14 @@ import { createHash } from "node:crypto";
 import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
 
-const hash = (s: string) =>
+export const hash = (s: string) =>
   createHash("sha256").update(s).digest("hex").slice(0, 24);
-const valid = (n: unknown): n is number =>
+export const valid = (n: unknown): n is number =>
   Number.isSafeInteger(n) && Number(n) >= 0;
 export type Source = "Claude Code" | "Pi";
 export type Point = [number, number, number, number | null, number | null];
-type Entry = {
+export type Entry = {
+  client?: "Codex TUI" | "Codex Desktop";
   key: string;
   job: string;
   model: string;
@@ -77,17 +78,10 @@ export function response(
   };
 }
 
-export function scan(
-  dir: string,
-  source: Source,
-  project: string,
-  prior: string,
-  now = Date.now(),
-  aliases: Record<string, string> = {},
-) {
+export function sessionFiles(dir: string, since: number) {
   const files: { path: string; name: string; size: number; mtime: number }[] =
     [];
-  const since = now - 30 * 86400000;
+
   function walk(path: string) {
     if (!lstatSync(path).isDirectory())
       throw Error("Expected a session directory");
@@ -106,6 +100,19 @@ export function scan(
     }
   }
   walk(dir);
+  return files;
+}
+
+export function scan(
+  dir: string,
+  source: Source,
+  project: string,
+  prior: string,
+  now = Date.now(),
+  aliases: Record<string, string> = {},
+) {
+  const since = now - 30 * 86400000;
+  const files = sessionFiles(dir, since);
   const fingerprint = hash(JSON.stringify([files, aliases]));
   if (prior === fingerprint) return { fingerprint, entries: null };
   const entries = new Map<string, Entry>();
