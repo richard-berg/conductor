@@ -1,8 +1,8 @@
 # Incident recovery
 
-Observation is the only installed default. The reviewed rollout map in
-main-repair.ts may opt one project into protection after observation and
-operator authorization. A target with an open incident retains its hold
+Automatic delivery includes a branch-local hold on confirmed failures.
+The reviewed rollout map in main-repair.ts controls separate operator
+grants for repair and retest. A target with an open incident retains its hold
 through later pending, unavailable and cancelled evidence. Read
 `node src/main.ts main-health` for the tip, job, attempt, next check and
 owner action. New approvals, deployment and live changes remain separate.

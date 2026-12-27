@@ -462,6 +462,10 @@ the file list. The **Pull requests** table shows only numbered PRs.
 **Changes without a recorded PR** shows local work, review and publication
 status. **Execution** links each job to its issue and PR when known.
 
+On **Throughput & queueing**, **Worker profiles** stays below both job
+lists as jobs start and finish. It shows each profile's name and current
+status on every refresh, or a message when no profiles are configured.
+
 Select the **i** beside a table title to see what it measures
 and how to use it. Each table filters and sorts all matching rows before
 showing ten per page. Search with space-separated terms, click a column
