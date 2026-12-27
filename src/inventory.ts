@@ -6,6 +6,7 @@ import { run } from "./host.ts";
 import { spec, projects, maintenance, observer } from "./registry.ts";
 import { snapshots } from "./candidates.ts";
 import { digest } from "./publisher.ts";
+import { replayBytes } from "./failed-replay.ts";
 import { inspectPartial } from "./partial.ts";
 import { maintenanceBlock, discoveryAllowed } from "./scope.ts";
 import type { Task } from "./policy.ts";
@@ -59,6 +60,24 @@ function artifact(
   }
   const partial = inspectPartial({ db }, t, repo);
   if (partial.state !== "unknown") return { kind: partial.state };
+  if (
+    d?.pr &&
+    !d.digest &&
+    db
+      .prepare(
+        "SELECT 1 FROM jobs WHERE id=? AND reason IN ('Saved patch verification failed','Saved commit verification failed')",
+      )
+      .get(t.id)
+  ) {
+    try {
+      const proof = replayBytes(db, t, (job, expected) =>
+        snapshots(job, false, repo).read(expected),
+      );
+      return { kind: "unverified replay", replayDigest: proof.hash };
+    } catch {
+      return { kind: "unconfirmed replay" };
+    }
+  }
   const result = { kind: "unknown", tree: "" };
   if (d?.digest && !d.pr) {
     try {
@@ -115,7 +134,12 @@ export function inventory(
   folder: string,
   only?: string,
   now = Date.now(),
-  pinned?: { root: string; artifact: string; savedTree: string | undefined },
+  pinned?: {
+    root: string;
+    artifact: string;
+    savedTree: string | undefined;
+    replayDigest: string | undefined;
+  },
 ) {
   const rows = db
     .prepare(
@@ -252,6 +276,7 @@ export function inventory(
       "freeze",
       "ambiguous",
       "veto",
+      "review-hold",
       "rejected",
       "single",
       "superseded",
@@ -264,7 +289,11 @@ export function inventory(
     )
       restrictions.push("policy");
     const artifactInfo = pinned
-      ? { kind: pinned.artifact, tree: pinned.savedTree }
+      ? {
+          kind: pinned.artifact,
+          tree: pinned.savedTree,
+          replayDigest: pinned.replayDigest,
+        }
       : t.kind === "build" || d?.pr
         ? artifact(db, t, d, folder)
         : { kind: "none" };
@@ -344,6 +373,8 @@ export function inventory(
       request,
       due,
       artifact: artifactInfo.kind,
+      replayDigest:
+        "replayDigest" in artifactInfo ? artifactInfo.replayDigest : undefined,
       savedTree: "tree" in artifactInfo ? artifactInfo.tree : undefined,
       local:
         !!controls.get("local:" + root) ||
