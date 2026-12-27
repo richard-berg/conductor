@@ -1,4 +1,11 @@
 import test, { type TestContext } from "node:test";
+import { createHmac } from "node:crypto";
+import {
+  protectedRequest,
+  protectedFence,
+  qualification,
+  type ProtectedInput,
+} from "../src/protected-control.ts";
 import assert from "node:assert/strict";
 import { configuredRoute } from "../src/native-queue.ts";
 import {
@@ -24,11 +31,13 @@ import {
   advanceProtected,
   protectedOffer,
   type Permission,
+  type ManualHost,
   type ProtectedHost,
   type ReadyRequest,
 } from "../src/protected-integration.ts";
 import { description, digest, type Pull } from "../src/publisher.ts";
 import { finishReview, resolvePanel } from "../src/quality.ts";
+import { recoveryRestrictions } from "../src/recovery-restrictions.ts";
 import { finalPlan, storeInput } from "../src/review-history.ts";
 import { scenario } from "./scenario.ts";
 
@@ -226,6 +235,7 @@ function fixture(ctx: TestContext) {
     resultTree: tree,
     reachable: true,
     comments: [] as unknown[],
+    reviews: [] as unknown[],
     beforeRead: (_path: string) => {},
     beforeApply: () => {},
     reject: false,
@@ -341,7 +351,7 @@ function fixture(ctx: TestContext) {
           ["git/commits/" + head]: { tree: { sha: tree } },
           "issues/33/comments?per_page=100": remote.comments,
           "pulls/33/comments?per_page=100": [],
-          "pulls/33/reviews?per_page=100": [],
+          "pulls/33/reviews?per_page=100": remote.reviews,
           "rules/branches/main": [
             { type: "required_status_checks", parameters: rules },
           ],
@@ -355,7 +365,7 @@ function fixture(ctx: TestContext) {
           ["actions/workflows/469590479/runs?event=pull_request&head_sha=" +
           head +
           "&per_page=100"]: { total_count: 1, workflow_runs: [run] },
-          "actions/runs/123/attempts/1/jobs?per_page=100": {
+          ["actions/runs/123/attempts/" + run.run_attempt + "/jobs?per_page=100"]: {
             total_count: jobs.length,
             jobs,
           },
@@ -847,4 +857,520 @@ test("readiness cannot fall back to an ordinary GitHub mutation", (ctx) => {
   assert.throws(advance, /conditional readiness provider/);
   assert.equal(control(s.q, "protected-ready:" + job), undefined);
   assert.equal(s.effects.length, 0);
+});
+
+function installedFixture(ctx: TestContext) {
+  const f = fixture(ctx);
+  let now = Math.floor(Date.now() / 1000) * 1000;
+  ctx.mock.method(Date, "now", () => now);
+  const events: Record<string, unknown>[] = [{ event: "committed", sha: head }];
+  const key = digest("isolated operator key");
+  const session = {
+    key,
+    seal: digest("ephemeral supervisor"),
+    version: "test-release",
+  };
+  const original = f.host.api;
+  const host: ManualHost = {
+    ...f.host,
+    readiness: "operator",
+    current: () => undefined,
+    api: Object.assign(
+      <T>(path: string, method = "GET", body?: unknown): T => {
+        assert.equal(method, "GET");
+        assert.equal(body, undefined);
+        assert.equal(f.s.q.db.isTransaction, false);
+        if (path === "issues/33/timeline?per_page=100")
+          return structuredClone(events) as T;
+        if (path === "git/ref/heads/" + f.dest.branch)
+          return {
+            ref: "refs/heads/" + f.dest.branch,
+            object: { type: "commit", sha: f.remote.p.head.sha },
+          } as T;
+        return original<T>(path, method);
+      },
+      { prepareWrite: original.prepareWrite! },
+    ),
+  };
+  const input = (
+    selection = "",
+    receipt = "",
+    source: ProtectedInput["source"] = "dashboard",
+  ): ProtectedInput => {
+    const nonce = "a".repeat(48);
+    const path =
+      "/api/v1/protected/" +
+      (receipt ? "receipt/" + receipt : "richard-berg/conductor/pull/33");
+    const method = selection ? "POST" : "GET";
+    const proof = createHmac("sha256", Buffer.from(key, "hex"))
+      .update([nonce, method, path, source, selection].join("\n"))
+      .digest("hex");
+    return { nonce, path, method, source, selection, proof };
+  };
+  const send = (i: ProtectedInput) => protectedRequest(f.s.q, host, i, session);
+  const preview = (source: ProtectedInput["source"] = "dashboard") => {
+    const view = send(input("", "", source));
+    if (!("selection" in view) || !view.selection || !view.offer || !view.id)
+      throw Error("Missing protected preview");
+    return {
+      ...view,
+      selection: view.selection,
+      offer: view.offer,
+      id: view.id,
+    };
+  };
+  const tick = (ms = 2000) => {
+    now += ms;
+    return new Date(now).toISOString().replace(".000Z", "Z");
+  };
+  const ready = () => {
+    f.remote.p.draft = false;
+    events.push({
+      event: "ready_for_review",
+      id: 999,
+      actor: user,
+      commit_id: null,
+      created_at: tick(),
+      performed_via_github_app: null,
+    });
+  };
+  return { ...f, host, events, session, input, send, preview, tick, ready };
+}
+
+test("installed manual protocol spends separate exact decisions and recovers after restart without a mutation", (ctx) => {
+  const f = installedFixture(ctx);
+  const one = f.preview();
+  const racing = f.preview("cli");
+  assert.equal(one.offer.action, "ready");
+  assert.equal(one.commit, base);
+  assert.equal(one.offer.commit, commit);
+  assert.notEqual(one.commit, one.offer.commit);
+  assert.throws(() =>
+    f.send({ ...f.input(one.selection), proof: digest("bad") }),
+  );
+  assert.throws(() => f.send(f.input(one.selection, "", "cli")));
+  assert.throws(() => f.send(f.input(one.selection + ".extra")));
+  assert.equal(control(f.s.q, "protected-ready:" + f.job), undefined);
+  const first = f.send(f.input(one.selection));
+  assert.ok("result" in first && first.result === "awaiting-readiness");
+  assert.equal(f.remote.p.draft, true);
+  assert.equal(flow(f.s.q, f.t)?.stage, "held");
+  assert.throws(() => f.send(f.input(racing.selection, "", "cli")));
+  f.s.restart();
+  f.session.seal = digest("replacement process");
+  assert.ok("receipt" in f.send(f.input("", one.id)));
+  assert.ok("historical" in f.send(f.input(one.selection)));
+  assert.throws(() => f.preview());
+  f.ready();
+  const two = f.preview("cli");
+  assert.equal(two.offer.action, "confirm-ready");
+  f.send(f.input(two.selection, "", "cli"));
+  assert.equal(flow(f.s.q, f.t)?.stage, "held");
+  assert.equal(entry(f.s.q, project), undefined);
+  const three = f.preview();
+  assert.equal(three.offer.action, "operator-squash");
+  f.send(f.input(three.selection));
+  assert.equal(entry(f.s.q, project)?.handoff?.receipt, three.id);
+  assert.equal(reconcileEntry(f.s.q, project, f.host.api), undefined);
+  f.s.restart();
+  const four = f.preview();
+  assert.equal(four.offer.action, "confirm-squash");
+  assert.throws(() => f.send(f.input(four.selection)));
+  Object.assign(f.remote.p, {
+    state: "closed",
+    merged: true,
+    merged_at: f.tick(),
+    auto_merge: null,
+  });
+  f.remote.parent = head;
+  assert.throws(() => f.send(f.input(four.selection)), /parent/);
+  f.remote.parent = base;
+  f.remote.p.merged_by = { ...user, type: "Bot" };
+  assert.throws(() => f.send(f.input(four.selection)), /identity/);
+  f.remote.p.merged_by = user;
+  f.remote.reachable = false;
+  assert.throws(() => f.send(f.input(four.selection)), /missing on target/);
+  f.remote.reachable = true;
+  const result = f.send(f.input(four.selection));
+  assert.ok("result" in result && result.result === "merged");
+  f.s.restart();
+  const recovered = f.send(f.input("", four.id));
+  assert.ok("receipt" in recovered && recovered.receipt.sha === landed);
+  assert.equal(flow(f.s.q, f.t)?.stage, "merged");
+  assert.equal(entry(f.s.q, project), undefined);
+  assert.equal(f.s.effects.length, 0);
+  assert.equal(
+    f.s.q.db
+      .prepare(
+        "SELECT count(*) n FROM notices WHERE detail LIKE 'Merged reviewed%'",
+      )
+      .get()?.n,
+    1,
+  );
+});
+
+test("operator evidence must follow reservation on the unchanged head and original CI attempt", (ctx) => {
+  const f = installedFixture(ctx);
+  const first = f.preview();
+  f.send(f.input(first.selection));
+  f.ready();
+  const event = f.events.at(-1)!;
+  const valid = structuredClone(event);
+  for (const change of [
+    { actor: { ...user, id: 1 } },
+    { actor: { ...user, type: "Bot" } },
+    { performed_via_github_app: { id: 1 } },
+    { commit_id: landed },
+    { created_at: "2020-01-01T00:00:00Z" },
+    { event: "commented" },
+    { id: 0 },
+  ]) {
+    Object.assign(event, valid, change);
+    assert.throws(() => f.preview());
+  }
+  Object.assign(event, valid);
+  f.events.splice(1, 0, { event: "head_ref_force_pushed", id: 12 });
+  assert.throws(() => f.preview());
+  f.events.splice(1, 1);
+  f.events.push({ ...event, id: 1000 });
+  assert.throws(() => f.preview());
+  f.events.pop();
+  const confirm = f.preview();
+  f.remote.run.run_attempt++;
+  for (const job of f.remote.jobs) job.run_attempt++;
+  assert.throws(() => f.send(f.input(confirm.selection)));
+  f.remote.run.run_attempt--;
+  for (const job of f.remote.jobs) job.run_attempt--;
+  f.remote.tip = landed;
+  assert.throws(() => f.send(f.input(confirm.selection)), /Main advanced/);
+  f.remote.tip = base;
+  f.remote.runs[0]!.conclusion = "failure";
+  assert.throws(() => f.send(f.input(confirm.selection)));
+  f.remote.runs[0]!.conclusion = "success";
+  f.tick(310000);
+  assert.throws(() => f.send(f.input(confirm.selection)));
+  assert.equal(control(f.s.q, "draft:" + f.job), "yes");
+  assert.equal(flow(f.s.q, f.t)?.stage, "held");
+  assert.equal(f.s.effects.length, 0);
+});
+
+test("qualification resolves all eight external operator records and rejects malformed or stale authority", (ctx) => {
+  const { cutover } = fixture(ctx);
+  const proofs = new Map<string, string>();
+  for (const gate of Object.keys(
+    cutover.evidence,
+  ) as (keyof typeof cutover.evidence)[]) {
+    const bytes = JSON.stringify({
+      gate,
+      operator,
+      repository: repo.id,
+      release: base,
+      passed: true,
+      record: "private rehearsal " + gate,
+    });
+    proofs.set(gate, bytes);
+    cutover.evidence[gate] = digest(bytes);
+  }
+  const value = {
+    protocol: 1,
+    purpose: "manual-protected-handoffs",
+    version: "installed",
+    operatorKey: digest("operator"),
+    policy: cutover,
+  };
+  const read = (gate: string) => proofs.get(gate)!;
+  const check = (v: unknown) =>
+    qualification(JSON.stringify(v), "installed", base, read);
+  assert.deepEqual(check(value).policy, cutover);
+  for (const change of [
+    { version: "other" },
+    { protocol: 2 },
+    { operatorKey: "" },
+    { grant: true },
+    { policy: { ...cutover, expires: 0 } },
+    { policy: { ...cutover, automaticApproval: true } },
+    { policy: { ...cutover, release: head } },
+    {
+      policy: {
+        ...cutover,
+        evidence: { ...cutover.evidence, extra: digest("extra") },
+      },
+    },
+  ])
+    assert.throws(() => check({ ...value, ...change }));
+  assert.throws(() =>
+    qualification(
+      JSON.stringify(value).replace(
+        '{"protocol":1',
+        '{"protocol":2,"protocol":1',
+      ),
+      "installed",
+      base,
+      read,
+    ),
+  );
+  for (const [gate, bytes] of proofs) {
+    proofs.set(gate, bytes + " ");
+    assert.throws(() => check(value));
+    proofs.set(gate, bytes);
+  }
+});
+
+test("issue 7 on a moved base stays held across restart without an implicit replay or repair grant", (ctx) => {
+  const f = installedFixture(ctx);
+  const original = flow(f.s.q, f.t)!;
+  const selection = f.preview();
+  f.remote.tip = landed;
+  f.s.restart();
+  assert.throws(() => f.send(f.input(selection.selection)), /Main advanced/);
+  assert.deepEqual(flow(f.s.q, f.t), original);
+  assert.equal(control(f.s.q, "protected-ready:" + f.job), undefined);
+  assert.equal(entry(f.s.q, project), undefined);
+  assert.equal(f.s.effects.length, 0);
+});
+
+function reserveManual(ctx: TestContext) {
+  const f = installedFixture(ctx);
+  f.send(f.input(f.preview().selection));
+  f.ready();
+  f.send(f.input(f.preview().selection));
+  const squash = f.preview();
+  assert.equal(squash.offer.action, "operator-squash");
+  f.send(f.input(squash.selection));
+  Object.assign(f.remote.p, {
+    state: "closed",
+    merged: true,
+    merged_at: f.tick(),
+    auto_merge: null,
+  });
+  return { ...f, squash };
+}
+
+test("manual squash reconciliation requires the sole exact reservation and preserves independent restrictions", (ctx) => {
+  const f = reserveManual(ctx);
+  const q = f.s.q;
+  const reserved = entry(q, project)!;
+  assert.deepEqual(recoveryRestrictions(q.db, project, reserved.root, f.job), [
+    "integration pending",
+  ]);
+  const selection = f.preview();
+  assert.equal(selection.offer.action, "confirm-squash");
+  for (const sql of [
+    "UPDATE merge_entries SET job='other-owner'",
+    "UPDATE merge_entries SET payload=payload || ' '",
+    "UPDATE merge_entries SET payload=json_set(payload,'$.handoff.evidence','changed')",
+    "UPDATE merge_entries SET payload=json_remove(payload,'$.handoff.manual')",
+    "UPDATE deliveries SET updated=updated+1 WHERE stage='merging'",
+  ]) {
+    q.db.exec("SAVEPOINT changed;" + sql);
+    try {
+      assert.throws(() => f.preview(), sql);
+      assert.throws(() => f.send(f.input(selection.selection)), sql);
+      assert.equal(control(q, "protected-decision:" + selection.id), undefined);
+    } finally {
+      q.db.exec("ROLLBACK TO changed; RELEASE changed");
+    }
+  }
+  save(q, "review-hold:" + f.job, "yes");
+  assert.throws(() => f.preview(), /restricted/);
+  q.db.prepare("DELETE FROM controls WHERE name=?").run("review-hold:" + f.job);
+  f.remote.beforeRead = (path) => {
+    if (path === "compare/" + landed + "...main")
+      save(q, "veto:" + f.job, "yes");
+  };
+  assert.throws(() => f.send(f.input(selection.selection)), /restricted/);
+  assert.equal(control(q, "veto:" + f.job), "yes");
+  assert.equal(control(q, "protected-decision:" + selection.id), undefined);
+  assert.equal(control(q, "protected-result:" + f.job), undefined);
+  assert.deepEqual(entry(q, project), reserved);
+  assert.equal(flow(q, f.t)?.stage, "merging");
+  assert.equal(f.s.effects.length, 0);
+});
+
+test("a newly qualified release can confirm only the original timely squash and must obtain a fresh decision", (ctx) => {
+  const f = reserveManual(ctx);
+  const old = f.preview();
+  const reserved = entry(f.s.q, project);
+  f.s.restart();
+  f.tick(610000);
+  assert.throws(() => f.preview());
+  f.session.version = "replacement-release";
+  f.session.seal = digest("replacement seal");
+  f.cutover.release = landed;
+  f.cutover.expires = Date.now() + 600000;
+  f.cutover.evidence = {
+    ...f.cutover.evidence,
+    restart: digest("new rehearsal"),
+  };
+  assert.throws(() => f.send(f.input(old.selection)));
+  assert.equal(reconcileEntry(f.s.q, project, f.host.api), undefined);
+  const fresh = f.preview();
+  assert.equal(fresh.offer.action, "confirm-squash");
+  assert.notEqual(fresh.offer.version, old.offer.version);
+  assert.equal(fresh.commit, landed);
+  assert.equal(fresh.offer.commit, commit);
+  const mergedAt = Reflect.get(f.remote.p, "merged_at");
+  Object.assign(f.remote.p, { merged_at: f.tick() });
+  assert.throws(() => f.send(f.input(fresh.selection)), /timely/);
+  Object.assign(f.remote.p, { merged_at: mergedAt });
+  f.remote.run.run_attempt++;
+  for (const job of f.remote.jobs) job.run_attempt++;
+  assert.throws(() => f.send(f.input(fresh.selection)), /checks changed/);
+  f.remote.run.run_attempt--;
+  for (const job of f.remote.jobs) job.run_attempt--;
+  assert.deepEqual(entry(f.s.q, project), reserved);
+  assert.equal(control(f.s.q, "protected-decision:" + fresh.id), undefined);
+  const result = f.send(f.input(fresh.selection));
+  assert.ok("result" in result && result.result === "merged");
+  assert.equal(entry(f.s.q, project), undefined);
+  assert.equal(flow(f.s.q, f.t)?.stage, "merged");
+  assert.equal(f.s.effects.length, 0);
+});
+
+test("renewal invalidates a squash observation preview and historical evidence cannot authorize new work", (ctx) => {
+  const f = reserveManual(ctx);
+  const first = f.preview();
+  f.cutover.expires += 600000;
+  assert.throws(() => f.send(f.input(first.selection)));
+  const next = f.preview();
+  assert.notEqual(next.offer.version, first.offer.version);
+  const name = "protected-decision:" + f.squash.id;
+  const original = control(f.s.q, name)!;
+  const changed = JSON.parse(original);
+  changed.policy.release = head;
+  save(f.s.q, name, JSON.stringify(changed));
+  assert.throws(() => f.send(f.input(next.selection)));
+  save(f.s.q, name, original);
+  f.cutover.evidence.restart = "";
+  assert.throws(() => f.send(f.input(next.selection)));
+  assert.equal(flow(f.s.q, f.t)?.stage, "merging");
+  assert.equal(control(f.s.q, "protected-decision:" + next.id), undefined);
+  assert.equal(f.s.effects.length, 0);
+});
+
+test("human approvals and review requests remain evidence while revision changes and feedback block squash", (ctx) => {
+  const f = installedFixture(ctx);
+  f.send(f.input(f.preview().selection));
+  f.ready();
+  f.events.splice(1, 0, {
+    event: "review_requested",
+    id: 850,
+    actor: user,
+    requested_team: { id: 98 },
+    created_at: f.events.at(-1)!.created_at,
+  });
+  const confirm = f.preview();
+  assert.equal(confirm.offer.action, "confirm-ready");
+  f.send(f.input(confirm.selection));
+  const prior = f.preview();
+  const review = {
+    id: 1001,
+    user: { id: 12345, login: "human-reviewer", type: "User" },
+    body: "",
+    state: "APPROVED",
+    commit_id: head,
+    submitted_at: f.tick(),
+  };
+  const event = { ...review, event: "reviewed", state: "approved" };
+  f.remote.reviews.push(review);
+  assert.throws(() => f.preview());
+  f.events.push(event);
+  const authorized = f.preview();
+  assert.equal(authorized.offer.action, "operator-squash");
+  assert.notEqual(authorized.offer.version, prior.offer.version);
+  f.remote.reviews.push({
+    ...review,
+    id: 1004,
+    state: "CHANGES_REQUESTED",
+    body: "Please revise.",
+  });
+  assert.throws(() => f.preview(), /feedback/);
+  assert.throws(() => f.send(f.input(authorized.selection)), /feedback/);
+  assert.equal(
+    control(f.s.q, "protected-decision:" + authorized.id),
+    undefined,
+  );
+  f.remote.reviews.pop();
+  assert.throws(() => f.send(f.input(prior.selection)));
+  assert.equal(entry(f.s.q, project), undefined);
+  for (const change of [
+    { state: "CHANGES_REQUESTED" },
+    { state: "DISMISSED" },
+    { commit_id: base },
+    { body: "Needs investigation" },
+    { user: { ...review.user, type: "Bot" } },
+    { performed_via_github_app: { id: 1 } },
+    { id: 1002 },
+  ]) {
+    f.remote.reviews[0] = { ...review, ...change };
+    assert.throws(() => f.preview());
+  }
+  f.remote.reviews[0] = review;
+  for (const name of [
+    "head_ref_force_pushed",
+    "committed",
+    "review_dismissed",
+    "commented",
+    "convert_to_draft",
+    "ready_for_review",
+  ]) {
+    f.events.push({ event: name, id: 1003, sha: head });
+    assert.throws(() => f.preview());
+    f.events.pop();
+  }
+  f.events.splice(1, 1);
+  assert.throws(() => f.preview());
+  f.events.splice(1, 0, {
+    event: "review_requested",
+    id: 850,
+    actor: user,
+    requested_team: { id: 98 },
+    created_at: f.events[1]!.created_at,
+  });
+  f.send(f.input(authorized.selection));
+  assert.equal(entry(f.s.q, project)?.handoff?.receipt, authorized.id);
+  Object.assign(f.remote.p, {
+    state: "closed",
+    merged: true,
+    merged_at: f.tick(),
+    auto_merge: null,
+  });
+  const result = f.send(f.input(f.preview().selection));
+  assert.ok("result" in result && result.result === "merged");
+  assert.equal(f.s.effects.length, 0);
+});
+
+test("drain during remote squash confirmation fences the transaction without consuming the request", (ctx) => {
+  const f = reserveManual(ctx);
+  const selection = f.preview();
+  const parent = protectedFence();
+  const worker = protectedFence(new Int32Array(parent.state.buffer));
+  f.remote.beforeRead = (path) => {
+    if (path === "compare/" + landed + "...main") parent.stop();
+  };
+  assert.throws(() =>
+    protectedRequest(f.s.q, f.host, f.input(selection.selection), {
+      ...f.session,
+      fence: worker,
+    }),
+  );
+  assert.equal(parent.draining, true);
+  assert.equal(control(f.s.q, "protected-decision:" + selection.id), undefined);
+  assert.equal(control(f.s.q, "protected-result:" + f.job), undefined);
+  assert.equal(flow(f.s.q, f.t)?.stage, "merging");
+  assert.ok(entry(f.s.q, project));
+  assert.equal(f.s.effects.length, 0);
+});
+
+test("drain serializes with an admitted commit and cannot reopen admission", () => {
+  const parent = protectedFence();
+  const worker = protectedFence(new Int32Array(parent.state.buffer));
+  worker.enter();
+  parent.stop();
+  assert.equal(parent.stopping, true);
+  assert.equal(parent.draining, false);
+  assert.throws(() => worker.enter());
+  parent.leave();
+  assert.equal(parent.draining, true);
+  assert.throws(() => worker.enter());
 });

@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Protected operator handoffs · Conductor</title>
+  <style>
+    body {
+      font: 16px/1.5 system-ui;
+      max-width: 58rem;
+      margin: 3rem auto;
+      padding: 0 1rem;
+      color: #192d3b;
+    }
+    label {
+      display: block;
+      margin: 1rem 0;
+    }
+    input,
+    button {
+      font: inherit;
+      padding: 0.5rem;
+    }
+    input {
+      max-width: 95%;
+    }
+    button {
+      margin-right: 0.5rem;
+    }
+    pre {
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      background: #eef3f6;
+      padding: 1rem;
+    }
+    strong {
+      color: #803800;
+    }
+  </style>
+  <a href="/inbox">Operator inbox</a>
+  <h1>Protected operator handoffs</h1>
+  <p>
+    Only the selected supervisor can check the reviewed Conductor PR. No action
+    here changes GitHub or authorizes a release.
+  </p>
+  <label
+    >Conductor PR number or request UUID
+    <input id="target" size="38" autocomplete="off"
+  /></label>
+  <label
+    >Operator key
+    <input
+      id="key"
+      type="password"
+      size="40"
+      autocomplete="off"
+      spellcheck="false"
+  /></label>
+  <button id="preview">Inspect</button
+  ><button id="submit" disabled>Confirm selection</button>
+  <p id="message" role="status"></p>
+  <pre id="result"></pre>
+  <script nonce="NONCE_VALUE">
+    "use strict";
+    const nonce = document.currentScript.nonce;
+    const el = (id) => document.getElementById(id);
+    const target = el("target"),
+      key = el("key"),
+      preview = el("preview"),
+      submit = el("submit"),
+      message = el("message"),
+      result = el("result");
+    const labels = {
+      ready: "Authorize manual readiness",
+      "confirm-ready": "Confirm observed readiness",
+      "operator-squash": "Authorize manual squash",
+      "confirm-squash": "Confirm observed squash",
+    };
+    let pending;
+    function reset() {
+      pending = undefined;
+      submit.disabled = true;
+      result.textContent = "";
+      message.textContent = "";
+    }
+    target.oninput = reset;
+    window.onhashchange = () => {
+      reset();
+      target.value = location.hash.slice(1);
+    };
+    window.onhashchange();
+    async function request(post) {
+      const prior = pending;
+      pending = undefined;
+      submit.disabled = true;
+      preview.disabled = true;
+      target.disabled = true;
+      const raw = key.value;
+      key.value = "";
+      try {
+        const value = target.value.trim();
+        const selector = /^[1-9]\d{0,8}$/.test(value)
+          ? "richard-berg/conductor/pull/" + value
+          : /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(value)
+            ? "receipt/" + value
+            : "";
+        if (!selector || !/^[a-f0-9]{64}$/.test(raw)) throw Error();
+        const path = "/api/v1/protected/" + selector,
+          method = post ? "POST" : "GET",
+          selection = post ? prior.selection : "";
+        if (post && (prior.path !== path || Date.now() >= prior.expires))
+          throw Error();
+        const encoder = new TextEncoder();
+        const secret = await crypto.subtle.importKey(
+          "raw",
+          Uint8Array.from(raw.match(/../g), (x) => parseInt(x, 16)),
+          { name: "HMAC", hash: "SHA-256" },
+          false,
+          ["sign"],
+        );
+        const signed = await crypto.subtle.sign(
+          "HMAC",
+          secret,
+          encoder.encode(
+            [nonce, method, path, "dashboard", selection].join("\n"),
+          ),
+        );
+        const proof = Array.from(new Uint8Array(signed), (b) =>
+          b.toString(16).padStart(2, "0"),
+        ).join("");
+        message.textContent = post
+          ? "Checking request " + prior.id
+          : "Checking installed evidence…";
+        const response = await fetch(path, {
+          method,
+          redirect: "error",
+          cache: "no-store",
+          signal: AbortSignal.timeout(135000),
+          headers: {
+            "x-control": nonce,
+            "x-protocol": "1",
+            "x-source": "dashboard",
+            "x-operator-proof": proof,
+            ...(post ? { "x-selection": selection } : {}),
+          },
+        });
+        const view = await response.json();
+        if (
+          !response.ok ||
+          view.protocol !== 1 ||
+          view.releaseAuthorized !== false
+        )
+          throw Error();
+        if (view.offer) {
+          if (
+            post ||
+            view.offer.pr !== Number(value) ||
+            !Object.hasOwn(labels, view.offer.action) ||
+            !view.selection ||
+            !view.id
+          )
+            throw Error();
+          pending = { ...view, path };
+          submit.textContent = labels[view.offer.action];
+          submit.disabled = false;
+          message.textContent =
+            "Inspect the exact revision. Re-enter the key to confirm before " +
+            new Date(view.expires).toLocaleString() +
+            ". Save request " +
+            view.id +
+            " before submitting.";
+          result.textContent = JSON.stringify(
+            {
+              release: view.release,
+              installedCommit: view.commit,
+              request: view.id,
+              candidate: view.offer,
+            },
+            null,
+            2,
+          );
+        } else {
+          if (!view.receipt || (post && view.receipt.id !== prior.id))
+            throw Error();
+          result.textContent = JSON.stringify(view, null, 2);
+          message.textContent = view.historical
+            ? "Historical receipt only. Inspect the PR again before acting."
+            : view.result === "awaiting-readiness"
+              ? "Wait until the next second. Mark only this exact draft ready in GitHub before expiry. Then inspect again."
+              : view.result === "awaiting-operator"
+                ? "Wait until the next second. Squash only this head with --match-head-commit before expiry. Then inspect again."
+                : view.result === "ready"
+                  ? "Readiness confirmed. The assignment remains held for a separate squash decision."
+                  : "Squash confirmed. Release remains separate.";
+        }
+      } catch {
+        message.textContent =
+          (post && prior
+            ? "Outcome unknown. Inspect request " + prior.id + ". "
+            : "") +
+          "Check qualification, credentials, holds and GitHub. Do not repeat a remote action.";
+      } finally {
+        preview.disabled = false;
+        target.disabled = false;
+      }
+    }
+    preview.onclick = () => request(false);
+    submit.onclick = () => {
+      if (
+        pending &&
+        confirm(
+          labels[pending.offer.action] +
+            " for PR #" +
+            pending.offer.pr +
+            " at " +
+            pending.offer.head +
+            "?",
+        )
+      )
+        request(true);
+    };
+  </script>
+</html>

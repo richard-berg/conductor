@@ -10,6 +10,7 @@ import { cutoff } from "./policy.ts";
 import { Queue } from "./state.ts";
 import { dashboard, supervisorDashboard } from "./dashboard.ts";
 import { pendingWork, workLimitMinutes } from "./new-work.ts";
+import { installedControl, protectedFence } from "./protected-control.ts";
 import {
   admitWriter,
   boundState,
@@ -21,12 +22,20 @@ const q = new Queue(join(data, "conductor.sqlite"));
 const trackPause = trackSupervisorPause(q);
 const children = new Map<string, ReturnType<typeof spawn>>();
 const clock = new Map<string, number>();
-let draining = false;
 let nextProbe = 0;
 let disconnected = false;
 let closing = false;
+const fence = protectedFence();
 const supervisor = installed
-  ? supervisorDashboard(q, currentRelease, () => draining || closing)
+  ? supervisorDashboard(
+      q,
+      currentRelease,
+      () => fence.stopping || closing,
+      installedControl(
+        () => (fence.draining || closing ? undefined : currentRelease()),
+        fence,
+      ),
+    )
   : undefined;
 const server = supervisor?.server ?? dashboard(q, undefined, currentRelease);
 const pulse = q.db.prepare("INSERT OR REPLACE INTO pulses VALUES(?,?,?,?)");
@@ -151,7 +160,11 @@ function step() {
   const now = Date.now();
   const version = currentRelease();
   if (!version) return;
-  if (now >= cutoff) draining = true;
+  if (now >= cutoff) fence.stop();
+  // Stop dispatch immediately. Let an admitted decision finish before
+  // announcing drain or closing its dashboard connection.
+  if (fence.stopping && !fence.draining) return;
+  const draining = fence.draining;
   const paused = existsSync(stopFile);
   trackPause(paused);
   pulse.run(
@@ -265,5 +278,5 @@ server.on("error", (e) => {
 });
 for (const signal of ["SIGINT", "SIGTERM"] as const)
   process.on(signal, () => {
-    draining = true;
+    fence.stop();
   });

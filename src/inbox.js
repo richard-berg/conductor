@@ -437,6 +437,11 @@ function card(r, expanded) {
 }
 function detail(r) {
   const box = card(r, true);
+  if (r.project === "conductor" && Number.isSafeInteger(r.pr) && r.pr > 0) {
+    const handoff = node("a", "Protected operator handoffs");
+    handoff.href = "/protected#" + r.pr;
+    box.append(handoff, node("br"));
+  }
   const product = node("a", "Inspect product decisions");
   product.href = "/product#" + encodeURIComponent(r.id);
   box.append(product);

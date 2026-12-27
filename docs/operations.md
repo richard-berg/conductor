@@ -612,6 +612,10 @@ command replaces that observation. The dashboard shows the sample count.
 See the [isolated pilot qualification](pilot-cutover.md) for the recovery,
 review and publication boundaries exercised before cutover.
 
+The [protected operator procedure](protected-cutover.md) covers the separately
+qualified readiness and squash handoffs, including emergency recovery. It
+leaves the current publishing exception and all draft grants unchanged.
+
 Use the selected release for a fresh, operator-authorized dashboard draft.
 Run `node src/main.ts dashboard-draft ISSUE MAIN_SHA ISSUE_SHA256 --preview`
 with the GitHub main commit and SHA-256 of the trimmed UTF-8 issue body
