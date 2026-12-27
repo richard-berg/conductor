@@ -59,8 +59,9 @@ function delivery(q: Queue, t: Task, stage: string) {
 }
 
 test("decision, capacity, image and external waits union across boundaries and restart", (t) => {
-  t.mock.timers.enable({ apis: ["Date"], now: 60 });
   const s = scenario(t);
+  t.mock.timers.enable({ apis: ["Date"], now: 60 });
+
   const at = (ms: number) => t.mock.timers.setTime(ms);
   const id = build.id;
   s.q.add(build);
@@ -332,9 +333,10 @@ for (const scenarioName of [
   test("pipeline benchmark · " + scenarioName, async (t) => {
     const unit = scenarioName === "dashboard" ? 1 : 10;
     const origin = 10000;
+    const s = scenario(t);
     t.mock.timers.enable({ apis: ["Date"], now: origin });
     const at = (n: number) => t.mock.timers.setTime(origin + n * unit);
-    const s = scenario(t);
+
     const task: Task =
       scenarioName === "dashboard"
         ? {
@@ -350,18 +352,16 @@ for (const scenarioName of [
           }
         : build;
     if (task.brief)
-      s.q.db
-        .prepare("INSERT INTO controls VALUES(?,?)")
-        .run(
-          pilotKey(31),
-          JSON.stringify({
-            id: task.id,
-            hash: patch,
-            base: task.base,
-            objective: secret,
-            source: "operator",
-          }),
-        );
+      s.q.db.prepare("INSERT INTO controls VALUES(?,?)").run(
+        pilotKey(31),
+        JSON.stringify({
+          id: task.id,
+          hash: patch,
+          base: task.base,
+          objective: secret,
+          source: "operator",
+        }),
+      );
     s.q.add(task);
     const stage = (next: string) =>
       s.q.db.prepare("UPDATE deliveries SET stage=?").run(next);
@@ -615,8 +615,9 @@ test("a shared goal needs explicit reopening and current candidate evidence", (t
 });
 
 test("cancellation closes only linked request waits and a prior answer makes an automatic retry assisted", (t) => {
-  t.mock.timers.enable({ apis: ["Date"], now: 60 });
   const s = scenario(t);
+  t.mock.timers.enable({ apis: ["Date"], now: 60 });
+
   const at = (ms: number) => t.mock.timers.setTime(ms);
   s.q.add(build);
   status(s.q, build.id, "running");
@@ -694,8 +695,9 @@ test("a separate assignment on the same objective does not assist a recovery", (
 });
 
 test("worker occupancy survives an eventless window without inventing a completed sample", (t) => {
-  t.mock.timers.enable({ apis: ["Date"], now: 110 });
   const s = scenario(t);
+  t.mock.timers.enable({ apis: ["Date"], now: 110 });
+
   s.q.add(build);
   t.mock.timers.setTime(150);
   status(s.q, build.id, "running");
@@ -725,8 +727,9 @@ test("worker occupancy survives an eventless window without inventing a complete
 });
 
 test("proposal state transitions count rejection once at the observed implementation stage", (t) => {
-  t.mock.timers.enable({ apis: ["Date"], now: 70 });
   const s = scenario(t);
+  t.mock.timers.enable({ apis: ["Date"], now: 70 });
+
   const ids = ["a", "b", "c"].map((c) => "finding-" + c.repeat(30));
   for (const id of ids)
     s.q.db

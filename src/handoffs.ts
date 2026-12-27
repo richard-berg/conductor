@@ -229,6 +229,17 @@ export function exportedPatch(q: Queue, task: Task): string | null | undefined {
 export function unchangedRereview(q: Queue, d: Binding, original: string) {
   if (!d.digest || !/^[0-9a-f]{64}$/.test(d.digest) || d.job === original)
     return;
+  return rereviewChain(q, d, original, d.digest);
+}
+
+// Only historical notice matching may lack the final delivery digest.
+// Current candidate validation always supplies it through unchangedRereview.
+function rereviewChain(
+  q: Queue,
+  d: Pick<Binding, "project" | "head" | "job">,
+  original: string,
+  patch: string | undefined,
+) {
   const link = q.db.prepare(`
     SELECT j.task, p.task AS prior, p.id, i.digest FROM integrations i
     JOIN jobs j ON j.id=i.job AND j.project=?
@@ -237,7 +248,6 @@ export function unchangedRereview(q: Queue, d: Binding, original: string) {
     WHERE i.job=? AND i.mode='replay'`);
   const predecessors: string[] = [];
   let job = d.job;
-  let patch = d.digest;
   // refreshed requires a strictly increasing, bounded generation.
   while (true) {
     const row = link.get(d.project, d.head, job);
@@ -260,13 +270,18 @@ export function unchangedRereview(q: Queue, d: Binding, original: string) {
         return;
       const input = exportedPatch(q, prior);
       const output = exportedPatch(q, next);
+      // A repair replaces the historical delivery digest. Check any surviving
+      // export without attributing the repair's bytes to the rereview.
+      const expected = patch ?? output;
       // A new base can absorb part of the change. Require both task-bound
       // exports to explain a different patch, and reject conflicting pins
       // even when the digests match.
       if (
         (input !== undefined && input !== row.digest) ||
-        (output !== undefined && output !== patch) ||
-        (row.digest !== patch &&
+        output === null ||
+        (output !== undefined && output !== expected) ||
+        (expected !== undefined &&
+          row.digest !== expected &&
           (prior.base === next.base || !input || !output))
       )
         return;
@@ -286,26 +301,87 @@ export function unchangedRereview(q: Queue, d: Binding, original: string) {
   }
 }
 
-function candidatePredecessors(q: Queue, d: Delivery) {
+type NoticeScope = { jobs: Set<string>; heads: string[] };
+function candidatePredecessors(q: Queue, d: Delivery): NoticeScope | undefined {
   const revision = publishedRevision(q, d);
-  if (revision)
-    return revision.job === d.job
-      ? []
-      : unchangedRereview(q, d, revision.job)?.predecessors;
-  // Legacy manual handoffs predate revision tracking. A historical request
-  // must never override a conflicting revision or a different attempt.
-  if (
-    d.manual &&
-    !q.db.prepare("SELECT 1 FROM revisions WHERE root=?").get(d.root)
-  )
-    return [];
+  const jobs = new Set<string>();
+  const heads = [d.head];
+  if (!revision) {
+    // Legacy manual handoffs predate revision tracking. A historical request
+    // must never override a conflicting revision or a different attempt.
+    if (
+      d.manual &&
+      !q.db.prepare("SELECT 1 FROM revisions WHERE root=?").get(d.root)
+    )
+      return { jobs, heads };
+    return;
+  }
+  if (revision.job !== d.job) {
+    const replay = unchangedRereview(q, d, revision.job);
+    if (!replay) return;
+    for (const job of replay.predecessors) jobs.add(job);
+  }
+
+  // A repair publishes a new revision, so the unchanged replay chain stops
+  // at its job. Earlier publications bind notices to this delivery and PR
+  // independently. They cannot establish the current candidate or approval.
+  const prior = q.db
+    .prepare(
+      `SELECT v.job,v.head,v.tree,v.base FROM revisions v JOIN jobs j ON j.id=v.job
+       WHERE v.root=? AND v.pr=? AND v.head<>? AND v.created BETWEEN 1 AND ? AND j.project=?
+       AND CASE WHEN json_valid(j.task) THEN json_extract(j.task,'$.kind')='build'
+         AND json_extract(j.task,'$.id')=v.job AND json_extract(j.task,'$.project')=j.project
+         AND json_extract(j.task,'$.base')=v.base END
+       AND NOT EXISTS (SELECT 1 FROM deliveries WHERE job=v.job AND root<>v.root)
+       AND NOT EXISTS (SELECT 1 FROM superseded_predecessors WHERE job=v.job)`,
+    )
+    .all(d.root, d.pr, d.head, revision.created, d.project);
+  // A rereview before a repair has no publication row of its own. Follow
+  // only replay links anchored to this earlier publication and head. Never
+  // cross another delivery, publication or supersession binding.
+  const children = q.db.prepare(`
+    SELECT i.job FROM integrations i
+    JOIN controls c ON c.name='rereview:'||i.previous AND c.value=?
+    WHERE i.previous=? AND i.mode='replay'
+      AND NOT EXISTS (SELECT 1 FROM deliveries WHERE job=i.job OR root=i.job)
+      AND NOT EXISTS (SELECT 1 FROM revisions WHERE job=i.job)
+      AND NOT EXISTS (SELECT 1 FROM superseded_predecessors WHERE job=i.job)`);
+  for (const row of prior) {
+    if (
+      typeof row.job !== "string" ||
+      !oid(row.head) ||
+      !oid(row.tree) ||
+      !oid(row.base)
+    )
+      continue;
+    if (row.job !== d.job) jobs.add(row.job);
+    heads.push(row.head);
+    const pending = [row.job];
+    while (pending.length) {
+      for (const child of children.all(row.head, pending.pop()!)) {
+        if (typeof child.job !== "string" || jobs.has(child.job)) continue;
+        if (
+          !rereviewChain(
+            q,
+            { project: d.project, head: row.head, job: child.job },
+            row.job,
+            undefined,
+          )
+        )
+          continue;
+        jobs.add(child.job);
+        pending.push(child.job);
+      }
+    }
+  }
+  return { jobs, heads };
 }
 
 function supersede(
   q: Queue,
   d: Delivery,
   result: Supersession,
-  predecessors: string[],
+  predecessors: NoticeScope,
 ) {
   const { repository, branch } = spec(d.project);
   // Keep the published candidate and all review bindings on the original
@@ -329,26 +405,29 @@ function supersede(
   const bind = q.db.prepare(
     "INSERT INTO superseded_predecessors(job,successor) VALUES(?,?)",
   );
-  for (const job of predecessors) bind.run(job, d.job);
+  for (const job of predecessors.jobs) bind.run(job, d.job);
   q.db
     .prepare("UPDATE deliveries SET stage='superseded',updated=? WHERE job=?")
     .run(result.at, d.job);
-  // Only withdraw unsent requests for this head. A reserved write in
+  // Only withdraw unsent requests for these published heads. A reserved write in
   // ambiguous-notice is independent, as are the command receipts.
+  const heads = JSON.stringify(predecessors.heads);
   q.db
     .prepare(
       `DELETE FROM controls WHERE name=? AND CASE WHEN json_valid(value) THEN
-    json_extract(value,'$.head')=? AND json_type(value,'$.receipts')='array'
+    json_extract(value,'$.head') IN (SELECT value FROM json_each(?))
+    AND json_type(value,'$.receipts')='array'
     AND json_array_length(value,'$.receipts')=0 END`,
     )
-    .run("pr-action:" + d.root, d.head);
+    .run("pr-action:" + d.root, heads);
   q.db
     .prepare(
       `UPDATE controls SET value=json_remove(value,'$.action') WHERE name=?
-    AND CASE WHEN json_valid(value) THEN json_extract(value,'$.head')=?
+    AND CASE WHEN json_valid(value) THEN
+    json_extract(value,'$.head') IN (SELECT value FROM json_each(?))
     AND json_type(value,'$.receipts')='array' END`,
     )
-    .run("pr-action:" + d.root, d.head);
+    .run("pr-action:" + d.root, heads);
   q.event(
     d.job,
     `PR #${d.pr} superseded ${d.head}. GitHub merged external head ${result.head} as ${result.sha} at ${new Date(result.at).toISOString()}`,
@@ -406,7 +485,7 @@ export function reconcileHandoffs(
         !isDeepStrictEqual(current.get(d.job), d)
       )
         return;
-      let predecessors: string[] | undefined;
+      let predecessors: NoticeScope | undefined;
       if (result.state === "superseded") {
         const holds = recoveryRestrictions(q.db, d.project, d.root, d.job);
         if (
