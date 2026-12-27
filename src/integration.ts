@@ -1,0 +1,251 @@
+import { spec } from "./registry.ts";
+import {
+  merge,
+  type Target,
+  type Endpoint,
+  type Pull,
+  type Check,
+} from "./publisher.ts";
+import type { Queue } from "./state.ts";
+import { targetFor } from "./watch-main.ts";
+import { wakeIntake } from "./issues.ts";
+
+type Entry = {
+  project: string;
+  repository: number;
+  branch: string;
+  mode: "managed" | "native";
+  job: string;
+  root: string;
+  pr: number;
+  head: string;
+  base: string;
+  tree: string;
+  digest: string;
+  at: number;
+};
+export function entry(q: Queue, project: string): Entry | undefined {
+  q.db.exec(
+    "CREATE TABLE IF NOT EXISTS merge_entries(project TEXT PRIMARY KEY,job TEXT UNIQUE NOT NULL, payload TEXT NOT NULL)",
+  );
+  const row = q.db
+    .prepare("SELECT payload FROM merge_entries WHERE project=?")
+    .get(project);
+  return row ? JSON.parse(String(row.payload)) : undefined;
+}
+type Rule = {
+  type: string;
+  parameters?: {
+    strict_required_status_checks_policy: boolean;
+    required_status_checks: { context: string; integration_id: number }[];
+  };
+};
+function verifyCandidate(e: Entry, api: Endpoint) {
+  const required = spec(e.project).checks;
+  const rules = api<Rule[]>("rules/branches/" + encodeURIComponent(e.branch));
+  if (rules.some((r) => r.type === "merge_queue"))
+    throw Error("Native queue present. Reconcile queue mode before submitting");
+  const strict = rules
+    .filter(
+      (r) =>
+        r.type === "required_status_checks" &&
+        r.parameters?.strict_required_status_checks_policy === true,
+    )
+    .flatMap((r) => r.parameters!.required_status_checks);
+  if (
+    !required.length ||
+    required.some(
+      (context) =>
+        !strict.some(
+          (c) => c.context === context && c.integration_id === 15368,
+        ),
+    )
+  )
+    throw Error(
+      "Require strict up-to-date Actions checks on " +
+        e.branch +
+        " before managed integration",
+    );
+  // A head containing the current tip is itself the combined candidate.
+  const comparison = api<{ merge_base_commit: { sha: string } }>(
+    "compare/" + e.base + "..." + e.head,
+  );
+  if (comparison.merge_base_commit.sha !== e.base)
+    throw Error("Rebuild combined candidate on current base and repeat review");
+  const page = api<{ total_count: number; check_runs: Check[] }>(
+    "commits/" + e.head + "/check-runs?per_page=100",
+  );
+  if (
+    page.total_count !== page.check_runs.length ||
+    required.some((name) => {
+      const jobs = page.check_runs.filter((c) => c.name === name);
+      return (
+        jobs.length !== 1 ||
+        jobs[0]?.head_sha !== e.head ||
+        jobs[0].app.id !== 15368 ||
+        jobs[0].status !== "completed" ||
+        jobs[0].conclusion !== "success"
+      );
+    })
+  )
+    throw Error(
+      "Required combined candidate checks changed. Inspect current head CI",
+    );
+}
+function reserve(q: Queue, e: Entry, allowed: () => boolean) {
+  q.tx(() => {
+    if (
+      !allowed() ||
+      q.paused(e.project) ||
+      entry(q, e.project) ||
+      !q.db
+        .prepare(
+          `UPDATE deliveries SET stage='merging',updated=? WHERE stage='ci' AND job=? AND root=? AND project=? AND head=? AND tree=? AND digest=? AND pr=?
+ AND NOT EXISTS(SELECT 1 FROM controls WHERE name IN ('freeze:'||deliveries.root,'ambiguous:'||deliveries.job,'local:'||deliveries.root))
+ AND NOT EXISTS(SELECT 1 FROM deliveries other WHERE other.project=deliveries.project AND other.stage='merging')`,
+        )
+        .run(e.at, e.job, e.root, e.project, e.head, e.tree, e.digest, e.pr)
+        .changes
+    )
+      throw Error("Integration paused or admission changed");
+    q.db
+      .prepare("INSERT INTO merge_entries VALUES(?,?,?)")
+      .run(e.project, e.job, JSON.stringify(e));
+    q.event(
+      e.job,
+      "Admitted " + e.mode + " candidate " + e.head + " on " + e.base,
+    );
+  });
+}
+function complete(q: Queue, e: Entry, sha: string) {
+  q.tx(() => {
+    if (
+      !q.db
+        .prepare(
+          "DELETE FROM merge_entries WHERE project=? AND job=? AND payload=?",
+        )
+        .run(e.project, e.job, JSON.stringify(e)).changes ||
+      !q.db
+        .prepare(
+          "UPDATE deliveries SET stage='merged',updated=? WHERE job=? AND stage='merging' AND head=? AND digest=?",
+        )
+        .run(Date.now(), e.job, e.head, e.digest).changes
+    )
+      throw Error("Merge reservation changed");
+    q.notice(
+      e.job,
+      "Merged reviewed patch " +
+        sha.slice(0, 12) +
+        " https://github.com/" +
+        spec(e.project).repository +
+        "/pull/" +
+        e.pr,
+    );
+    wakeIntake(q, e.project);
+  });
+}
+type Remote = Pull & {
+  merge_commit_sha: string;
+  head: { repo: { id: number } };
+  base: { repo: { id: number } };
+};
+function same(e: Entry, p: Remote) {
+  const name = spec(e.project).repository;
+  if (
+    p.number !== e.pr ||
+    p.base.ref !== e.branch ||
+    p.base.repo.id !== e.repository ||
+    p.head.repo.id !== e.repository ||
+    p.base.repo.full_name !== name ||
+    p.head.repo.full_name !== name ||
+    p.head.sha !== e.head
+  )
+    throw Error("Repository or reviewed PR changed. Inspect integration");
+}
+export function integrate(
+  q: Queue,
+  t: Target,
+  api: Endpoint,
+  job: string,
+  digest: string,
+  allowed: () => boolean,
+  now: number,
+) {
+  const target = targetFor(t.project);
+  if (
+    !target ||
+    !t.head ||
+    !t.pr ||
+    !t.tree ||
+    t.draft ||
+    !digest ||
+    entry(q, t.project)
+  )
+    throw Error("Check integration configuration and pending writes");
+  const e: Entry = {
+    project: t.project,
+    repository: target.repositoryId,
+    branch: target.branch,
+    mode: "managed",
+    job,
+    root: t.root,
+    pr: t.pr,
+    head: t.head,
+    base: t.base,
+    tree: t.tree,
+    digest,
+    at: now,
+  };
+  const p = api<Remote>("pulls/" + e.pr);
+  same(e, p);
+  verifyCandidate(e, api);
+  if (
+    api<{ sha: string }>("commits/" + encodeURIComponent(e.branch)).sha !==
+    e.base
+  )
+    throw Error("Main advanced");
+  // Only reserve immediately before the one mutation, after publisher.inspect
+  // repeats ownership, discussion, tree, mergeability and base checks.
+  const sha = merge(t, <T>(path: string, method?: string, body?: unknown) => {
+    if (method && method !== "GET") {
+      if (method !== "PUT" || path !== "pulls/" + e.pr + "/merge")
+        throw Error("Unexpected mutation");
+      reserve(q, e, allowed);
+    }
+    return api<T>(path, method, body);
+  });
+  complete(q, e, sha);
+}
+
+export function reconcileEntry(q: Queue, project: string, api: Endpoint) {
+  const e = entry(q, project);
+  if (!e) return;
+  const p = api<Remote>("pulls/" + e.pr);
+  same(e, p);
+  if (!p.merged || p.state !== "closed" || !p.merge_commit_sha) return;
+  const commit = api<{ tree: { sha: string }; parents: { sha: string }[] }>(
+    "git/commits/" + p.merge_commit_sha,
+  );
+  if (
+    commit.tree.sha !== e.tree ||
+    commit.parents.length !== 1 ||
+    commit.parents[0]?.sha !== e.base
+  )
+    throw Error("Merged result changed. Inspect tree and parent");
+  complete(q, e, p.merge_commit_sha);
+  return p.merge_commit_sha;
+}
+
+export function uncertain(q: Queue, job: string) {
+  q.tx(() => {
+    if (
+      q.db
+        .prepare("INSERT OR IGNORE INTO controls VALUES(?,?)")
+        .run("integration-investigate:" + job, "yes").changes
+    )
+      q.notice(
+        job,
+        "Inspect unconfirmed integration in GitHub. No write will be repeated",
+      );
+  });
+}
