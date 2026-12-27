@@ -61,6 +61,22 @@ test.afterEach(() => {
   projects[project] = registration;
 });
 const choice = {
+  benefit: {
+    behavior: "test-coverage",
+    users: "Users of the product",
+    workflow: "Inspect the selected data.",
+    audience: "intended",
+    observed: "The result loses a selected entry.",
+    contract: "The specification requires every selected entry.",
+    evidence: "Select two entries and inspect the output.",
+    gain: "Retain all selected data.",
+    loss: null,
+    intent: "regression",
+    sensitive: false,
+    risk: "Incorrect results are possible.",
+    alternatives: "Use a different selector.",
+    recommendation: "Restore the documented behavior.",
+  },
   title: "Nested allergen check",
   source: area.source,
   mode: "test",
@@ -121,12 +137,21 @@ test("planner checks source evidence, rejects grants and deduplicates titles and
     assert.equal(submit({ title: "Same implementation again" }), 0);
     const updated = tree.replace(base, "b".repeat(40));
     assert.equal(submit({}, updated), 0);
-    assert.equal(submit({ title: "New allergen behavior test" }, updated), 1);
+    assert.equal(
+      submit(
+        {
+          title: "New allergen behavior test",
+          benefit: { ...choice.benefit, behavior: "new-behavior" },
+        },
+        updated,
+      ),
+      1,
+    );
     assert.equal(q.status().length, 0);
     assert.deepEqual(
       JSON.parse(
         String(q.db.prepare("SELECT plan FROM proposals LIMIT 1").get()!.plan),
-      ),
+      ).item,
       choice,
     );
     assert.throws(() =>

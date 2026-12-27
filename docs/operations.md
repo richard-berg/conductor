@@ -284,6 +284,18 @@ and existing holds. Active turns and uncertain remote writes retain their
 normal completion or recovery path. Legacy unsolicited builds lack confirmed
 issue evidence and stay held even after a later opt-in.
 
+### Evaluating maintenance
+
+Each proposal names affected users, the intended workflow and audience,
+a governing contract, observed behavior, a concrete failure path, the gain
+and anything users would lose. Unsupported suggestions and changes to required
+diagnostics stay in the private plan history with a reason. An unresolved
+tradeoff generates one local notice with alternatives and a recommendation.
+The project, behavior identifier and audience distinguish repeat proposals
+across restarts. Sensitive proposals require private review. A supported
+regression can proceed to issue confirmation. Explicit assignments continue
+through normal intake independently of this assessment.
+
 ### Planning and feedback
 
 Open [Project status](http://127.0.0.1:43127/projects) or read
