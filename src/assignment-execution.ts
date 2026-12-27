@@ -1,4 +1,5 @@
 import type { Queue } from "./state.ts";
+import { preflightFence, servingDashboard } from "./assignment-preflight.ts";
 import {
   assignmentBinding,
   buildTask,
@@ -314,27 +315,42 @@ export function processAssignments(
   read: Observe = observe,
   until = Infinity,
 ) {
+  // Leave durable requests for the existing integration child. In particular,
+  // a dashboard callback must never start a synchronous observation.
+  if (servingDashboard()) return;
   const pending = q.db
     .prepare(
-      "SELECT value FROM controls WHERE name GLOB 'assignment-pending:*' ORDER BY rowid",
+      "SELECT name,value FROM controls WHERE name GLOB 'assignment-pending:*' ORDER BY rowid",
     )
     .all();
   for (const row of pending) {
     if (Date.now() >= until) break;
     const r = stored(q, String(row.value));
     // A rejected correction retains its fence until explicit replacement or cancellation.
-    if (!r || r.state === "rejected") continue;
-    const active = () => {
-      const c = current();
-      return (
+    if (
+      !r ||
+      r.id !== row.value ||
+      pendingKey(r.root) !== row.name ||
+      (r.state !== "recorded" && r.state !== "waiting")
+    )
+      continue;
+    const fence = preflightFence(q, r.root, r.target.project, r.id);
+    // Once this observation loses authority, a subsequent resume cannot
+    // make its evidence current again.
+    let invalidated = false;
+    const active = (c = current()) => {
+      if (invalidated) return false;
+      const valid =
         !!c &&
         !c.paused &&
         c.delivery &&
         !q.paused(r.target.project) &&
         !control(q, "assignment-pause:" + r.root) &&
         control(q, pendingKey(r.root)) === r.id &&
-        stored(q, r.id)?.state !== "rejected"
-      );
+        stored(q, r.id)?.state === r.state &&
+        fence.current();
+      if (!valid) invalidated = true;
+      return valid;
     };
     if (!active()) continue;
     // INSERT OR REPLACE gives the pending row a new rowid. Rotate before
@@ -349,7 +365,8 @@ export function processAssignments(
     )
       continue;
     try {
-      const context = current()!;
+      const context = current();
+      if (!context || !active(context)) continue;
       if (context.release !== r.release)
         throw Error("Refresh the selected release");
       const v = decision(q, r.root, context);
@@ -374,15 +391,32 @@ export function processAssignments(
       if (!applicable(q, v, r)) throw Error("Selection changed");
       const t = buildTask(q, v);
       const d = flow(q, t);
-      const observation = d?.digest ? read(q, t, d, active) : undefined;
+      const mayRead = () => {
+        const c = current();
+        if (!c || c.release !== r.release) {
+          invalidated = true;
+          return false;
+        }
+        return active(c);
+      };
+      if (d?.digest && !fence.claim(mayRead)) continue;
+      const observation = d?.digest ? read(q, t, d, mayRead) : undefined;
       q.tx(() => {
-        if (!active()) return;
-        const context = current()!;
+        const context = current();
+        if (!context || !active(context)) return;
         if (context.release !== r.release)
           throw Error("Refresh the selected release");
         const live = decision(q, r.root, context);
-        if (!live || live.revision !== v.revision || !applicable(q, live, r))
+        if (
+          !live ||
+          live.revision !== v.revision ||
+          live.active.some((j) =>
+            ["running", "verifying", "waiting"].includes(String(j.status)),
+          ) ||
+          !applicable(q, live, r)
+        )
           throw Error("Selection changed");
+        if (!active()) return;
         transition(q, r, "applied", apply(q, live, r, observation));
       });
     } catch {
@@ -417,6 +451,8 @@ export function processAssignments(
           );
         }
       });
+    } finally {
+      fence.release(() => current()?.release === r.release);
     }
   }
 }

@@ -221,18 +221,35 @@ test("queued correction is private, pauses with the request and uses the existin
 });
 
 test("cancel during stalled preflight supersedes one durable request, no redraft or extra charge", (t) => {
-  const s = managed(t, false);
-  const r = act(s.q, pr, "changes", "Fix the header", true);
-  processAssignments(s.q, context, () => {
-    assert.equal(s.q.db.isTransaction, false);
-    act(s.q, board.id, "cancel");
-    return read();
-  });
-  s.restart();
-  assert.equal(lookupAssignment(s.q, r.id)?.state, "cancelled");
-  assert.ok(assignmentBlocked(s.q, board.id));
-  assert.equal(flow(s.q, board)?.stage, "held");
-  assert.equal(flow(s.q, board)?.attempt, 0);
+  for (const failed of [false, true]) {
+    const s = managed(t, false);
+    const r = act(s.q, pr, "changes", "Fix the header", true);
+    let reads = 0;
+    processAssignments(s.q, context, () => {
+      assert.equal(s.q.db.isTransaction, false);
+      reads++;
+      act(s.q, board.id, "cancel");
+      if (failed) throw Error("Late observation failure");
+      return read();
+    });
+    assert.equal(reads, 1);
+    assert.equal(lookupAssignment(s.q, r.id)?.state, "cancelled");
+    assert.equal(control(s.q, "assignment-pending:" + board.id), undefined);
+    assert.equal(control(s.q, "assignment-preflight:" + board.id), undefined);
+    s.restart();
+    assert.equal(lookupAssignment(s.q, r.id)?.state, "cancelled");
+    assert.ok(assignmentBlocked(s.q, board.id));
+    assert.equal(flow(s.q, board)?.stage, "held");
+    assert.equal(flow(s.q, board)?.attempt, 0);
+    processAssignments(s.q, context, () => {
+      reads++;
+      return read();
+    });
+    assert.equal(reads, 1);
+    assert.equal(control(s.q, "requested-repair:" + board.id), undefined);
+    assert.equal(control(s.q, "grant:" + board.id), undefined);
+    assert.ok(inspectionRequired(s.q, board.id));
+  }
 });
 
 test("CI retry, draft retry, explicit feedback, stale base and redraft select distinct execution paths", (t) => {
@@ -814,4 +831,61 @@ test("advance reconciles expired cancelled sync instead of retaining the project
     undefined,
   );
   assert.equal(flow(q, board)?.attempt, 0);
+});
+
+test("cancelled builds and reverifications retain late results without creating review work", async (t) => {
+  for (const verifying of [false, true]) {
+    const s = scenario(t),
+      { q } = s;
+    const b = {
+      ...board,
+      paths: ["src/header.ts", "test/header.test.ts"],
+      create: [],
+    };
+    q.add(b);
+    let completed = false;
+    if (verifying) {
+      q.db.prepare("UPDATE jobs SET status='held' WHERE id=?").run(b.id);
+      await q.reverify(b.id, async () => {
+        act(q, b.id, "cancel");
+        completed = true;
+      });
+    } else {
+      q.db
+        .prepare(
+          "UPDATE jobs SET status='running',started=?,lane='premium-1' WHERE id=?",
+        )
+        .run(s.now, b.id);
+      act(q, b.id, "cancel");
+      q.finish(
+        b,
+        "premium-1",
+        "review",
+        "verified",
+        1,
+        meter,
+        undefined,
+        s.now,
+        () => {
+          completed = true;
+        },
+      );
+    }
+    assert.ok(completed);
+    s.restart();
+    assert.ok(taskBlocked(s.q, b));
+    assert.equal(
+      s.q.db.prepare("SELECT status FROM jobs WHERE id=?").get(b.id)?.status,
+      "held",
+    );
+    assert.equal(
+      s.q.db.prepare("SELECT 1 FROM jobs WHERE id=?").get(b.id + "-review"),
+      undefined,
+    );
+    assert.equal(
+      s.q.db.prepare("SELECT 1 FROM pulses WHERE id=?").get(b.id),
+      undefined,
+    );
+    assert.equal(s.q.status().length, 1);
+  }
 });

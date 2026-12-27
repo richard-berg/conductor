@@ -1070,6 +1070,32 @@ export class Queue {
     }
   }
   private requestReview(t: Task) {
+    // A completed turn may retain its result after cancellation. Do not
+    // reserve a new review for that result, including after reverification.
+    if (
+      this.db
+        .prepare(
+          `SELECT 1 FROM controls WHERE name IN (
+            'assignment-cancel:'||?,
+            'assignment-cancel:'||(SELECT root FROM deliveries WHERE job=?))`,
+        )
+        .get(t.id, t.id)
+    ) {
+      const reason = "Assignment cancelled before review";
+      const held = this.db
+        .prepare(
+          `UPDATE jobs SET status='held',reason=?,ended=coalesce(ended,?)
+           WHERE (id=? AND status='review') OR
+             (status='queued' AND (json_extract(task,'$.subject')=? OR json_extract(task,'$.parent')=?))
+           RETURNING id`,
+        )
+        .all(reason, Date.now(), t.id, t.id, t.id);
+      for (const row of held) {
+        this.record(String(row.id), "held");
+        this.event(String(row.id), reason);
+      }
+      return false;
+    }
     this.add({
       ...t,
       id: t.id + "-review",
@@ -1077,6 +1103,7 @@ export class Queue {
       priority: 0,
       parent: t.id,
     });
+    return true;
   }
   // Explicit recovery for an exported patch held before its first review.
   // Reserve the same project and preserve the original build's usage record.
@@ -1181,7 +1208,7 @@ export class Queue {
             );
             return;
           }
-          this.requestReview(t);
+          if (!this.requestReview(t)) return;
         }
         this.record(id, passed ? "review" : "held");
         this.event(id, reason);
