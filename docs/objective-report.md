@@ -96,8 +96,8 @@ the older issue-linked analysis below. Do not add those totals to the journal.
   each cause and objective. `blockedMs` unions across causes per objective.
   `overlapMs` is the sum of cause durations less that union. Independent
   objectives can accrue time concurrently.
-- `previous` contains totals for the preceding equal-length window when its
-  start is nonnegative. Worker time includes running turns through each cutoff,
+- `previous` contains totals and grouped pipeline timings for the preceding
+  equal-length window when its start is nonnegative. Worker time includes running turns through each cutoff,
   even with no intervening event. See [pipeline timing](timing-report.md).
 - Replay orders by stream sequence and collapses identical event IDs.
   `invalidStreams` excludes malformed or conflicting streams across the snapshot.

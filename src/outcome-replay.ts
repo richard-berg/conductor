@@ -964,6 +964,7 @@ export function outcomes(db: DatabaseSync, project: string, w: Window) {
           until: w.from,
           unknownStreams: previous.unknownStreams,
           totals: previous.totals,
+          pipeline: previous.pipeline,
         }
       : null,
   };

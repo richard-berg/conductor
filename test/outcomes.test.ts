@@ -497,6 +497,20 @@ for (const scenarioName of [
         until: origin + 200 * unit,
       });
     const result = read();
+    // Recover the same baseline from the following window without
+    // copying its individual records into the comparison.
+    const baseline = () =>
+      report(s.q.db, task.project, {
+        from: origin + 200 * unit,
+        until: origin + 400 * unit,
+      }).previous!;
+    assert.deepEqual(baseline().pipeline, result.pipeline);
+    assert.deepEqual(baseline().totals, result.totals);
+    assert.ok(!("records" in baseline()));
+    assert.doesNotMatch(
+      JSON.stringify(baseline()),
+      /unsent|private-job|private-branch|bbbbbbbbbbbbbbbb/,
+    );
     const bucket = result.pipeline.find(
       (r) => r.outcome === (failure ? "held" : "merged"),
     )!;
@@ -747,6 +761,9 @@ test("worker occupancy survives an eventless window without inventing a complete
   assert.equal(middle.pipeline[0]!.coveredMs, 50);
   const second = report(s.q.db, project, { from: 200, until: 300 });
   assert.equal(second.previous!.totals.workerMs, 50);
+  assert.deepEqual(second.previous!.pipeline, first.pipeline);
+  assert.equal(second.previous!.pipeline[0]!.durations.workerTurn!.p50Ms, null);
+  assert.equal(report(s.q.db, project, { from: 0, until: 1 }).previous, null);
   assert.equal(second.totals.workerMs, 50);
   assert.equal(second.pipeline[0]!.workerMs, 50);
   assert.equal(second.pipeline[0]!.durations.workerTurn!.samples, 1);
