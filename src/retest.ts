@@ -143,18 +143,15 @@ export function retest(
     if (pending) {
       incident = history.find((i) => pending.incident === i.first.id);
     } else {
-      // Several independent incidents can cover one base. Inspect the newest
-      // applicable run once, without falling back to a superseded failure.
-      const latest = associated.find(({ base }) => byBase.has(base));
+      // Tip checks reconcile separately below. Even a base outside incident
+      // history supersedes all earlier runs on the same PR head.
+      const latest = associated.find(({ base }) => base !== tip);
       if (latest?.run.conclusion !== "failure") continue;
-      const candidates = byBase.get(latest.base)!.filter((i) => {
-        const prior = priorStatus.get(project, pr, i.first.id, head, tip);
-        return !prior || String(prior.status).startsWith("Authorize");
-      });
-      if (!candidates.length) continue;
+      const candidates = byBase.get(latest.base);
+      if (!candidates) continue;
       const checks = spec(project).checks;
       const run = evidence({ ...t, jobs: checks }, api, latest.run);
-      incident = candidates.find((i) => {
+      const matches = candidates.filter((i) => {
         const signal = run.signals?.[i.job];
         return (
           signal &&
@@ -163,6 +160,16 @@ export function retest(
           checks.every((name) => name === i.job || run.jobs[name] === "success")
         );
       });
+      // A rerun can record the same failure twice. A hold on either
+      // incident still applies to this PR, head and recovered tip.
+      if (
+        matches.some((i) => {
+          const prior = priorStatus.get(project, pr, i.first.id, head, tip);
+          return prior && !String(prior.status).startsWith("Authorize");
+        })
+      )
+        continue;
+      incident = matches[0];
     }
     if (!incident) continue;
     const original = String(pending?.head ?? head);

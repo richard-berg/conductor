@@ -308,6 +308,56 @@ test("overlapping incidents cannot borrow evidence from another base or release 
   );
 });
 
+test("a newer success on an intermediate base supersedes both operator and managed failures", (t) => {
+  const { s, project, bad, tip, signal, record, poll, pulls, runs, fresh } =
+    fixture(t);
+  record(bad, 10, { test: signal, fixtures: "e".repeat(64) });
+  record(tip, 11, {});
+  pulls.splice(2);
+  for (const [i, pull] of pulls.entries()) {
+    const success = fresh(i, pull.head.sha);
+    success.pull_requests[0]!.base.sha = "c".repeat(40);
+    runs.push(success);
+  }
+  poll();
+  assert.deepEqual(s.effects, []);
+  assert.deepEqual(results(s.q, project), []);
+  assert.equal(
+    s.q.db.prepare("SELECT stage FROM deliveries").get()?.stage,
+    "held",
+  );
+  assert.ok(
+    s.q.db.prepare("SELECT 1 FROM controls WHERE name='ci-stop:j'").get(),
+  );
+});
+
+test("an uncertain refresh cannot retry through an older or newer identical incident", (t) => {
+  const { s, project, bad, tip, signal, record, poll, pulls } = fixture(t);
+  pulls.splice(1);
+  record(bad, 10, { test: signal });
+  record(tip, 11, {});
+  record(bad, 12, { test: signal });
+  record(tip, 13, {});
+  poll();
+  const statuses = () =>
+    results(s.q, project).map((r) => [r.incident, r.status]);
+  assert.deepEqual(statuses(), [[12, "submitted"]]);
+  s.advance(31 * 60000);
+  record(tip, 13, {});
+  poll();
+  const held = [[12, "Inspect uncertain refresh or missing checks"]];
+  assert.deepEqual(statuses(), held);
+  s.restart();
+  poll();
+  assert.equal(s.effects.length, 1);
+  assert.deepEqual(statuses(), held);
+  record(bad, 14, { test: signal });
+  record(tip, 15, {});
+  poll();
+  assert.equal(s.effects.length, 1);
+  assert.deepEqual(statuses(), held);
+});
+
 test("same job on the same base needs an exact annotation and unambiguous PR association", (t) => {
   const { s, project, bad, tip, signal, record, poll, pulls, runs } =
     fixture(t);
