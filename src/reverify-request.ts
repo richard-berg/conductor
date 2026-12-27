@@ -5,14 +5,15 @@ import { control, save } from "./delivery.ts";
 import { digest } from "./publisher.ts";
 import { projectControl, receiptTransaction } from "./project-control.ts";
 import { reverifySaved } from "./recovery.ts";
+import { imageApprovals, UncertainVerification } from "./reverify-host.ts";
 import type { Task } from "./policy.ts";
 import type { Queue } from "./state.ts";
 import { realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { relative } from "node:path";
 
-// Supervisor dependencies only. There is intentionally no installed adapter
-// until legacy writers are isolated. Never accept checks or policy from HTTP.
+// Supervisor dependencies only. Installed composition stays disabled until
+// legacy writers are isolated. Never accept checks or policy from HTTP.
 export type ReverifyHost = {
   context(): Context | undefined;
   inspect(task: Task): Promise<{ commit: string; tree: string; patch: string }>;
@@ -38,6 +39,15 @@ function subject(q: Queue, selector: string, host: ReverifyHost) {
         : "No current assignment for this issue.",
     );
   const root = roots[0]!;
+  if (
+    q.db
+      .prepare(
+        `SELECT 1 FROM controls WHERE name GLOB 'reverify-receipt:*'
+     AND json_extract(value,'$.root')=? AND json_extract(value,'$.state')='reconciling'`,
+      )
+      .get(root)
+  )
+    throw new Refused("Reconcile interrupted verification before any retry.");
   const view = decision(q, root, context);
   if (!view) throw new Refused("Assignment unavailable. Refresh the issue.");
   const { candidate, target } = view;
@@ -74,6 +84,8 @@ function subject(q: Queue, selector: string, host: ReverifyHost) {
   if (
     task.work !== "issue" ||
     !task.issue ||
+    task.id !== "board-" + task.project + "-" + task.issue ||
+    task.finding ||
     !task.boardDigest ||
     !task.paths.length ||
     task.project === "conductor" ||
@@ -99,6 +111,8 @@ function subject(q: Queue, selector: string, host: ReverifyHost) {
     release: context.release,
     revision: view.revision,
     projectControl: guard.id,
+    taskDigest: hash(task),
+    validation: hash(imageApprovals(q, task)),
     base: candidate.base,
     patch: candidate.exported,
     requirements: target.requirements,
@@ -189,12 +203,23 @@ export function reverifyRequests(q: Queue, host: ReverifyHost) {
       throw new Refused("Selection changed. Inspect the assignment.");
     return task;
   };
+  function reconcile(r: Receipt) {
+    if (receipt(q, r.id)?.state === "running")
+      write(
+        q,
+        r,
+        "reconciling",
+        "Interrupted verification. Inspect the reservation before any retry.",
+      );
+  }
   async function resolve(r: Receipt) {
+    let running: string | undefined;
+    let uncertain = false;
     try {
       const task = current(r);
       assertSnapshot(r, await host.inspect(task));
+      current(r);
       await host.validate(task);
-      let running: string | undefined;
       // Compare the same verifying observation before and after slow work.
       const observation = () => {
         const context = host.context();
@@ -203,6 +228,9 @@ export function reverifyRequests(q: Queue, host: ReverifyHost) {
           context.release !== r.release ||
           context.paused ||
           context.delivery !== r.delivery ||
+          hash(imageApprovals(q, task)) !== r.validation ||
+          q.db.prepare("SELECT task FROM jobs WHERE id=?").get(r.root)?.task !==
+            JSON.stringify(task) ||
           projectControl(q, task.project, r.release)?.id !== r.projectControl ||
           assignmentRoots(q, r.selector).join() !== r.root
         )
@@ -217,6 +245,10 @@ export function reverifyRequests(q: Queue, host: ReverifyHost) {
           throw new Refused("Verification reservation changed.");
         return view.revision;
       };
+      const assertReserved = () => {
+        if (receipt(q, r.id)?.state !== "running" || running !== observation())
+          throw new Refused("Decision changed during verification.");
+      };
       await reverifySaved(
         q,
         r.root,
@@ -224,11 +256,14 @@ export function reverifyRequests(q: Queue, host: ReverifyHost) {
         async (_, t) => {
           const saved = await host.inspect(t);
           assertSnapshot(r, saved);
-          if (running !== observation())
-            throw new Refused("Decision changed before verification.");
-          const verified = await host.verify(t, saved.patch);
+          assertReserved();
+          const verified = await host.verify(t, saved.patch).catch((error) => {
+            uncertain = error instanceof UncertainVerification;
+            throw error;
+          });
           if (verified !== saved.patch)
             throw new Refused("Verifier returned different bytes.");
+          assertReserved();
           await host.validate(t);
           assertSnapshot(r, await host.inspect(t));
           return verified;
@@ -246,6 +281,12 @@ export function reverifyRequests(q: Queue, host: ReverifyHost) {
           settle(passed) {
             if (receipt(q, r.id)?.state !== "running")
               throw new Refused("Lost request reservation.");
+            if (uncertain) return reconcile(r);
+            if (control(q, "superseded:" + r.root)) {
+              if (passed) throw new Refused("Assignment superseded.");
+              write(q, r, "superseded", "Inspect the successor assignment.");
+              return;
+            }
             if (passed && (!running || running !== observation()))
               throw new Refused("Decision changed during verification.");
             write(
@@ -261,6 +302,9 @@ export function reverifyRequests(q: Queue, host: ReverifyHost) {
       );
     } catch (error) {
       q.tx(() => {
+        // A replaced task or lost completion transaction can prevent #24
+        // from settling. Only the resolver that reserved may fence it here.
+        if (running) reconcile(r);
         if (receipt(q, r.id)?.state === "recorded") {
           // "recorded" proves no reservation committed. Even a refusal can be
           // transient. Advance only the next eligible preview, preserving the
@@ -295,15 +339,7 @@ export function reverifyRequests(q: Queue, host: ReverifyHost) {
         .all()) {
         const r: Receipt = JSON.parse(String(row.value));
         if (r.state === "recorded") schedule(r);
-        else
-          q.tx(() =>
-            write(
-              q,
-              r,
-              "reconciling",
-              "Interrupted verification. Inspect the reservation before any retry.",
-            ),
-          );
+        else q.tx(() => reconcile(r));
       }
     },
     lookup(key: string) {

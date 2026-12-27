@@ -734,6 +734,22 @@ test("an identical patch and tree at a different saved Git commit invalidate the
   assert.deepEqual(s.effects, []);
 });
 
+test("a changed task with the same requirements, scope and patch invalidates the preview", async (t) => {
+  const { s, host } = fixture(t);
+  const requests = reverifyRequests(s.q, host);
+  const selector = "honest-onions/issues/637";
+  const offer = await requests.preview(selector);
+  const changed = { ...build, priority: build.priority + 1 };
+  s.q.db.prepare("UPDATE jobs SET task=?").run(JSON.stringify(changed));
+  rememberBuild(s.q, changed);
+  recordExport(s.q, changed, patch);
+  assert.throws(
+    () => requests.submit(selector, offer.selection, randomUUID(), "cli"),
+    /Selection changed/,
+  );
+  assert.deepEqual(s.effects, []);
+});
+
 test("restart resolves a recorded intent once and reconciles uncertain starts without dispatch", async (t) => {
   for (const interrupted of [false, true]) {
     const { s, host, open } = fixture(t);
