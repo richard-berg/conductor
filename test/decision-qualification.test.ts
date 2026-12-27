@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import { scenario } from "./scenario.ts";
 import { decision } from "../src/decision.ts";
 import { decisionResponse } from "../src/decision-api.ts";
-import { control, flow, ingestFeedback } from "../src/delivery.ts";
+import { control, flow, ingestFeedback, save } from "../src/delivery.ts";
+import { checkReplay } from "../src/failed-replay.ts";
+import { digest } from "../src/publisher.ts";
 import { operator } from "../src/identity.ts";
 import { deferInfrastructure, wakeRetries } from "../src/preflight.ts";
 import { refreshed } from "../src/reconcile.ts";
@@ -339,6 +341,88 @@ test("Tactus #159 failed replay keeps the prior draft distinct from the unverifi
   assert.equal(read().candidate.head, null);
   assert.notEqual(read().revision, unbound.revision);
 });
+
+for (const outcome of ["pass", "fail"])
+  test(
+    "issue lookup keeps the failed replay as owner through diagnostic " +
+      outcome,
+    async (t) => {
+      const s = draft(t);
+      const q = s.q;
+      const replay = refreshed(build, "f".repeat(40));
+      const bytes = "synthetic replay";
+      const hash = digest(bytes);
+      q.add(replay);
+      q.db
+        .prepare("INSERT INTO integrations VALUES(?,?,?,'replay')")
+        .run(replay.id, build.id, hash);
+      q.db.prepare("UPDATE deliveries SET job=?,digest=NULL").run(replay.id);
+      q.db.prepare("UPDATE jobs SET status='held' WHERE id=?").run(replay.id);
+      save(q, "draft:" + build.id, "yes");
+      await assert.rejects(
+        q.reverify(replay.id, async () => {
+          throw Error("synthetic replay failure");
+        }),
+        /synthetic replay failure/,
+      );
+      const lookup = () => decisionResponse(s.q, "tactus/issues/71");
+      assert.equal(lookup().status, 200);
+      let during: ReturnType<typeof lookup> | undefined;
+      let id = "";
+      const run = checkReplay(
+        q,
+        replay.id,
+        head,
+        hash,
+        "1".repeat(40),
+        () => true,
+        {
+          read: () => bytes,
+          preflight: () => {},
+          verify: async (task, patch) => {
+            id = task.id;
+            during = lookup();
+            if (outcome === "fail") throw Error("synthetic check failed");
+            return patch;
+          },
+        },
+      );
+      if (outcome === "fail")
+        await assert.rejects(run, /synthetic check failed/);
+      else assert.equal(await run, id);
+      s.restart();
+      const after = lookup();
+      assert.equal(after.status, 200);
+      assert.ok(during && "target" in during.body);
+      assert.equal(during.body.scheduled, true);
+      assert.deepEqual(
+        during.body.active.map((j) => [j.id, j.status]),
+        [[id, "verifying"]],
+      );
+      assert.ok("target" in after.body);
+      assert.equal(after.body.scheduled, false);
+      for (const view of [during.body, after.body]) {
+        assert.equal(view.target.root, build.id);
+        assert.equal(view.target.attempt, replay.id);
+        assert.equal(view.failedVerification, true);
+        assert.equal(view.approval, false);
+        assert.equal(view.stage, "held");
+      }
+      const direct = decision(s.q, id, context)!;
+      assert.ok(direct.restrictions.includes("diagnostic"));
+      assert.ok(
+        direct.operations
+          .find((o) => o.operation === "merge")
+          ?.reasons.includes("diagnostic"),
+      );
+      assert.equal(direct.failedVerification, outcome === "fail");
+      s.q.add({ ...build, id: "diagnostic-unrelated" });
+      assert.deepEqual(lookup().body, {
+        version: 1,
+        choices: [build.id, "diagnostic-unrelated"],
+      });
+    },
+  );
 
 test("a held delivery with a verified closure retains evidence without recommending repairs", (t) => {
   const s = draft(t);

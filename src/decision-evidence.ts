@@ -209,10 +209,11 @@ export function evidence(q: Queue, root: string, now: number) {
   )
     restrictions.push("veto");
 
-  // requestExtension binds a planning audit by control name, job and patch.
-  // The scope stage alone does not establish a reservation.
-  const scopeDigest =
-    d?.stage === "scope" && !d.pr && !d.head ? d.digest : null;
+  // A scope timeout holds the delivery without cancelling the audit.
+  // Follow its job and patch binding independently of the delivery stage.
+  const scopeDigest = d && !d.pr && !d.head ? d.digest : null;
+  // checkReplay reserves a separate build for the same replay bytes.
+  // Include its activity without replacing the attempt or its hold.
   const jobs = q.db
     .prepare(
       `SELECT id,status,ended,json_extract(task,'$.specialist') AS specialist,
@@ -220,6 +221,10 @@ export function evidence(q: Queue, root: string, now: number) {
     reason='Worker reported a blocker. See result.md' AS reportedBlocker
     FROM jobs WHERE project=? AND (
       id=? OR json_extract(task,'$.subject')=? OR json_extract(task,'$.parent')=?
+      OR (json_extract(task,'$.kind')='build' AND id IN (
+        SELECT i.job FROM integrations i JOIN integrations r ON r.job=i.previous
+        WHERE i.previous=? AND i.mode='diagnostic' AND r.mode='replay' AND i.digest=r.digest
+      ))
       OR (id GLOB 'scope-*' AND json_extract(task,'$.kind')='audit'
         AND json_type(task,'$.planning')='true' AND json_extract(task,'$.base')=?
         AND id=json_extract(task,'$.id') AND project=json_extract(task,'$.project')
@@ -231,7 +236,7 @@ export function evidence(q: Queue, root: string, now: number) {
       ))
     ORDER BY id`,
     )
-    .all(project, id, id, id, base, id, scopeDigest);
+    .all(project, id, id, id, id, base, id, scopeDigest);
   // Legacy reviewer blocks predate review-hold. Preserve the restriction
   // without interpreting the body or treating a blocked writer as a veto.
   const reviewerBlocked = jobs.some(
@@ -405,11 +410,22 @@ export function evidence(q: Queue, root: string, now: number) {
     pull,
     restrictions,
     recovery: recovery(q, t, now),
+    // Exact worker outcomes from reverify and verify. An export alone
+    // establishes neither a test result nor permission to retry.
     failedVerification:
       row.status === "held" &&
       [
         "Saved patch verification failed",
         "Saved commit verification failed",
+        "Offline verification failed or skipped. See tests.log",
+        "Offline proposal validation failed. See proposal-checks.log",
+        "Expected production code and new tests",
+        "Expected both production and regression test edits",
+        "Expected a tracked regular test file",
+        "Missing regression. See before.log",
+        "Missing regression on the original code. See before.log",
+        "Verification changed candidate bytes",
+        "Tests changed the patch",
       ].includes(String(row.reason)),
     imageWait:
       d?.stage === "image-wait" ||

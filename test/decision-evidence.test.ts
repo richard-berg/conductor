@@ -3,8 +3,9 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { decision } from "../src/decision.ts";
-import { control, save } from "../src/delivery.ts";
+import { advance, control, onOutcome, save } from "../src/delivery.ts";
 import { finishExtension, requestExtension } from "../src/extension.ts";
+import { recordExport, rememberBuild } from "../src/inflight.ts";
 import { captureBlocked, inspectPartial } from "../src/partial.ts";
 import type { Task } from "../src/policy.ts";
 import { digest } from "../src/publisher.ts";
@@ -112,6 +113,62 @@ const build: Task = {
 };
 const patch = "private patch";
 const hash = digest(patch);
+
+for (const reason of [
+  "Offline verification failed or skipped. See tests.log",
+  "Offline proposal validation failed. See proposal-checks.log",
+  "Expected production code and new tests",
+  "Expected both production and regression test edits",
+  "Expected a tracked regular test file",
+  "Missing regression. See before.log",
+  "Missing regression on the original code. See before.log",
+  "Verification changed candidate bytes",
+  "Tests changed the patch",
+])
+  test("exported build held after " + reason, (t) => {
+    const s = scenario(t);
+    const q = s.q;
+    q.add(build);
+    const { task, meter } = claim(s);
+    rememberBuild(q, task);
+    q.release(task, lane, s.now);
+    recordExport(q, task, patch);
+    assert.equal(decision(q, task.id, context)!.failedVerification, false);
+    q.finish(task, lane, "held", reason, 1, meter, meter, s.now, () =>
+      onOutcome(q, task, "held", "", undefined, false),
+    );
+    s.restart();
+    const view = decision(s.q, task.id, context)!;
+    assert.equal(view.candidate.exported, hash);
+    assert.equal(view.scheduled, false);
+    assert.equal(view.failedVerification, true);
+    assert.equal(view.next.owner, "engineering");
+    for (const op of ["review", "publishDraft", "ready", "merge"])
+      assert.ok(
+        view.operations
+          .find((o) => o.operation === op)
+          ?.reasons.includes("verification"),
+      );
+    assert.equal(
+      view.operations.find((o) => o.operation === "verify")?.status,
+      "unknown",
+    );
+  });
+
+test("a worker note mentioning offline failure is not a verification outcome", (t) => {
+  const s = scenario(t);
+  s.q.add(build);
+  const { task, meter } = claim(s);
+  s.q.finish(
+    task,
+    lane,
+    "held",
+    "Offline verification failed according to a report",
+    1,
+    meter,
+  );
+  assert.equal(decision(s.q, task.id, context)!.failedVerification, false);
+});
 
 test("a legacy partial import stays restricted without supplying a complete candidate", (t) => {
   const { q, now } = scenario(t);
@@ -221,3 +278,39 @@ test("scope alone or a stale audit binding cannot establish scheduled work", (t)
   s.q.db.exec("UPDATE jobs SET status='held'");
   assert.equal(read().scheduled, false);
 });
+
+for (const status of ["queued", "running"])
+  test(
+    "scope timeout preserves the " + status + " audit until it ends",
+    (t) => {
+      const { s, id, read } = extension(t);
+      const running = status === "running" ? claim(s) : undefined;
+      s.q.db
+        .prepare("UPDATE deliveries SET updated=?")
+        .run(Date.now() - 91 * 60000);
+      advance(s.q, () => true);
+      s.restart();
+      const timedOut = read();
+      assert.equal(timedOut.stage, "held");
+      assert.equal(timedOut.scheduled, true);
+      assert.deepEqual(
+        timedOut.active.map((j) => [j.id, j.status]),
+        [[id, status]],
+      );
+      assert.ok(timedOut.blockers.some((b) => b.id === "in-flight"));
+      s.q.db
+        .prepare("UPDATE deliveries SET digest=?")
+        .run(digest("other patch"));
+      assert.equal(read().scheduled, false);
+      s.q.db.prepare("UPDATE deliveries SET digest=?").run(hash);
+      const { task, meter } = running ?? claim(s);
+      assert.equal(task.id, id);
+      assert.equal(read().active[0]?.status, "running");
+      s.q.finish(task, lane, "complete", "late", 1, meter, meter, s.now, () =>
+        finishExtension(s.q, task, "APPROVE\n" + "late evidence ".repeat(8)),
+      );
+      assert.equal(control(s.q, "extension:" + build.id), undefined);
+      assert.equal(read().stage, "held");
+      assert.equal(read().scheduled, false);
+    },
+  );

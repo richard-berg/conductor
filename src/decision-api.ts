@@ -20,9 +20,10 @@ function select(q: Queue, selector: string) {
      LEFT JOIN deliveries d ON d.job=j.id AND d.project=j.project
      WHERE j.project=? AND json_extract(j.task,'$.kind')='build'
      AND coalesce(json_extract(j.task,'$.issue'),json_extract(j.task,'$.brief.issue'))=?
+     AND NOT EXISTS (SELECT 1 FROM integrations WHERE job=j.id AND mode='diagnostic')
      AND (d.root IS NOT NULL OR NOT EXISTS (
        SELECT 1 FROM deliveries WHERE root=j.id UNION SELECT 1 FROM revisions WHERE job=j.id
-       UNION SELECT 1 FROM integrations WHERE previous=j.id
+       UNION SELECT 1 FROM integrations WHERE previous=j.id AND mode IS NOT 'diagnostic'
        UNION SELECT 1 FROM controls WHERE name='superseded:'||j.id))`;
   return q.db
     .prepare(sql + " ORDER BY root")
