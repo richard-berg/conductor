@@ -392,7 +392,9 @@ export function issueStatus(
   }
   const notices = new Map(
     q.db
-      .prepare("SELECT job,detail FROM notices ORDER BY id")
+      .prepare(
+        "SELECT job,detail FROM notices WHERE job IS NOT NULL ORDER BY id",
+      )
       .all()
       .map((n) => [n.job, n.detail]),
   );

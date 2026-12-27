@@ -100,7 +100,13 @@ export function reviewPin(
 }
 export type Pin = ReturnType<typeof reviewPin>;
 type Phase = "panel" | "review" | "adjudication";
-type Entry = { pin: Pin; phase: Phase; inputs: Input[]; decision: Decision };
+type Entry = {
+  pin: Pin;
+  phase: Phase;
+  inputs: Input[];
+  decision: Decision;
+  at?: number;
+};
 export function history(q: Queue, root: string): Entry[] {
   const rows = q.db.prepare(
     "SELECT value FROM controls WHERE name GLOB ? ORDER BY rowid",

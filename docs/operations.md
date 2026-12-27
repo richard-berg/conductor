@@ -693,10 +693,12 @@ continues to generate read-only audits.
   existing PRs and queued jobs in place. Re-enabling resumes pending stages.
   Use `node src/main.ts stop` to pause both delivery and new model turns.
   Neither command revokes an HTTP request already sent.
-- `node src/main.ts inbox` shows unread events. `inbox ack ID` acknowledges
-  through that number and `inbox all` includes recent acknowledged events.
-  The interactive Windows task also submits a silent Notification Center
-  summary. If notifications are disabled the inbox remains available.
+- Open the [private inbox](http://127.0.0.1:43127/inbox) for outstanding
+  work across all projects, including assignments without a PR or board
+  issue. See [inbox search and Windows alerts](inbox.md) for filters,
+  acknowledgement and private policy. **Changed** — `inbox ack ID` marks
+  only that notice read. Use `inbox ack-through ID` for every project
+  through that ID.
 
 An issue builder gets up to three automatic attempts. The initial build
 uses `medium` reasoning, the first correction `xhigh` and the second

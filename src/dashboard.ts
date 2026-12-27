@@ -11,7 +11,8 @@ import {
 import { selectedRelease } from "./upgrade.ts";
 import { readHandoffs } from "./operator-queue.ts";
 import { decisionResponse } from "./decision-api.ts";
-import { inboxReader } from "./inbox.ts";
+import { inboxReader, observationInterval } from "./inbox.ts";
+import { acknowledgement, markRead } from "./inbox-cli.ts";
 import type { Context } from "./decision.ts";
 import {
   Refused,
@@ -299,13 +300,22 @@ export function snapshot(
       ...row,
       change: row.change,
       blocker: row.blocker,
-      github:
-        row.stage === "held" && checked && Number(checked) < now - 600000
-          ? "stale"
-          : github,
+      github,
+      lastChecked: timestamp(checked),
+      overdue: !!(
+        row.stage === "held" &&
+        row.pr &&
+        row.head &&
+        checked &&
+        Number(checked) < now - observationInterval &&
+        !paused &&
+        !q.paused(String(row.project))
+      ),
       lastVerified: timestamp(verified),
     })),
-    alerts: rows("SELECT id,job,detail FROM pending_notices ORDER BY id DESC"),
+    alerts: rows(
+      "SELECT id,job,detail,datetime(time/1000,'unixepoch','localtime') AS recorded FROM pending_notices ORDER BY id DESC",
+    ),
     plans: rows(
       "SELECT id,project,state,substr(plan,1,300) AS proposal FROM proposals WHERE created BETWEEN ? AND ? ORDER BY created DESC",
       since,
@@ -619,6 +629,28 @@ export function dashboard(
         res.end(JSON.stringify(result));
         return;
       }
+      const ack = /^\/api\/v1\/inbox\/(ack|ack-through)\/([1-9]\d{0,15})$/.exec(
+        path,
+      );
+      if (ack) {
+        if (
+          !control ||
+          req.headers["x-protocol"] !== "1" ||
+          req.headers["transfer-encoding"] ||
+          (req.headers["content-length"] ?? "0") !== "0" ||
+          !Number.isSafeInteger(Number(ack[2]))
+        )
+          return reject();
+        const result = markRead(
+          q,
+          acknowledgement(ack.slice(1)),
+          controlRelease,
+        );
+        if (!result) return reject(409);
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify(result));
+        return;
+      }
       if (path === "/api/v1/inbox") {
         if (req.method !== "GET" || req.headers["x-control"] !== nonce)
           return reject();
@@ -635,7 +667,13 @@ export function dashboard(
           now,
         );
         res.setHeader("Content-Type", "application/json");
-        res.end(JSON.stringify({ now, repositories, rows }));
+        const issues = assignmentIssues(q);
+        const reports = rows.flatMap((row) =>
+          row.history.flatMap((h) =>
+            h.job && issues.has(h.job) && reportPath(h.job) ? [h.job] : [],
+          ),
+        );
+        res.end(JSON.stringify({ now, repositories, rows, reports, release }));
         return;
       }
       const decisions = "/api/v1/decisions/";
