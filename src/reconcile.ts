@@ -23,7 +23,6 @@ import {
 } from "./publisher.ts";
 import { assertCurrent, reports, work, verify, checkout } from "./projects.ts";
 import {
-  queueNotice,
   holdConflict,
   flow,
   onOutcome,
@@ -330,12 +329,6 @@ export async function reconcile(q: Queue, active: () => boolean) {
     q.db
       .prepare("UPDATE deliveries SET stage='held',updated=? WHERE job=?")
       .run(Date.now(), id);
-    if (f.pr)
-      queueNotice(
-        q,
-        f.root,
-        "Fresh verification stopped before a checked update could be published. Inspect the reconciliation hold in Project Status before retrying.",
-      );
     q.notice(
       id,
       "Reconciliation held. " +

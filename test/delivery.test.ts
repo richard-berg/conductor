@@ -11,13 +11,17 @@ import { author } from "../src/identity.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Queue } from "../src/state.ts";
 import { checks } from "../src/github.ts";
 import {
   poll,
+  reportBlockers,
+  queueNotice,
+  sendNotice,
+  integrationNotice,
   nextPublished,
   save,
   control,
@@ -270,7 +274,10 @@ test("a conflicting published revision releases its queue slot without writing o
     );
     assert.equal(q.db.prepare("SELECT count(*) n FROM notices").get()?.n, 1);
     assert.equal(control(q, "approved:" + t.id), undefined);
-    assert.match(control(q, "pr-notice:" + t.id)!, /conflicts with main/);
+    assert.equal(
+      JSON.parse(control(q, "pr-action:" + t.id)!).action,
+      "conflict",
+    );
     assert.deepEqual(ciBlocks(q), []);
     q.db.close();
   }
@@ -1088,3 +1095,218 @@ test("reconstruct only reviewed files without staging unreviewed worktree bytes"
     /Unapproved/,
   );
 });
+test("empty, private and generic findings stay quiet even during repeated review", () => {
+  const q = new Queue(":memory:");
+  const patch = "diff --git a/x b/x\n+++ b/x\n@@ -1 +1 @@\n+line";
+  const note = {
+    path: "x",
+    line: 1,
+    summary: "Review is on hold. Two automatic repair attempts remain.",
+  };
+  for (const findings of [
+    [],
+    [note],
+    [{ ...note, summary: "Inspect /tmp/private/log before continuing." }],
+    [{ ...note, summary: "Read https://example.com/private for the details." }],
+  ]) {
+    assert.deepEqual(publicFindings("review", findings, patch), []);
+  }
+  postReview(
+    q,
+    target,
+    endpoint(() => assert.fail("unexpected GitHub call")),
+    "Review on hold",
+    [],
+  );
+  q.db.close();
+});
+for (const mode of ["native", "managed"] as const) {
+  test(
+    mode +
+      " queue uses one App status across restart without consuming feedback",
+    (ctx) => {
+      const dir = mkdtempSync(join(tmpdir(), "status-"));
+      const file = join(dir, "q.sqlite");
+      let q = new Queue(file);
+      ctx.after(() => {
+        q.db.close();
+        rmSync(dir, { recursive: true, force: true });
+      });
+      q.add(t);
+      onOutcome(q, t, "review", "patch", undefined, true);
+      q.db
+        .prepare("UPDATE deliveries SET pr=73,head=?,tree=?,stage='held'")
+        .run(head, tree);
+      const writes: string[] = [];
+      const comments: {
+        id: number;
+        user: { login: string; type: string; id: number };
+        body: string;
+        created_at: string;
+        updated_at: string;
+      }[] = [];
+      const time = "2026-02-01T00:00:00Z";
+      const api = endpoint((url, method, data) => {
+        if (url === "pulls/73") return { ...pr, comments: comments.length };
+        if (url === "pulls/73/reviews?per_page=100") return [];
+        if (url === "issues/73/comments?per_page=100") return comments;
+        if (method) {
+          writes.push(method + " " + url);
+          const body = (data as { body: string }).body;
+          if (method === "POST")
+            comments.push({
+              id: 8,
+              user: { login: author(), type: "Bot", id: 47 },
+              body,
+              created_at: time,
+              updated_at: time,
+            });
+          else comments[0]!.body = body;
+          return comments[0];
+        }
+        return remote(url);
+      });
+      const send = () =>
+        sendNotice(q, { ...target, discussion: tracked(q, target) }, api);
+      for (const kind of [
+        "position",
+        "refresh",
+        "retest",
+        "retry",
+        "resolved",
+      ] as const) {
+        integrationNotice(q, t.id, head, { mode, kind });
+        integrationNotice(q, t.id, base, { mode, kind: "ejected" });
+        send();
+      }
+      assert.deepEqual(writes, []);
+      integrationNotice(q, t.id, head, { mode, kind: "ejected" });
+      send();
+      assert.match(comments[0]!.body, /operator must inspect/);
+      q.db.close();
+      q = new Queue(file);
+      integrationNotice(q, t.id, head, { mode, kind: "ejected" });
+      send();
+      assert.deepEqual(writes, ["POST issues/73/comments"]);
+      const user = { login: "richard-berg", type: "User", id: 23229242 };
+      const reply = {
+        id: 9,
+        user,
+        body: "Keep this human reply.",
+        created_at: time,
+        updated_at: time,
+      };
+      const command = { ...reply, id: 10, body: "/conductor hold" };
+      comments.push(reply, command);
+      const fresh = untracked(
+        q,
+        target,
+        comments.map((c) => ({ kind: "issue", c })),
+      );
+      assert.deepEqual(
+        fresh.map((x) => x.c.id),
+        [9, 10],
+      );
+      ingestFeedback(q, t, flow(q, t)!, target, base, 0, fresh, () => true);
+      send();
+      assert.match(comments[0]!.body, /Command .*hold .*paused/);
+      assert.doesNotMatch(comments[0]!.body, /reply/);
+      assert.equal(reply.body, "Keep this human reply.");
+      assert.deepEqual(
+        untracked(
+          q,
+          target,
+          comments.map((c) => ({ kind: "issue", c })),
+        ),
+        [],
+      );
+      integrationNotice(q, t.id, head, { mode, kind: "resolved" });
+      send();
+      send();
+      assert.deepEqual(writes, [
+        "POST issues/73/comments",
+        "PATCH issues/comments/8",
+        "PATCH issues/comments/8",
+      ]);
+      queueNotice(q, t.id, "approve");
+      sendNotice(
+        q,
+        { ...target, head: base, discussion: tracked(q, target) },
+        api,
+      );
+      assert.equal(writes.length, 3);
+      comments[0]!.body = "Edited elsewhere";
+      assert.throws(send, /edited/);
+      assert.equal(writes.length, 3);
+    },
+  );
+
+  test(
+    mode +
+      " review publication skips empty findings, rejects stale findings and groups duplicate corrections",
+    () => {
+      const q = new Queue(":memory:");
+      const patch = "diff --git a/x b/x\n+++ b/x\n@@ -1 +1 @@\n+line";
+      q.add(t);
+      onOutcome(q, t, "review", patch, undefined, true);
+      q.db.prepare("UPDATE deliveries SET pr=73,head=?,tree=?").run(head, tree);
+      const f = flow(q, t)!;
+      const never = endpoint(() => assert.fail("unexpected GitHub call"));
+      reportBlockers(q, t, f, target, never, patch);
+      assert.equal(control(q, "reported:" + t.id), head);
+      assert.throws(
+        () => reportBlockers(q, t, f, { ...target, head: base }, never, patch),
+        /Stale/,
+      );
+      save(q, "reported:" + t.id, base);
+      const note = {
+        path: "x",
+        line: 1,
+        summary: "Preserve the value when saving a correction fails.",
+      };
+      const notes = publicFindings("architecture", [note, note], patch);
+      const user = { login: author(), type: "Bot", id: 78 };
+      const review = {
+        id: 1,
+        user,
+        body: "Please address the following findings.",
+        state: "COMMENTED",
+        commit_id: head,
+      };
+      const inline = {
+        id: 2,
+        user,
+        ...notes[0],
+        commit_id: head,
+        pull_request_review_id: 1,
+      };
+      let posted = 0;
+      const api = endpoint((url, method, data) => {
+        if (url === "pulls/73") return { ...pr, review_comments: posted };
+        if (url === "pulls/73/reviews" && method === "POST") {
+          assert.deepEqual(data, {
+            event: "COMMENT",
+            commit_id: head,
+            body: review.body,
+            comments: [notes[0]],
+          });
+          posted++;
+          return review;
+        }
+        if (url === "pulls/73/reviews?per_page=100")
+          return posted ? [review] : [];
+        if (url === "pulls/73/comments?per_page=100") return [inline];
+        return remote(url);
+      });
+      const dest = { ...target, discussion: tracked(q, target) };
+      for (let i = 0; i < 2; i++)
+        reportBlockers(q, t, f, dest, api, patch, notes);
+      assert.equal(posted, 1);
+      assert.equal(
+        q.db.prepare("SELECT count(*) n FROM discussion").get()?.n,
+        2,
+      );
+      q.db.close();
+    },
+  );
+}
