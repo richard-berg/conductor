@@ -339,6 +339,7 @@ export function runCodex(
   profile: Lane,
   worker?: string,
   effort?: Effort,
+  started?: () => void,
 ): Promise<number> {
   if (!lanes.includes(profile) || (t.kind === "build" && !worker))
     throw Error(
@@ -389,6 +390,10 @@ export function runCodex(
       bytes += s.length;
       try {
         const event = JSON.parse(s);
+        if (event.type === "turn.started" && started) {
+          started();
+          started = undefined;
+        }
         decline ??= commandDecline(t, event);
         if (event.type === "turn.completed") {
           completed = true;

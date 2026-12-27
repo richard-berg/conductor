@@ -103,7 +103,7 @@ export function retryPilotExport(
       .prepare("INSERT INTO controls VALUES(?,?)")
       .run("pilot-export-base:" + issue, base);
     pinPilot(q, prior, next);
-    q.add(next, id);
+    q.add(next, id, {previous:id,reason:"retry",operator:true});
     q.event(
       next.id,
       "Operator requested fresh local build after failed export of " +

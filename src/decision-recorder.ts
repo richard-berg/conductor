@@ -1,4 +1,6 @@
 import { fingerprint as hash } from "./product-policy.ts";
+import { recordOutcome, reference } from "./outcomes.ts";
+import { objectiveSnapshot } from "./outcome-replay.ts";
 import { denialNotice } from "./denials.ts";
 import type { Queue } from "./state.ts";
 import { decision, type Context } from "./decision.ts";
@@ -22,6 +24,15 @@ type Answer = Request & {
   previous: string;
   outcome: "resolved" | "reopened";
   resolution?: Entry["resolution"];
+  classification?: "avoidable" | "necessary";
+};
+type Attestation = {
+  project: string;
+  job: string;
+  previous: string;
+  id: string;
+  candidate: string;
+  code: "verified" | "reopened" | "rejected";
 };
 
 function valid(value: unknown, max: number) {
@@ -101,6 +112,13 @@ function producer(q: Queue, context: () => Context, clock = Date.now) {
           !["resolved", "reopened"].includes(request.outcome)
         )
           throw Error("Unknown decision");
+        if (
+          request.classification !== undefined &&
+          (request.outcome !== "resolved" ||
+            previousEntry.event.reason !== "product-question" ||
+            !["avoidable", "necessary"].includes(request.classification))
+        )
+          throw Error("Invalid escalation classification");
         topic = previousEntry.topic;
         reason = "product-question";
         outcome = request.outcome;
@@ -152,6 +170,34 @@ function producer(q: Queue, context: () => Context, clock = Date.now) {
           fingerprint,
           JSON.stringify(entry),
         );
+      const code =
+        reason === "product-question"
+          ? "human"
+          : reason === "merge-denied"
+            ? "external"
+            : "dependency";
+      recordOutcome(q.db, event.attempt, {
+        kind: outcome === "resolved" ? "close" : "open",
+        code,
+        actor,
+        at: recorded,
+        link: outcome === "resolved" ? supersedes! : event.id,
+        candidate: event.patch,
+      });
+      if (
+        actor === "operator" &&
+        "previous" in request &&
+        request.classification
+      ) {
+        recordOutcome(q.db, event.attempt, {
+          kind: "classification",
+          code: request.classification,
+          actor: "operator",
+          at: recorded,
+          link: request.previous,
+          candidate: event.id,
+        });
+      }
       if (reason === "merge-denied")
         denialNotice(
           q,
@@ -185,6 +231,76 @@ export function decisionRecorder(
   const log = producer(q, context, clock);
   return {
     observe: log.observe,
+    // Retrospective evidence only. This cannot reopen an assignment, authorize
+    // delivery, change a candidate or resolve a decision.
+    attest(token: string, request: Attestation) {
+      if (token !== controlToken) throw Error("Unauthenticated decision");
+      const { project, job, previous, id, candidate, code } = request;
+      if (
+        !valid(project, 36) ||
+        !valid(job, 80) ||
+        !valid(id, 500) ||
+        typeof previous !== "string" ||
+        !/^[a-f0-9]{32}$/.test(previous) ||
+        typeof candidate !== "string" ||
+        !/^[a-f0-9]{64}$/.test(candidate) ||
+        !["verified", "reopened", "rejected"].includes(code)
+      )
+        throw Error("Invalid objective evidence");
+      return q.tx(() => {
+        const at = clock();
+        const row = objectiveSnapshot(q.db, project, reference(job), at);
+        const ref = reference(job);
+        const attempt = row.attempts.find((a) => a.ref === ref);
+        const admission = row.history.find(
+          (e) => e.kind === "admission" && e.job === ref && e.role === "build",
+        );
+        const latest = row.history.findLast(
+          (e) =>
+            e.kind === "admission" &&
+            e.role === "build" &&
+            e.assignment === admission?.assignment,
+        );
+        const evidence = row.history.findLast(
+          (e) =>
+            e.attempt === ref &&
+            e.candidate !== null &&
+            (e.kind === "delivery" ||
+              (e.kind === "evidence" && e.code === "candidate")),
+        );
+        if (
+          !attempt ||
+          !admission ||
+          latest !== admission ||
+          attempt.work === "incident" ||
+          row.admitted === null ||
+          row.counts.unknown ||
+          row.history.at(-1)?.id !== previous ||
+          evidence?.candidate !== reference(candidate) ||
+          row.history.some(
+            (e) => e.kind === "objective" && e.link === reference(id),
+          )
+        )
+          throw Error("Stale objective evidence");
+        if (
+          code === "reopened"
+            ? !["completed", "retired", "rejected"].includes(row.state)
+            : row.state !== "active" ||
+              (code === "rejected"
+                ? attempt.work !== "maintenance"
+                : !["ready", "merged", "complete"].includes(attempt.outcome))
+        )
+          throw Error("Invalid objective transition");
+        recordOutcome(q.db, job, {
+          kind: "objective",
+          code,
+          actor: "operator",
+          at,
+          link: id,
+          candidate,
+        });
+      });
+    },
     answer(token: string, request: Answer) {
       if (token !== controlToken) throw Error("Unauthenticated decision");
       return log.answer(request);

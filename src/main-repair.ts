@@ -1,3 +1,4 @@
+import { recordOutcome } from "./outcomes.ts";
 import { checkRecovered, type RetestPolicy } from "./retest.ts";
 import { createHash } from "node:crypto";
 import {
@@ -179,7 +180,16 @@ export function coordinate(
               JSON.stringify(old),
             ).changes
         )
-          q.event("main-" + project, reason);
+          {
+            q.event("main-" + project, reason);
+            const latest = current(q,project);
+            if (old.root && h.run && h.run.sha === h.tip && h.good === h.tip &&
+              latest?.at===h.at && latest.tip===h.tip && latest.status==="green" &&
+              latest.run?.id===h.run.id && latest.run.attempt===h.run.attempt) {
+              recordOutcome(q.db, old.root, {kind:"objective",code:"target-green",
+                link:old.incident,candidate:h.tip,actor:"external"});
+            }
+          }
       });
     }
     return;

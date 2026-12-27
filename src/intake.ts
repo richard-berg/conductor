@@ -2,6 +2,7 @@ import { checkExportPin, pinPilot, directedBuild } from "./pilot-scope.ts";
 import { checkIntent, rememberBuild } from "./inflight.ts";
 import { observeFinding, verifyFinding } from "./commission.ts";
 import { observation, updateImpact } from "./issues.ts";
+import { intakeOrder, intakeReservations } from "./ranking.ts";
 import { pgSetup, dependencyInputs } from "../adapters/legacy-images.ts";
 export { dependencyInputs } from "../adapters/legacy-images.ts";
 import { isolatedEngine, spec, pythonProject } from "./registry.ts";
@@ -272,7 +273,11 @@ export function trackedIssue(q: Queue, project: Project, n: number) {
     )
     .get(project, n, String(n));
 }
-export function enqueue(q: Queue, t: Task) {
+export function enqueue(
+  q: Queue,
+  t: Task,
+  current?: ReturnType<typeof observation>,
+) {
   return q.tx(() => {
     if (!t.boardDigest || !t.issue || t.kind !== "build")
       throw Error("Expected a board build");
@@ -280,8 +285,8 @@ export function enqueue(q: Queue, t: Task) {
       q.paused(t.project) ||
       !discoveryAllowed(t.project, t.work) ||
       trackedIssue(q, t.project, t.issue) ||
-      productHold(q,t) ||
-      q.boardWait(t)
+      productHold(q, t) ||
+      q.boardWait(t, intakeReservations(q, t, current))
     )
       return false;
     q.add(t);
@@ -753,6 +758,22 @@ export function recordIntake(
     );
   }
   const scan = observation(board, rows, now, prev?.scan);
+  // Only tracked work can outlive its board row. Do not accumulate every
+  // dependency ever removed from a project's backlog in the intake control.
+  if (scan.unresolved) {
+    const tracked = new Set(
+      q.db
+        .prepare(
+          `SELECT DISTINCT
+      coalesce(json_extract(task,'$.issue'),json_extract(task,'$.brief.issue')) issue
+      FROM jobs WHERE project=?`,
+        )
+        .all(project)
+        .map((r) => r.issue),
+    );
+    scan.unresolved = scan.unresolved.filter((issue) => tracked.has(issue));
+    if (!scan.unresolved.length) delete scan.unresolved;
+  }
   for (const item of historical)
     scan.items.push({
       issue: item.number,
@@ -822,7 +843,8 @@ export function intake(q: Queue, active?: () => boolean) {
                 ? "incomplete dependencies"
                 : "blocked by " + r.BlockedBy,
           });
-      const rows = candidates.filter((r) => !r.BlockedBy);
+      const rows = intakeOrder(q, project, observed, Date.now());
+      const current = observation(observed, [], Date.now());
       if (rows.length) {
         stage = "verified owner-authored main";
         const base = trustedTip(project);
@@ -855,10 +877,11 @@ export function intake(q: Queue, active?: () => boolean) {
           }
           stage = "source and validation image for #" + issue;
           const waits = new Map<string, string>();
-          let decision = productHold(q,task) ?? prepare(q, task, !!active, waits);
+          let decision =
+            productHold(q, task) ?? prepare(q, task, !!active, waits);
           stage = "queue for #" + issue;
           if (active && active() && decision === "eligible")
-            decision = enqueue(q, task)
+            decision = enqueue(q, task, current)
               ? "queued"
               : "already tracked or project busy";
           result.push({
