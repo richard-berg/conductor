@@ -85,7 +85,9 @@ export async function dispatch(db: Queue, options: Options) {
         const profiles = (db.routes() ?? []).filter(
           (lane) => !failed.has(lane),
         );
-        const readings = await available(db, profiles, read, clock);
+        const readings = (await available(db, profiles, read, clock)).filter(
+          ({ lane }) => !failed.has(lane),
+        );
         idle = !profiles.length
           ? "no available native profile"
           : !readings.length

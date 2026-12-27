@@ -360,7 +360,7 @@ export class Queue {
     const turns = this.db
       .prepare(
         `SELECT minutes,observed,estimate FROM usage_turns
-       WHERE lane=? AND expires>? AND reset*1000>? ORDER BY rowid`,
+       WHERE lane=? AND (released=0 OR expires>?) AND reset*1000>? ORDER BY rowid`,
       )
       .all(lane, now, now);
     return {
@@ -409,6 +409,9 @@ export class Queue {
     weekly: number,
     short: number,
   ) {
+    this.db
+      .prepare("DELETE FROM controls WHERE name=?")
+      .run("shared-meter:" + job);
     // One account reading cannot attribute a delta to overlapping model
     // turns. Mark both sides in the same transaction as the claim, even
     // if one finishes first or releases its profile before verification.
@@ -428,7 +431,7 @@ export class Queue {
     }
     this.db
       .prepare(
-        "DELETE FROM usage_turns WHERE lane=? AND (expires<=? OR reset*1000<=?)",
+        "DELETE FROM usage_turns WHERE lane=? AND ((released=1 AND expires<=?) OR reset*1000<=?)",
       )
       .run(lane, now, now);
     const save = this.db.prepare(
@@ -562,11 +565,12 @@ export class Queue {
   private holdInterrupted(now: number) {
     const stale = this.db
       .prepare(
-        "UPDATE jobs SET status='held',ended=?,reason='Interrupted. Inspect checkout before requeue.' WHERE status IN ('running','verifying') AND started<? AND NOT EXISTS (SELECT 1 FROM pulses WHERE pulses.id=jobs.id AND at>?) RETURNING task",
+        "UPDATE jobs SET status='held',ended=?,reason='Interrupted. Inspect checkout before requeue.' WHERE status IN ('running','verifying') AND started<? AND NOT EXISTS (SELECT 1 FROM pulses WHERE pulses.id=jobs.id AND at>?) RETURNING task,lane",
       )
       .all(now, now - 90 * 60000, now - 90000);
     for (const row of stale) {
       const task: Task = JSON.parse(String(row.task));
+      if (row.lane) this.endTurn(task.id, row.lane as Lane, now);
       if (task.kind === "review" && task.parent)
         this.db
           .prepare(
@@ -807,13 +811,11 @@ export class Queue {
       }
       let best:
         { lane: Lane; m: Meter; weekly: number; short: number } | undefined;
-      let bestLoad = Infinity;
       let bestFit = -1;
       let bestEstimated = -1;
       // Sorted by placement score. Keep that order for equally good fits.
       for (const { lane, m, budget } of candidates) {
         if (!eligible(m, lane, t, now)) continue;
-        if (load(lane) > bestLoad) break;
 
         const history = this.db
           .prepare(
@@ -836,9 +838,15 @@ export class Queue {
         );
         const fit = coverage(m, weekly, short);
         const estimated = coverage(budget, weekly, short);
-        if (fit > bestFit || (fit === bestFit && estimated > bestEstimated)) {
+        // Prefer a full provider window. Within each class, account for
+        // concurrent reservations before comparing raw remaining quota.
+        if (
+          (fit === 1 && bestFit < 1) ||
+          ((fit === 1) === (bestFit === 1) &&
+            (estimated > bestEstimated ||
+              (estimated === bestEstimated && fit > bestFit)))
+        ) {
           best = { lane, m, weekly, short };
-          bestLoad = load(lane);
           bestFit = fit;
           bestEstimated = estimated;
         }
