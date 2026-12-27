@@ -1,3 +1,4 @@
+import { jobLimit } from "./risk.ts";
 import { configuredRoute } from "./native-queue.ts";
 import { entry as integrationEntry } from "./integration.ts";
 import { results as retestResults } from "./retest.ts";
@@ -1056,7 +1057,7 @@ async function main() {
       }
     }
     if (command === "discover") return;
-    const value = await tick(4, start);
+    const value = await tick(jobLimit, start);
     db.event("cycle", value);
     // Publish a newly reviewed change promptly. Poll CI once per cycle.
     advance(db, active, start + 65 * 60000, true);

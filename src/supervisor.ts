@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { data, root, node, stopFile, env } from "./host.ts";
+import { jobLimit } from "./risk.ts";
 import { cutoff } from "./policy.ts";
 import { Queue } from "./state.ts";
 import { dashboard } from "./dashboard.ts";
@@ -154,11 +155,14 @@ function step() {
   if (
     now >= nextProbe &&
     count("queued") &&
-    count("running") < 4 &&
+    count("running") + count("verifying") < jobLimit &&
     workers <
-      Math.min(7, count("running") + count("verifying") + count("queued"))
+      Math.min(
+        jobLimit,
+        count("running") + count("verifying") + count("queued"),
+      )
   ) {
-    const key = Array.from({ length: 7 }, (_, i) => "worker-" + i).find(
+    const key = Array.from({ length: jobLimit }, (_, i) => "worker-" + i).find(
       (k) => !children.has(k) && (clock.get(k) ?? 0) <= now,
     );
     if (key) launch(key, "work", 10000, 85);

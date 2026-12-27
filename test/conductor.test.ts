@@ -735,7 +735,7 @@ test("an installed account binds once and cannot change via refresh", () => {
     parseMeter({ type: "apiKey", email: "x", planType: "team" }, {}, now),
   );
 });
-test("priority, project locks and worker locks survive duplicate enqueue", () => {
+test("priority and project locks survive duplicate enqueue on a shared profile", () => {
   const q = queue();
   const second = { ...meter(), owner: "second" };
   q.connect("premium-2", second, now);
@@ -745,8 +745,8 @@ test("priority, project locks and worker locks survive duplicate enqueue", () =>
   assert.equal(q.claim("premium-1", meter(), now)?.id, "fast");
   assert.equal(q.claim("premium-2", second, now), undefined);
   q.add({ ...task, id: "next", project: "tactus" });
-  assert.equal(q.claim("premium-1", meter(), now), undefined);
-  assert.equal(q.claim("premium-2", second, now)?.id, "next");
+  assert.equal(q.claim("premium-1", meter(), now)?.id, "next");
+  assert.equal(q.claim("premium-2", second, now), undefined);
 });
 test("a single-job authorization never substitutes another queued task", () => {
   const { q, read } = six();

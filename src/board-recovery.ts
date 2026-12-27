@@ -5,7 +5,6 @@ import { join } from "node:path";
 import { assertBoardCurrent, prepare, trustedTip } from "./intake.ts";
 import { checkTask, type Task } from "./policy.ts";
 import { reports, work } from "./projects.ts";
-import { conflicts } from "./risk.ts";
 import type { Queue } from "./state.ts";
 
 const checks = {
@@ -99,14 +98,7 @@ export function resumeBoard(
       existsSync(reports(next.id))
     )
       throw Error("Board reservation changed");
-    const busy = q.db
-      .prepare(
-        `SELECT task FROM jobs WHERE project=? AND
-      (status IN ('running','verifying') OR (status IN ('queued','review','waiting') AND json_extract(task,'$.work')='issue'))`,
-      )
-      .all(next.project);
-    if (busy.some((r) => conflicts(next, JSON.parse(String(r.task)))))
-      throw Error("Conflicting board work in progress");
+    if (q.boardWait(next)) throw Error("Conflicting board work in progress");
     q.add(next);
     q.db
       .prepare(
