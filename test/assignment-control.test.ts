@@ -16,6 +16,7 @@ import {
 } from "../src/assignment-gates.ts";
 import { processAssignments } from "../src/assignment-execution.ts";
 import { assignmentClient } from "../src/assignment-cli.ts";
+import { compareAssignment } from "../src/command-transition.ts";
 import { assignmentApi } from "../src/assignment-api.ts";
 import { assignment, admit } from "../src/pilot.ts";
 import {
@@ -814,4 +815,27 @@ test("advance reconciles expired cancelled sync instead of retaining the project
     undefined,
   );
   assert.equal(flow(q, board)?.attempt, 0);
+});
+
+test("#6 shadow compares the adjudicated private #7 offer without consuming its allowance", (t) => {
+  const { q } = exhausted(t);
+  const before = q.db.prepare("SELECT total_changes() n").get()?.n;
+  const view = assignmentPreview(q, item, context()).choices[0]!;
+  const report = compareAssignment(view);
+  assert.ok(report.categories.includes("private-7"));
+  assert.ok(report.categories.includes("budget"));
+  assert.deepEqual(report.offered, ["extra", "pause", "cancel"]);
+  assert.deepEqual(report.unauthorized, []);
+  assert.equal(view.decision.repairs.spent, 2);
+  assert.equal(view.decision.target.pr, null);
+  assert.equal(control(q, "extra-repair:" + view.root), undefined);
+  assert.equal(q.db.prepare("SELECT total_changes() n").get()?.n, before);
+  assert.deepEqual(compareAssignment(view, ["veto"]).unauthorized, ["extra"]);
+  assert.deepEqual(
+    compareAssignment({
+      ...view,
+      options: [...view.options, { action: "approve", effect: "unsafe" }],
+    }).unauthorized,
+    ["approve"],
+  );
 });
