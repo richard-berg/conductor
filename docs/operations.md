@@ -929,41 +929,100 @@ the repository and known dependent projects.
 
 ### Comparing impact scheduling
 
-Up next keeps the current dispatch order. **Proposed rank** uses the same
-eligibility checks, cached worker readings and known validation waits.
+By default, **Up next** keeps the existing dispatch order. **Proposed rank**
+shows the trial order using cached worker readings and known validation waits.
+**Proposed hold** identifies a job the trial would skip.
 Only eligible jobs receive a position. Fresh dispatch checks still decide
 whether a worker can run. A blocked item keeps its wait reason. The issue
 view shows downstream impact even for work awaiting investigation or an
 operator, with links to affected issues and the next action.
 
-The candidate puts a confirmed incident's own repair first, followed by
-explicit board P0 and priority-zero directed requests. After 24 hours in
-queue, other approved turns compete oldest first behind those two groups.
-Next come issues affecting at least three distinct downstream objectives,
-reviews and first repairs, then other product work. Repeat repairs get no
-additional completion boost. Ties preserve existing capacity order.
+Impact scheduling puts a confirmed incident's authorized repair first.
+Board P0 and explicit priority-zero build and audit requests get a 24-hour
+head start. A generated review or repair priority alone grants no urgency.
+After 24 hours of waiting, eligible product work goes ahead of later
+urgent arrivals. Urgent requests win an exact tie.
+Next come assignments affecting at least three distinct downstream issues,
+reviews and first repairs, then other product work. Verification already
+reserved by a build continues in place. For equal substantial
+impact, more immediate unlocks win. Repeat repairs follow other routine
+product work until they age or qualify independently for higher priority.
+For routine work at equal priority, intake and dispatch both prefer
+more downstream issues. Remaining ties preserve capacity order.
 Proactive maintenance always uses spare capacity under the existing policy
 and weights. Queue age uses the first recorded enqueue of this job. Missing
-history adds no age. A failed or overdue intake scan cannot supply P0 or
-dependency boosts.
+history adds no age. A successful scan stays fresh through four minutes
+after the next scheduled scan, unless intake invalidates it earlier.
+Fresh board priorities apply at the next claim without rewriting the
+assignment. When a scan expires, routine ordering drops its admission-time
+unlock promotion, including from the capacity tie breaker. Only fresh scans
+can supply board P0 urgency, downstream boosts or
+a hold for leaving Ready. Recorded closure, open dependencies and incomplete
+lists still block tracked work across failed scans, omissions and restarts
+until intake sees the issue clear.
 
-Potential impact counts distinct reachable issues, including backlog
-items. A diamond counts its shared descendant once. Different roots can
+Before applying its per-project limit, intake orders unblocked Ready
+items using the current board and recent observations from other projects.
+It records a separate wait for items skipped by the limit or a busy
+project. A failed scan, blocker or departure from Ready resets that wait.
+Only a fresh full board can release an ineligible queued build's intake
+reservation. A review and its parent also yield intake when that board
+shows an open dependency on the reviewed issue. Omission alone preserves
+review reservations. Running, verifying and waiting jobs retain their
+reservations. Dispatch
+checks worker compatibility, overlap, pauses, quota and capacity again
+inside the claim transaction. After the new-work deadline, only reviews of
+builds finished by that cycle can compete during its remaining review window.
+
+The graph uses repository and issue number as the available proxy for
+an objective. Potential impact counts distinct reachable issues, including
+backlog items. A diamond counts its shared descendant once. Different roots can
 overlap, so never sum those numbers. Immediate impact counts Ready items
 losing their final known open dependency. It excludes incomplete lists,
 cycles through the parent and missing parents. Validation, approval,
 worker availability and other gates can still block those issues.
 
-The comparison is observation only in the supervisor. Run
-`node --test test/priority.test.ts` for a disposable trial of both policies.
+The private inbox shows **Board dependency** sources even before admission.
+Inspect the owner and next step for a missing prerequisite, cycle, readiness
+decision or validation problem. Existing assignments retain separate
+histories and decisions. A source creates no assignment, notice or approval.
+Stale observations remain visible for investigation. Only fresh edges count
+toward immediate impact and dispatch rank.
+
+Run `node --test test/priority.test.ts` for a disposable trial of both policies.
 The six-minute fixture supplies verified outcomes for each distinct
 objective, including work admitted as dependencies close. It reports
 cumulative minutes waiting for a first turn through the end of the window
 (including open waits), admissions, idle worker minutes and objectives
-waiting the entire window. A job finishing alone is insufficient evidence
-of delivery in production. Before activating this policy broadly, compare
-the same measures over matching periods using [#13](https://github.com/richard-berg/conductor/issues/13)
-verified outcomes and open waits. Keep missing outcomes unclassified.
+waiting the entire window.
+
+The five-minute replay runs the dispatcher with one simulated worker, a
+project pause, an aged assignment and a PR in review. Each fixture objective
+requires one verified merge. The [#13 report](objective-report.md) supplies
+first recorded merges and build queue waits. The fixture separately measures
+review wait and idle time. Removing a matching revision removes merge credit.
+
+| Five-minute replay | Baseline | Impact |
+| --- | ---: | ---: |
+| First recorded merges | 2 | 3 |
+| Total wait including open waits (minutes) | 16 | 15 |
+| Idle worker minutes | 1 | 1 |
+| Waiting the whole window | 2 | 1 |
+
+These are synthetic outcomes. Before broader activation, compare equal
+windows on the same authorized offline backup. Check first recorded merges,
+open waits, unknown intervals and issues waiting the full period. Establish
+actual objective completion separately when outcomes span issues or PRs.
+Use independent worker availability evidence to assess idle capacity and
+distinguish eligible work passed over from time spent blocked. Leave missing
+outcomes and unobserved capacity unknown.
+
+For an operator-approved trial, `node src/main.ts impact-scheduling on`
+applies the order to subsequent intake passes and worker claims. **Up next**
+shows **Rank** and claims record the reason. The setting persists in the
+queue across restarts. Check it with `node src/main.ts status` and restore
+the baseline with `node src/main.ts impact-scheduling off`. Changing the
+order grants no permissions and leaves running work in place.
 
 ### Dedicated publisher
 
