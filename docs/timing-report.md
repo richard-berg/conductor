@@ -64,7 +64,31 @@ jobs add two extra milliseconds per covered millisecond. Both fields are
 null without intervals. In the synthetic retry test, 225 ms of samples cover
 170 ms with 55 ms of overlap. The 20 ms gap between runs is excluded.
 
-These clocks cannot establish a critical path, worker utilization, human
-waits, review duration, CI, polling or integration latency. A hold alone
-does not identify a failure cause. Project outcome accounting remains with
-#13. This report adds no instrumentation or scheduling changes.
+These pilot clocks cannot establish a critical path, worker utilization,
+human waits, review duration, CI, polling or integration latency. A hold
+alone does not identify a failure cause. This report adds no instrumentation
+or scheduling changes.
+
+## Comparing outcome journal pipeline timings
+
+The separate [objective report](objective-report.md) exposes `outcomes.pipeline`
+for recorded attempts grouped by work type and outcome at the cutoff.
+`durations` uses complete samples ending in the selected window. A sample
+crossing the start contributes its full duration to that distribution.
+`attemptsWithSample` and `attemptsWithoutSample` describe coverage within
+that group. `repeats` counts samples beyond the first per contributing attempt.
+The same nearest-rank rules and 20-sample p95 threshold apply.
+
+`workerMs` measures worker time inside the window, including turns still
+running at the cutoff. Open starts appear in `runningSince` and do not create
+finished samples. A turn running from 150 to 250 contributes 50 ms to each
+of [100,200) and [200,300). Its single 100 ms duration sample belongs to the
+second window. Concurrent workers contribute independently. A running state
+without a later transition is assumed to persist through the cutoff.
+
+Pipeline `coveredMs` unions clipped intervals per attempt and sums those
+unions. `overlapMs` includes nested operations. `parallelReviewMs` is the
+sum of specialist durations less their union per attempt. Inclusive clocks
+must not be added to their nested phases to estimate wall time. The synthetic
+pipeline fixtures in `test/outcomes.test.ts` exercise these calculations.
+They provide no production performance measurements.

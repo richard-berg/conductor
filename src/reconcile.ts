@@ -42,6 +42,7 @@ import {
   target,
   queueDraft,
 } from "./delivery.ts";
+import { measure } from "./outcomes.ts";
 import { schedulePanel } from "./quality.ts";
 
 export function refreshed(t: Task, base: string, repeat = false): Task {
@@ -270,7 +271,7 @@ export async function reconcile(q: Queue, active: () => boolean) {
       if (f.head) throw Error("Unexpected unpublished branch head");
     }
     const materialize = () => {
-      checkout(t);
+      measure(q.db,t.id,"checkout",()=>checkout(t));
       mkdirSync(reports(t.id), { recursive: true });
       const priorReport = join(reports(previous.id), "result.md");
       if (existsSync(priorReport))
@@ -313,7 +314,7 @@ export async function reconcile(q: Queue, active: () => boolean) {
         reviewedPilotBase(q, previous, base);
         pinPilot(q, previous, t);
       }
-      q.add(t, previous.id);
+      q.add(t, previous.id, {previous:previous.id,reason:"refresh"});
       if (clean)
         q.db.prepare("UPDATE jobs SET status='held' WHERE id=?").run(t.id);
       q.db

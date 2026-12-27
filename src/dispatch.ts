@@ -1,3 +1,4 @@
+import { capacityWait } from "./outcomes.ts";
 import type { Lane, Meter, Task } from "./policy.ts";
 import { available } from "./router.ts";
 import type { Queue } from "./state.ts";
@@ -88,6 +89,13 @@ export async function dispatch(db: Queue, options: Options) {
         const readings = (await available(db, profiles, read, clock)).filter(
           ({ lane }) => !failed.has(lane),
         );
+        if (!readings.length && open())
+          db.tx(() => {
+            for (const t of queued)
+              if ((t.kind !== "build" || readyBuilds.has(t.id)) &&
+                db.db.prepare("SELECT 1 FROM jobs WHERE id=? AND status='queued'").get(t.id))
+                capacityWait(db.db,t.id,true);
+          });
         idle = !profiles.length
           ? "no available native profile"
           : !readings.length

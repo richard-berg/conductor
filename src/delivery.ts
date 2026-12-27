@@ -55,6 +55,7 @@ import { dispatchDraft } from "./live-draft.ts";
 import { directedBuild } from "./pilot-scope.ts";
 import { checkTask, localOnly, type Task } from "./policy.ts";
 import type { Queue } from "./state.ts";
+import { measure, recordOutcome } from "./outcomes.ts";
 import {
   candidate,
   conflicting,
@@ -458,6 +459,7 @@ export function onOutcome(
           "Reviewed proposal requires safe CI approval before publication. Patch SHA-256 " +
             f.digest,
         );
+        recordOutcome(q.db,f.job,{kind:"gate",code:"safe-ci",candidate:f.digest,link:f.digest!});
         return;
       }
       if (
@@ -560,6 +562,7 @@ export function approveProposal(q: Queue, id: string, hash: string) {
     q.db
       .prepare("INSERT OR REPLACE INTO controls VALUES(?,?)")
       .run("human:" + f.root, "required");
+    recordOutcome(q.db,f.job,{kind:"gate",code:"approved",actor:"operator",link:hash,candidate:hash});
     stage(
       q,
       f,
@@ -621,7 +624,7 @@ export function repair(
         .run(t.id, f.digest, "extra-repair:" + f.root).changes
     )
       throw Error("Extra repair already consumed");
-    q.add(next, t.id);
+    q.add(next, t.id, {previous:t.id,reason:"repair",operator:!!(extra || grant || reserve)});
     if (t.project === "conductor" && t.brief)
       q.db
         .prepare("INSERT INTO controls VALUES(?,?)")
@@ -647,6 +650,7 @@ export function repair(
         f.tree ?? null,
       );
     if (!r.changes) throw Error("Repair ownership changed");
+    recordOutcome(q.db,next.id,{kind:"evidence",code:"charged",link:f.job,candidate:f.digest});
     q.event(next.id, "Bounded repair of " + f.job);
   });
 }
@@ -1094,12 +1098,10 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
         control(q, "approved:" + f.root) !==
           [f.head, t.base, f.digest].join(":")
       ) {
-        stage(
-          q,
-          f,
-          "held",
-          "Review passed. Waiting for operator approval of this draft",
-        );
+        q.tx(() => {
+          stage(q, f, "held", "Review passed. Waiting for operator approval of this draft");
+          recordOutcome(q.db, f.job, {kind:"gate",code:"readiness",candidate:f.digest,link:f.head!});
+        });
         return;
       }
       if (
@@ -1177,7 +1179,7 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
     return;
   }
   if (!f.pr || !f.head || !f.tree) throw Error("Missing protected PR");
-  const result = ci(dest, api);
+  const result = measure(q.db, t.id, "poll", () => ci(dest, api));
   if (result.kind === "wait") {
     if (Date.now() - f.updated > 6 * 3600000)
       stage(q, f, "held", "CI or mergeability unresolved after six hours");
@@ -1211,7 +1213,10 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
     return;
   }
   if (requiresHuman(q, t, f.root) || mergeFeedback(q, f.root, f.head)) {
-    stage(q, f, "held", "Green PR requires operator approval and merge");
+    q.tx(() => {
+      stage(q, f, "held", "Green PR requires operator approval and merge");
+      recordOutcome(q.db, f.job, {kind:"gate",code:"merge",candidate:f.digest,link:f.head!});
+    });
     return;
   }
   guards(project, true);
@@ -1885,12 +1890,12 @@ export function advance(
         continue;
       save(q, key, String(Date.now()));
       try {
-        poll(
+        measure(q.db, f.job, "poll", () => poll(
           q,
           JSON.parse(String(row.task)),
           f,
           () => active() && !q.paused(f.project),
-        );
+        ));
       } catch (e) {
         const live = flow(q, JSON.parse(String(row.task)));
         if (live?.stage === "publishing") {
@@ -1995,7 +2000,7 @@ export function advance(
     if (f.stage === "merging" && entry(q, f.project)?.job === f.job) {
       try {
         if (
-          !reconcileEntry(q, f.project, github(f.project, active)) &&
+          !measure(q.db, f.job, "poll", () => reconcileEntry(q, f.project, github(f.project, active))) &&
           Date.now() - f.updated > 15 * 60000
         )
           uncertain(q, f.job);

@@ -1,3 +1,4 @@
+import { recordOutcome } from "./outcomes.ts";
 import { assignmentRoots } from "./decision-api.ts";
 import { decision, type Context } from "./decision.ts";
 import { checkIntent } from "./inflight.ts";
@@ -169,6 +170,8 @@ function write(
 ) {
   const result: Receipt = { ...r, state, next, updated: Date.now() };
   save(q, receiptKey(r.id), JSON.stringify(result));
+  recordOutcome(q.db, r.root, {kind:"request",code:state,link:r.id,candidate:r.patch,
+    actor:state==="recorded" ? "operator" : "supervisor",at:result.updated});
   q.event(r.root, "Reverify saved commit · " + r.id + " · " + state);
   return result;
 }
@@ -360,6 +363,7 @@ export function reverifyRequests(q: Queue, host: ReverifyHost) {
       return receipt(q, offer.id) ?? offer;
     },
     submit(selector: string, selection: string, key: string, source: string) {
+      const ingress = Date.now();
       const [id, commit, tree] = selection.split(".") as [
         string,
         string,
@@ -382,11 +386,15 @@ export function reverifyRequests(q: Queue, host: ReverifyHost) {
             sourceKey(key),
             JSON.stringify({ id, source, recorded: Date.now() }),
           );
-        if (existing) return { receipt: existing, fresh: false };
+        if (existing) {
+          recordOutcome(q.db,existing.root,{kind:"request",code:"duplicate",link:id,candidate:existing.patch});
+          return { receipt: existing, fresh: false };
+        }
         const { pin } = subject(q, selector, host);
         const offer = preview(q, pin, commit, tree);
         if (offer.id !== id)
           throw new Refused("Selection changed. Refresh before acting.");
+        recordOutcome(q.db,offer.root,{kind:"request",code:"received",link:id,started:ingress,candidate:offer.patch});
         const recorded = Date.now();
         const next =
           "Supervisor will check the saved commit and current approval. No work queued.";
