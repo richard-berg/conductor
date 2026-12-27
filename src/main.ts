@@ -1,3 +1,4 @@
+import { results as retestResults } from "./retest.ts";
 import { recoverTargets, blocked, effort, authority } from "./main-repair.ts";
 import { mainReport } from "./watch-main.ts";
 import { requestPilot, scanPilots } from "./pilot.ts";
@@ -837,6 +838,7 @@ async function main() {
           ...row,
           protect: authority(row.project).protect,
           recovery: effort(db, row.project),
+          retests: retestResults(db, row.project),
         })),
         null,
         2,

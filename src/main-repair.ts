@@ -1,3 +1,4 @@
+import { checkRecovered, type RetestPolicy } from "./retest.ts";
 import { createHash } from "node:crypto";
 import { health, type Incident, type Health } from "./main-health.ts";
 import { targetFor } from "./watch-main.ts";
@@ -8,7 +9,11 @@ import { github, type Endpoint } from "./publisher.ts";
 import { trustedTip, prepare } from "./intake.ts";
 
 type Grant = { signal: string; paths: string[]; expires: number };
-export type Authority = { protect: boolean; repair?: Grant };
+export type Authority = {
+  protect: boolean;
+  repair?: Grant;
+  retest?: RetestPolicy;
+};
 // Operator-reviewed rollout. No target leaves observation as a side effect of installation.
 const rollout: Record<string, Authority> = {};
 export function authority(project: string): Authority {
@@ -304,6 +309,8 @@ export function recoverTargets(q: Queue, active: () => boolean) {
     if (!policy.protect || !active()) continue;
     const h = current(q, project);
     if (!h) continue;
+    if (policy.retest && h.status === "green")
+      checkRecovered(q, project, policy.retest, active);
     const api = github(project, active);
     try {
       coordinate(

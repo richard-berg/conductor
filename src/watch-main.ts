@@ -30,7 +30,7 @@ export function targetFor(project: string): Source | undefined {
 }
 type Get = <T>(path: string) => T;
 type Repo = { id: number; full_name: string };
-type Summary = {
+export type Summary = {
   id: number;
   workflow_id: number;
   run_attempt: number;
@@ -69,7 +69,7 @@ export function failureSignal(get: Get, id: number) {
   if (sites.length && notes.length < 100)
     return createHash("sha256").update(JSON.stringify(sites)).digest("hex");
 }
-function evidence(t: Source, get: Get, r: Summary): Run {
+export function evidence(t: Source, get: Get, r: Summary): Run {
   const jobs: Record<string, string> = Object.create(null),
     signals: Record<string, string> = Object.create(null);
   const result = {
