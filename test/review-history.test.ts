@@ -2,6 +2,7 @@ import { pilotReport } from "../src/pilot-report.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { summary } from "../src/report.ts";
+import { decision as inspectDecision } from "../src/decision.ts";
 import { scenario } from "./scenario.ts";
 import type { Queue } from "../src/state.ts";
 import type { Task } from "../src/policy.ts";
@@ -544,6 +545,16 @@ test("directed #31 rehearsal preserves human control across a disputed fix and r
   assert.equal(status.attempt, 1);
   assert.equal(status.stage, "local");
   assert.equal(status.digest, digest(nextPatch));
+  const view = inspectDecision(s.q, b.id, {
+    paused: false,
+    delivery: true,
+    release: "rehearsal",
+  })!;
+  assert.equal(view.candidate.patch, status.digest);
+  assert.equal(view.followUps, 1);
+  assert.equal(view.repairs.spent, 1);
+  assert.ok(view.local && view.human && !view.scheduled);
+  assert.equal(view.unresolvedFindings, false);
   assert.equal(flow(s.q, next)!.pr, null);
   assert.equal(
     s.q.db
