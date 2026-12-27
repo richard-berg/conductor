@@ -1,3 +1,13 @@
+import { author } from "../src/identity.ts";
+import {
+  poll,
+  save,
+  control,
+  flow,
+  target,
+  sendNotice,
+} from "../src/delivery.ts";
+import type { Task } from "../src/policy.ts";
 import test from "node:test";
 import { managedIncident } from "./managed-incident.ts";
 import assert from "node:assert/strict";
@@ -171,6 +181,84 @@ for (const outcome of ["ejected", "merged", "changed"])
             .get(project)?.stage,
           outcome === "merged" ? "merged" : "held",
         );
+        if (outcome === "ejected") {
+          const task: Task = {
+            id: "job",
+            kind: "build",
+            project,
+            base,
+            paths: ["packages/synthetic/src/generate.ts"],
+            objective: "Fix a fixture",
+            priority: 1,
+            publish: true,
+          };
+          save(s.q, "publication:review", JSON.stringify(d.copy));
+          save(
+            s.q,
+            "legacy-owner:review",
+            JSON.stringify([project, d.pr, d.branch, p.user.id]),
+          );
+          save(s.q, "draft:review", "no");
+          // Interrupt the discussion read. A durable ejection must still be
+          // recognized on the next poll, without acknowledging a write.
+          const read: Endpoint = <T>(path: string): T => {
+            if (path === "pulls/11") return p as T;
+            throw Error("discussion unavailable");
+          };
+          const check = () =>
+            assert.throws(
+              () => poll(s.q, task, flow(s.q, task)!, () => true, read),
+              /discussion unavailable/,
+            );
+          s.restart();
+          p.state = "closed";
+          check();
+          p.state = "open";
+          p.head.sha = base;
+          check();
+          p.head.sha = head;
+          save(s.q, "freeze:review", head);
+          check();
+          s.q.db
+            .prepare("DELETE FROM controls WHERE name='freeze:review'")
+            .run();
+          assert.equal(control(s.q, "pr-action:review"), undefined);
+          check();
+          s.restart();
+          const status = control(s.q, "pr-action:review");
+          assert.ok(status, "missing action after native queue removal");
+          assert.equal(JSON.parse(status).action, "ejected");
+          const writes: string[] = [];
+          const post: Endpoint = <T>(
+            path: string,
+            method?: string,
+            body?: any,
+          ): T => {
+            if (path === "pulls/11/reviews?per_page=100") return [] as T;
+            if (method === "POST") {
+              assert.equal(path, "issues/11/comments");
+              writes.push(body.body);
+              return {
+                id: 123,
+                user: { type: "Bot", login: author(), id: 456 },
+                body: body.body,
+                created_at: "2026-12-26T00:00:00Z",
+              } as T;
+            }
+            return api<T>(path, method, body);
+          };
+          const send = () =>
+            sendNotice(s.q, target(s.q, task, flow(s.q, task)!), post);
+          send();
+          s.restart();
+          check();
+          send();
+          assert.equal(writes.length, 1);
+          assert.match(writes[0]!, /operator must inspect/);
+          assert.equal(control(s.q, "pr-action:review"), undefined);
+          assert.equal(flow(s.q, task)!.stage, "held");
+          assert.equal(control(s.q, "ejected:review:" + head), "event");
+        }
         assert.equal(entry(s.q, project), undefined);
       }
       assert.equal(s.effects.filter((e) => e.kind === "enqueue").length, 1);
