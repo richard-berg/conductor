@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { Queue } from "../src/state.ts";
 import { assignment, admit } from "../src/pilot.ts";
 import { pinPilot } from "../src/pilot-scope.ts";
-import { refreshed } from "../src/reconcile.ts";
+import { refreshed, recordReplayExport } from "../src/reconcile.ts";
 import {
   interruptedExport,
   rememberBuild,
@@ -88,7 +88,17 @@ test("a failed pilot fetch before review can request one exact replay without an
     .run(next.id);
   q.db.prepare("UPDATE jobs SET status='running' WHERE id=?").run(next.id);
   rememberBuild(q, next);
-  recordExport(q, next, patch);
+  assert.throws(
+    () => recordReplayExport(q, next, "different", patch),
+    /patch changed/,
+  );
+  assert.equal(
+    q.db
+      .prepare("SELECT value FROM controls WHERE name=?")
+      .get("export:" + next.id),
+    undefined,
+  );
+  recordReplayExport(q, next, patch, patch);
   q.db
     .prepare(
       "UPDATE jobs SET status='held',reason='Interrupted. Inspect checkout before requeue.' WHERE id=?",

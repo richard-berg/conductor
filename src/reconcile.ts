@@ -109,6 +109,18 @@ export function adopt(q: Queue, id: string) {
     q.db.prepare("INSERT INTO controls VALUES(?,?)").run("local:" + id, "true");
   });
 }
+// The export record makes these bytes recoverable even if verification is
+// interrupted. Enforce a pinned replay before creating that record.
+export function recordReplayExport(
+  q: Queue,
+  t: Task,
+  bytes: string,
+  pinned: string | undefined,
+) {
+  if (pinned !== undefined && pinned !== bytes)
+    throw Error("Replayed patch changed. Inspect the original export.");
+  recordExport(q, t, bytes);
+}
 export async function reconcile(q: Queue, active: () => boolean) {
   if (!active()) return;
   q.holdMaintenance(Date.now());
@@ -331,7 +343,7 @@ export async function reconcile(q: Queue, active: () => boolean) {
           current(q, t);
           materialize();
           actual = await verify(t, undefined, undefined, (bytes) =>
-            recordExport(q, t, bytes),
+            recordReplayExport(q, t, bytes, inflight ? original : undefined),
           );
           if (inflight && actual !== original)
             throw Error("Replayed patch changed. Inspect the original export.");
