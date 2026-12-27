@@ -1,0 +1,199 @@
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import assert from "node:assert/strict";
+import { scenario } from "./scenario.ts";
+import { description, type Target, type Endpoint } from "../src/publisher.ts";
+import { integrate, reconcileEntry, entry } from "../src/integration.ts";
+import { spec } from "../src/registry.ts";
+
+export function managedIncident(s: ReturnType<typeof scenario>) {
+  const { git, cwd } = s.repo();
+  const start = s.effects.length;
+  function commit(
+    name: string,
+    file: string,
+    contents: string,
+    parent?: string,
+  ) {
+    writeFileSync(join(cwd, file), contents);
+    git("add", "--", file);
+    return git(
+      "commit-tree",
+      git("write-tree"),
+      ...(parent ? ["-p", parent] : []),
+      "-m",
+      name,
+    );
+  }
+  const good = commit("baseline", "port.json", '{"output":"audio"}');
+  const first = commit("missing output", "port.json", "{}", good);
+  git("read-tree", good);
+  const second = commit("require output", "required.json", '["output"]', good);
+  const tree = git("merge-tree", "--write-tree", first, second);
+  const combined = git(
+    "commit-tree",
+    tree,
+    "-p",
+    first,
+    "-p",
+    second,
+    "-m",
+    "integration",
+  );
+  function passes(revision: string) {
+    const files = git("ls-tree", "--name-only", revision).split("\n");
+    const port = JSON.parse(git("show", revision + ":port.json"));
+    const required: string[] = files.includes("required.json")
+      ? JSON.parse(git("show", revision + ":required.json"))
+      : [];
+    return required.every((name) => Boolean(port[name]));
+  }
+  assert.ok(passes(first) && passes(second));
+  assert.equal(passes(combined), false);
+  git("read-tree", combined);
+  const fixed = commit(
+    "supply output",
+    "port.json",
+    '{"output":"audio"}',
+    combined,
+  );
+  assert.ok(passes(fixed));
+  const project = "honest-onions",
+    remote = { full_name: spec(project).repository, id: 1414638260 };
+  const d: Target = {
+    project,
+    root: "work",
+    pr: 624,
+    base: first,
+    head: second,
+    tree: "tree",
+    branch: "managed-topic",
+    legacyOwner: true,
+    copy: {
+      title: "Validate declared ports",
+      summary: "Ensure every declared port has an explicit output mapping.",
+      verification:
+        "Check the draft concurrency fixture and invalid declarations.",
+    },
+  };
+  const p = {
+    number: d.pr,
+    user: { login: "richard-berg", id: 23229242, type: "User" },
+    base: { ref: "main", sha: first, repo: remote },
+    head: { ref: d.branch, sha: second, repo: remote },
+    ...description(d),
+    state: "open",
+    merged: false,
+    draft: false,
+    labels: [],
+    assignees: [],
+    comments: 0,
+    review_comments: 0,
+    mergeable: true,
+    mergeable_state: "clean",
+    merge_commit_sha: "landed",
+  };
+  let strict = false,
+    red = false,
+    tip = first;
+  const required = spec(project).checks;
+  const api: Endpoint = <T>(
+    path: string,
+    method?: string,
+    body?: unknown,
+  ): T => {
+    if (method === "PUT") {
+      s.effect("merge", body);
+      p.merged = true;
+      p.state = "closed";
+      throw Error("lost response");
+    }
+    if (path === "compare/" + first + "..." + d.head)
+      return {
+        merge_base_commit: { sha: git("merge-base", first, d.head!) },
+      } as T;
+    const data: Record<string, unknown> = {
+      "pulls/624": p,
+      "pulls/624/reviews": [],
+      "rules/branches/main": [
+        {
+          type: "required_status_checks",
+          parameters: {
+            strict_required_status_checks_policy: strict,
+            required_status_checks: required.map((context) => ({
+              context,
+              integration_id: 15368,
+            })),
+          },
+        },
+      ],
+      ["git/commits/" + d.head]: { tree: { sha: d.tree } },
+      ["commits/" + d.head + "/check-runs?per_page=100"]: {
+        total_count: required.length,
+        check_runs: required.map((name) => ({
+          app: { id: 15368 },
+          name,
+          status: "completed",
+          conclusion: red && name === "test" ? "failure" : "success",
+          head_sha: d.head,
+        })),
+      },
+      "commits/main": { sha: tip },
+      "git/commits/landed": {
+        tree: { sha: d.tree },
+        parents: [{ sha: first }],
+      },
+    };
+    if (!(path in data)) throw Error(path);
+    return data[path] as T;
+  };
+  const send = () =>
+    integrate(s.q, d, api, "managed-job", "digest", () => true, s.now);
+  s.q.db
+    .prepare(
+      "INSERT INTO deliveries(root,job,project,branch,pr,head,tree,digest,stage,updated) VALUES('work','managed-job',?,'managed-topic',624,?,'tree','digest','ci',?)",
+    )
+    .run(project, d.head, s.now);
+  assert.throws(send, /strict/);
+  strict = true;
+  assert.throws(send, /combined/);
+  d.head = p.head.sha = combined;
+  s.q.db
+    .prepare("UPDATE deliveries SET head=? WHERE project=?")
+    .run(combined, project);
+  d.tree = tree;
+  red = !passes(combined);
+  assert.throws(send, /checks/);
+  d.head = p.head.sha = fixed;
+  d.tree = git("rev-parse", fixed + "^{tree}");
+  s.q.db
+    .prepare("UPDATE deliveries SET head=?,tree=? WHERE project=?")
+    .run(fixed, d.tree, project);
+  red = !passes(fixed);
+  tip = git("commit-tree", tree, "-p", first, "-m", "racing push");
+  assert.throws(send, /advanced|changed/);
+  assert.equal(s.effects.length, start);
+  tip = first;
+  s.q.db.prepare("INSERT INTO paused_projects VALUES(?)").run(project);
+  assert.throws(send, /paused/);
+  assert.equal(entry(s.q, project), undefined);
+  s.q.db.prepare("DELETE FROM paused_projects WHERE project=?").run(project);
+  assert.throws(send, /lost response/);
+  s.restart();
+  assert.ok(entry(s.q, project));
+  assert.throws(send);
+  p.head.sha = second;
+  assert.throws(() => reconcileEntry(s.q, project, api), /changed/);
+  p.head.sha = fixed;
+  assert.equal(reconcileEntry(s.q, project, api), "landed");
+  assert.equal(entry(s.q, project), undefined);
+  assert.equal(
+    s.q.db.prepare("SELECT stage FROM deliveries WHERE project=?").get(project)
+      ?.stage,
+    "merged",
+  );
+  assert.deepEqual(
+    s.effects.slice(start).map((e) => e.value),
+    [{ merge_method: "squash", sha: fixed }],
+  );
+}
