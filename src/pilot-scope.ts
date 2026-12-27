@@ -29,6 +29,22 @@ export const directedBuild = (task: Task) =>
 export const pilotKey = (issue: number, task?: Task) =>
   (task && directedBuild(task) ? "draft:dashboard:" : "pilot:dashboard:") +
   issue;
+const basePin = (t: Task, base: string) =>
+  (directedBuild(t) ? "draft-pin:" : "pilot-pin:") + t.brief!.issue + ":" + base;
+
+// Fixed-base decisions, including every legacy draft, stay fixed. Only a
+// separately selected supervisor decision can enter clean reconciliation.
+export function permitsDraftReplay(q: Queue, t: Task) {
+  if (!directedBuild(t) || !t.brief) return false;
+  const raw = q.db.prepare("SELECT value FROM controls WHERE name=?").get(pilotKey(t.brief.issue,t));
+  const grant = JSON.parse(String(raw?.value ?? "null"));
+  return grant?.source === "operator-draft" &&
+    grant.id === "draft-dashboard-" + t.brief.issue &&
+    grant.start === true && grant.cleanReplay === true &&
+    grant.publishDraft === true && grant.ci === true &&
+    grant.ready === false && grant.merge === false && grant.release === false &&
+    grant.hash === t.brief.hash && grant.objective === t.objective;
+}
 
 // A directed reporting grant covers one fixed read-only task shape. Keep
 // private pilot briefs, prior reviewer feedback and queue history out of it.
@@ -104,7 +120,7 @@ export function checkPilot(q: Queue, t: Task, retryOf?: string) {
     (grant.base !== t.base &&
       !q.db
         .prepare("SELECT 1 FROM controls WHERE name=? AND value=?")
-        .get("pilot-pin:" + n + ":" + t.base, row.value!)) ||
+        .get(basePin(t,t.base), row.value!)) ||
     (!t.specialist && grant.objective !== t.objective)
   )
     throw Error("Pilot assignment changed");
@@ -113,11 +129,11 @@ export function checkExportPin(q: Queue, t: Task, base: string) {
   if (t.project !== pilotProject || !t.brief) return;
   const pin = q.db
     .prepare("SELECT value FROM controls WHERE name=?")
-    .get("pilot-export-base:" + t.brief.issue);
+    .get((directedBuild(t) ? "draft-export-base:" : "pilot-export-base:") + t.brief.issue);
   if (pin && pin.value !== base)
     throw Error("Operator-reviewed pilot export base moved");
 }
-// A replay derives a private pin only from an existing assignment and its
+// A replay derives a pin only from an existing assignment and its
 // original grant. The operator's grant is immutable, including the old base.
 export function pinPilot(q: Queue, prior: Task, next: Task) {
   if (prior.project !== "conductor") return;
@@ -125,11 +141,14 @@ export function pinPilot(q: Queue, prior: Task, next: Task) {
   const n = prior.brief?.issue;
   const grant =
     n &&
-    q.db.prepare("SELECT value FROM controls WHERE name=?").get(pilotKey(n))
+    q.db.prepare("SELECT value FROM controls WHERE name=?").get(pilotKey(n, prior))
       ?.value;
   const source = q.db.prepare("SELECT task FROM jobs WHERE id=?").get(prior.id);
   if (
     !grant ||
+    directedBuild(prior) !== directedBuild(next) ||
+    (directedBuild(prior) && (!permitsDraftReplay(q,prior) ||
+      !q.db.isTransaction || !q.db.prepare("SELECT 1 FROM deliveries WHERE job=? AND stage='replaying' AND root=?").get(prior.id,"draft-dashboard-"+n))) ||
     source?.task !== JSON.stringify(prior) ||
     q.paused(prior.project) ||
     next.publish ||
@@ -149,12 +168,12 @@ export function pinPilot(q: Queue, prior: Task, next: Task) {
     (old.base !== prior.base &&
       !q.db
         .prepare("SELECT 1 FROM controls WHERE name=? AND value=?")
-        .get("pilot-pin:" + n + ":" + prior.base, grant))
+        .get(basePin(prior,prior.base), grant))
   )
     throw Error("Pilot grant changed");
   q.db
     .prepare("INSERT OR REPLACE INTO controls VALUES(?,?)")
-    .run("pilot-pin:" + n + ":" + next.base, grant);
+    .run(basePin(next,next.base), grant);
   if (prior.id !== next.id)
     q.db
       .prepare("INSERT INTO controls VALUES(?,?)")

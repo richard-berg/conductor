@@ -1,5 +1,11 @@
 #Requires -Version 7.4
-param([ValidatePattern('^[0-9]{8}-[0-9]{6}-[0-9a-f]{8}$')][string]$Rollback,[switch]$StageOnly,[switch]$Install)
+param(
+  [ValidatePattern('^[0-9]{8}-[0-9]{6}-[0-9a-f]{8}$')][string]$Rollback,
+  [switch]$StageOnly,
+  [switch]$Install,
+  [ValidatePattern('^[a-f0-9]{40}$')][string]$ApprovedCommit,
+  [ValidatePattern('^sha256:[a-f0-9]{64}$')][string]$ImageId
+)
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$true
 
@@ -18,17 +24,27 @@ $pythonw=(Get-Command pythonw.exe -CommandType Application | Select-Object -Firs
 $name='Conductor-'+[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $launcher=Join-Path $base 'launch.pyw'
 
-function New-ReleaseArchive($folder, $commit) {
+function New-ReleaseArchive($folder, $commit, $isolated, $toolsCommit) {
   Push-Location $PSScriptRoot
   try{
-    & $node node_modules/typescript/bin/tsc --noEmit
-    # Export the pinned Git tree. Ignored files and concurrent edits cannot enter it.
-    git archive --format=tar $commit -- src projects adapters validation instructions test package.json result.schema.json AGENTS.md | tar -xf - -C $folder
+    if ($isolated) {
+      & $node "$PSScriptRoot/src/release-archive.ts" $folder $commit $toolsCommit
+    } else {
+      # Existing operator workflow for an already trusted main checkout.
+      & $node node_modules/typescript/bin/tsc --noEmit
+      git archive --format=tar $commit -- src projects adapters validation instructions test package.json result.schema.json AGENTS.md | tar -xf - -C $folder
+    }
     if (Get-ChildItem -LiteralPath $folder -Recurse -Force -Attributes ReparsePoint) {throw 'Unexpected link in release'}
     foreach ($project in Get-ChildItem -LiteralPath "$folder/projects" -Filter '*.json') {
       foreach ($guide in (Get-Content -Raw -LiteralPath $project.FullName | ConvertFrom-Json).guidance) {
         if (!$guide.scoped) {continue}
         if ($guide.scoped -cnotmatch '^[a-z0-9-]+\.md$') {throw 'Invalid local guide name'}
+        if ($isolated) {
+          $trusted = Get-Content -Raw -LiteralPath (Join-Path "$PSScriptRoot/projects" $project.Name) | ConvertFrom-Json
+          if (!($trusted.guidance | Where-Object { $_.scoped -ceq $guide.scoped -and $_.scopedSha256 -ceq $guide.scopedSha256 })) {
+            throw 'Review changed local guide pins separately'
+          }
+        }
         $destination = Join-Path "$folder/instructions" $guide.scoped
         Copy-Item -LiteralPath (Join-Path "$homeTree/instructions" $guide.scoped) -Destination $destination
         if ((Get-FileHash -LiteralPath $destination).Hash -ne $guide.scopedSha256) {throw 'Unreviewed local guide'}
@@ -65,4 +81,4 @@ function Start-ReleaseLauncher($first) {
   if((Get-ScheduledTask -TaskName $name).State -eq 'Ready'){Start-ScheduledTask -TaskName $name}
 }
 
-Invoke-ReleaseSelection -Base $base -Source $PSScriptRoot -Storage $storage -Node $node -Rollback $Rollback -StageOnly:$StageOnly
+Invoke-ReleaseSelection -Base $base -Source $PSScriptRoot -Storage $storage -Node $node -Rollback $Rollback -StageOnly:$StageOnly -ApprovedCommit $ApprovedCommit -ImageId $ImageId

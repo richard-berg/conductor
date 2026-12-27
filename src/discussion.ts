@@ -193,6 +193,11 @@ export function toggle(
   previousBase?: string,
 ) {
   const p = inspect(t, api, previousBase);
+  changeDraft(p, api, draft);
+}
+
+// Call only after inspecting the owned revision and reserving the effect.
+export function changeDraft(p: Pull, api: Endpoint, draft: boolean) {
   if (!p.node_id) throw Error("Missing PR node");
   const action = draft
     ? "convertPullRequestToDraft"
@@ -210,7 +215,7 @@ export function toggle(
     variables: { id: p.node_id },
   });
   const result = response.data[action]?.pullRequest;
-  if (result?.isDraft !== draft || result.headRefOid !== t.head)
+  if (result?.isDraft !== draft || result.headRefOid !== p.head.sha)
     throw Error("PR transition unconfirmed");
 }
 export type Finding = { path: string; line: number; summary: string };
@@ -266,9 +271,10 @@ export function postReview(
   api: Endpoint,
   summary: string,
   notes: Note[],
+  expectedAuthor?: string,
 ) {
   if (!notes.length) return;
-  inspect(t, api);
+  inspect(t, api,undefined,expectedAuthor);
   const comments = notes.filter((n) => n.path);
   const body = [
     summary,
@@ -283,7 +289,7 @@ export function postReview(
   });
   const ours = (c: Comment) =>
     c.user.type === "Bot" &&
-    c.user.login === author() &&
+    c.user.login === (expectedAuthor ?? author()) &&
     c.commit_id === t.head;
   if (
     !ours(review) ||

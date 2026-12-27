@@ -4,13 +4,15 @@ import { digest } from "./publisher.ts";
 import { checkTask, localOnly, type Task } from "./policy.ts";
 import { control, requiresHuman } from "./delivery.ts";
 import { mergeFeedback } from "./integration.ts";
-import {productFeedback} from "./product-feedback.ts";
+import { productFeedback } from "./product-feedback.ts";
 import { panel, risk } from "./risk.ts";
 import { recoveryRestrictions } from "./recovery-restrictions.ts";
 import { discoveryAllowed } from "./scope.ts";
 import { reviewRecords } from "./review-history.ts";
 import { ceiling } from "./repair-budget.ts";
 import { operator } from "./identity.ts";
+import { directedReceipt } from "./live-draft.ts";
+import { directedBuild } from "./pilot-scope.ts";
 import {
   exportedPatch,
   oid,
@@ -392,9 +394,18 @@ export function evidence(q: Queue, root: string, now: number) {
   const readinessFeedback =
     !!d?.head && control(q, "feedback:" + root) === d.head;
   const feedback = mergeFeedback(q, root, d?.head ?? "");
+  let draft: ReturnType<typeof directedReceipt>;
+  if (directedBuild(t)) {
+    try {
+      draft = directedReceipt(q, root);
+      if (!draft) restrictions.push("invalid-assignment");
+    } catch {
+      restrictions.push("invalid-assignment");
+    }
+  }
   const local =
     has("local:" + root) ||
-    !(t.publish || t.boardDigest) ||
+    !(t.publish || t.boardDigest || draft) ||
     !registration.automaticDelivery ||
     !!(
       localOnly(t) &&
@@ -429,11 +440,16 @@ export function evidence(q: Queue, root: string, now: number) {
     approval,
     readinessFeedback,
     feedback,
-    productFeedback:productFeedback(q,root,d?.head??""),
+    productFeedback: productFeedback(q, root, d?.head ?? ""),
+    ...(draft ? { directed: draft } : {}),
     local,
     stage: d?.stage ?? String(row.status),
     updated: d?.updated ?? row.ended ?? null,
-    repairs: { spent: d?.attempt ?? 0, ordinary: 2, ceiling },
+    repairs: {
+      spent: d?.attempt ?? 0,
+      ordinary: draft?.permissions.repairs ?? 2,
+      ceiling: draft?.permissions.repairs ?? ceiling,
+    },
     jobs,
     findings,
     reviews,

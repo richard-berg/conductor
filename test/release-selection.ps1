@@ -50,6 +50,11 @@ function Initialize-ReleaseLauncher($Version) {
   Add-Content -LiteralPath "$root/prepared" -Value $Version
   return $false
 }
+function Get-ReleaseDashboard {
+  $selected = Get-Content -LiteralPath "$base/current.txt"
+  $release = Get-Content -Raw -LiteralPath "$base/releases/$selected/release.json" | ConvertFrom-Json
+  @{version=$selected;commit=$release.source.commit;readOnly=$false}
+}
 function Start-ReleaseLauncher {
   Wait-AtBoundary 'after'
   Add-Content -LiteralPath "$root/started" -Value (Get-Content -LiteralPath "$base/current.txt")

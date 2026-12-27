@@ -33,6 +33,13 @@ export type Entry = {
   tree: string;
   digest: string;
   at: number;
+  // Manual Conductor handoff. This reservation can only be observed.
+  handoff?: {
+    topic: string;
+    publisher: string;
+    receipt: string;
+    evidence: string;
+  };
 };
 export function entry(q: Queue, project: string): Entry | undefined {
   if (q.readOnly && !q.hasTable("merge_entries")) return;
@@ -45,7 +52,10 @@ export function entry(q: Queue, project: string): Entry | undefined {
     .get(project);
   return row ? JSON.parse(String(row.payload)) : undefined;
 }
-function verifyCandidate(e: Entry, api: Endpoint) {
+export function verifyCandidate(
+  e: Pick<Entry, "project" | "branch" | "mode" | "base" | "head">,
+  api: Endpoint,
+) {
   const required = spec(e.project).checks;
   const rules = api<QueueRule[]>(
     "rules/branches/" + encodeURIComponent(e.branch),
@@ -81,6 +91,7 @@ function verifyCandidate(e: Entry, api: Endpoint) {
     throw Error(
       "Required combined candidate checks changed. Inspect current head CI",
     );
+  return page.check_runs;
 }
 // A newer head does not clear an operator comment. Only count feedback,
 // never the publisher's review receipts or an operational command.
@@ -103,8 +114,13 @@ function checkTarget(q: Queue, project: string, root: string) {
   if (blocked(q, project, root))
     throw new TargetHold("Target integration held");
 }
-function reserve(q: Queue, e: Entry, allowed: () => boolean) {
+export function reserveIntegration(q: Queue, e: Entry, allowed: () => boolean) {
   q.tx(() => {
+    if (
+      (e.project === "conductor") !== !!e.handoff ||
+      (e.handoff && e.mode !== "managed")
+    )
+      throw Error("Expected protected Conductor handoff");
     requireClear(q, e.project, e.root, "merge");
     if (mergeFeedback(q, e.root, e.head))
       throw Error("Inspect outstanding PR feedback before integration");
@@ -116,12 +132,21 @@ function reserve(q: Queue, e: Entry, allowed: () => boolean) {
       entry(q, e.project) ||
       !q.db
         .prepare(
-          `UPDATE deliveries SET stage='merging',updated=? WHERE stage='ci' AND job=? AND root=? AND project=? AND head=? AND tree=? AND digest=? AND pr=?
+          `UPDATE deliveries SET stage='merging',updated=? WHERE stage=? AND job=? AND root=? AND project=? AND head=? AND tree=? AND digest=? AND pr=?
  AND NOT EXISTS(SELECT 1 FROM controls WHERE name IN ('freeze:'||deliveries.root,'ambiguous:'||deliveries.job,'local:'||deliveries.root))
  AND NOT EXISTS(SELECT 1 FROM deliveries other WHERE other.project=deliveries.project AND other.stage='merging')`,
         )
-        .run(e.at, e.job, e.root, e.project, e.head, e.tree, e.digest, e.pr)
-        .changes
+        .run(
+          e.at,
+          e.handoff ? "held" : "ci",
+          e.job,
+          e.root,
+          e.project,
+          e.head,
+          e.tree,
+          e.digest,
+          e.pr,
+        ).changes
     )
       throw Error("Integration paused or admission changed");
     q.db
@@ -129,7 +154,11 @@ function reserve(q: Queue, e: Entry, allowed: () => boolean) {
       .run(e.project, e.job, JSON.stringify(e));
     q.event(
       e.job,
-      "Admitted " + e.mode + " candidate " + e.head + " on " + e.base,
+      (e.handoff ? "Awaiting operator squash of" : "Admitted " + e.mode) +
+        " candidate " +
+        e.head +
+        " on " +
+        e.base,
     );
   });
 }
@@ -155,6 +184,10 @@ function complete(q: Queue, e: Entry, sha: string, api: Endpoint) {
         .run(Date.now(), e.job, e.head, e.digest).changes
     )
       throw Error("Merge reservation changed");
+    if (e.handoff)
+      q.db
+        .prepare("INSERT INTO controls VALUES(?,?)")
+        .run("protected-result:" + e.job, JSON.stringify({ entry: e, sha }));
     q.notice(
       e.job,
       "Merged reviewed patch " +
@@ -169,6 +202,7 @@ function complete(q: Queue, e: Entry, sha: string, api: Endpoint) {
 }
 type Remote = Pull & {
   merge_commit_sha: string;
+  merged_by?: { id: number; login: string; type: string };
   head: { repo: { id: number } };
   base: { repo: { id: number } };
 };
@@ -198,6 +232,8 @@ export function integrate(
   // comments. Isolated queue replays supply an enforcing remote.
   enforced?: (entry: Readonly<Entry>) => boolean,
 ) {
+  if (t.project === "conductor")
+    throw Error("Conductor requires a protected operator squash");
   requireClear(q, t.project, t.root, "merge");
   const target = targetFor(t.project);
   checkTarget(q, t.project, t.root);
@@ -243,7 +279,7 @@ export function integrate(
         "Unattended integration disabled. Verify enforced merge-time feedback protection",
       );
     e.feedbackEnforced = true;
-    reserve(q, e, allowed);
+    reserveIntegration(q, e, allowed);
   };
   verifyCandidate(e, api);
   if (
@@ -305,8 +341,26 @@ export function integrate(
 export function reconcileEntry(q: Queue, project: string, api: Endpoint) {
   const e = entry(q, project);
   if (!e) return;
+  if (
+    project !== e.project ||
+    (project === "conductor" && (!e.handoff || e.mode !== "managed"))
+  )
+    throw Error("Missing protected integration evidence");
   const p = api<Remote>("pulls/" + e.pr);
   same(e, p);
+  if (
+    e.handoff &&
+    (p.head.ref !== e.handoff.topic ||
+      p.user.type !== "Bot" ||
+      p.user.login !== e.handoff.publisher ||
+      (p.merged &&
+        (p.draft !== false ||
+          p.merged_by?.id !== operator ||
+          p.merged_by.login !== "richard-berg" ||
+          p.merged_by.type !== "User" ||
+          !/^[a-f0-9]{40}$/.test(p.merge_commit_sha))))
+  )
+    throw Error("Inspect operator squash identity");
   // A pre-cutover write may already be irrevocable. Never retry or claim
   // withdrawal without proof. Keep observing the result even on read errors.
   if (p.state === "open") {
@@ -328,9 +382,13 @@ export function reconcileEntry(q: Queue, project: string, api: Endpoint) {
         )
           q.notice(
             e.job,
-            "Integration already submitted. Inspect PR #" +
-              e.pr +
-              " immediately and withdraw any pending queue entry. Withdrawal is unconfirmed.",
+            e.handoff
+              ? "Inspect outstanding feedback on PR #" +
+                  e.pr +
+                  " before operator squash."
+              : "Integration already submitted. Inspect PR #" +
+                  e.pr +
+                  " immediately and withdraw any pending queue entry. Withdrawal is unconfirmed.",
           );
       });
   }
