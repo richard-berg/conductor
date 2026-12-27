@@ -1,4 +1,5 @@
 import { fingerprint as hash } from "./product-policy.ts";
+import { denialNotice } from "./denials.ts";
 import type { Queue } from "./state.ts";
 import { decision, type Context } from "./decision.ts";
 import {
@@ -17,7 +18,11 @@ type Request = {
   rationale: string;
 };
 type Observation = Request & { topic: Topic; reason: Outcome["reason"] };
-type Answer = Request & { previous: string; outcome: "resolved" | "reopened"; resolution?: Entry["resolution"] };
+type Answer = Request & {
+  previous: string;
+  outcome: "resolved" | "reopened";
+  resolution?: Entry["resolution"];
+};
 
 function valid(value: unknown, max: number) {
   return typeof value === "string" && !!value.trim() && value.length <= max;
@@ -25,12 +30,7 @@ function valid(value: unknown, max: number) {
 
 // Supervisor-side producer. Keep the trusted observation port separate from
 // operator input. Worker reports can only open questions.
-function producer(
-  q: Queue,
-  context: () => Context,
-  clock = Date.now,
-) {
-
+function producer(q: Queue, context: () => Context, clock = Date.now) {
   function append(request: Observation | Answer, actor: Outcome["actor"]) {
     if (
       typeof request.id !== "string" ||
@@ -79,17 +79,29 @@ function producer(
           (request.reason === "merge-denied" && !target.pr)
         )
           throw Error("Invalid decision observation");
-        const {requirement} = request.topic;
-        if (requirement !== undefined && !valid(requirement,1000)) throw Error("Invalid requirement");
-        topic = { key, behavior, audience, assumptions, ...(requirement ? {requirement} : {}) };
+        const { requirement } = request.topic;
+        if (requirement !== undefined && !valid(requirement, 1000))
+          throw Error("Invalid requirement");
+        topic = {
+          key,
+          behavior,
+          audience,
+          assumptions,
+          ...(requirement ? { requirement } : {}),
+        };
         reason = request.reason;
         outcome = "opened";
         supersedes = null;
       } else if (actor === "operator" && "previous" in request) {
-        const prior = history.find((r) => r.event.id === request.previous);
-        if (!prior || !["resolved", "reopened"].includes(request.outcome))
+        const previousEntry = history.find(
+          (r) => r.event.id === request.previous,
+        );
+        if (
+          !previousEntry ||
+          !["resolved", "reopened"].includes(request.outcome)
+        )
           throw Error("Unknown decision");
-        topic = prior.topic;
+        topic = previousEntry.topic;
         reason = "product-question";
         outcome = request.outcome;
         supersedes = request.previous;
@@ -112,11 +124,18 @@ function producer(
         occurred: recorded,
         recorded,
       };
-      const binding = topic.requirement && view.requirementBindings.find(r=>r.key===hash(topic.requirement))?.binding;
-      if (topic.requirement && !binding && outcome === "opened") throw Error("Requirement is no longer present");
-      const entry:Entry = {
-        ...(binding ? {binding} : {}),
-        ...("resolution" in request && request.resolution ? {resolution:request.resolution} : {}),
+      const requirementText = topic.requirement;
+      const binding =
+        requirementText &&
+        view.requirementBindings.find((r) => r.key === hash(requirementText))
+          ?.binding;
+      if (requirementText && !binding && outcome === "opened")
+        throw Error("Requirement is no longer present");
+      const entry: Entry = {
+        ...(binding ? { binding } : {}),
+        ...("resolution" in request && request.resolution
+          ? { resolution: request.resolution }
+          : {}),
         event,
         topic,
         source: request.source,
@@ -133,24 +152,49 @@ function producer(
           fingerprint,
           JSON.stringify(entry),
         );
+      if (reason === "merge-denied")
+        denialNotice(
+          q,
+          target.root,
+          event.id,
+          "External merge denial on " +
+            target.project +
+            " PR #" +
+            target.pr +
+            ". Reconcile possible writes and verify fresh clearance in the originating system. No PR approval can override it.",
+          recorded,
+        );
       return event;
     };
     return q.db.isTransaction ? write() : q.tx(write);
   }
   return {
     observe: (request: Observation) => append(request, "supervisor"),
-    answer: (request:Answer)=>append(request,"operator"),
+    answer: (request: Answer) => append(request, "operator"),
   };
 }
 
-export function decisionRecorder(q:Queue, controlToken:string, context:()=>Context, clock=Date.now){
-  if (!/^[a-f0-9]{48}$/.test(controlToken)) throw Error("Missing supervisor credential");
-  const log = producer(q,context,clock);
-  return {observe:log.observe,answer(token:string,request:Answer){
-    if(token!==controlToken) throw Error("Unauthenticated decision");
-    return log.answer(request);
-  }};
+export function decisionRecorder(
+  q: Queue,
+  controlToken: string,
+  context: () => Context,
+  clock = Date.now,
+) {
+  if (!/^[a-f0-9]{48}$/.test(controlToken))
+    throw Error("Missing supervisor credential");
+  const log = producer(q, context, clock);
+  return {
+    observe: log.observe,
+    answer(token: string, request: Answer) {
+      if (token !== controlToken) throw Error("Unauthenticated decision");
+      return log.answer(request);
+    },
+  };
 }
-export function observeDecision(q:Queue,context:Context, request:Observation){
-  return producer(q,()=>context).observe(request);
+export function observeDecision(
+  q: Queue,
+  context: Context,
+  request: Observation,
+) {
+  return producer(q, () => context).observe(request);
 }

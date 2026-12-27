@@ -12,6 +12,7 @@ import { selectedRelease } from "./upgrade.ts";
 import { readHandoffs } from "./operator-queue.ts";
 import { productActions } from "./product-actions.ts";
 import { productResponse } from "./product-http.ts";
+import { denialResponse } from "./denial-api.ts";
 import { decisionResponse } from "./decision-api.ts";
 import { inboxReader } from "./inbox.ts";
 import type { Context } from "./decision.ts";
@@ -423,10 +424,16 @@ export function dashboard(
   const activity = activityReader(q, join(data, "runs"));
   const readInbox = inboxReader(q);
   const nonce = randomBytes(24).toString("hex");
-  const products=productActions(q,nonce,()=>{
-    const release=controlRelease();
-    if(!release || q.readOnly) throw Error("Unavailable supervisor");
-    return context()??{release,paused:existsSync(stopFile),delivery:existsSync(join(data,"delivery"))};
+  const products = productActions(q, nonce, () => {
+    const release = controlRelease();
+    if (!release || q.readOnly) throw Error("Unavailable supervisor");
+    return (
+      context() ?? {
+        release,
+        paused: existsSync(stopFile),
+        delivery: existsSync(join(data, "delivery")),
+      }
+    );
   });
   const server = createServer(async (req, res) => {
     const address = "127.0.0.1:" + (port || req.socket.localPort);
@@ -483,6 +490,7 @@ export function dashboard(
           req.url === "/projects" ||
           req.url === "/inbox" ||
           req.url === "/product" ||
+          req.url === "/denials" ||
           req.url === "/activity" ||
           (requests && req.url === "/reverify"))
       ) {
@@ -491,13 +499,17 @@ export function dashboard(
           readFileSync(
             join(
               root,
-              req.url === "/product" ? "src/product.html" : req.url === "/inbox"
-                ? "src/inbox.html"
-                : req.url === "/reverify"
-                  ? "src/reverify.html"
-                  : req.url === "/activity"
-                    ? "src/activity.html"
-                    : "src/dashboard.html",
+              req.url === "/product"
+                ? "src/product.html"
+                : req.url === "/denials"
+                  ? "src/denials.html"
+                  : req.url === "/inbox"
+                    ? "src/inbox.html"
+                    : req.url === "/reverify"
+                      ? "src/reverify.html"
+                      : req.url === "/activity"
+                        ? "src/activity.html"
+                        : "src/dashboard.html",
             ),
             "utf8",
           ).replaceAll("NONCE_VALUE", nonce),
@@ -511,10 +523,10 @@ export function dashboard(
       if (req.method === "GET" && report) {
         const id = report[1]!;
         if (!assignmentIssues(q).has(id)) return reject();
-        const path = reportPath(id);
-        if (!path) return reject();
+        const reportFile = reportPath(id);
+        if (!reportFile) return reject();
         res.setHeader("Content-Type", "text/plain; charset=utf-8");
-        res.end(readFileSync(path));
+        res.end(readFileSync(reportFile));
         return;
       }
       if (req.method === "GET" && (state || req.url === "/activity.json")) {
@@ -556,7 +568,7 @@ export function dashboard(
       // checkout must not silently drop a stale owner, including on POST.
       let path = req.url ?? "";
       const qualified =
-        /^\/api\/v1\/(decisions|reverify|product)\/([a-z0-9-]{1,39})\/([a-z][a-z0-9-]{0,35})\/(issues|pull)\/([1-9]\d{0,8})$/.exec(
+        /^\/api\/v1\/(decisions|reverify|product|denials)\/([a-z0-9-]{1,39})\/([a-z][a-z0-9-]{0,35})\/(issues|pull)\/([1-9]\d{0,8})$/.exec(
           path,
         );
       if (qualified) {
@@ -568,6 +580,31 @@ export function dashboard(
         )
           return reject();
         path = "/api/v1/" + action + "/" + project + "/" + kind + "/" + number;
+      }
+      const denials = "/api/v1/denials/";
+      if (path.startsWith(denials)) {
+        const result = denialResponse(
+          q,
+          path.slice(denials.length),
+          req.method ?? "",
+          req.headers,
+          nonce,
+          "http://" + address,
+          () => {
+            const release = selected();
+            if (release)
+              return (
+                context() ?? {
+                  release,
+                  paused: existsSync(stopFile),
+                  delivery: existsSync(join(data, "delivery")),
+                }
+              );
+          },
+        );
+        res.writeHead(result.status, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(result.body));
+        return;
       }
       const reverify =
         /^\/api\/v1\/reverify\/([a-z][a-z0-9-]{0,35}\/issues\/[1-9]\d{0,8})$/.exec(
@@ -646,9 +683,15 @@ export function dashboard(
         res.end(JSON.stringify({ now, repositories, rows }));
         return;
       }
-      if(path==="/api/v1/product" || path.startsWith("/api/v1/product/")){
-        const result=await productResponse(req,path,nonce,control,products);
-        res.writeHead(result.status,{"Content-Type":"application/json"});
+      if (path === "/api/v1/product" || path.startsWith("/api/v1/product/")) {
+        const result = await productResponse(
+          req,
+          path,
+          nonce,
+          control,
+          products,
+        );
+        res.writeHead(result.status, { "Content-Type": "application/json" });
         res.end(JSON.stringify(result.body));
         return;
       }

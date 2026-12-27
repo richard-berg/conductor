@@ -1,4 +1,5 @@
 import { questionApplies } from "./product-policy.ts";
+import { denialState, effects, remedy } from "./denials.ts";
 import type { Queue } from "./state.ts";
 import { evidence, type Evidence } from "./decision-evidence.ts";
 import { decisionHistory } from "./decision-history.ts";
@@ -39,13 +40,15 @@ export type Context = { paused: boolean; delivery: boolean; release: string };
 function project(
   input: Evidence,
   journal: ReturnType<typeof decisionHistory>,
+  denials: ReturnType<typeof denialState>,
   context: Context,
 ) {
   const { target, stage, jobs, restrictions, externalMerge } = input;
-  const retired =
+  const ended =
     input.observedClosed ||
     ["closed", "merged", "superseded"].includes(stage) ||
-    restrictions.includes("superseded") || restrictions.includes("rejected");
+    restrictions.includes("superseded");
+  const retired = ended || restrictions.includes("rejected");
   const active = jobs.filter((j) =>
     ["waiting", "queued", "running", "verifying"].includes(String(j.status)),
   );
@@ -71,22 +74,21 @@ function project(
     owner: Blocker["owner"],
     resolution: string,
     affects: readonly Operation[] = execution,
-    evidence = id,
+    evidenceId = id,
   ) {
-    blockers.push({ id, owner, affects, resolution, evidence });
+    blockers.push({ id, owner, affects, resolution, evidence: evidenceId });
   }
   const questions = journal.current
     .filter((r) => r.event.reason === "product-question")
-    .map(entry => ({
+    .map((entry) => ({
       key: entry.topic.key,
       id: entry.event.id,
-      requirementsChanged:entry.event.scope !== target.scope,
-      state:
-        !questionApplies(entry,target.scope,input.requirementBindings)
-          ? "scope changed"
-          : entry.event.outcome === "resolved"
-            ? "resolved"
-            : "pending",
+      requirementsChanged: entry.event.scope !== target.scope,
+      state: !questionApplies(entry, target.scope, input.requirementBindings)
+        ? "scope changed"
+        : entry.event.outcome === "resolved"
+          ? "resolved"
+          : "pending",
     }));
   const uncertain =
     restrictions.some((r) =>
@@ -124,12 +126,22 @@ function project(
       "supervisor",
       externalMerge
         ? `GitHub merged external head ${externalMerge.head} as ${externalMerge.sha} on ${new Date(Number(externalMerge.at)).toISOString()}. Conductor did not verify that head. The recorded candidate was superseded.`
-        : restrictions.includes("rejected") ? "Rejected by the operator. Inspect the product decision. Reconsideration requires fresh eligibility." : input.observedClosed
-          ? "The last verified PR observation was closed. Inspect history only."
-          : "Inspect history only. This attempt has ended.",
+        : restrictions.includes("rejected")
+          ? "Rejected by the operator. Inspect the product decision. Reconsideration requires fresh eligibility."
+          : input.observedClosed
+            ? "The last verified PR observation was closed. Inspect history only."
+            : "Inspect history only. This attempt has ended.",
     );
-  else {
-    if (input.product) block("product:"+input.product.id,"operator",input.product.reason+". Inspect the prior product decision.",execution,input.product.id);
+  // Rejection retires product decisions while independent restrictions remain visible.
+  if (!ended) {
+    if (input.product)
+      block(
+        "product:" + input.product.id,
+        "operator",
+        input.product.reason + ". Inspect the prior product decision.",
+        execution,
+        input.product.id,
+      );
     if (context.paused)
       block("paused", "operator", "Check the supervisor pause.");
     for (const rule of restrictions) {
@@ -149,6 +161,13 @@ function project(
             input.reviewerBlocked
               ? "Inspect the blocked review. Preserve the veto until independently resolved."
               : "Resolve the explicit veto independently of any product answer.",
+          );
+          break;
+        case "rejected":
+          block(
+            rule,
+            "operator",
+            "The operator rejected the proposal. External clearance cannot reverse that decision.",
           );
           break;
         case "review-hold":
@@ -239,15 +258,15 @@ function project(
           question.id,
         );
     }
+    for (const e of denials.open)
+      block(
+        e.operation + "-denied:" + e.id,
+        "external approver",
+        effects[e.operation] + " was denied. " + remedy(e.reason),
+        [e.operation],
+        e.id,
+      );
     for (const { event } of journal.current) {
-      if (event.reason === "merge-denied")
-        block(
-          "merge-denied:" + event.id,
-          "external approver",
-          "Reconcile the denied merge and obtain fresh clearance.",
-          ["merge"],
-          event.id,
-        );
       if (event.reason === "image-missing" && event.attempt === target.attempt)
         block(
           "image-missing:" + event.id,
@@ -401,6 +420,7 @@ function project(
     questionStatus,
     scheduled,
     retired,
+    ended,
     context,
     ...input,
     active,
@@ -409,6 +429,7 @@ function project(
     blockers,
     operations,
     history: journal.history,
+    denials,
   };
 }
 
@@ -473,9 +494,11 @@ function recommend(blockers: Blocker[], operations: Assessment[]) {
         "freeze",
         "project-pause",
         "veto",
+        "rejected",
       ].includes(b.id),
     ) ??
     blockers.find((b) => b.id.startsWith("question:")) ??
+    blockers.find((b) => b.owner === "external approver") ??
     blockers.find((b) => b.id === "image") ??
     blockers.find((b) => b.id === "in-flight") ??
     blockers.find((b) => b.id === "feedback") ??
@@ -506,7 +529,12 @@ export function decision(
     const input = evidence(q, root, now);
     if (!input) return;
     const journal = decisionHistory(q, input.target.project, root);
-    const view = project(input, journal, context);
+    const view = project(
+      input,
+      journal,
+      denialState(q, input.target.project, root, journal),
+      context,
+    );
     return { ...view, revision: digest(JSON.stringify(view)) };
   } finally {
     if (own) q.db.exec("ROLLBACK");

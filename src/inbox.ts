@@ -4,9 +4,16 @@ import type { Task } from "./policy.ts";
 import { workDetails, workLabel } from "./work-label.ts";
 import { initiativeLink } from "./delivery.ts";
 import { pilotProject } from "./pilot-scope.ts";
-import { projectNames } from "./registry.ts";
-import { targetKey } from "./main-health.ts";
-import { targetFor } from "./watch-main.ts";
+import { projectNames, spec } from "./registry.ts";
+import {
+  targetKey,
+  type Evidence as PushEvidence,
+  type Health,
+  type Incident,
+  type Target,
+} from "./main-health.ts";
+import { targetAction, targetFor } from "./watch-main.ts";
+import { denialState, issueObservation, remedy } from "./denials.ts";
 import { DatabaseSync } from "node:sqlite";
 import { setImmediate } from "node:timers/promises";
 
@@ -52,30 +59,74 @@ const observationInterval = 300000;
 
 // health() initializes storage. Read only recorded observations for the
 // registered target, including an open incident after its notice was seen.
-function mainIncidents(q: Queue) {
-  const open = new Map<string, boolean>();
-  if (
-    !q.db
-      .prepare(
-        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='target_health'",
+function persistentUncertainty(state: Health) {
+  return (
+    state.uncertainSince !== undefined &&
+    state.at - state.uncertainSince >= 2 * 60000
+  );
+}
+
+function mainIncidents(
+  q: Queue,
+  group: (id: string, project: string) => Group,
+) {
+  const targets = new Map<string, { target: Target; state: Health }>();
+  if (!q.hasTable("target_health")) return targets;
+  const recorded = q.db.prepare(
+    "SELECT value FROM target_health WHERE target=?",
+  );
+  const closed = q.hasTable("incident_history")
+    ? q.db.prepare(
+        "SELECT incident,recovery FROM incident_history WHERE target=?",
       )
-      .get()
-  )
-    return open;
-  const targets = new Map<string, string>();
+    : undefined;
   for (const [key, project] of mainKeys) {
     const target = targetFor(project);
-    if (target) targets.set(targetKey(target), key);
+    if (!target) continue;
+    const scope = targetKey(target);
+    const row = recorded.get(scope);
+    if (!row) continue;
+    const state: Health = JSON.parse(String(row.value));
+    targets.set(key, { target, state });
+    if (state.open.length || persistentUncertainty(state)) group(key, project);
+    for (const r of closed?.iterate(scope) ?? []) {
+      const incident: Incident = JSON.parse(String(r.incident));
+      const recovery: PushEvidence = JSON.parse(String(r.recovery));
+      const { history } = group(key, project);
+      history.push({
+        at: date(recovery.at),
+        text: `Verified recovery · ${incident.job} · ${pushText(recovery)}`,
+      });
+      history.push(...incidentEvidence(incident));
+    }
   }
-  for (const r of q.db
-    .prepare(
-      "SELECT target,json_array_length(value,'$.open') n FROM target_health",
-    )
-    .all()) {
-    const key = targets.get(String(r.target));
-    if (key && typeof r.n === "number") open.set(key, r.n > 0);
-  }
-  return open;
+  return targets;
+}
+
+function pushText(e: PushEvidence) {
+  return `${e.sha} · run ${e.id} attempt ${e.attempt} · observed ${new Date(e.at).toISOString()} · ${e.link}`;
+}
+
+function incidentEvidence(i: Incident): Evidence[] {
+  const lines: Evidence[] = [
+    {
+      at: date(i.first.at),
+      text: `${i.job} · first failure · ${pushText(i.first)}`,
+    },
+  ];
+  if (i.last.link !== i.first.link)
+    lines.push({
+      at: date(i.last.at),
+      text: `${i.job} · latest failure · ${pushText(i.last)}`,
+    });
+  if (i.affectedPRs?.length)
+    lines.push({
+      at: null,
+      text: `${i.job} · affected PRs · ${i.affectedPRs.map((n) => "#" + n).join(", ")}`,
+    });
+  for (const link of i.intermediateLinks ?? [])
+    lines.push({ at: null, text: `${i.job} · additional failure · ${link}` });
+  return lines;
 }
 
 // Attach symptoms only through recorded identities. Never merge two assignments
@@ -276,7 +327,13 @@ function sources(q: Queue) {
       text: `Reverify receipt ${receipt.id} · ${receipt.state} · ${receipt.next} · commit ${receipt.commit} · release ${receipt.release}`,
     });
   }
-  return { groups, jobs, proposals, assignments, incidents: mainIncidents(q) };
+  return {
+    groups,
+    jobs,
+    proposals,
+    assignments,
+    incidents: mainIncidents(q, group),
+  };
 }
 
 function category(v: DecisionView): Category {
@@ -393,14 +450,109 @@ function assignment(q: Queue, v: DecisionView, t: Task, g: Group, now: number) {
 
 // A recorded hold, open incident or pending write has its own resolution
 // condition. An unread alert can also require inspection during execution.
-function sourceStatus(id: string, g: Group, data: ReturnType<typeof sources>) {
+function sourceStatus(
+  q: Queue,
+  id: string,
+  g: Group,
+  data: ReturnType<typeof sources>,
+  now: number,
+) {
   const job = data.jobs.get(id),
     proposal = data.proposals.get(id);
-  const incident = !job && !proposal ? data.incidents.get(id) : undefined;
+  const record = !job && !proposal ? data.incidents.get(id) : undefined;
+  if (record) {
+    const { target, state } = record;
+    const { repo, branch, workflow } = target;
+    const { open, tip, at, next, status, reason, goodEvidence } = state;
+    const hold = open.length > 0 && spec(g.project).automaticDelivery;
+    const overdue = now > next;
+    const evidence = [
+      `${repo}/${branch} · push workflow ${workflow} · tip ${tip}`,
+      hold ? "Unrelated integrations held." : "No target incident hold.",
+      ...open.flatMap(incidentEvidence).map((e) => e.text),
+    ];
+    if (
+      state.evidence &&
+      state.evidence.link !== goodEvidence?.link &&
+      status !== "red"
+    )
+      evidence.push("Current push · " + pushText(state.evidence));
+    if (goodEvidence)
+      evidence.push("Last verified green · " + pushText(goodEvidence));
+    return {
+      category: (open.length || persistentUncertainty(state)
+        ? "Investigate"
+        : "History") as Category,
+      title: `${repo}/${branch} · ${open.length ? "Failed push jobs · " + open.map((i) => i.job).join(", ") : persistentUncertainty(state) ? "Check target evidence" : "Target history"}`,
+      source: "Target health",
+      issue: null,
+      pr: null,
+      stage: open.length ? "Open incident" : "No open incident",
+      schedule: `Next check ${overdue ? "overdue since" : "due"} ${new Date(next).toISOString()}`,
+      next: targetAction(state, overdue),
+      observation:
+        `Target ${status} at ${new Date(at).toISOString()}` +
+        (reason ? " · " + reason : ""),
+      evidence,
+      targetHealth: {
+        repo,
+        branch,
+        workflow,
+        event: "push",
+        tip,
+        at,
+        next,
+        status,
+        reason,
+        hold,
+        goodEvidence,
+        evidence: state.evidence,
+        open: open.map(
+          ({
+            job,
+            firstObserved,
+            first,
+            last,
+            intermediateLinks,
+            affectedPRs,
+          }) => ({
+            job,
+            firstObserved,
+            first,
+            last,
+            intermediateLinks,
+            affectedPRs,
+          }),
+        ),
+      },
+      since: open.length
+        ? Math.min(...open.map((i) => (i.firstObserved ?? i.first).at))
+        : (state.uncertainSince ?? null),
+    };
+  }
   let category: Category = "Investigate",
     owner = "unknown",
     action = "Inspect the source. Current assignment unconfirmed.";
-  if (proposal?.state === "filing") {
+  const denial =
+    proposal &&
+    pendingStates.has(proposal.state) &&
+    id.startsWith("finding-") &&
+    denialState(q, proposal.project, id).open[0];
+  if (denial) {
+    owner = "external approver";
+    const read = issueObservation(q, id);
+    action =
+      "Issue creation denied. " +
+      remedy(denial.reason) +
+      (read?.incident === denial.id
+        ? " Issue search · " +
+          read.state +
+          " " +
+          read.numbers.map((n) => "#" + n).join(", ")
+        : "");
+    if (proposal.state === "filing")
+      action += " Identify the original issue or keep filing on hold.";
+  } else if (proposal?.state === "filing") {
     owner = "supervisor";
     action = "Reconcile the pending issue creation before any retry.";
   } else if (proposal && pendingStates.has(proposal.state)) {
@@ -417,12 +569,7 @@ function sourceStatus(id: string, g: Group, data: ReturnType<typeof sources>) {
     ["waiting", "queued", "running", "verifying", "review"].includes(job.status)
   ) {
     action = "Inspect the alert and the current job status.";
-  } else if (incident) {
-    action = "Inspect the open target failure in main-health.";
-  } else if (
-    !data.assignments.has(id) &&
-    (job || proposal || incident === false || !g.unread)
-  ) {
+  } else if (!data.assignments.has(id) && (job || proposal || !g.unread)) {
     category = "History";
     action = "Inspect history only.";
   }
@@ -440,10 +587,7 @@ function sourceStatus(id: string, g: Group, data: ReturnType<typeof sources>) {
             : "Unlinked evidence",
     issue: null,
     pr: null,
-    stage:
-      proposal?.state ??
-      job?.status ??
-      (incident ? "Open incident" : "Unknown"),
+    stage: proposal?.state ?? job?.status ?? "Unknown",
     schedule: "Schedule unknown",
     next: { owner, action },
     observation: "",
@@ -517,12 +661,20 @@ async function snapshot(queue: Queue, context: Context, now: number) {
             g,
             now,
           )
-        : sourceStatus(id, g, data);
+        : sourceStatus(q, id, g, data, now);
+      if (
+        "targetHealth" in row &&
+        row.targetHealth &&
+        row.targetHealth.next >= now
+      )
+        expires = Math.min(expires, row.targetHealth.next + 1);
       g.history.sort((a, b) => (b.at ?? 0) - (a.at ?? 0));
       rows.push({
         id,
         ...g,
         ...row,
+        denialTarget:
+          !!v || (data.proposals.has(id) && /^finding-[a-f0-9]{30}$/.test(id)),
         since:
           row.since ??
           date(data.jobs.get(id)?.updated) ??

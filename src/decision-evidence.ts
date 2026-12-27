@@ -274,21 +274,29 @@ export function evidence(q: Queue, root: string, now: number) {
           )
           .get(id, d.pr, d.head)
       : undefined;
-  // A notice reservation can outlive a repair. Expose only its head, never
-  // the private receipts. A damaged reservation still requires inspection.
-  const notice =
-    externalMerge &&
-    q.db
-      .prepare(
-        "SELECT CASE WHEN json_valid(value) THEN json_extract(value,'$.head') END AS head FROM controls WHERE name=?",
-      )
-      .get("ambiguous-notice:" + root);
-  if (notice && !restrictions.includes("ambiguous"))
+  // A reserved notice or uncertain review can outlive a repair. Expose only
+  // the head, never private receipts. Conflicting pins require inspection
+  // across revisions instead of attributing the write to the latest job.
+  const writes = externalMerge
+    ? q.db
+        .prepare(
+          `WITH bound(job) AS (
+             SELECT ? UNION SELECT job FROM superseded_predecessors WHERE successor=?
+           )
+           SELECT CASE WHEN json_valid(value) THEN json_extract(value,'$.head') END AS head
+           FROM controls WHERE name=?
+           UNION SELECT v.head FROM bound b
+           JOIN controls c ON c.name='ambiguous:'||b.job
+           LEFT JOIN revisions v ON v.job=b.job AND v.root=? AND v.pr=?`,
+        )
+        .all(id, id, "ambiguous-notice:" + root, root, target.pr)
+    : [];
+  if (writes.length && !restrictions.includes("ambiguous"))
     restrictions.push("ambiguous");
-  const noticeHead = !notice
+  const noticeHead = !writes.length
     ? undefined
-    : oid(notice.head)
-      ? notice.head
+    : writes.length === 1 && oid(writes[0]!.head)
+      ? writes[0]!.head
       : null;
   const revision = d && publishedRevision(q, d);
   const recorded = !!revision && revision.job === id && revision.base === base;

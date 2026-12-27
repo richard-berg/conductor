@@ -1,12 +1,15 @@
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { scenario } from "./scenario.ts";
+import { finishSync, flow } from "../src/delivery.ts";
+import type { Task } from "../src/policy.ts";
 import { retest, results } from "../src/retest.ts";
 import { targetFor, failureSignal } from "../src/watch-main.ts";
 import { observe } from "../src/main-health.ts";
 import { operator } from "../src/identity.ts";
 import { spec } from "../src/registry.ts";
-import type { Endpoint } from "../src/publisher.ts";
+import { digest, type Endpoint } from "../src/publisher.ts";
+import type { Route } from "../src/native-queue.ts";
 
 function fixture(t: TestContext) {
   const s = scenario(t),
@@ -49,6 +52,8 @@ function fixture(t: TestContext) {
     draft: false,
     state: "open",
     mergeable: i !== 3,
+    mergeable_state: "blocked",
+    merge_commit_sha: "0".repeat(39) + (i + 1),
     base: { repo, ref: "main", sha: tip },
     head: {
       ref: "pr-" + i,
@@ -95,6 +100,24 @@ function fixture(t: TestContext) {
       s.effect(path, body);
       throw Error("lost response");
     }
+    if (method && method !== "GET") {
+      s.effect(path, body);
+      throw Error("Unexpected write");
+    }
+    if (path === "rules/branches/main")
+      return [
+        {
+          type: "required_status_checks",
+          parameters: {
+            required_status_checks: spec(project).checks.map((context) => ({
+              context,
+              integration_id: 15368,
+            })),
+          },
+        },
+      ] as T;
+    if (path.startsWith("compare/"))
+      return { merge_base_commit: { sha: bad } } as T;
     if (path.startsWith("pulls?")) return pulls as T;
     if (path.includes("/files?"))
       return [
@@ -128,10 +151,25 @@ function fixture(t: TestContext) {
           : note,
       ] as T;
     if (path === "commits/main") return { sha: tip } as T;
+    const merge = pulls.find(
+      (p) => path === "git/commits/" + p.merge_commit_sha,
+    );
+    if (merge)
+      return {
+        sha: merge.merge_commit_sha,
+        tree: { sha: "c".repeat(40) },
+        parents: [{ sha: tip }, { sha: merge.head.sha }],
+      } as T;
     if (path === "git/commits/" + updated)
-      return { parents: [{ sha: head }, { sha: tip }] } as T;
+      return {
+        sha: updated,
+        tree: { sha: "c".repeat(40) },
+        parents: [{ sha: head }, { sha: tip }],
+      } as T;
     if (path.includes("check-runs?")) {
-      const check_runs = spec(project).checks.map((name) => ({
+      const run = runs.find((r) => r.head_sha === path.split("/")[1])!;
+      const check_runs = spec(project).checks.map((name, i) => ({
+        id: run.id * 100 + i,
         name,
         app: { id: 15368 },
         head_sha: path.split("/")[1],
@@ -142,29 +180,43 @@ function fixture(t: TestContext) {
     }
     throw Error(path);
   };
-  const poll = (endpoint: Endpoint = api) =>
+  const poll = (endpoint: Endpoint = api, route?: Route) =>
     retest(
       s.q,
       project,
       endpoint,
       { operatorUpdates: true, managed: true },
       s.now,
+      route,
     );
   s.q.db
     .prepare(
       "INSERT INTO deliveries(root,project,job,stage,pr,head,branch,updated) VALUES('a',?,'j','held',637,?,'pr-1',?)",
     )
     .run(project, pulls[1]!.head.sha, s.now);
-  s.q.db
-    .prepare("INSERT INTO controls VALUES('ci-stop:j',?)")
-    .run(JSON.stringify({ head: pulls[1]!.head.sha }));
+  s.q.db.prepare("INSERT INTO controls VALUES('ci-stop:j',?)").run(
+    JSON.stringify({
+      head: pulls[1]!.head.sha,
+      signature: digest(JSON.stringify(["test", 15368, "failure"])),
+    }),
+  );
   s.q.db.exec("UPDATE deliveries SET digest='test',tree='tree'");
   for (const job of ["j", "j-review"])
     s.q.db
       .prepare(
         "INSERT INTO jobs(id,project,task,priority,status) VALUES(?,?,?,1,'ready')",
       )
-      .run(job, project, JSON.stringify({ base: bad, publish: true }));
+      .run(
+        job,
+        project,
+        JSON.stringify({
+          id: job,
+          project,
+          kind: job === "j" ? "build" : "review",
+          base: bad,
+          publish: true,
+        }),
+      );
   s.q.db
     .prepare("INSERT INTO events VALUES(?, 'j','Inspect CI checks test')")
     .run(s.now);
@@ -490,3 +542,894 @@ test("same job on the same base needs an exact annotation and unambiguous PR ass
   assert.equal(s.effects.length, 1);
   assert.equal(results(s.q, project).find((r) => r.pr === 636)?.incident, 10);
 });
+
+function native(f: ReturnType<typeof fixture>) {
+  const queued = new Set<number>(),
+    removed = new Set<number>();
+  const calls: number[] = [];
+  const route: Route = { mode: "native", groupChecks: spec(f.project).checks };
+  const api: Endpoint = <T>(path: string, method?: string, body?: any): T => {
+    if (path === "rules/branches/main")
+      return [{ type: "merge_queue" }, ...f.api<unknown[]>(path)] as T;
+    if (
+      path !== "graphql" ||
+      method !== "POST" ||
+      !body.query.startsWith("query(")
+    )
+      return f.api<T>(path, method, body);
+    const pr = body.variables.pr;
+    calls.push(pr);
+    const p = f.pulls.find((p) => p.number === pr)!;
+    return {
+      data: {
+        repository: {
+          databaseId: p.base.repo.id,
+          nameWithOwner: p.base.repo.full_name,
+          owner: { __typename: "Organization" },
+          pullRequest: {
+            id: "node-" + pr,
+            headRefOid: p.head.sha,
+            baseRefName: p.base.ref,
+            isMergeQueueEnabled: true,
+            isInMergeQueue: queued.has(pr),
+            mergeQueueEntry: queued.has(pr)
+              ? { id: "entry", state: "AWAITING_CHECKS" }
+              : null,
+            timelineItems: {
+              nodes: removed.has(pr)
+                ? [
+                    {
+                      id: "removal",
+                      reason: "CHECKS_FAILED",
+                      beforeCommit: { oid: p.head.sha },
+                    },
+                  ]
+                : [],
+            },
+          },
+        },
+      },
+    } as T;
+  };
+  return { queued, removed, calls, route, api };
+}
+
+for (const mode of ["native", "managed"]) {
+  test(
+    mode +
+      " recovers stale #636 and a reviewed draft together after offline recovery",
+    (t) => {
+      const f = fixture(t);
+      const {
+        s,
+        project,
+        pulls,
+        record,
+        signal,
+        bad,
+        tip,
+        poll,
+        head,
+        updated,
+        runs,
+        fresh,
+      } = f;
+      const n = native(f);
+      const scan = () => (mode === "native" ? poll(n.api, n.route) : poll());
+      pulls[0]!.base.sha = bad;
+      pulls[1]!.base.sha = bad;
+      pulls[1]!.draft = true;
+      s.q.db.exec(`UPDATE deliveries SET attempt=2;
+      DELETE FROM controls WHERE name='ci-stop:j';
+      INSERT INTO controls VALUES('draft:a','yes'),('human:a','required'),('approved:a','old');`);
+      s.q.db
+        .prepare(
+          "INSERT INTO events VALUES(?,'j','Review passed. Waiting for operator approval of this draft')",
+        )
+        .run(s.now);
+      record(bad, 1, { test: signal });
+      scan();
+      assert.equal(s.effects.length, 0);
+      s.restart();
+      s.advance(3600000);
+      record(tip, 2, {});
+      s.restart();
+      scan();
+      s.restart();
+      scan();
+      assert.deepEqual(
+        s.effects.map((e) => [e.kind, e.value]),
+        [["pulls/636/update-branch", { expected_head_sha: head }]],
+      );
+      assert.deepEqual(
+        results(s.q, project)
+          .map((r) => [r.pr, r.status])
+          .sort(),
+        [
+          [636, "submitted"],
+          [637, "managed"],
+          [638, "verified"],
+          [639, "Resolve conflict separately"],
+          [642, "Check workflow changes or incomplete file inventory manually"],
+        ],
+      );
+      assert.equal(
+        s.q.db.prepare("SELECT stage FROM deliveries").get()?.stage,
+        "refresh",
+      );
+      assert.equal(
+        s.q.db.prepare("SELECT attempt FROM deliveries").get()?.attempt,
+        2,
+      );
+      assert.deepEqual(
+        s.q.db
+          .prepare("SELECT name,value FROM controls ORDER BY name")
+          .all()
+          .map((r) => [r.name, r.value]),
+        [
+          ["draft:a", "yes"],
+          ["human:a", "required"],
+        ],
+      );
+      assert.equal(s.q.db.prepare("SELECT count(*) n FROM jobs").get()?.n, 2);
+      if (mode === "native")
+        assert.ok(n.calls.includes(636) && n.calls.includes(637));
+      pulls[0]!.head.sha = updated;
+      pulls[0]!.base.sha = tip;
+      const run = fresh(0, updated);
+      run.status = "in_progress";
+      runs.unshift(run);
+      scan();
+      assert.equal(
+        results(s.q, project).find((r) => r.pr === 636)?.status,
+        "pending",
+      );
+      run.status = "completed";
+      s.restart();
+      scan();
+      const row = results(s.q, project).find((r) => r.pr === 636)!;
+      assert.equal(row.status, "verified");
+      assert.equal(JSON.parse(String(row.proof)).candidate, updated);
+      assert.equal(JSON.parse(String(row.proof)).run, run.id);
+      assert.equal(s.effects.length, 1);
+      assert.equal(
+        s.q.db.prepare("SELECT count(*) n FROM deliveries").get()?.n,
+        1,
+      );
+    },
+  );
+}
+
+test("native waiting, prior removal and disappearance require reconciliation without resubmission", (t) => {
+  const f = fixture(t);
+  const { s, project, pulls, record, signal, bad, tip, poll } = f;
+  pulls.splice(2);
+  const n = native(f);
+  n.queued.add(636);
+  n.removed.add(637);
+  record(bad, 1, { test: signal });
+  record(tip, 2, {});
+  poll(n.api, n.route);
+  assert.equal(
+    results(s.q, project).find((r) => r.pr === 636)?.status,
+    "queued",
+  );
+  s.restart();
+  n.queued.clear();
+  for (let i = 0; i < 2; i++) poll(n.api, n.route);
+  assert.ok(
+    results(s.q, project).every((r) => String(r.status).includes("ejection")),
+  );
+  assert.equal(s.q.db.prepare("SELECT count(*) n FROM notices").get()?.n, 2);
+  assert.equal(
+    s.q.db.prepare("SELECT stage FROM deliveries").get()?.stage,
+    "held",
+  );
+  assert.deepEqual(s.effects, []);
+});
+
+test("native queue arrival during preflight, a local reservation and rule drift all stop writes", (t) => {
+  const f = fixture(t);
+  const { s, project, pulls, record, signal, bad, tip, poll } = f;
+  pulls.splice(2);
+  const n = native(f);
+  record(bad, 1, { test: signal });
+  record(tip, 2, {});
+  s.q.db.exec("CREATE TABLE merge_entries(project TEXT,job TEXT,payload TEXT)");
+  s.q.db
+    .prepare("INSERT INTO merge_entries VALUES(?,'j',?)")
+    .run(project, JSON.stringify({ mode: "native", pr: 637, root: "a" }));
+  poll((path, method, body) => {
+    if (path.startsWith("compare/")) n.queued.add(636);
+    return n.api(path, method, body);
+  }, n.route);
+  assert.deepEqual(
+    results(s.q, project).map((r) => [r.pr, r.status]),
+    [[636, "queued"]],
+  );
+  s.q.db.exec("DELETE FROM merge_entries");
+  poll(
+    (path, method, body) =>
+      path === "rules/branches/main" ? f.api(path) : n.api(path, method, body),
+    n.route,
+  );
+  assert.match(
+    String(results(s.q, project).find((r) => r.pr === 637)?.status),
+    /queue mode/,
+  );
+  assert.equal(
+    s.q.db.prepare("SELECT stage FROM deliveries").get()?.stage,
+    "held",
+  );
+  assert.deepEqual(s.effects, []);
+});
+
+test("reuse fresh CI in progress and report a PR-specific failure once without a writer", (t) => {
+  const { s, project, pulls, record, signal, bad, tip, poll, runs, fresh } =
+    fixture(t);
+  pulls.splice(2);
+  record(bad, 1, { test: signal });
+  record(tip, 2, {});
+  for (const [i, p] of pulls.entries()) {
+    runs.unshift({ ...fresh(i, p.head.sha), status: "in_progress" });
+  }
+  poll();
+  assert.deepEqual(
+    results(s.q, project).map((r) => r.status),
+    ["pending", "pending"],
+  );
+  for (const r of runs.slice(0, 2)) {
+    r.status = "completed";
+    r.conclusion = "failure";
+  }
+  s.restart();
+  poll();
+  poll();
+  assert.ok(
+    results(s.q, project).every((r) =>
+      String(r.status).includes("Inspect fresh PR checks"),
+    ),
+  );
+  assert.equal(s.q.db.prepare("SELECT count(*) n FROM notices").get()?.n, 2);
+  assert.equal(s.q.db.prepare("SELECT count(*) n FROM jobs").get()?.n, 2);
+  assert.equal(
+    s.q.db.prepare("SELECT stage FROM deliveries").get()?.stage,
+    "held",
+  );
+  assert.deepEqual(s.effects, []);
+});
+
+test("a different green attempt or provider cannot count as a required check", (t) => {
+  const {
+    s,
+    project,
+    pulls,
+    record,
+    signal,
+    bad,
+    tip,
+    poll,
+    runs,
+    fresh,
+    api,
+  } = fixture(t);
+  pulls.splice(2);
+  record(bad, 1, { test: signal });
+  record(tip, 2, {});
+  for (const [i, p] of pulls.entries()) runs.unshift(fresh(i, p.head.sha));
+  poll(<T>(path: string, method?: string, body?: unknown): T => {
+    if (path.includes("check-runs?")) {
+      const page = api<{ check_runs: { id: number; app: { id: number } }[] }>(
+        path,
+      );
+      if (path.includes(pulls[0]!.head.sha)) page.check_runs[0]!.id++;
+      else page.check_runs[0]!.app.id = 123;
+      return page as T;
+    }
+    return api(path, method, body);
+  });
+  assert.deepEqual(
+    results(s.q, project).map((r) =>
+      String(r.status).startsWith("Inspect required checks"),
+    ),
+    [true, true],
+  );
+  assert.equal(
+    s.q.db.prepare("SELECT stage FROM deliveries").get()?.stage,
+    "held",
+  );
+  assert.deepEqual(s.effects, []);
+});
+
+test("retiring an ambiguous PUT needs both parents and the expected tree, even after a timeout", (t) => {
+  const {
+    s,
+    project,
+    pulls,
+    record,
+    signal,
+    bad,
+    tip,
+    poll,
+    runs,
+    fresh,
+    api,
+    head,
+    updated,
+  } = fixture(t);
+  pulls.splice(1);
+  record(bad, 1, { test: signal });
+  record(tip, 2, {});
+  poll();
+  s.advance(31 * 60000);
+  record(tip, 2, {});
+  poll();
+  s.restart();
+  runs.unshift(fresh(0, head));
+  poll();
+  assert.match(String(results(s.q, project)[0]?.status), /uncertain/);
+  pulls[0]!.head.sha = updated;
+  runs.unshift(fresh(0, updated));
+  poll(<T>(path: string, method?: string, body?: unknown): T =>
+    path === "git/commits/" + updated
+      ? ({
+          sha: updated,
+          parents: [{ sha: head }, { sha: tip }],
+          tree: { sha: "e".repeat(40) },
+        } as T)
+      : api(path, method, body),
+  );
+  assert.match(String(results(s.q, project)[0]?.status), /Head changed/);
+  assert.equal(s.effects.length, 1);
+});
+
+test("concurrent polls reserve once and bound updates across restarts until closure", (t) => {
+  const { s, project, pulls, record, signal, bad, tip, poll, runs, api } =
+    fixture(t);
+  pulls.splice(4);
+  pulls[3]!.mergeable = true;
+  runs.shift();
+  record(bad, 1, { test: signal });
+  record(tip, 2, {});
+  let raced = false;
+  poll((path, method, body) => {
+    if (!raced && path.startsWith("compare/")) {
+      raced = true;
+      poll();
+    }
+    return api(path, method, body);
+  });
+  assert.ok(raced);
+  s.restart();
+  poll();
+  assert.deepEqual(
+    s.effects.map((e) => e.kind),
+    ["pulls/636/update-branch"],
+  );
+  assert.equal(results(s.q, project).length, 2);
+  pulls[0]!.state = "closed";
+  poll(<T>(path: string, method?: string, body?: unknown): T =>
+    path.startsWith("pulls?") ? (pulls.slice(1) as T) : api(path, method, body),
+  );
+  assert.equal(
+    results(s.q, project).find((r) => r.pr === 636)?.status,
+    "Closed or retargeted",
+  );
+  assert.deepEqual(
+    s.effects.map((e) => e.kind),
+    ["pulls/636/update-branch", "pulls/638/update-branch"],
+  );
+});
+
+test("target, head, health, permission and equivalent-check races stop a prepared update", (t) => {
+  const {
+    s,
+    project,
+    pulls,
+    record,
+    signal,
+    bad,
+    tip,
+    poll,
+    runs,
+    fresh,
+    head,
+    api,
+  } = fixture(t);
+  pulls.splice(1);
+  record(bad, 1, { test: signal });
+  record(tip, 2, {});
+  for (const race of ["tip", "head", "pause", "run", "red"]) {
+    let prepared = false;
+    const endpoint: Endpoint = <T>(
+      path: string,
+      method?: string,
+      body?: unknown,
+    ): T => {
+      if (prepared && race === "tip" && path === "commits/main")
+        return { sha: bad } as T;
+      if (prepared && race === "head" && path === "pulls/636")
+        return { ...pulls[0], head: { ...pulls[0]!.head, sha: bad } } as T;
+      return api(path, method, body);
+    };
+    endpoint.prepareWrite = () => {
+      prepared = true;
+      if (race === "pause")
+        s.q.db.prepare("INSERT INTO paused_projects VALUES(?)").run(project);
+      if (race === "red") record(tip, 3, { test: signal });
+      if (race === "run") runs.unshift(fresh(0, head));
+    };
+    poll(endpoint);
+    assert.ok(prepared, race);
+    assert.deepEqual(s.effects, [], race);
+    assert.deepEqual(results(s.q, project), [], race);
+    s.q.db.exec("DELETE FROM paused_projects");
+    if (race === "run") runs.shift();
+  }
+});
+
+for (const attempt of [0, 2])
+  test(
+    "a managed replay preserves repair attempt " +
+      attempt +
+      " and still needs review",
+    (t) => {
+      const {
+        s,
+        project,
+        pulls,
+        record,
+        signal,
+        bad,
+        tip,
+        poll,
+        runs,
+        fresh,
+        api,
+      } = fixture(t);
+      pulls.splice(2);
+      pulls[0]!.user.id = 5;
+      record(bad, 1, { test: signal });
+      record(tip, 2, {});
+      s.q.db.prepare("UPDATE deliveries SET attempt=?").run(attempt);
+      const builds = () =>
+        s.q.db
+          .prepare(
+            "SELECT id,status FROM jobs WHERE json_extract(task,'$.kind')='build' ORDER BY id",
+          )
+          .all()
+          .map((r) => [r.id, r.status]);
+      const initialBuilds = builds();
+      const assertHandoff = () => {
+        const delivery = s.q.db
+          .prepare("SELECT stage,attempt FROM deliveries WHERE root='a'")
+          .get()!;
+        assert.equal(delivery.stage, "ci");
+        assert.equal(delivery.attempt, attempt);
+        assert.deepEqual(builds(), initialBuilds);
+        assert.equal(
+          s.q.db
+            .prepare("SELECT count(*) n FROM events WHERE job='j' AND detail=?")
+            .get("Inherited CI failure. Revalidate PR #637 on " + tip)?.n,
+          1,
+        );
+        const receipts = results(s.q, project);
+        assert.equal(receipts.length, 1);
+        assert.equal(receipts[0]?.status, "managed");
+        assert.equal(JSON.parse(String(receipts[0]?.proof)).resumed, true);
+      };
+      poll();
+      assertHandoff();
+      s.restart();
+      poll();
+      assertHandoff();
+      const p = pulls[1]!,
+        original = p.head.sha,
+        tree = "a".repeat(40);
+      const next: Task = {
+        id: "refresh-j",
+        kind: "build",
+        project,
+        base: tip,
+        priority: 0,
+        objective: "Replay the same edit",
+        paths: [],
+      };
+      // Stand in for offline replay and the publisher's single branch update.
+      s.q.db.exec("UPDATE deliveries SET job='refresh-j',stage='sync'");
+      p.head.sha = "e".repeat(40);
+      p.draft = true;
+      runs.unshift(fresh(1, p.head.sha));
+      const remote: Endpoint = <T>(
+        path: string,
+        method?: string,
+        body?: unknown,
+      ): T =>
+        path === "git/commits/" + p.head.sha
+          ? ({
+              sha: p.head.sha,
+              tree: { sha: tree },
+              parents: [{ sha: original }, { sha: tip }],
+            } as T)
+          : api(path, method, body);
+      poll(remote);
+      assert.equal(results(s.q, project)[0]?.status, "managed");
+      assert.equal(flow(s.q, next)?.attempt, attempt);
+      assert.deepEqual(builds(), initialBuilds);
+      finishSync(s.q, next, flow(s.q, next)!, p.head.sha, tree);
+      assert.equal(flow(s.q, next)?.attempt, attempt);
+      s.restart();
+      poll(remote);
+      poll(remote);
+      assert.equal(results(s.q, project)[0]?.status, "verified");
+      assert.equal(flow(s.q, next)?.stage, "review");
+      assert.equal(flow(s.q, next)?.attempt, attempt);
+      assert.deepEqual(builds(), initialBuilds);
+      assert.equal(results(s.q, project).length, 1);
+      assert.deepEqual(s.effects, []);
+    },
+  );
+
+test("managed recovery cannot consume a different CI decision, repair request or veto", (t) => {
+  const { s, project, pulls, record, signal, bad, tip, poll } = fixture(t);
+  pulls.splice(2);
+  pulls[0]!.user.id = 5;
+  record(bad, 1, { test: signal });
+  record(tip, 2, {});
+  for (const key of [
+    "ejected:a:" + pulls[1]!.head.sha,
+    "rejected:a",
+    "veto:j",
+    "local:a",
+    "ambiguous:j",
+    "feedback:a",
+    "human:a",
+    "requested-repair:j",
+  ]) {
+    s.q.db.prepare("INSERT INTO controls VALUES(?,'yes')").run(key);
+    poll();
+    assert.equal(
+      s.q.db.prepare("SELECT stage FROM deliveries").get()?.stage,
+      "held",
+      key,
+    );
+    s.q.db.prepare("DELETE FROM controls WHERE name=?").run(key);
+  }
+  s.q.db.exec(
+    "UPDATE controls SET value=json_set(value,'$.signature','different') WHERE name='ci-stop:j'",
+  );
+  poll();
+  assert.equal(
+    s.q.db.prepare("SELECT stage FROM deliveries").get()?.stage,
+    "held",
+  );
+  assert.deepEqual(results(s.q, project), []);
+  assert.deepEqual(s.effects, []);
+});
+
+test("older open PRs and incidents remain discoverable past busy first pages", (t) => {
+  const { s, project, pulls, record, signal, bad, tip, poll, api, head } =
+    fixture(t);
+  pulls.splice(1);
+  record(bad, 1, { test: signal });
+  record(tip, 2, {});
+  for (let i = 1; i <= 22; i++) {
+    record("a".repeat(40), i * 2 + 1, { fixtures: signal });
+    record(tip, i * 2 + 2, {});
+  }
+  let narrowed = 0;
+  poll(<T>(path: string, method?: string, body?: unknown): T => {
+    if (path.startsWith("pulls?") && !path.includes("&page="))
+      return Array.from({ length: 100 }, (_, i) => ({
+        ...pulls[0],
+        number: i + 1,
+        user: { id: 0 },
+      })) as T;
+    if (path.startsWith("actions/workflows")) {
+      if (!path.includes("&head_sha=" + head))
+        return { workflow_runs: Array(100).fill({ event: "push" }) } as T;
+      narrowed++;
+    }
+    return api(path, method, body);
+  });
+  assert.ok(narrowed >= 2);
+  assert.equal(results(s.q, project)[0]?.incident, 1);
+  assert.equal(s.effects.length, 1);
+});
+
+test("a newly red or advanced target never inherits a successful stale result", (t) => {
+  const {
+    s,
+    project,
+    pulls,
+    record,
+    signal,
+    bad,
+    tip,
+    poll,
+    runs,
+    fresh,
+    updated,
+    api,
+  } = fixture(t);
+  pulls.splice(1);
+  record(bad, 1, { test: signal });
+  record(tip, 2, {});
+  poll();
+  pulls[0]!.head.sha = updated;
+  runs.unshift(fresh(0, updated));
+  record(tip, 3, { test: signal });
+  poll();
+  assert.equal(results(s.q, project)[0]?.status, "submitted");
+  s.restart();
+  const moved = "d".repeat(40);
+  record(moved, 4, {});
+  poll();
+  // A stale API response cannot release the in-flight claim.
+  assert.equal(results(s.q, project)[0]?.status, "submitted");
+  pulls[0]!.base.sha = moved;
+  poll(<T>(path: string, method?: string, body?: unknown) =>
+    path === "commits/main"
+      ? ({ sha: moved } as T)
+      : api<T>(path, method, body),
+  );
+  assert.match(String(results(s.q, project)[0]?.status), /Target advanced/);
+  assert.equal(s.effects.length, 1);
+});
+
+test("legacy unconfirmed writes remain read-only across the proof migration", (t) => {
+  const { s, project, pulls, record, signal, bad, tip, poll, head } =
+    fixture(t);
+  pulls.splice(1);
+  s.q.db
+    .exec(`CREATE TABLE retests(project TEXT,pr INTEGER,incident INTEGER,head TEXT,tip TEXT,status TEXT,updated INTEGER,
+    PRIMARY KEY(project,pr,incident,head,tip))`);
+  s.q.db
+    .prepare("INSERT INTO retests VALUES(?,636,1,?,?,'submitted',?)")
+    .run(project, head, tip, s.now);
+  record(bad, 1, { test: signal });
+  record(tip, 2, {});
+  poll();
+  s.restart();
+  poll();
+  assert.match(String(results(s.q, project)[0]?.status), /uncertain/);
+  assert.deepEqual(s.effects, []);
+});
+
+test("a missing grant is reported once and cannot manufacture an update on an up-to-date head", (t) => {
+  const { s, project, pulls, record, signal, bad, tip, poll, api } = fixture(t);
+  pulls.splice(1);
+  record(bad, 1, { test: signal });
+  record(tip, 2, {});
+  for (let i = 0; i < 2; i++) {
+    retest(s.q, project, api, { operatorUpdates: false, managed: true }, s.now);
+    s.restart();
+  }
+  assert.equal(s.q.db.prepare("SELECT count(*) n FROM notices").get()?.n, 1);
+  poll(<T>(path: string, method?: string, body?: unknown): T =>
+    path.startsWith("compare/")
+      ? ({ merge_base_commit: { sha: tip } } as T)
+      : api(path, method, body),
+  );
+  assert.match(String(results(s.q, project)[0]?.status), /already contains/);
+  assert.deepEqual(s.effects, []);
+});
+
+test("independent job failures and already current managed branches cannot release a CI hold", (t) => {
+  const { s, project, pulls, record, signal, bad, tip, poll, api } = fixture(t);
+  pulls.splice(2);
+  record(bad, 1, { test: signal });
+  record(tip, 2, {});
+  poll(<T>(path: string, method?: string, body?: unknown): T => {
+    if (path.includes("runs/1/attempts/1/jobs?")) {
+      const page = api<{ jobs: unknown[]; total_count: number }>(path);
+      page.jobs.push({ name: "other integration", conclusion: "failure" });
+      page.total_count++;
+      return page as T;
+    }
+    if (path.startsWith("compare/"))
+      return { merge_base_commit: { sha: tip } } as T;
+    return api(path, method, body);
+  });
+  assert.deepEqual(s.effects, []);
+  assert.deepEqual(
+    results(s.q, project).map((r) => r.pr),
+    [637],
+  );
+  assert.match(String(results(s.q, project)[0]?.status), /already contains/);
+  assert.equal(
+    s.q.db.prepare("SELECT stage FROM deliveries").get()?.stage,
+    "held",
+  );
+});
+
+for (const status of ["pending", "submitted"]) {
+  test(
+    "legacy " + status + " protects only its original head across restarts",
+    (t) => {
+      const { s, project, pulls, record, signal, bad, tip, poll, head, runs } =
+        fixture(t);
+      pulls.splice(1);
+      s.q.db
+        .exec(`CREATE TABLE retests(project TEXT,pr INTEGER,incident INTEGER,head TEXT,tip TEXT,status TEXT,updated INTEGER,
+      PRIMARY KEY(project,pr,incident,head,tip))`);
+      s.q.db
+        .prepare("INSERT INTO retests VALUES(?,636,1,?,?,?,?)")
+        .run(project, head, tip, status, s.now);
+      record(bad, 1, { test: signal });
+      record(tip, 2, {});
+      poll();
+      assert.equal(s.effects.length, 0);
+      s.restart();
+      const next = "8".repeat(40);
+      pulls[0]!.head.sha = next;
+      const source = runs.find((r) => r.id === 1)!;
+      runs.push({
+        ...source,
+        id: 9,
+        head_sha: next,
+        pull_requests: [{ ...source.pull_requests[0]!, head: { sha: next } }],
+      });
+      poll();
+      s.restart();
+      poll();
+      assert.deepEqual(
+        s.effects.map((e) => [e.kind, e.value]),
+        [["pulls/636/update-branch", { expected_head_sha: next }]],
+      );
+      const receipts = results(s.q, project);
+      assert.match(
+        String(receipts.find((r) => r.head === head)?.status),
+        /uncertain/,
+      );
+      assert.equal(receipts.find((r) => r.head === next)?.status, "submitted");
+    },
+  );
+}
+
+for (const outage of ["missing associations", "native queue lookup"]) {
+  test(outage + " cannot retain both refresh slots after timeout", (t) => {
+    const f = fixture(t);
+    const {
+      s,
+      project,
+      pulls,
+      runs,
+      record,
+      signal,
+      bad,
+      tip,
+      poll,
+      fresh,
+      updated,
+    } = f;
+    const n = native(f);
+    pulls.splice(3);
+    runs.shift();
+    s.q.db.exec("DELETE FROM deliveries");
+    record(bad, 1, { test: signal });
+    record(tip, 2, {});
+    poll(n.api, n.route);
+    assert.deepEqual(
+      s.effects.map((e) => e.kind),
+      ["pulls/636/update-branch", "pulls/637/update-branch"],
+    );
+    if (outage === "native queue lookup") {
+      pulls[0]!.head.sha = updated;
+      runs.unshift({ ...fresh(0, updated), status: "in_progress" });
+      poll(n.api, n.route);
+      assert.equal(
+        results(s.q, project).find((r) => r.pr === 636)?.status,
+        "pending",
+      );
+    } else {
+      runs.find((r) => r.id === 1)!.pull_requests = [];
+    }
+    runs.find((r) => r.id === 2)!.pull_requests = [];
+    let failedLookups = 0;
+    const unavailable: Endpoint = (path, method, body) => {
+      if (
+        outage === "native queue lookup" &&
+        path === "graphql" &&
+        (body as { variables: { pr: number } }).variables.pr === 636
+      ) {
+        failedLookups++;
+        throw Error("Queue unavailable");
+      }
+      return n.api(path, method, body);
+    };
+    s.restart();
+    poll(unavailable, n.route);
+    assert.equal(s.effects.length, 2);
+    s.advance(31 * 60000);
+    record(tip, 2, {});
+    s.restart();
+    poll(unavailable, n.route);
+    assert.deepEqual(
+      s.effects.map((e) => e.kind),
+      [
+        "pulls/636/update-branch",
+        "pulls/637/update-branch",
+        "pulls/638/update-branch",
+      ],
+    );
+    for (const pr of [636, 637])
+      assert.match(
+        String(results(s.q, project).find((r) => r.pr === pr)?.status),
+        /uncertain/,
+      );
+    if (outage === "native queue lookup") assert.ok(failedLookups >= 2);
+    s.restart();
+    poll(unavailable, n.route);
+    assert.equal(s.effects.length, 3);
+    assert.equal(s.q.db.prepare("SELECT count(*) n FROM notices").get()?.n, 2);
+    if (outage === "native queue lookup") {
+      runs[0]!.status = "completed";
+      poll(n.api, n.route);
+      assert.equal(
+        results(s.q, project).find((r) => r.pr === 636)?.status,
+        "verified",
+      );
+      assert.equal(s.effects.length, 3);
+    }
+  });
+}
+
+for (const change of ["draft", "queue", "conflict", "ownership"]) {
+  test(
+    change + " changes cannot retire an unresolved PUT across green tips",
+    (t) => {
+      const f = fixture(t);
+      const { s, project, pulls, record, signal, bad, tip, poll, api, head } =
+        f;
+      pulls.splice(1);
+      const p = pulls[0]!;
+      record(bad, 1, { test: signal });
+      record(tip, 2, {});
+      poll();
+      if (change === "draft") p.draft = true;
+      if (change === "conflict") p.mergeable = false;
+      if (change === "ownership") p.user.id = 5;
+      if (change === "queue") {
+        const n = native(f);
+        poll(n.api, n.route);
+      } else poll();
+      assert.equal(results(s.q, project)[0]?.status, "submitted");
+      p.draft = false;
+      p.mergeable = true;
+      p.user.id = operator;
+      const moved = "d".repeat(40);
+      p.base.sha = moved;
+      const advanced: Endpoint = <T>(
+        path: string,
+        method?: string,
+        body?: unknown,
+      ): T => {
+        if (path === "commits/main") return { sha: moved } as T;
+        if (path === "git/commits/" + p.merge_commit_sha)
+          return {
+            sha: p.merge_commit_sha,
+            tree: { sha: "c".repeat(40) },
+            parents: [{ sha: moved }, { sha: head }],
+          } as T;
+        return api(path, method, body);
+      };
+      record(moved, 3, {});
+      s.restart();
+      poll(advanced);
+      s.advance(31 * 60000);
+      record(moved, 3, {});
+      poll(advanced);
+      s.restart();
+      poll(advanced);
+      assert.deepEqual(
+        s.effects.map((e) => [e.kind, e.value]),
+        [["pulls/636/update-branch", { expected_head_sha: head }]],
+      );
+      const receipts = results(s.q, project);
+      assert.equal(receipts.length, 1);
+      assert.equal(receipts[0]?.tip, tip);
+      assert.match(String(receipts[0]?.status), /uncertain/);
+    },
+  );
+}
