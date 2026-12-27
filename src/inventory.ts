@@ -385,6 +385,7 @@ export function inventory(
         updated: d.updated,
       },
       restrictions,
+      lastSkippedBatch: controls.get("recovery-skip:" + t.id),
       findings: findings.has(t.id),
       intent,
       authority,

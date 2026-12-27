@@ -49,6 +49,7 @@ type Evidence = {
   requirements?: string;
   revision?: string | undefined;
   inputs?: string;
+  deferredBenchmark?: number | undefined;
 };
 const fields = `number state isDraft mergedAt closedAt author{login __typename ... on User{databaseId}} repository{nameWithOwner} headRepository{nameWithOwner} headRefName headRefOid baseRefName baseRefOid mergeable commits(last:1){nodes{commit{oid tree{oid}}}} mergeCommit{oid tree{oid} parents(first:2){nodes{oid}}}`;
 const oid = /^[0-9a-f]{40}$/;
@@ -212,6 +213,14 @@ export function evidence(
     state: "no PR",
     tip,
     inputs,
+    // A follow-up is evidence of changed criteria only. Never use it as
+    // authorization to resume work or mark the measurement complete.
+    deferredBenchmark:
+      Number(
+        /\bhomelab benchmark (?:deferred|moved) to #([1-9]\d{0,8})\b/i.exec(
+          i.body,
+        )?.[1],
+      ) || undefined,
     revision:
       labels.length === i.labels.totalCount && item.origin === "issue"
         ? hash
@@ -452,9 +461,12 @@ export function proposal(item: Item, remote: Evidence = { state: "unknown" }) {
   )
     return plan(
       "prerequisite",
-      remote.inputs === "missing input" || remote.inputs === "uncertain input"
-        ? "engineering"
-        : "operator",
+      remote.inputs === "offline image check required"
+        ? "image maintainer"
+        : remote.inputs === "missing input" ||
+            remote.inputs === "uncertain input"
+          ? "engineering"
+          : "operator",
       "Recheck " + (remote.inputs ?? "approved inputs and offline image"),
       "prerequisites",
     );

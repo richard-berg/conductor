@@ -254,3 +254,94 @@ test("ordinary draft closure can retire a historical specialist hold while uncer
     1,
   );
 });
+
+test("account for concurrent retirements, arrivals and unexplained gaps across restart", (ctx) => {
+  const { s, read, report } = fixture(ctx);
+  const start = report();
+  const run = () =>
+    migrate(
+      s.q,
+      s.root,
+      release,
+      project,
+      start.token,
+      1,
+      () => true,
+      (rows) => {
+        if (rows.length === 1) {
+          s.q.db.exec(
+            "UPDATE deliveries SET stage='closed' WHERE job='second'; DELETE FROM deliveries WHERE job='waiting'; UPDATE jobs SET status='complete' WHERE id='waiting'",
+          );
+          s.q.add({ ...task, id: "arrival" });
+        }
+        return read(rows);
+      },
+    );
+  const summary = run();
+  assert.deepEqual(summary.coverage, {
+    before: 7,
+    remaining: 4,
+    retired: 1,
+    external: 1,
+    unaccounted: 1,
+    added: 1,
+  });
+  const ledger = JSON.parse(
+    String(
+      s.q.db
+        .prepare("SELECT value FROM controls WHERE name=?")
+        .get("upgrade:" + release + ":" + project + ":after:" + start.token)
+        ?.value,
+    ),
+  ).ledger;
+  assert.equal(ledger.length, 8);
+  assert.equal(
+    ledger.find((r: { root: string }) => r.root === "waiting").state,
+    "unaccounted",
+  );
+  assert.match(recoveryLines(s.q).join(" "), /unaccounted 1/);
+  assert.doesNotMatch(recoveryLines(s.q).join(" "), /waiting|arrival|private/);
+  s.restart();
+  assert.deepEqual(run(), summary);
+  const events = s.q.db
+    .prepare(
+      "SELECT detail FROM events WHERE job='first' AND detail LIKE 'Recovery v1 %' ORDER BY rowid",
+    )
+    .all();
+  assert.equal(events.length, 2);
+  assert.match(String(events[0]!.detail), /started/);
+  assert.match(String(events[1]!.detail), /merged/);
+});
+test("a transient unavailable observation does not consume future previews", (ctx) => {
+  const { s, read, report } = fixture(ctx);
+  const start = report();
+  const run = () =>
+    migrate(
+      s.q,
+      s.root,
+      release,
+      project,
+      start.token,
+      1,
+      () => true,
+      (rows) => (rows.length === 1 ? new Map() : read(rows)),
+    );
+  const skipped = run();
+  assert.equal(skipped.skipped, 1);
+  s.restart();
+  assert.deepEqual(run(), skipped);
+  const fresh = report();
+  assert.notEqual(fresh.token, start.token);
+  const result = migrate(
+    s.q,
+    s.root,
+    release,
+    project,
+    fresh.token,
+    1,
+    () => true,
+    read,
+  );
+  assert.equal(result.retired, 1);
+  assert.equal(report().examined, 6);
+});
