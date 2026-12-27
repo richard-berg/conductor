@@ -1,0 +1,243 @@
+import assert from "node:assert/strict";
+import processes, { spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { join } from "node:path";
+import { PassThrough } from "node:stream";
+import test, { type TestContext } from "node:test";
+import {
+  CommandDeclined,
+  InterruptedTurn,
+  root,
+  runCodex,
+} from "../src/host.ts";
+import { holdDeclinedCommand } from "../src/command-hold.ts";
+import { control, flow, save } from "../src/delivery.ts";
+import type { Task } from "../src/policy.ts";
+import { scenario } from "./scenario.ts";
+
+const task: Task = {
+  id: "sample-review",
+  parent: "sample",
+  project: "conductor",
+  kind: "review",
+  work: "issue",
+  objective: "Inspect a synthetic change",
+  priority: 1,
+  paths: ["src/sample.ts"],
+  issue: 1,
+  boardDigest: "b".repeat(64),
+  create: [],
+  base: "a".repeat(40),
+};
+const decline = {
+  type: "item.completed",
+  item: {
+    id: "item_2",
+    type: "command_execution",
+    command: "private-payload",
+    aggregated_output: "private-output",
+    exit_code: null,
+    status: "declined",
+  },
+};
+const completed = {
+  type: "turn.completed",
+  usage: { input_tokens: 7, output_tokens: 3 },
+};
+
+// Exercise the production stdout reader and exit handling without launching a CLI.
+function replay(ctx: TestContext, dir: string, events: unknown[], code = 0) {
+  const prior = process.env.LOCALAPPDATA;
+  process.env.LOCALAPPDATA = dir;
+  const fake = ctx.mock.method(processes, "spawn", () => {
+    const child = Object.assign(new EventEmitter(), {
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+      stdin: new PassThrough(),
+    });
+    setImmediate(() => {
+      child.stderr.end("private-stderr");
+      child.stdout.end(events.map((e) => JSON.stringify(e) + "\n").join(""));
+      child.emit("close", code);
+    });
+    return child;
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.equal(spawn, fake);
+    if (!code)
+      writeFileSync(
+        join(dir, "answer.json"),
+        JSON.stringify({
+          report: "A synthetic reviewer requests a concrete product repair.",
+          edits: [],
+          verdict: "changes",
+          disposition: "repair",
+        }),
+      );
+    return runCodex(task, root, dir, "", "premium-1");
+  } finally {
+    fake.mock.restore();
+    syncBuiltinESMExports();
+    if (prior === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = prior;
+  }
+}
+
+test("a declined command survives duplicate events and a successful repair answer", async (ctx) => {
+  const s = scenario(ctx);
+  const error = await replay(ctx, s.root, [decline, decline, completed]).catch(
+    (e: unknown) => e,
+  );
+  assert(error instanceof CommandDeclined);
+  assert(!existsSync(join(s.root, "result.md")));
+  const raw = readFileSync(join(s.root, "usage.json"), "utf8");
+  assert.doesNotMatch(raw, /private-/);
+  const usage = JSON.parse(raw);
+  assert.equal(usage.tokens, 10);
+  assert.deepEqual(usage.decline, {
+    source: "codex-exec",
+    at: usage.decline.at,
+    job: task.id,
+    project: task.project,
+    base: task.base,
+    action: "command_execution",
+    status: "declined",
+    reviewer: "unknown",
+    next: "investigate",
+  });
+  assert(Number.isSafeInteger(usage.decline.at));
+
+  const db = s.q.db;
+  db.exec(`
+    INSERT INTO jobs(id,project,task,priority,status,reason) VALUES
+      ('sample','conductor','{}',0,'review',NULL),
+      ('failed-test','conductor','{}',0,'held','Independent test failed'),
+      ('unrelated','conductor','{}',0,'queued',NULL);
+    INSERT INTO deliveries(root,project,job,stage,attempt,branch,updated)
+      VALUES('sample','conductor','sample','review',2,'synthetic',1);
+  `);
+  db.prepare(
+    "INSERT INTO jobs(id,project,task,priority,status,lane) VALUES(?,?,?,0,'running','premium-1')",
+  ).run(task.id, task.project, JSON.stringify(task));
+  save(s.q, "veto:sample", "existing");
+  const hold = () =>
+    holdDeclinedCommand(
+      s.q,
+      task,
+      "premium-1",
+      { at: s.now, owner: "premium-1", windows: [] },
+      error,
+    );
+  hold();
+  s.restart();
+  assert.throws(hold, /Lost job ownership/);
+  assert.equal(flow(s.q, task)?.stage, "held");
+  assert.equal(flow(s.q, task)?.attempt, 2);
+  assert.equal(control(s.q, "review-hold:sample"), error.message);
+  assert.equal(control(s.q, "veto:sample"), "existing");
+  assert.equal(control(s.q, "rejected:sample"), undefined);
+  const job = (id: string) =>
+    s.q.db.prepare("SELECT * FROM jobs WHERE id=?").get(id)!;
+  assert.equal(job(task.id).tokens, 10);
+  assert.equal(job(task.id).status, "held");
+  assert.equal(job("failed-test").reason, "Independent test failed");
+  assert.equal(job("unrelated").status, "queued");
+  assert.equal(s.q.db.prepare("SELECT detail FROM notices").all().length, 1);
+});
+
+test("a decline with no answer cannot become a retryable interruption", async (ctx) => {
+  const s = scenario(ctx);
+  await assert.rejects(
+    replay(ctx, s.root, [decline], 1),
+    (e) => e instanceof CommandDeclined && !(e instanceof InterruptedTurn),
+  );
+  assert(!existsSync(join(s.root, "failure.txt")));
+});
+
+test("a build decline holds only its repair and preserves an uncertain write", (ctx) => {
+  const { q, now } = scenario(ctx);
+  const { parent, ...review } = task;
+  for (const stage of ["repairing", "publishing"]) {
+    const build: Task = { ...review, id: stage, kind: "build" };
+    q.db
+      .prepare(
+        "INSERT INTO jobs(id,project,task,priority,status,lane) VALUES(?,?,?,0,'running','premium-1')",
+      )
+      .run(build.id, build.project, JSON.stringify(build));
+    q.db
+      .prepare(
+        "INSERT INTO deliveries(root,project,job,stage,attempt,branch,updated) VALUES(?,?,?,?,2,?,1)",
+      )
+      .run(build.id, build.project, build.id, stage, build.id);
+    if (stage === "publishing") save(q, "ambiguous:" + build.id, "pending");
+    holdDeclinedCommand(
+      q,
+      build,
+      "premium-1",
+      { at: now, owner: "premium-1", windows: [] },
+      new CommandDeclined(0),
+    );
+    const delivery = flow(q, build)!;
+    assert.equal(delivery.stage, stage === "repairing" ? "held" : stage);
+    assert.equal(delivery.attempt, 2);
+  }
+  assert.equal(control(q, "ambiguous:publishing"), "pending");
+});
+
+test("text, failed tools and other protocols cannot establish a command decline", async (ctx) => {
+  const s = scenario(ctx);
+  const text = JSON.stringify(decline);
+  const events = [
+    {
+      type: "error",
+      message: "Automatic approval review rejected this action",
+    },
+    { type: "item.completed", item: { type: "agent_message", text } },
+    { ...decline, type: "item.started" },
+    { ...decline, type: "item.updated" },
+    { ...decline, item: { type: "command_execution", status: "declined" } },
+    {
+      method: "item/autoApprovalReview/completed",
+      params: { review: { status: "denied" } },
+    },
+    {
+      type: "item.completed",
+      item: {
+        type: "mcp_tool_call",
+        status: "failed",
+        error: { message: text },
+      },
+    },
+    { type: "item.completed", item: { type: "file_change", status: "failed" } },
+    ...[
+      "sandbox permission denied",
+      "GitHub branch protection",
+      "CI failed",
+      "operator rejected",
+      text,
+    ].map((aggregated_output) => ({
+      ...decline,
+      item: {
+        ...decline.item,
+        aggregated_output,
+        status: "failed",
+        exit_code: 1,
+      },
+    })),
+    completed,
+  ];
+  assert.equal(await replay(ctx, s.root, events), 10);
+  assert(existsSync(join(s.root, "result.md")));
+  assert.equal(
+    JSON.parse(readFileSync(join(s.root, "usage.json"), "utf8")).decline,
+    undefined,
+  );
+});
+
+test("an ordinary interrupted turn remains eligible for the separate exhaustion check", async (ctx) => {
+  const s = scenario(ctx);
+  await assert.rejects(replay(ctx, s.root, [], 1), InterruptedTurn);
+});
