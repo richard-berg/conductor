@@ -1,3 +1,5 @@
+import { configuredRoute } from "./native-queue.ts";
+import { entry as integrationEntry } from "./integration.ts";
 import { results as retestResults } from "./retest.ts";
 import { recoverTargets, blocked, effort, authority } from "./main-repair.ts";
 import { mainReport } from "./watch-main.ts";
@@ -877,6 +879,8 @@ async function main() {
           protect: authority(row.project).protect,
           recovery: effort(db, row.project),
           retests: retestResults(db, row.project),
+          queue: configuredRoute(row.project)?.mode ?? "unconfigured",
+          reservation: integrationEntry(db, row.project),
         })),
         null,
         2,

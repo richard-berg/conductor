@@ -1,0 +1,34 @@
+# Native queue rollout
+
+On December 26, 2026 all six registrations resolved to personal accounts
+and none of the target rules included a merge queue. Beancount Household,
+Cantori Attendance, Honest Onions, Monday to Azure and Tactus use managed
+integration on main. Conductor is directed with no publisher route.
+[GitHub eligibility and setup](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue)
+require organization ownership. Treat a transfer as a separate operator
+decision. The current owner and publisher installation are pinned.
+
+1. Stop admission for just the selected target. Drain or inspect every
+   merge_entries reservation and every GitHub queue entry. Check unknown
+   writes before resuming. A mode change never reclassifies an old entry.
+2. After an authorized move, verify the immutable repository ID, owner,
+   new installation, scoped App token and effective protections. Update
+   owner and installation pins throughout the supervisor in a reviewed
+   migration before changing the route. Test with the actual App.
+3. Require PRs, squash integration, no bypass on the main protections,
+   a merge queue and each required Actions check for the target. Run the
+   same named checks on pull_request and merge_group checks_requested.
+   Include Docker for Honest Onions and all required Tactus jobs. Protect
+   workflow changes. Verify the jobs run on the merge group SHA.
+4. Exercise concurrent PRs on an authorized canary. Verify ejection on a
+   combined failure, manual approvals and a successful queue merge. Only
+   then change the specific repository and branch route to native and pin
+   groupChecks to the verified set. No fleet switch or automatic fallback.
+
+The reservation precedes enqueuePullRequest with expectedHeadOid. After
+a timeout, read the existing entry, removal history and merged PR before
+acting. A missing outcome stays reserved. An ejection keeps the branch
+and requires reassessment. A new target incident cannot recall a submission
+already accepted by GitHub. Inspect in-flight entries immediately.
+Use main-health to inspect queue mode and reservation, and inbox for
+failing groups or interventions.
