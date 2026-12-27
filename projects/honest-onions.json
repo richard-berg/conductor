@@ -8,7 +8,9 @@
   "board": 2,
   "mode": "active",
   "minimumTests": 0,
+  "autonomy": "managed",
   "automaticDelivery": true,
+  "maintenance": "report",
   "checks": [
     "typecheck",
     "lint",

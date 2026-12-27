@@ -11,6 +11,7 @@
   "mode": "active",
   "autonomy": "managed",
   "automaticDelivery": true,
+  "maintenance": "report",
   "adapter": "python",
   "minimumTests": 150,
   "verification": "pytest",
