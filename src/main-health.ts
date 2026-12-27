@@ -70,7 +70,36 @@ export function health(q: Queue, t: Target): Health | undefined {
   const row = q.db
     .prepare("SELECT value FROM target_health WHERE target=?")
     .get(targetKey(t));
-  return row ? JSON.parse(String(row.value)) : undefined;
+  if (!row) return;
+  const state: Health = JSON.parse(String(row.value));
+  // Older rows stored the verified push in run only while it was current.
+  // Recover its ordering before the next poll replaces the tip and run.
+  const run = state.run;
+  if (
+    state.goodEvidence === undefined &&
+    state.status === "green" &&
+    state.open?.length === 0 &&
+    run &&
+    run.event === "push" &&
+    run.workflow === t.workflow &&
+    typeof run.sha === "string" &&
+    /^[a-f0-9]{40}$/.test(run.sha) &&
+    run.sha === state.tip &&
+    run.sha === state.good &&
+    Number.isSafeInteger(run.id) &&
+    run.id > 0 &&
+    Number.isSafeInteger(run.attempt) &&
+    run.attempt > 0 &&
+    Number.isSafeInteger(state.at) &&
+    state.at >= 0 &&
+    (state.observed?.[run.id] === undefined ||
+      state.observed[run.id] === run.attempt) &&
+    (run.conclusion === undefined || run.conclusion === "success") &&
+    t.jobs.length > 0 &&
+    t.jobs.every((job) => run.jobs?.[job] === "success")
+  )
+    state.goodEvidence = link(t, run, state.at);
+  return state;
 }
 type Attempt = Pick<Run, "id" | "attempt">;
 function newer(a: Attempt, b: Attempt) {

@@ -187,16 +187,19 @@ export function pollMain(q: Queue, t: Source, get: Get, now: number) {
   let live: Run[] | null = null;
   const readAttempt = (r: Summary) => {
     const run = evidence(t, get, r);
-    // Retain confirmed failures even if a later read fails. Incomplete
-    // evidence must not advance the watermark past a failed attempt.
-    if (
-      Object.values(run.jobs).some((j) => j === "failure" || j === "timed_out")
-    )
-      poll.missed.push(run);
+    // evidence() returns no jobs for a truncated page. A complete rerun
+    // page can legitimately contain just the job that failed again.
+    const reported = Object.values(run.jobs);
+    const failed = reported.some((j) => j === "failure" || j === "timed_out");
+    if (failed) poll.missed.push(run);
+    const expected =
+      r.run_attempt > 1 && failed
+        ? reported
+        : t.jobs.map((job) => run.jobs[job]);
     if (
       r.status === "completed" &&
       (r.conclusion === "failure" || r.conclusion === "timed_out") &&
-      t.jobs.some((job) => !run.jobs[job] || run.jobs[job] === "pending")
+      expected.some((result) => !result || result === "pending")
     )
       throw Error("Incomplete failed attempt");
     return run;

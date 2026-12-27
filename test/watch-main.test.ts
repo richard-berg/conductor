@@ -8,7 +8,7 @@ import {
   type Summary,
 } from "../src/watch-main.ts";
 import { authority, blocked } from "../src/main-repair.ts";
-import { health } from "../src/main-health.ts";
+import { health, targetKey, type Health } from "../src/main-health.ts";
 
 const project = "honest-onions";
 const target = targetFor(project)!;
@@ -89,6 +89,77 @@ function watcher(s: ReturnType<typeof scenario>) {
   return { poll, calls, failures, prior, overrides };
 }
 
+function legacyGreen(
+  s: ReturnType<typeof scenario>,
+  change?: (state: Health) => void,
+) {
+  const good = push(11, "success");
+  const state: Health = {
+    at: s.now,
+    next: s.now + 120000,
+    status: "green",
+    open: [],
+    good: good.head_sha,
+    tip: good.head_sha,
+    cursor: 11,
+    observed: { 10: 0, 11: 1 },
+    run: {
+      sha: good.head_sha,
+      id: 11,
+      attempt: 1,
+      workflow: target.workflow,
+      event: "push",
+      jobs: Object.fromEntries(target.jobs.map((name) => [name, "success"])),
+    },
+  };
+  change?.(state);
+  health(s.q, target);
+  s.q.db
+    .prepare("INSERT INTO target_health VALUES(?,?)")
+    .run(targetKey(target), JSON.stringify(state));
+  s.restart();
+  return state;
+}
+
+test("upgrade preserves a verified legacy green push before replaying a late failure", (t) => {
+  const s = scenario(t);
+  const old = legacyGreen(s);
+  const { poll } = watcher(s);
+  const cancelled = push(12, "cancelled");
+  const late = poll(cancelled, [cancelled, push(10, "failure")]);
+  assert.equal(late.status, "cancelled");
+  assert.equal(late.open.length, 0);
+  assert.equal(s.q.db.prepare("SELECT count(*) n FROM notices").get()?.n, 0);
+  s.restart();
+  assert.deepEqual(health(s.q, target)?.goodEvidence, {
+    sha: old.good,
+    id: 11,
+    attempt: 1,
+    at: old.at,
+    link: `https://github.com/${target.repo}/actions/runs/11/attempts/1`,
+  });
+  const failed = poll(cancelled, [cancelled, push(11, "failure", 2)]);
+  assert.equal(failed.open[0]?.first.attempt, 2);
+});
+
+for (const mismatch of ["SHA", "jobs", "attempt", "event"])
+  test(
+    "inconsistent legacy " + mismatch + " cannot suppress a failure",
+    (t) => {
+      const s = scenario(t);
+      legacyGreen(s, (state) => {
+        if (mismatch === "SHA") state.good = push(9, "success").head_sha;
+        if (mismatch === "jobs") delete state.run!.jobs.test;
+        if (mismatch === "attempt") state.run!.attempt = 2;
+        if (mismatch === "event") state.run!.event = "schedule";
+      });
+      const cancelled = push(12, "cancelled");
+      const late = watcher(s).poll(cancelled, [cancelled, push(10, "failure")]);
+      assert.equal(late.goodEvidence, undefined);
+      assert.equal(late.open[0]?.first.id, 10);
+    },
+  );
+
 test("saved green evidence supersedes a late failure but not a later failed rerun", (t) => {
   const s = scenario(t);
   const { poll } = watcher(s);
@@ -103,6 +174,60 @@ test("saved green evidence supersedes a late failure but not a later failed reru
   assert.equal(s.q.db.prepare("SELECT count(*) n FROM notices").get()?.n, 0);
   const failed = poll(cancelled, [cancelled, push(11, "failure", 2)]);
   assert.equal(failed.open[0]?.first.attempt, 2);
+  assert.equal(blocked(s.q, project, "other"), true);
+});
+
+function testJob(r: Summary) {
+  return {
+    name: "test",
+    id: 42,
+    head_sha: r.head_sha,
+    run_id: r.id,
+    run_attempt: r.run_attempt,
+    conclusion: r.conclusion,
+  };
+}
+
+test("a failed partial rerun in history allows a complete green successor to recover", (t) => {
+  const s = scenario(t);
+  const { poll, overrides } = watcher(s);
+  const first = push(2, "failure"),
+    rerun = push(2, "failure", 2),
+    fix = push(3, "success");
+  assert.equal(poll(first, [first]).open.length, 1);
+  const path = "actions/runs/2/attempts/2/jobs?per_page=100";
+  const jobs = [testJob(rerun)];
+  overrides.set(path, () => ({ jobs, total_count: 2 }));
+  const truncated = poll(fix, [fix, rerun]);
+  assert.equal(truncated.observed?.[2], 1);
+  assert.equal(truncated.open.length, 1);
+  s.restart();
+  overrides.set(path, () => ({ jobs, total_count: 1 }));
+  const recovered = poll(fix, [fix, rerun]);
+  assert.equal(recovered.status, "green");
+  assert.equal(recovered.observed?.[2], 2);
+  assert.equal(recovered.open.length, 0);
+  const closed = s.q.db.prepare("SELECT incident FROM incident_history").get();
+  assert.equal(JSON.parse(String(closed?.incident)).last.attempt, 2);
+});
+
+test("a partial rerun can confirm failure but cannot prove recovery", (t) => {
+  const s = scenario(t);
+  const { poll, overrides } = watcher(s);
+  const first = push(2, "success"),
+    failed = push(2, "failure", 2),
+    partial = push(2, "success", 3);
+  poll(first, [first]);
+  for (const r of [failed, partial])
+    overrides.set(
+      `actions/runs/2/attempts/${r.run_attempt}/jobs?per_page=100`,
+      () => ({ jobs: [testJob(r)], total_count: 1 }),
+    );
+  const red = poll(failed, [failed]);
+  assert.equal(red.status, "red");
+  assert.equal(red.open[0]?.first.attempt, 2);
+  s.restart();
+  assert.equal(poll(partial, [partial]).open.length, 1);
   assert.equal(blocked(s.q, project, "other"), true);
 });
 
