@@ -11,7 +11,7 @@ function authority(q: Queue, t: Task) {
   const root = f?.root ?? t.id;
   const pilot =
     t.project === "conductor" && t.brief
-      ? control(q, pilotKey(t.brief.issue))
+      ? control(q, pilotKey(t.brief.issue, t))
       : undefined;
   if (
     t.kind !== "build" ||

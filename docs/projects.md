@@ -51,8 +51,8 @@ implementation files are selected in the isolated checkout.
 ## Conductor dashboard pilot
 
 The [Conductor registration](../projects/conductor.json) is restricted to
-`richard-berg/conductor` on `main`, with directed autonomy. Only the
-[dashboard pilot](operations.md#directed-dashboard-pilot) can queue builds.
+`richard-berg/conductor` on `main`, with directed autonomy. A selected supervisor can queue a fresh, explicitly authorized dashboard
+draft or a private [dashboard pilot](operations.md#directed-dashboard-pilot).
 The project allows automatic delivery, but every pilot assignment remains
 local. Its grant excludes publication. Read-only maintenance reports can
 file issues without initiating builds. The generic discovery command

@@ -33,7 +33,12 @@ import { admit, assignment } from "../src/pilot.ts";
 import { digest, type Pull } from "../src/publisher.ts";
 import { scenario } from "./scenario.ts";
 
-function pilot(ctx: TestContext) {
+import {
+  admitDraft,
+  verifiedDraft,
+  draftAuthority,
+} from "../src/live-draft.ts";
+function pilot(ctx: TestContext, live = false) {
   const s = scenario(ctx);
   const repo = s.repo();
   const base = repo.commit("dashboard");
@@ -50,7 +55,15 @@ function pilot(ctx: TestContext) {
     closedByPullRequestsReferences: { totalCount: 0 },
   };
   const t = assignment(issue, base);
-  admit(s.q, t, "operator");
+  if (live)
+    t.id = admitDraft(
+      s.q,
+      issue,
+      base,
+      { appId: 1, installationId: 2, slug: "publisher" },
+      () => true,
+    );
+  else admit(s.q, t, "operator");
   s.q.db.exec("UPDATE jobs SET status='running',lane='premium-1'");
   rememberBuild(s.q, t);
   const file = t.create![0]!;
@@ -103,7 +116,10 @@ function pilot(ctx: TestContext) {
       meter,
       undefined,
       s.now,
-      () => registerDirectedReview(s.q, t, patch, permission),
+      () =>
+        live
+          ? verifiedDraft(s.q, t, patch, repo.cwd)
+          : registerDirectedReview(s.q, t, patch, permission),
     );
   let pull: Pull | undefined;
   const head = "b".repeat(40);
@@ -306,12 +322,14 @@ function pilot(ctx: TestContext) {
         undefined,
         s.now,
         () =>
-          registerDirectedReview(
-            s.q,
-            build,
-            bytes,
-            publish ? update : undefined,
-          ),
+          live
+            ? verifiedDraft(s.q, build, bytes, repo.cwd)
+            : registerDirectedReview(
+                s.q,
+                build,
+                bytes,
+                publish ? update : undefined,
+              ),
       );
       return update;
     },
@@ -320,10 +338,78 @@ function pilot(ctx: TestContext) {
     get pull() {
       return pull!;
     },
-    advance: (id = t.id) => advanceDirectedDraft(s.q, id, host),
+    advance: (id = t.id) =>
+      advanceDirectedDraft(
+        s.q,
+        id,
+        live
+          ? { ...host, ...draftAuthority(s.q, { ...t, id }, () => true) }
+          : host,
+      ),
   };
 }
 
+test("operator draft uses only the fresh grant and exact verified revisions across restart", (ctx) => {
+  const x = pilot(ctx, true);
+  const app = x.receipt.publisher;
+  assert.equal(
+    admitDraft(x.s.q, x.issue, x.t.base, app, () => true),
+    x.t.id,
+  );
+  assert.throws(
+    () =>
+      admitDraft(
+        x.s.q,
+        { ...x.issue, body: "revised" },
+        x.t.base,
+        app,
+        () => true,
+      ),
+    /changed/,
+  );
+  assert.throws(
+    () => admitDraft(x.s.q, x.issue, x.t.base, app, () => false),
+    /unavailable/,
+  );
+  x.finish();
+  assert.equal(x.claim(), undefined);
+  assert.equal(
+    draftAuthority(x.s.q, x.t, () => false).current(x.t.id),
+    undefined,
+  );
+  x.s.restart();
+  x.advance();
+  assert.equal(x.pull.draft, true);
+  assert.equal(x.pull.body.includes("Private report"), false);
+  x.requestRepair();
+  x.advance();
+  const next = x.claim()!;
+  x.verify(next);
+  x.s.restart();
+  x.advance(next.id);
+  const f = flow(x.s.q, next)!;
+  assert.equal(f.pr, 33);
+  assert.equal(f.head, x.revised);
+  assert.equal(f.stage, "review");
+  assert.equal(!!eligible(x.s.q, next, f), false);
+  assert.equal(
+    draftAuthority(x.s.q, next, () => true).correction(next.id),
+    undefined,
+  );
+});
+test("a private worker cannot become a draft by reusing the issue", (ctx) => {
+  const x = pilot(ctx);
+  assert.throws(
+    () => admitDraft(x.s.q, x.issue, x.t.base, x.receipt.publisher, () => true),
+    /private assignment/,
+  );
+  assert.throws(
+    () => verifiedDraft(x.s.q, x.t, x.patch, x.repo.cwd),
+    /permission/,
+  );
+  x.finish();
+  assert.equal(flow(x.s.q, x.t)?.stage, "review");
+});
 function repairing(ctx: TestContext) {
   const x = pilot(ctx);
   x.finish(x.receipt);
