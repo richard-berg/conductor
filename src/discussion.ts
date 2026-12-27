@@ -7,6 +7,11 @@ import {
   type Pull,
 } from "./publisher.ts";
 import type { Queue } from "./state.ts";
+import {
+  feedbackStopped,
+  incompleteFeedback,
+  observeFeedback,
+} from "./product-feedback.ts";
 import { prose } from "./publication.ts";
 export { operator };
 type Comment = {
@@ -21,6 +26,16 @@ type Comment = {
   original_commit_id?: string;
   path?: string;
   line?: number;
+  original_line?: number;
+  start_line?: number;
+  original_start_line?: number;
+  side?: string;
+  start_side?: string;
+  diff_hunk?: string;
+  in_reply_to_id?: number;
+  issue_url?: string;
+  pull_request_url?: string;
+  performed_via_github_app?: unknown;
   pull_request_review_id?: number;
 };
 export type Activity = { kind: string; c: Comment };
@@ -30,6 +45,7 @@ export function command({ kind, c }: Activity) {
     c.user.id !== operator ||
     c.user.type !== "User" ||
     c.user.login !== "richard-berg" ||
+    c.performed_via_github_app ||
     c.created_at !== c.updated_at
   )
     return;
@@ -48,12 +64,21 @@ export function activity(p: Pull, api: Endpoint, verifyEmpty = false) {
     const rows = api<Comment[]>(path + "?per_page=100");
     if (
       rows.length >= 100 ||
-      (count !== undefined && rows.length !== count) ||
+      (count !== undefined &&
+        rows.length !== count &&
+        !(
+          kind === "inline" &&
+          rows.filter((c) => !pending.has(c.pull_request_review_id!)).length ===
+            count
+        )) ||
       new Set(rows.map((c) => c.id)).size !== rows.length
     )
       throw Error("Incomplete PR discussion");
     return rows.map((c) => ({ kind, c }));
   };
+  const pending = new Set<number>();
+  const reviews = list("pulls/" + p.number + "/reviews", "review");
+  for (const { c } of reviews) if (c.state === "PENDING") pending.add(c.id);
   return [
     ...(verifyEmpty || p.comments
       ? list("issues/" + p.number + "/comments", "issue", p.comments)
@@ -61,8 +86,11 @@ export function activity(p: Pull, api: Endpoint, verifyEmpty = false) {
     ...(verifyEmpty || p.review_comments
       ? list("pulls/" + p.number + "/comments", "inline", p.review_comments)
       : []),
-    ...list("pulls/" + p.number + "/reviews", "review"),
-  ];
+    ...reviews.filter(({ c }) => !pending.has(c.id)),
+  ].filter(
+    ({ kind, c }) =>
+      kind !== "inline" || !pending.has(c.pull_request_review_id!),
+  );
 }
 function hash(c: Comment) {
   return digest(
@@ -115,9 +143,48 @@ export function record(
 }
 export function tracked(q: Queue, t: Target) {
   return (p: Pull, api: Endpoint) => {
-    if (untracked(q, t, activity(p, api)).length)
+    const strict = !!q.db
+      .prepare("SELECT 1 FROM controls WHERE name IN (?,?)")
+      .get("feedback-since:" + t.root, "feedback-incomplete:" + t.root);
+    if (
+      (strict
+        ? refreshDiscussion(q, t, p, api)
+        : untracked(q, t, activity(p, api))
+      ).length
+    )
       throw Error("Unprocessed GitHub feedback");
+    if (feedbackStopped(q, t.root))
+      throw Error("Operator correction requires reconciliation");
   };
+}
+export function refreshDiscussion(q: Queue, t: Target, p: Pull, api: Endpoint) {
+  try {
+    const items = activity(p, api, true);
+    // Keep legacy command and App receipts under their original integrity
+    // checks. Never promote a recorded historical item to a new instruction.
+    const known = new Set(
+      q.db
+        .prepare("SELECT kind,id FROM discussion WHERE root=?")
+        .all(t.root)
+        .map((r) => r.kind + ":" + r.id),
+    );
+    const product = items.filter(
+      (i) =>
+        i.c.user.id === operator &&
+        !command(i) &&
+        !known.has(i.kind + ":" + i.c.id),
+    );
+    const fresh = untracked(
+      q,
+      t,
+      items.filter((i) => !product.includes(i)),
+    );
+    observeFeedback(q, t, p, api, product, known);
+    return fresh;
+  } catch (error) {
+    incompleteFeedback(q, t.root);
+    throw error;
+  }
 }
 export function toggle(
   t: Target,

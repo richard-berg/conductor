@@ -12,6 +12,12 @@ export const phases = [
   "checkout",
   "startup",
   "model",
+  "unsplitModel",
+  "preflight",
+  "export",
+  "meter",
+  "serialization",
+  "dependency",
   "offline",
   "verification",
   "specialist",
@@ -115,6 +121,17 @@ export const codes = {
     "superseded",
     "failed-check",
     "review-passed",
+  ],
+  contention: ["serialization", "dependency", "clear"],
+  expired: [
+    "heartbeat",
+    "scope",
+    "sync",
+    "ci",
+    "discussion",
+    "replaying",
+    "publishing",
+    "merging",
   ],
   passed: phases,
   failed: phases,
@@ -348,6 +365,78 @@ export function capacityWait(db: DatabaseSync, job: string, waiting: boolean) {
   ).run(reference(job));
 }
 
+// Record changes in observed contention, including across scheduler restarts.
+// The revision and stage must still match the scheduler's observation. A
+// delivery transition ends the previous observation without a second write.
+const contentionSql =
+  insert(
+    "?",
+    "'contention'",
+    "?",
+    "'supervisor'",
+    "metric_ref(?)",
+    "metric_ref(?)",
+    "?",
+  ) +
+  ` AND EXISTS (
+  SELECT 1 FROM deliveries d WHERE d.job=? AND d.root=? AND d.stage=?
+    AND d.updated=? AND d.head IS ? AND d.digest IS ? AND d.pr IS ?
+) AND coalesce((
+  SELECT CASE WHEN e.kind='contention' THEN e.code ELSE 'clear' END
+  FROM outcome_events_v1 e WHERE e.project=b.project AND e.stream=b.stream
+    AND e.assignment=b.assignment AND e.kind IN ('delivery','contention')
+  ORDER BY e.sequence DESC LIMIT 1
+),'clear')<>?`;
+
+export function observeContention(
+  db: DatabaseSync,
+  f: {
+    job: string;
+    root: string;
+    stage: string;
+    updated: number;
+    head?: string | null | undefined;
+    digest: string | null;
+    pr?: number | null | undefined;
+  },
+  code: (typeof codes.contention)[number],
+) {
+  if (f.stage !== "ci" && f.stage !== "publish") return;
+  try {
+    db.prepare(contentionSql).run(
+      code,
+      f.head ?? null,
+      f.digest,
+      f.pr ?? null,
+      reference(f.job),
+      f.job,
+      f.root,
+      f.stage,
+      f.updated,
+      f.head ?? null,
+      f.digest,
+      f.pr ?? null,
+      code,
+    );
+  } catch {
+    // A missing observation cannot change delivery eligibility.
+  }
+}
+
+export function observeExpiry(
+  db: DatabaseSync,
+  job: string,
+  code: (typeof codes.expired)[number],
+  started: number,
+) {
+  try {
+    if (Number.isSafeInteger(started) && started >= 0 && started <= Date.now())
+      recordOutcome(db, job, { kind: "expired", code, started });
+  } catch {
+    // The existing timeout disposition is authoritative.
+  }
+}
+
 // Timers never hold a transaction across work or turn a successful effect
 // into a retry if an optional measurement fails.
 export function timer(db: DatabaseSync, job: string, code: Phase) {
@@ -356,6 +445,7 @@ export function timer(db: DatabaseSync, job: string, code: Phase) {
   return (passed: boolean) => {
     if (done) return;
     done = true;
+    if (Date.now() < started) return;
     try {
       recordOutcome(
         db,
@@ -369,6 +459,34 @@ export function timer(db: DatabaseSync, job: string, code: Phase) {
     }
   };
 }
+// A successful turn without a startup signal has one known duration. Never
+// invent a split, start a second model clock, or convert telemetry into a veto.
+export async function measureModel<T>(
+  db: DatabaseSync,
+  job: string,
+  run: (started: () => void) => Promise<T>,
+): Promise<T> {
+  const startup = timer(db, job, "startup");
+  const unsplit = timer(db, job, "unsplitModel");
+  let execution: ReturnType<typeof timer> | undefined;
+  let settled = false;
+  try {
+    const result = await run(() => {
+      if (settled || execution) return;
+      execution = timer(db, job, "model");
+      startup(true);
+    });
+    settled = true;
+    if (execution) execution(true);
+    else unsplit(true);
+    return result;
+  } catch (error) {
+    settled = true;
+    (execution ?? startup)(false);
+    throw error;
+  }
+}
+
 export function measure<T>(
   db: DatabaseSync,
   job: string,

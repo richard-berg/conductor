@@ -1,4 +1,4 @@
-import { phases, type Phase } from "./outcomes.ts";
+import { codes, phases, type Phase } from "./outcomes.ts";
 import type { Window } from "./objective-waits.ts";
 
 export type Span = {
@@ -16,6 +16,16 @@ export type Attempt = {
   finished: number | null;
   samples: Span[];
   runningSince?: number[];
+  openPhases?: { phase: Phase; start: number }[];
+  expiries?: { code: (typeof codes.expired)[number]; at: number }[];
+  reviewPaths?: {
+    ready: number;
+    lastStart: number | null;
+    joined: number;
+    finalStart: number;
+    end: number;
+    failed: boolean;
+  }[];
 };
 
 export function union(spans: { start: number; end: number }[]) {
@@ -75,7 +85,14 @@ export function pipeline(attempts: Attempt[], w: Window) {
           attempt: a.ref,
           failed: false,
         }));
-        return [...a.samples, ...running].map((s) => ({
+        const open: Span[] = (a.openPhases ?? []).map(({ phase, start }) => ({
+          phase,
+          start,
+          end: w.until,
+          attempt: a.ref,
+          failed: false,
+        }));
+        return [...a.samples, ...running, ...open].map((s) => ({
           ...s,
           start: Math.max(w.from, s.start),
           end: Math.min(w.until, s.end),
@@ -92,6 +109,14 @@ export function pipeline(attempts: Attempt[], w: Window) {
       spans.filter((s) => s.phase === "specialist"),
     );
     const panelMs = reviews.reduce((n, spans) => n + union(spans), 0);
+    const paths = rows.flatMap((a) =>
+      (a.reviewPaths ?? [])
+        .filter((p) => p.end >= w.from && p.end < w.until)
+        .map((p) => ({ ...p, attempt: a.ref })),
+    );
+    const expiries = rows.flatMap((a) =>
+      (a.expiries ?? []).filter((e) => e.at >= w.from && e.at < w.until),
+    );
     const sum = (spans: Span[]) =>
       spans.reduce((n, s) => n + s.end - s.start, 0);
     return {
@@ -100,7 +125,7 @@ export function pipeline(attempts: Attempt[], w: Window) {
       attempts: rows.length,
       elapsed: stats(
         rows.flatMap((a) =>
-          a.finished !== null && a.finished >= w.from
+          a.finished !== null && a.finished >= w.from && a.finished < w.until
             ? [a.finished - a.admitted]
             : [],
         ),
@@ -108,6 +133,44 @@ export function pipeline(attempts: Attempt[], w: Window) {
       coveredMs: all.length ? coveredMs : null,
       overlapMs: all.length ? sum(all) - coveredMs : null,
       parallelReviewMs: sum(reviews.flat()) - panelMs,
+      // The last required branch determines the join. Other branches can
+      // overlap its queue and execution, so never sum their worker clocks.
+      reviewCriticalPath: {
+        ...stats(paths.map((p) => p.end - p.ready)),
+        attemptsWithSample: new Set(paths.map((p) => p.attempt)).size,
+        failures: paths.filter((p) => p.failed).length,
+        toJoin: stats(paths.map((p) => p.joined - p.ready)),
+        lastBranchWait: stats(
+          paths.flatMap((p) =>
+            p.lastStart === null ? [] : [p.lastStart - p.ready],
+          ),
+        ),
+        lastBranchRun: stats(
+          paths.flatMap((p) =>
+            p.lastStart === null ? [] : [p.joined - p.lastStart],
+          ),
+        ),
+        handoff: stats(paths.map((p) => p.finalStart - p.joined)),
+        final: stats(paths.map((p) => p.end - p.finalStart)),
+      },
+      expiries: Object.fromEntries(
+        codes.expired.map((code) => [
+          code,
+          expiries.filter((e) => e.code === code).length,
+        ]),
+      ),
+      openPhases: Object.fromEntries(
+        phases.map((phase) => [
+          phase,
+          rows.reduce(
+            (n, a) =>
+              n +
+              (phase === "workerTurn" ? (a.runningSince?.length ?? 0) : 0) +
+              (a.openPhases ?? []).filter((s) => s.phase === phase).length,
+            0,
+          ),
+        ]),
+      ),
       workerMs: workers.length ? sum(workers) : null,
       durations,
     };

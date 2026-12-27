@@ -16,6 +16,7 @@ import { maintenance, spec } from "./registry.ts";
 import { discoveryAllowed } from "./scope.ts";
 import { assessBenefit } from "./benefit.ts";
 import { publicCopy, type Evidence } from "./tickets.ts";
+import { findingMatch } from "./product-policy.ts";
 
 export type FindingSnapshot = {
   bot: string;
@@ -161,7 +162,7 @@ export function commission(
       finding = String(row.id);
     if (q.paused(project) || !discoveryAllowed(project, "issue")) continue;
     const { item, issue }: Evidence = JSON.parse(String(row.plan));
-    if (!issue || assessBenefit(project, item).state !== "awaiting issue")
+    if (!issue || assessBenefit(project, item).state !== "awaiting issue" || findingMatch(q,project,item))
       continue;
     try {
       const s = observe(project, issue),
@@ -205,6 +206,7 @@ export function commission(
       q.tx(() => {
         if (
           !active() ||
+          findingMatch(q,project,item) ||
           q.paused(project) ||
           !discoveryAllowed(project, task.work)
         )

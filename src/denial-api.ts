@@ -1,3 +1,4 @@
+import { currentAlert } from "./inbox.ts";
 import type { IncomingHttpHeaders } from "node:http";
 import type { Queue } from "./state.ts";
 import { decision, type Context } from "./decision.ts";
@@ -65,7 +66,7 @@ function subject(q: Queue, root: string, context: Context, now: number) {
       stage: v.stage,
       denials: v.denials,
       operations,
-      retired: v.retired,
+      retired: v.ended,
       observation: undefined,
       stop: reconcile
         ? "Reconcile the outstanding write before recording clearance."
@@ -364,6 +365,13 @@ function submit(
             "UPDATE notices SET seen=1 WHERE job=? AND id=(SELECT value FROM controls WHERE name=?)",
           )
           .run(root, "denial-notice:" + root + ":" + supersedes);
+        // Retire the grouped alert only when clearance actually changed the handoff.
+        const current = currentAlert(q, root, live, at);
+        q.db
+          .prepare(
+            "UPDATE inbox_alerts SET current=0 WHERE item=? AND current=1 AND signature IS NOT ?",
+          )
+          .run(root, current ?? null);
         q.event(root, "External clearance checked · " + operation + " · " + id);
       }
     }

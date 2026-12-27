@@ -28,14 +28,17 @@ export function exportRelease(
   folder: string,
   commit: string,
   git: (args: string[], input?: string) => Buffer,
-  pinned?: string | ((name: string) => Buffer),
+  pinned: string | ((name: string) => Buffer),
 ) {
   if (!/^[0-9a-f]{40}$/.test(commit)) throw Error("Invalid release commit");
   // Compare raw objects on both sides, independent of checkout filters and EOLs.
-  const trusted =
-    pinned ??
-    git(["rev-parse", "--verify", "HEAD^{commit}"]).toString("utf8").trim();
-  if (typeof trusted === "string" && !/^[0-9a-f]{40}$/.test(trusted))
+  const trusted = pinned;
+  if (
+    typeof trusted !== "function" &&
+    (typeof trusted !== "string" ||
+      !/^[0-9a-f]{40}$/.test(trusted) ||
+      trusted === commit)
+  )
     throw Error("Invalid release tools revision");
   const readPin =
     typeof trusted === "function"
@@ -63,6 +66,7 @@ export function exportRelease(
             (p) =>
               !p ||
               p.endsWith(".") ||
+              /^(?:\.git|node_modules)$/i.test(p) ||
               /^(?:con|nul|aux|prn|com\d|lpt\d)(?:\.|$)/i.test(p),
           )
       )
@@ -115,5 +119,5 @@ if (import.meta.main)
         maxBuffer: 64 * 1024 * 1024,
         windowsHide: true,
       }),
-    process.argv[4],
+    process.argv[4]!,
   );

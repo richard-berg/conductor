@@ -189,10 +189,12 @@ the configured database read-only. These checks still run under the operator's
 account, so only run reviewed code.
 
 For isolated validation, use a separate clean, independently trusted tools
-worktree and `./deploy.ps1 -ApprovedCommit SHA -ImageId sha256:DIGEST`.
-The operator approves both the exact current main commit and immutable
-image. Keep the candidate commit available in the trusted repository's
-object database. The exporter compares verification inputs with raw Git
+worktree and `./deploy.ps1 -ApprovedCommit SHA -ImageId sha256:DIGEST -StageOnly`.
+Follow the [independent approval and drain procedure](release-continuity.md)
+before staging or selecting an isolated release. The operator approves the
+exact tools revision, current main commit, immutable image, workflow attempt
+and permitted action outside the candidate. Keep the candidate commit
+available in the trusted repository's object database. The exporter compares verification inputs with raw Git
 blobs at the tools commit. Checkout line endings do not affect this check.
 Changed inputs require separate review. The ordinary operator deployment
 path still executes checkout-controlled validation on the host. Routine
@@ -308,7 +310,7 @@ keep dispatch paused and investigate a compatible release. Restoring an old
 queue can lose newer work or duplicate remote effects and requires separate
 operator reconciliation.
 
-Run `node --test test/release-selection.test.ts test/release-check.test.ts`
+Run `node --test test/release-selection.test.ts test/release-check.test.ts test/release-isolation.test.ts test/release-policy.test.ts`
 with PowerShell 7.4+ for the disposable checks. The selection test uses
 local Git repositories, synthetic release files and a private queue. It
 exercises the deployment lock, both main checks, inventory and validation,
@@ -316,12 +318,10 @@ stage-only mode, interruption on either side of pointer replacement and
 operator rollback. It compares job and integration rows and counts simulated
 launcher handoffs. Linux workers without PowerShell skip the selection test.
 
-Remaining work for [#22](https://github.com/richard-berg/conductor/issues/22)
-includes qualification of the isolated path and Windows task handoff,
-real supervisor drain and restart, live running SHA confirmation,
-cross-version state compatibility testing and proof against duplicate
-remote integrations. The fixture covers process interruption. Power loss
-and main movement after the final remote read remain outside its scope.
+See [release continuity](release-continuity.md) for the disposable
+qualification boundaries and remaining operator checks for
+[#22](https://github.com/richard-berg/conductor/issues/22). No test grants
+cutover, integration or release authority.
 
 ### Onboarding a project
 
@@ -747,10 +747,12 @@ continues to generate read-only audits.
   existing PRs and queued jobs in place. Re-enabling resumes pending stages.
   Use `node src/main.ts stop` to pause both delivery and new model turns.
   Neither command revokes an HTTP request already sent.
-- `node src/main.ts inbox` shows unread events. `inbox ack ID` acknowledges
-  through that number and `inbox all` includes recent acknowledged events.
-  The interactive Windows task also submits a silent Notification Center
-  summary. If notifications are disabled the inbox remains available.
+- Open the [private inbox](http://127.0.0.1:43127/inbox) for outstanding
+  work across all projects, including assignments without a PR or board
+  issue. See [inbox search and Windows alerts](inbox.md) for filters,
+  acknowledgement and private policy. **Changed** — `inbox ack ID` marks
+  only that notice read. Use `inbox ack-through ID` for every project
+  through that ID.
 
 An issue builder gets up to three automatic attempts. The initial build
 uses `medium` reasoning, the first correction `xhigh` and the second
@@ -1294,9 +1296,11 @@ engineering assessment. These checks supplement independent verification.
 ### Held issue recovery
 
 Use `node src/main.ts recover-board JOB` to preview a held worker's
-assignment against the current approved board. Inspect the old and new
-requirement digests, edits, blockers and repair count. A completed export
-requires verification, and an owned draft uses its PR repair command.
+assignment against the current approved board. Compare the old and new
+issue titles, bodies, labels and instructions under `scope`. Historical
+plain-text objectives appear in full. Inspect the base change separately,
+along with saved edits, blockers, delivery permission and repair count.
+Keep this untrusted preview private. A completed export requires verification.
 A changed issue alone cannot start a successor.
 
 After authorizing implementation of that scope, run
@@ -1313,6 +1317,43 @@ patch. A new trusted tip must still pass board, file, competition and image
 checks. A partial draft goes only to the isolated writer. It must export the
 entire change and pass normal verification and reviews. The historical
 attempt, budget, restrictions and evidence remain linked.
+
+Changed requirements default to private implementation, verification and
+review. To authorize eligible draft publication and CI as well, preview
+`node src/main.ts recover-board JOB --draft-ci` and repeat with
+`--authorize RECEIPT`. Put `--rebuild` before `--draft-ci` when needed.
+This separate receipt pins the revised requirements, successor and base.
+It cannot override a private assignment or authorize readiness or merge.
+A deferred request cannot grant draft publication. Earlier receipt formats
+require a fresh preview.
+
+For a held, owned board draft with changed requirements, run
+`node src/main.ts recover-board JOB --revise-draft`. Check the existing PR,
+head, tree, sealed patch, old and new scope, remaining ordinary repair
+budget and independent findings. Only when authorized to update that draft
+and run CI, use `node src/main.ts recover-board JOB --revise-draft --draft-ci RECEIPT`.
+The request reserves the existing delivery. It starts no parallel writer.
+On a stale base, Conductor first verifies the unchanged patch against the
+pinned main and confirms synchronization on the same PR. The subsequent
+repair uses fresh issue scope and retains prior findings. Synchronization
+spends no repair attempt. The writer spends one ordinary correction and
+requires fresh verification and independent review. Human readiness and
+merge gates remain. A conflict, changed evidence, new tip or uncertain
+write requires inspection. Leave the branch and original evidence intact.
+
+If main moves before reconciliation or repair starts and the original
+recorded draft is still held unchanged, repeat the `--revise-draft` preview
+on that job. Inspect the new tip and scope before authorizing its fresh
+receipt. The new reservation replaces the failed request atomically.
+The previous receipt cannot restart work. If main moves again after a
+confirmed synchronization, preview the current held replay job with
+`--revise-draft` and inspect the new base before authorizing a fresh receipt.
+Conductor checks the recorded revisions, replay ancestry, original findings
+and predecessor permission again. The original grant stays on its owner.
+Only the subsequent repair consumes an ordinary correction. Repeating a
+pending receipt identifies the current job. A held or retired request
+reports a failure. An unconfirmed write or a replay without a matching
+recorded revision still requires investigation.
 
 ### Recovery across releases
 

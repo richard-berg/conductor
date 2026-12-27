@@ -1,3 +1,4 @@
+import { fingerprint as hash } from "./product-policy.ts";
 import { recordOutcome, reference } from "./outcomes.ts";
 import { objectiveSnapshot } from "./outcome-replay.ts";
 import { denialNotice } from "./denials.ts";
@@ -22,6 +23,7 @@ type Observation = Request & { topic: Topic; reason: Outcome["reason"] };
 type Answer = Request & {
   previous: string;
   outcome: "resolved" | "reopened";
+  resolution?: Entry["resolution"];
   classification?: "avoidable" | "necessary";
 };
 type Attestation = {
@@ -41,17 +43,9 @@ function valid(value: unknown, max: number) {
   return typeof value === "string" && !!value.trim() && value.length <= max;
 }
 
-// The trusted observation port stays separate from operator input.
-// Historical outcome evidence has its own recorder and no decision context.
-export function decisionRecorder(
-  q: Queue,
-  controlToken: string,
-  context: () => Context,
-  clock = Date.now,
-) {
-  if (!/^[a-f0-9]{48}$/.test(controlToken))
-    throw Error("Missing supervisor credential");
-
+// Supervisor-side producer. Keep the trusted observation port separate from
+// operator input. Worker reports can only open questions.
+function producer(q: Queue, context: () => Context, clock = Date.now) {
   function append(request: Observation | Answer, actor: Outcome["actor"]) {
     if (
       typeof request.id !== "string" ||
@@ -61,7 +55,7 @@ export function decisionRecorder(
     )
       throw Error("Invalid decision request");
     const fingerprint = digest(JSON.stringify([actor, request]));
-    return q.tx(() => {
+    const write = () => {
       q.db.exec(`CREATE TABLE IF NOT EXISTS decision_events_v1(
         project TEXT NOT NULL, root TEXT NOT NULL, sequence INTEGER NOT NULL,
         id TEXT UNIQUE NOT NULL, fingerprint TEXT NOT NULL, record TEXT NOT NULL,
@@ -100,22 +94,36 @@ export function decisionRecorder(
           (request.reason === "merge-denied" && !target.pr)
         )
           throw Error("Invalid decision observation");
-        topic = { key, behavior, audience, assumptions };
+        const { requirement } = request.topic;
+        if (requirement !== undefined && !valid(requirement, 1000))
+          throw Error("Invalid requirement");
+        topic = {
+          key,
+          behavior,
+          audience,
+          assumptions,
+          ...(requirement ? { requirement } : {}),
+        };
         reason = request.reason;
         outcome = "opened";
         supersedes = null;
       } else if (actor === "operator" && "previous" in request) {
-        const prior = history.find((r) => r.event.id === request.previous);
-        if (!prior || !["resolved", "reopened"].includes(request.outcome))
+        const previousEntry = history.find(
+          (r) => r.event.id === request.previous,
+        );
+        if (
+          !previousEntry ||
+          !["resolved", "reopened"].includes(request.outcome)
+        )
           throw Error("Unknown decision");
         if (
           request.classification !== undefined &&
           (request.outcome !== "resolved" ||
-            prior.event.reason !== "product-question" ||
+            previousEntry.event.reason !== "product-question" ||
             !["avoidable", "necessary"].includes(request.classification))
         )
           throw Error("Invalid escalation classification");
-        topic = prior.topic;
+        topic = previousEntry.topic;
         reason = "product-question";
         outcome = request.outcome;
         supersedes = request.previous;
@@ -138,7 +146,18 @@ export function decisionRecorder(
         occurred: recorded,
         recorded,
       };
-      const entry = {
+      const requirementText = topic.requirement;
+      const binding =
+        requirementText &&
+        view.requirementBindings.find((r) => r.key === hash(requirementText))
+          ?.binding;
+      if (requirementText && !binding && outcome === "opened")
+        throw Error("Requirement is no longer present");
+      const entry: Entry = {
+        ...(binding ? { binding } : {}),
+        ...("resolution" in request && request.resolution
+          ? { resolution: request.resolution }
+          : {}),
         event,
         topic,
         source: request.source,
@@ -196,14 +215,30 @@ export function decisionRecorder(
           recorded,
         );
       return event;
-    });
+    };
+    return q.db.isTransaction ? write() : q.tx(write);
   }
   return {
     observe: (request: Observation) => append(request, "supervisor"),
+    answer: (request: Answer) => append(request, "operator"),
+  };
+}
+
+export function decisionRecorder(
+  q: Queue,
+  controlToken: string,
+  context: () => Context,
+  clock = Date.now,
+) {
+  if (!/^[a-f0-9]{48}$/.test(controlToken))
+    throw Error("Missing supervisor credential");
+  const log = producer(q, context, clock);
+  return {
+    observe: log.observe,
     attest: outcomeRecorder(q, controlToken, clock).attest,
     answer(token: string, request: Answer) {
       if (token !== controlToken) throw Error("Unauthenticated decision");
-      return append(request, "operator");
+      return log.answer(request);
     },
   };
 }
@@ -366,4 +401,11 @@ export function outcomeRecorder(
       });
     },
   };
+}
+export function observeDecision(
+  q: Queue,
+  context: Context,
+  request: Observation,
+) {
+  return producer(q, () => context).observe(request);
 }

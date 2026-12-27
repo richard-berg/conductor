@@ -59,6 +59,7 @@ export function resumeBoard(
   if (
     prior.id !== id ||
     prior.create ||
+    q.maintenanceHold(prior) ||
     q.paused(prior.project) ||
     recoveryRestrictions(q.db, prior.project, id, id).length
   )
@@ -90,6 +91,7 @@ export function resumeBoard(
       !active() ||
       q.paused(next.project) ||
       !current ||
+      q.maintenanceHold(prior) ||
       recoveryRestrictions(q.db, prior.project, id, id).length ||
       current.task !== row.task ||
       current.reason !== row.reason ||

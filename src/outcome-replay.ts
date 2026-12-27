@@ -124,6 +124,7 @@ function summarize(
   const attempts = new Map<string, Attempt>();
   const jobs = new Map<string, Event>();
   const deliveries = new Map<string, Event>();
+  const contention = new Map<string, Event>();
   const pending = new Map<string, { cause: Cause; e: Event }>();
   const waits: {
     cause: Cause;
@@ -157,8 +158,19 @@ function summarize(
   const questions = new Set<string>();
   const gates = new Map<string, string>();
   const latest = new Map<string, string>();
-  const readyForReview = new Map<string, number>();
-  const lastSpecialist = new Map<string, number>();
+  type ReviewPath = NonNullable<Attempt["reviewPaths"]>[number];
+  const reviews = new Map<
+    string,
+    {
+      ready: number;
+      joins: Map<string, Omit<ReviewPath, "end" | "failed">>;
+    }
+  >();
+  const panels = new Map<
+    string,
+    Map<string, { start: number; end: number } | null>
+  >();
+
   const candidates = new Map<string, string>();
   const counts = emptyCounts();
   let state = "source",
@@ -287,8 +299,17 @@ function summarize(
       }
       continue;
     }
+    // A final review can use only the panel evidence present at its start.
+    // Even a completed rerun cannot restore an invalidated join.
+    const review = reviews.get(id);
+    if (e.role === "specialist" && (e.kind === "admission" || e.kind === "job"))
+      review?.joins.clear();
     if (e.kind === "admission") {
       jobs.set(e.job, e);
+      if (e.role === "specialist") {
+        if (!panels.has(id)) panels.set(id, new Map());
+        panels.get(id)!.set(e.job, null);
+      }
       if (e.role !== "build") continue;
       if (e.code === "legacy") counts.unknown++;
       latest.set(assignment, id);
@@ -399,6 +420,33 @@ function summarize(
         candidates.set(id, e.candidate);
       }
       if (e.code === "superseded" && period) counts.superseded++;
+    } else if (e.kind === "expired") {
+      if (!a || e.started === null) counts.unknown++;
+      else
+        (a.expiries ??= []).push({
+          code: e.code as (typeof codes.expired)[number],
+          at,
+        });
+    } else if (e.kind === "contention") {
+      const delivery = deliveries.get(assignment);
+      if (
+        !delivery ||
+        !a ||
+        !["ci", "publish"].includes(delivery.code) ||
+        delivery.job !== e.job ||
+        delivery.attempt !== e.attempt ||
+        delivery.link !== e.link ||
+        delivery.candidate !== e.candidate ||
+        delivery.pr !== e.pr
+      ) {
+        counts.unknown++;
+        continue;
+      }
+      const prior = contention.get(assignment)?.code ?? "clear";
+      if (prior !== e.code) {
+        deliveryWait(delivery, e);
+        contention.set(assignment, e);
+      }
     } else if (e.kind === "passed" || e.kind === "failed") {
       if (e.started === null) {
         counts.unknown++;
@@ -417,14 +465,15 @@ function summarize(
         prev.kind === "admission" || ["queued", "waiting"].includes(prev.code);
       if (queued && !["queued", "waiting"].includes(e.code)) {
         wait("queue", e.job, prev, at);
-        if (e.code === "running") span(e, "queue", prev.occurred);
+        if (e.code === "running" || e.code === "verifying")
+          span(e, "queue", prev.occurred);
       }
       if (prev.code === "running") {
         span(
           e,
           "workerTurn",
           prev.occurred,
-          e.code === "held" || e.code === "queued",
+          ["held", "queued", "waiting", "closed"].includes(e.code),
         );
         if (e.code === "queued" && period) counts.retries++;
       }
@@ -435,12 +484,13 @@ function summarize(
         ) {
           if (period && e.code === "running") counts.attempts++;
           a.finished = null;
+          reviews.delete(id);
         }
         if (e.code === "verifying") close("engineering:" + id, at);
         if (prev.code === "verifying") {
           span(e, "verification", prev.occurred, e.code !== "review");
           if (e.code === "review") {
-            readyForReview.set(id, at);
+            reviews.set(id, { ready: at, joins: new Map() });
             finishRecovery(e, true);
           }
         }
@@ -451,10 +501,42 @@ function summarize(
           a.finished = at;
         a.outcome = e.code;
       } else {
-        if (e.code === "running") {
-          const ready = lastSpecialist.get(id) ?? readyForReview.get(id);
-          if (e.role === "final" && ready !== undefined)
-            span(e, "reviewHandoff", ready);
+        if (e.role === "specialist" && e.code !== "complete")
+          panels.get(id)?.set(e.job, null);
+        if (e.role === "final" && e.code === "running") {
+          review?.joins.delete(e.job);
+          const ready = review?.ready;
+          const branches = [...(panels.get(id)?.values() ?? [])];
+          if (
+            ready !== undefined &&
+            ready <= at &&
+            branches.every(
+              (b) =>
+                b !== null &&
+                b.start >= ready &&
+                b.end >= b.start &&
+                b.end <= at,
+            )
+          ) {
+            const last = branches.reduce<{ start: number; end: number } | null>(
+              (latest, b) =>
+                b &&
+                (!latest ||
+                  b.end > latest.end ||
+                  (b.end === latest.end && b.start < latest.start))
+                  ? b
+                  : latest,
+              null,
+            );
+            const joined = last?.end ?? ready;
+            span(e, "reviewHandoff", joined);
+            review?.joins.set(e.job, {
+              ready,
+              joined,
+              lastStart: last?.start ?? null,
+              finalStart: at,
+            });
+          }
         }
         if (
           (prev.code === "running" && e.code !== "verifying") ||
@@ -467,10 +549,28 @@ function summarize(
               e,
               e.role === "specialist" ? "specialist" : "final",
               start,
-              e.code === "held",
+              ["held", "queued", "waiting", "closed"].includes(e.code),
             );
-          if (e.role === "specialist" && e.code === "complete")
-            lastSpecialist.set(id, at);
+          if (
+            e.role === "specialist" &&
+            e.code === "complete" &&
+            start !== null
+          )
+            panels.get(id)?.set(e.job, { start, end: at });
+          if (e.role === "final") {
+            const path = review?.joins.get(e.job);
+            if (
+              path &&
+              start === path.finalStart &&
+              ["ready", "held"].includes(e.code)
+            )
+              (a.reviewPaths ??= []).push({
+                ...path,
+                end: at,
+                failed: e.code === "held",
+              });
+            review?.joins.delete(e.job);
+          }
         }
       }
       if (!queued || !["waiting", "queued"].includes(e.code))
@@ -493,6 +593,7 @@ function summarize(
       }
       const previous = deliveries.get(assignment);
       if (previous) deliveryWait(previous, e);
+      contention.delete(assignment);
       deliveries.set(assignment, e);
       if (e.code === "merged" && e.pr) {
         if (period) {
@@ -560,38 +661,73 @@ function summarize(
   }
 
   function deliveryWait(prev: Event, next?: Event) {
-    const cause = (
-      {
-        ci: "ci",
-        merging: "integration",
-        refresh: "integration",
-        replaying: "integration",
-        repair: "repair",
-        repairing: "repair",
-        "image-wait": "dependency",
-      } as Record<string, Cause>
-    )[prev.code];
+    const observation = contention.get(prev.assignment!);
+    const start = observation ?? prev;
+    const cause =
+      observation?.code === "serialization"
+        ? "integration"
+        : observation?.code === "dependency"
+          ? "dependency"
+          : (
+              {
+                ci: "ci",
+                merging: "integration",
+                refresh: "integration",
+                replaying: "integration",
+                repair: "repair",
+                repairing: "repair",
+                "image-wait": "dependency",
+              } as Record<string, Cause>
+            )[prev.code];
     if (!cause) return;
-    wait(cause, prev.id, prev, next?.occurred ?? null);
-    if (next && (cause === "ci" || cause === "integration"))
+    wait(cause, start.id, start, next?.occurred ?? null);
+    if (cause !== "ci" && cause !== "integration" && cause !== "dependency")
+      return;
+    const phase =
+      observation?.code === "serialization" ? "serialization" : cause;
+    if (next) {
       span(
         { ...next, attempt: prev.attempt },
-        cause,
-        prev.occurred,
+        phase,
+        start.occurred,
         next.code === "held",
       );
+    } else {
+      const a = attempts.get(prev.attempt!);
+      if (a && start.occurred >= a.admitted)
+        (a.openPhases ??= []).push({ phase, start: start.occurred });
+    }
   }
   for (const p of deliveries.values()) deliveryWait(p);
   for (const p of jobs.values()) {
-    if (p.kind === "admission" || ["queued", "waiting"].includes(p.code))
+    if (p.kind === "admission" || ["queued", "waiting"].includes(p.code)) {
       wait("queue", p.job, p, null);
-    else if (p.kind === "job" && p.code === "running") {
+      const a = attempts.get(p.attempt!);
+      if (a && p.occurred >= a.admitted)
+        (a.openPhases ??= []).push({ phase: "queue", start: p.occurred });
+    } else if (p.kind === "job" && p.code === "verifying") {
+      const a = attempts.get(p.attempt!);
+      if (a && p.occurred >= a.admitted) {
+        if (p.role === "build")
+          (a.openPhases ??= []).push({
+            phase: "verification",
+            start: p.occurred,
+          });
+        else if (p.started !== null && p.started >= a.admitted)
+          (a.openPhases ??= []).push({
+            phase: p.role === "specialist" ? "specialist" : "final",
+            start: p.started,
+          });
+      }
+    } else if (p.kind === "job" && p.code === "running") {
       const attempt = attempts.get(p.attempt!);
       if (!attempt || p.occurred < attempt.admitted) {
         counts.unknown++;
         continue;
       }
       (attempt.runningSince ??= []).push(p.occurred);
+      if (p.role === "specialist" || p.role === "final")
+        (attempt.openPhases ??= []).push({ phase: p.role, start: p.occurred });
     }
   }
   for (const [key, p] of pending) wait(p.cause, key, p.e, null);
@@ -722,7 +858,7 @@ function period(streams: Event[][], w: Window) {
     if (
       r.waits.length ||
       events.some((e) => e.occurred >= w.from) ||
-      r.attempts.some((a) => a.runningSince?.length)
+      r.attempts.some((a) => a.runningSince?.length || a.openPhases?.length)
     )
       rows.push(r);
   }
@@ -733,6 +869,8 @@ function period(streams: Event[][], w: Window) {
         a.finished === null ||
         a.finished >= w.from ||
         a.runningSince?.length ||
+        a.openPhases?.length ||
+        a.expiries?.some((e) => e.at >= w.from) ||
         a.samples.some((s) => s.end >= w.from),
     );
   const buckets = pipeline(attempts, w);
