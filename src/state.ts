@@ -912,7 +912,7 @@ export class Queue {
     check: (t: Task) => Promise<void>,
     onPass?: (t: Task) => void,
     register?: () => void,
-    request?: { reserved(): void; settle(passed: boolean): void },
+    request?: { owns?(): boolean; reserved(): void; settle(passed: boolean): void },
   ) {
     const t = this.tx(() => {
       register?.();
@@ -947,24 +947,36 @@ export class Queue {
       request?.reserved();
       return t;
     });
-    const pulse = () =>
+    const pulse = () => {
+      if (!this.db.isOpen || (request?.owns && !request.owns())) return;
       this.db
-        .prepare("INSERT OR REPLACE INTO pulses VALUES(?,?,?,?)")
-        .run(id, Date.now(), "reverification", process.pid);
+        .prepare("INSERT OR REPLACE INTO pulses SELECT ?,?,?,? WHERE EXISTS (SELECT 1 FROM jobs WHERE id=? AND status='verifying' AND task=?)")
+        .run(id, Date.now(), "reverification", process.pid, id, JSON.stringify(t));
+    };
     pulse();
-    const timer = setInterval(pulse, 15000);
+    const timer = setInterval(() => {
+      try {
+        pulse();
+      } catch {
+        // A busy queue can miss a beat. Completion still requires ownership.
+      }
+    }, 15000);
     let passed = false;
     try {
       await check(t);
       passed = true;
     } finally {
       clearInterval(timer);
-      this.db.prepare("DELETE FROM pulses WHERE id=?").run(id);
+      if (request?.owns && !request.owns())
+        throw Error("Lost verification supervisor");
       let reason = passed
         ? "Saved commit verified"
         : "Saved commit verification failed";
       const finish = () => {
+        if (request?.owns && !request.owns())
+          throw Error("Lost verification supervisor");
         request?.settle(passed);
+        this.db.prepare("DELETE FROM pulses WHERE id=? AND pid=?").run(id, process.pid);
         const result = this.db
           .prepare(
             "UPDATE jobs SET status=?,reason=?,ended=? WHERE id=? AND status='verifying' AND task=?",

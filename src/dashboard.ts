@@ -15,6 +15,7 @@ import { inboxReader } from "./inbox.ts";
 import type { Context } from "./decision.ts";
 import {
   Refused,
+  installedReverifyRequests,
   reverifyRequests,
   type ReverifyHost,
 } from "./reverify-request.ts";
@@ -393,13 +394,13 @@ export function snapshot(
 }
 export function dashboard(
   q: Queue,
-  port = 43127,
+  port: number | undefined = undefined,
   selected: () => string | undefined = existsSync(join(root, "release.json"))
     ? selectedRelease
     : () => "development",
   simulation?: ReverifyHost,
 ) {
-  // No installed write protocol while legacy clients still own live queues.
+  // A caller-supplied host is only for disposable source simulations.
   if (simulation && (port !== 0 || existsSync(join(root, "release.json"))))
     throw Error("Reverification requires an isolated supervisor");
   const context = () => {
@@ -409,7 +410,6 @@ export function dashboard(
       throw new Refused("Supervisor release unavailable.");
     return view;
   };
-  const controlRelease = simulation ? () => context()?.release : selected;
   const requests =
     simulation &&
     reverifyRequests(q, {
@@ -418,6 +418,26 @@ export function dashboard(
       verify: (task, patch) => simulation.verify(task, patch),
       context,
     });
+  return serve(q, selected, requests, port);
+}
+
+export function supervisorDashboard(
+  q: Queue,
+  selected: () => string | undefined,
+  draining: () => boolean,
+) {
+  const requests = installedReverifyRequests(q, selected, draining);
+  return { server: serve(q, selected, requests), drain: requests.drain };
+}
+
+function serve(
+  q: Queue,
+  selected: () => string | undefined,
+  requests?: ReturnType<typeof reverifyRequests>,
+  port = 43127,
+) {
+  const context = () => requests?.context();
+  const controlRelease = requests ? () => context()?.release : selected;
   const activity = activityReader(q, join(data, "runs"));
   const readInbox = inboxReader(q);
   const nonce = randomBytes(24).toString("hex");
@@ -476,7 +496,7 @@ export function dashboard(
           req.url === "/projects" ||
           req.url === "/inbox" ||
           req.url === "/activity" ||
-          (requests && req.url === "/reverify"))
+          (requests && !readOnly && req.url === "/reverify"))
       ) {
         res.setHeader("Content-Type", "text/html; charset=utf-8");
         res.end(
@@ -523,10 +543,10 @@ export function dashboard(
                     q,
                     Date.now(),
                     Number(state[1] ?? 1440),
-                    context(),
+                    readOnly ? undefined : context(),
                     readOnly,
                   ),
-                  reverifyProtocol: requests ? 1 : undefined,
+                  reverifyProtocol: requests && !readOnly ? 1 : undefined,
                 }
               : {
                   ...activity(),
@@ -569,7 +589,11 @@ export function dashboard(
         /^\/api\/v1\/requests\/([a-f0-9]{64}|[a-f0-9-]{36})$/.exec(
           req.url ?? "",
         );
-      if (requests && (reverify || request)) {
+      if (
+        requests &&
+        (reverify || request) &&
+        (!readOnly || (req.method === "GET" && request))
+      ) {
         if (
           (req.method !== "GET" &&
             req.headers.origin !== "http://" + address) ||

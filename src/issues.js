@@ -79,6 +79,8 @@ function projectIssues(nonce, repaint, reload) {
       r.action,
       r.category,
       r.detail,
+      r.reverify?.id,
+      r.reverify?.commit,
       r.outside,
       ...r.evidence.map((e) => e.id),
       ...r.blocked,
@@ -127,10 +129,17 @@ function projectIssues(nonce, repaint, reload) {
       r.outside ? " · " + r.outside + " · Outside intake" : "",
     );
     if (r.detail) box.append(el("p", r.detail, "guidance"));
-    if (reverify && r.status === "held" && !r.pr && !r.matchingPr) {
-      const inspect = el("a", "Inspect saved commit");
+    const receipt = r.reverify;
+    if (reverify && receipt) {
+      const result = el("a", "Reverify · " + receipt.state);
+      result.href = "/reverify#" + receipt.id;
+      line(result, " · ", el("code", receipt.commit), " · " + receipt.next);
+    }
+    if (reverify && r.status === "held" && !r.pr && !r.matchingPr &&
+      !["recorded", "running", "reconciling"].includes(receipt?.state)) {
+      const inspect = el("a", "Inspect saved commit for Reverify");
       inspect.href = "/reverify#" + r.project + "/issues/" + r.issue;
-      line(inspect);
+      line(inspect, " · No verification scheduled");
     }
     if (r.evidence.length) {
       const list = el("ul", null, "evidence");
@@ -281,6 +290,8 @@ function projectIssues(nonce, repaint, reload) {
     );
     if (r.blocked.length)
       why.append(" ", ...r.blocked.map((id) => jump(id, r)));
+    if (reverify && r.reverify)
+      why.append(el("small", "Reverify · " + r.reverify.state));
     action.append(
       el("small", r.category || "Next action", r.category.toLowerCase()),
       r.action,
