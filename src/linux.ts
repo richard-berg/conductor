@@ -4,6 +4,7 @@ import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
 import { mkdirSync, lstatSync, readFileSync, writeFileSync } from "node:fs";
 import { env, run, root } from "./host.ts";
+import { checkMigrationExport } from "./migrations.ts";
 import { checkTask, creates, newTestFile, type Task } from "./policy.ts";
 
 // Docker Desktop may still be starting when the login trigger fires.
@@ -181,8 +182,18 @@ export function exportWorker(
   const edits = files.map((file) => {
     const dest = sourceDestination(cwd, file, creates(task, file));
     const bytes = readFileSync(join(folder, file));
-    return { dest, bytes, create: creates(task, file) };
+    return { file, dest, bytes, create: creates(task, file) };
   });
+  // Conflict repairs export only the unresolved files. Clean replayed
+  // files are already on the host and form part of the same change.
+  checkMigrationExport(
+    task,
+    task.paths,
+    (path) =>
+      edits.find((edit) => edit.file === path)?.bytes ??
+      readFileSync(sourceDestination(cwd, path, false)),
+    cwd,
+  );
   for (const { dest, bytes, create } of edits)
     writeFileSync(dest, bytes, { flag: create ? "wx" : "w" });
 }

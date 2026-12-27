@@ -1,3 +1,4 @@
+import { requireClear, guardedWrites } from "./denials.ts";
 import { execFileSync } from "node:child_process";
 import { mkdirSync } from "node:fs";
 import { replayPatch } from "./replay.ts";
@@ -189,6 +190,7 @@ export function openHeld(
   const dest = { ...target(q, t, f), copy };
   api.prepareWrite?.();
   q.tx(() => {
+    requireClear(q, f.project, f.root, "publishDraft");
     save(q, "publication:" + f.root, JSON.stringify(copy));
     q.db
       .prepare("INSERT INTO controls VALUES(?,?)")
@@ -196,7 +198,11 @@ export function openHeld(
     stage(q, f, "publishing");
   });
   try {
-    const result = publish(dest, change, api);
+    const result = publish(
+      dest,
+      change,
+      guardedWrites(q, f, "publishDraft", api),
+    );
     const now = { ...f, ...result, stage: "publishing" };
     q.tx(() => {
       q.db

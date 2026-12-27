@@ -44,7 +44,7 @@ export function holdDeclinedCommand(
           )
           .run(Date.now(), t.id);
       } else if (t.planning && t.id.startsWith("scope-")) {
-        return finishExtension(q, t, "");
+        finishExtension(q, t, "", false);
       }
       q.notice(t.id, reason);
     },
