@@ -1,3 +1,4 @@
+import { jobLimit } from "./risk.ts";
 import { configuredRoute } from "./native-queue.ts";
 import { entry as integrationEntry } from "./integration.ts";
 import { results as retestResults } from "./retest.ts";
@@ -22,7 +23,7 @@ import {
   previewReplacement,
   replaceBoard,
   requestReplacement,
-  pendingReplacement,
+  discoverReplacements,
   seedReplacement,
 } from "./replacement.ts";
 import { recoverBoardPreflight, resumeBoard } from "./board-recovery.ts";
@@ -1029,7 +1030,7 @@ async function main() {
     if (command === "cycle") advance(db, active, start + 3 * 60000);
     const enabled = () =>
       !stopped() && existsSync(intakeFlag) && Date.now() - start < 5 * 60000;
-    pendingReplacement(db, () => enabled() && active());
+    discoverReplacements(db, () => enabled() && active());
     recoverBoardPreflight(db, () => enabled() && active());
     recoverTargets(db, () => enabled() && active());
     if (enabled()) intake(db, enabled);
@@ -1060,7 +1061,7 @@ async function main() {
       }
     }
     if (command === "discover") return;
-    const value = await tick(4, start);
+    const value = await tick(jobLimit, start);
     db.event("cycle", value);
     // Publish a newly reviewed change promptly. Poll CI once per cycle.
     advance(db, active, start + 65 * 60000, true);

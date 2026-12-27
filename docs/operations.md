@@ -112,7 +112,7 @@ or **Window + live** also keep outstanding work visible.
 [Token activity](http://127.0.0.1:43127/activity) shows subscription
 headroom and token usage. The provider sets each subscription's quota periods.
 Select a bar in the token chart to inspect the runs
-in that interval. A run is a Conductor job, one model in a Claude Code
+in that interval. A run is a Conductor job, one model in a local Codex, Claude Code
 or Pi session, or an unmatched OpenRouter request. Usage is raw token volume, including cached
 input.
 
@@ -124,6 +124,14 @@ input.
   Docker reader uses the locally pinned Node 24 image with networking off
   and read-only mounts of the session subdirectories. Failed checks retain
   the last readings and display a warning. The global stop pauses collection.
+- The same scan reads Codex TUI and desktop rollouts under
+  `~/.codex/sessions` and `~/.codex/archived_sessions` on Windows. Filter
+  by harness to separate these from Conductor jobs. The label follows the
+  recorded client, which may stay the same when another client resumes a
+  thread. Repeated cumulative readings count once. Conductor uses
+  `codex exec` with separate profiles, so local imports exclude exec sessions.
+  Regular ChatGPT chats without local Codex counters and activity on other
+  devices are outside this feed. Subscription readings remain separate.
 - Only usage metadata and hashed identifiers are kept in
   `data/session-usage.json`. Unknown Windows projects are grouped under
   Other local. Pi's OpenRouter provider and DeepSeek model describe the same
@@ -978,7 +986,7 @@ determine the approval signal. Operator, external, blocked and review holds
 take precedence. Issue content is untrusted input. Neither titles nor
 Markdown formatting select files or grant host permissions.
 
-Conductor admits one outstanding board build per project. It rechecks
+Conductor admits distinct approved board issues on the same base in parallel. Each has a private worktree and can overlap files with other board assignments. Integration still checks for conflicts. It rechecks
 the issue, its approval, the protected base and competing PRs throughout
 development and delivery. It recognizes existing assignments and holds,
 including older operator handoffs. Reassess those before starting new work.
@@ -1016,9 +1024,11 @@ fixture attributes leave the install fingerprint intact. An altered tag,
 recipe or dependency package requires investigation. Dispatch never builds
 or pulls images.
 
-The four concurrent model slots can run any combination of builds, audits
-and reviews. The seven combined execution and verification slots, project
-build limits, dependency checks, file conflicts and profile pins still apply.
+The fleet admits up to 20 jobs across model sessions, verification and
+replay. Distinct board issues can fill the available slots. A profile may
+serve concurrent sessions. Each claim checks the current account identity,
+quota and job pins. Overlapping turns keep separate reservations and omit
+per-job usage deltas when a provider reading covers multiple sessions.
 Approved requests take the first compatible slot. Blocked requests leave
 capacity available for independent work.
 
@@ -1161,7 +1171,11 @@ If a remote read fails or board recovery is disabled, the batch records a skip a
 
 An older failed verification may have left a held draft with no current digest. The recovery preview identifies an unverified replay only if the failed patch exactly matches the sealed predecessor, its assignment derives from that build, and the recorded PR revision matches the predecessor tree. Inspect the original failure first.
 
-For an authorized offline check, run `node src/main.ts check-replay JOB PR_HEAD PATCH_SHA256 MAIN_SHA`. Use the preview's job, delivery head, replayDigest and remote tip. The host checks the current draft, scope, policy, inputs and image, and tests the same bytes in fresh isolation. It records a private diagnostic and preserves the original hold, repair count and refresh window. A repeat returns the prior pass or requests inspection after a failed or interrupted run. Check the diagnostic job's tests.log before deciding whether to request a separate review. No PR update or delivery approval is included.
+For an authorized offline check, run `node src/main.ts check-replay JOB PR_HEAD PATCH_SHA256 MAIN_SHA`. Use the preview's job, delivery head, replayDigest and remote tip. The host checks the current draft, scope, policy, inputs and image, and tests the same bytes in fresh isolation. It records a private diagnostic and preserves the original hold, findings, repair count and refresh window.
+
+If an unrelated dependency update changed the installation fingerprint, a manual or board issue draft can use a reviewed image for the current fingerprint. The check pins the worker and any database engine by immutable ID. Verify the image approval and prerequisites before retrying a blocked preflight. Changes to scoped files, registered guidance, workflows or protected configuration still stop the check. Legacy regression runs require unchanged installation inputs.
+
+A repeat returns the prior pass only if its recorded inputs still match the current checks. Inspect the diagnostic job's `tests.log` if the inputs changed, the earlier result lacks an input record or the run failed or was interrupted. The command grants no PR update or delivery approval. Review remains a separate decision.
 
 ### Project pause and resume receipts
 

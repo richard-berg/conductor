@@ -477,8 +477,17 @@ export async function verify(
 ) {
   checkTask(t);
   if (images) {
-    if (!expectedPatch || warm || t.regression || t.work !== "issue")
-      throw Error("Expected a saved board candidate");
+    // A historical manual draft can also use immutable images for an
+    // exact-patch diagnostic. It has no board dispatch or review authority.
+    const diagnostic =
+      t.manual && t.generation && /^diagnostic-[a-f0-9]{32}$/.test(t.id);
+    if (
+      !expectedPatch ||
+      warm ||
+      t.regression ||
+      (t.work !== "issue" && !diagnostic)
+    )
+      throw Error("Expected a saved board candidate or draft diagnostic");
     checkGuestImages(t, images);
   }
   const cwd = work(t.id);
@@ -723,6 +732,34 @@ async function verifyTypeScriptRegression(
   if (status !== 1 || !regressionEvidence(t.project, log, paths))
     throw Error("Missing regression. See before.log");
 }
+// One guest process for the whole suite's candidate. Approved paths contain
+// no escapes, so compare the complete ordered GNU sha256sum binary records.
+export function assertCandidateBytes(
+  id: string,
+  cwd: string,
+  paths: string[],
+  execute = run,
+) {
+  if (!paths.length) throw Error("No edits to verify");
+  const expected = paths.map((file) => {
+    const hash = createHash("sha256")
+      .update(readFileSync(join(cwd, file)))
+      .digest("hex");
+    return hash + " *" + file;
+  });
+  const actual = execute("docker", [
+    "exec",
+    "-w",
+    "/source",
+    id,
+    "sha256sum",
+    "--binary",
+    "--",
+    ...paths,
+  ]);
+  if (actual !== expected.join("\n"))
+    throw Error("Verification changed candidate bytes");
+}
 function runSuite(t: Task, images?: GuestImages) {
   const paths = assertScope(t);
   return inWorker(
@@ -756,23 +793,7 @@ function runSuite(t: Task, images?: GuestImages) {
       )
         result.log += "\n" + receipt(spec(t.project)) + "\n";
       // Reject suites that rewrite the candidate.
-      if (!result.status)
-        for (const file of paths) {
-          const expected = createHash("sha256")
-            .update(readFileSync(join(work(t.id), file)))
-            .digest("hex");
-          const actual = run("docker", [
-            "exec",
-            "-w",
-            "/source",
-            id,
-            "sha256sum",
-            "--",
-            file,
-          ]);
-          if (actual.split(" ")[0] !== expected)
-            throw Error("Verification changed candidate bytes");
-        }
+      if (!result.status) assertCandidateBytes(id, work(t.id), paths);
       return result;
     },
     paths,

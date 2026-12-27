@@ -22,9 +22,16 @@ import { refreshed } from "./reconcile.ts";
 import {
   trustedTip,
   compatibleBase,
+  treeAt,
+  fingerprint,
   prepare,
+  checkSavedImage,
   assertBoardCurrent,
 } from "./intake.ts";
+import { checkGuestImages, type GuestImages } from "./linux.ts";
+import { spec } from "./registry.ts";
+import { recoveryRestrictions } from "./recovery-restrictions.ts";
+import { checkIntent } from "./inflight.ts";
 import { checkout, verify, work, reports, assertCurrent } from "./projects.ts";
 import { snapshots } from "./candidates.ts";
 import { discoveryAllowed } from "./scope.ts";
@@ -43,9 +50,10 @@ function source(db: DatabaseSync, t: Task) {
  JOIN revisions v ON v.root=d.root AND v.job=p.id AND v.pr=d.pr AND v.head=d.head AND v.tree=d.tree
  WHERE j.id=? AND j.status='held' AND d.stage='held' AND d.digest IS NULL
  AND j.reason IN ('Saved patch verification failed','Saved commit verification failed')
- AND v.base=json_extract(p.task,'$.base')`,
+ AND v.base=json_extract(p.task,'$.base')
+ AND p.id=json_extract(p.task,'$.id') AND j.project=?`,
     )
-    .get(t.id);
+    .get(t.id, t.project);
   if (!row) throw Error("Expected a failed replay of a recorded draft");
   const prior: Task = JSON.parse(String(row.task));
   if (JSON.stringify(refreshed(prior, t.base, true)) !== JSON.stringify(t))
@@ -73,9 +81,61 @@ export function replayBytes(db: DatabaseSync, t: Task, load = read) {
   return { ...pin, bytes };
 }
 
+// Only a fresh offline diagnostic can replace the install fingerprint. Keep
+// compatibleBase's exact scope, policy, workflow and config comparisons.
+// Legacy regression runs also launch a baseline and cannot pin both guests.
+export function replayInputs(
+  q: Queue,
+  t: Task,
+  next: Task,
+  existing: boolean,
+  host = { treeAt, fingerprint, prepare, checkSavedImage },
+) {
+  const keys = new Map<string, string>();
+  const guides = new Set(spec(t.project).guidance.map((g) => g.path));
+  compatibleBase(t, next.base, host.treeAt, (project, base, tree) => {
+    keys.set(base, host.fingerprint(project, base, tree));
+    // Compare registered guidance as well. Installation inputs are checked
+    // separately against their own reviewed image on the requested tip.
+    return JSON.stringify(
+      tree.split("\0").filter((line) => guides.has(line.split("\t")[1]!)),
+    );
+  });
+  const previous = keys.get(t.base);
+  const key = keys.get(next.base);
+  if (!previous || !key) throw Error("Missing installation fingerprint");
+  const pinnable = !t.regression && (t.manual || t.work === "issue");
+  if (previous !== key && !pinnable)
+    throw Error(
+      "Installation inputs changed. Cannot pin every verification guest.",
+    );
+  const approval = control(q, key);
+  if (!approval) throw Error("Current inputs need a reviewed validation image");
+  const { id, engine } = JSON.parse(approval);
+  const images: GuestImages = { id, engine };
+  checkGuestImages(next, images);
+  if (existing) {
+    // Never repair a missing or moved tag while confirming a result.
+    const current = host.checkSavedImage(next, new Map([[key, approval]]));
+    if (current.id !== id || current.engine !== engine)
+      throw Error("Reviewed validation identity changed");
+  } else {
+    const ready = host.prepare(q, next, true);
+    if (ready !== "eligible") throw Error(ready);
+  }
+  return { key, approval, images: pinnable ? images : undefined };
+}
+
 const checks = {
   read,
-  preflight(q: Queue, t: Task, next: Task, prior: Task, bytes: string) {
+  preflight(
+    q: Queue,
+    t: Task,
+    next: Task,
+    prior: Task,
+    bytes: string,
+    existing: boolean,
+  ) {
     const f = flow(q, t)!;
     if (trustedTip(t.project) !== next.base)
       throw Error("Main changed. Preview again.");
@@ -88,12 +148,10 @@ const checks = {
     );
     if (conflicting(p) || !p.draft)
       throw Error("Inspect the conflicting or changed PR");
-    compatibleBase(t, next.base);
     checkPrivateMaterial(next, bytes);
-    const ready = prepare(q, next, true);
-    if (ready !== "eligible") throw Error(ready);
+    return replayInputs(q, t, next, existing);
   },
-  async verify(t: Task, bytes: string) {
+  async verify(t: Task, bytes: string, images?: GuestImages) {
     checkout(t);
     candidate(t, bytes);
     mkdirSync(reports(t.id), { recursive: true });
@@ -104,7 +162,7 @@ const checks = {
       windowsHide: true,
       stdio: "pipe",
     });
-    return await verify(t, bytes);
+    return await verify(t, bytes, undefined, undefined, images);
   },
 };
 
@@ -129,6 +187,19 @@ export async function checkReplay(
     "diagnostic-" + digest(JSON.stringify([id, head, hash, base])).slice(0, 32);
   const next = { ...t, id: key, base };
   checkTask(next);
+  // Legacy failures predate intent and export records. Never let the
+  // snapshot fallback contradict a recorded assignment or export.
+  const intent = control(q, "intent:" + id);
+  const exported = control(q, "export:" + id);
+  if (exported !== undefined) {
+    const saved = JSON.parse(exported);
+    if (
+      !intent ||
+      saved.task !== digest(JSON.stringify(t)) ||
+      saved.patch !== pin.hash
+    )
+      throw Error("Replay export changed. Inspect the original draft.");
+  }
   const protect = () => {
     if (
       !active() ||
@@ -141,18 +212,14 @@ export async function checkReplay(
       q.paused(t.project) ||
       q.maintenanceHold(t) ||
       !discoveryAllowed(t.project, t.work) ||
+      control(q, "intent:" + id) !== intent ||
+      control(q, "export:" + id) !== exported ||
       control(q, "draft:" + f.root) !== "yes" ||
+      recoveryRestrictions(q.db, t.project, f.root, t.id).length ||
       [f.root, t.id, pin.prior.id].some((k) =>
-        [
-          "freeze",
-          "review-hold",
-          "rejected",
-          "veto",
-          "ambiguous",
-          "superseded",
-          "partial",
-          "single",
-        ].some((prefix) => control(q, prefix + ":" + k)),
+        ["review-hold", "superseded", "partial", "single"].some(
+          (prefix) => control(q, prefix + ":" + k) !== undefined,
+        ),
       ) ||
       JSON.stringify(flow(q, t)) !== JSON.stringify(f) ||
       q.db.prepare("SELECT task FROM jobs WHERE id=?").get(id)?.task !==
@@ -162,39 +229,75 @@ export async function checkReplay(
       throw Error(
         "Replay no longer eligible. Inspect authority and current PR.",
       );
+    if (intent !== undefined) checkIntent(q, t);
   };
   protect();
   const marker = "diagnostic:" + key;
-  if (control(q, marker) === "passed") return key;
+  const passed = control(q, marker) === "passed";
+  const unattempted = () => {
+    if (
+      control(q, marker) !== undefined ||
+      q.db.prepare("SELECT 1 FROM jobs WHERE id=?").get(key)
+    )
+      throw Error(
+        "Diagnostic already attempted. Inspect its verification log.",
+      );
+  };
+  if (!passed) unattempted();
   const { bytes } = replayBytes(q.db, t, live.read);
-  live.preflight(q, t, next, pin.prior, bytes);
+  const preflight = (existing: boolean) =>
+    live.preflight(q, t, next, pin.prior, bytes, existing);
+  const inputs = preflight(passed);
+  const receipt = "diagnostic-inputs:" + key;
+  const evidence = digest(
+    JSON.stringify([pin, next, f.pr, f.branch, intent, exported, inputs]),
+  );
+  const current = () => {
+    protect();
+    if (control(q, inputs.key) !== inputs.approval)
+      throw Error("Validation approval changed. Inspect the current image.");
+  };
+  if (passed) {
+    current();
+    if (control(q, marker) !== "passed" || control(q, receipt) !== evidence)
+      throw Error("Diagnostic inputs changed. Inspect the previous result.");
+    return key;
+  }
   await q.reverify(
     key,
     async (job) => {
-      protect();
-      if ((await live.verify(job, bytes)) !== bytes)
+      current();
+      if ((await live.verify(job, bytes, inputs.images)) !== bytes)
         throw Error("Verification changed the patch");
-      live.preflight(q, t, next, pin.prior, bytes);
+      current();
+      replayBytes(q.db, t, live.read);
+      if (JSON.stringify(preflight(true)) !== JSON.stringify(inputs))
+        throw Error("Validation inputs changed during verification");
     },
     () => {
-      protect();
+      current();
+      if (
+        control(q, marker) !== "reserved" ||
+        control(q, "single:" + key) !== "yes"
+      )
+        throw Error(
+          "Diagnostic reservation changed. Inspect its verification log.",
+        );
       q.db
         .prepare(
           "UPDATE jobs SET status='held',reason='Offline diagnostic passed. Original hold preserved' WHERE id=?",
         )
         .run(key);
       save(q, marker, "passed");
+      save(q, receipt, evidence);
       q.event(
         t.id,
         "Offline diagnostic passed on " + base + ". Original hold preserved.",
       );
     },
     () => {
-      protect();
-      if (q.db.prepare("SELECT 1 FROM jobs WHERE id=?").get(key))
-        throw Error(
-          "Diagnostic already attempted. Inspect its verification log.",
-        );
+      current();
+      unattempted();
       q.add(next);
       q.db.prepare("UPDATE jobs SET status='held' WHERE id=?").run(key);
       q.db

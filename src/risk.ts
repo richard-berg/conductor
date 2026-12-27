@@ -103,13 +103,53 @@ export function panel(t: Task): Role[] {
     result.push("performance");
   return result;
 }
-// Shared state, contracts, and dependency changes serialize. Separate leaf
-// implementations may overlap. Never infer independence from job IDs.
+// Applies across processes and includes verification and replay.
+export const jobLimit = 20;
+
+function boardAssignment(t: Task) {
+  return (
+    t.work === "issue" &&
+    (t.kind === "build" || t.kind === "review") &&
+    !t.manual &&
+    !t.brief &&
+    t.issue !== undefined &&
+    Number.isSafeInteger(t.issue) &&
+    t.issue > 0 &&
+    /^[a-f0-9]{64}$/.test(t.boardDigest ?? "")
+  );
+}
+
+// Board workers have private checkouts and engines. Overlap is resolved at
+// integration, even when both assignments have already bound the same files.
+export function parallelBoard(a: Task, b: Task) {
+  return (
+    a.project === b.project &&
+    a.base === b.base &&
+    a.issue !== b.issue &&
+    boardAssignment(a) &&
+    boardAssignment(b)
+  );
+}
+
+export function projectWait(t: Task, peers: Task[]) {
+  if (peers.some((other) => conflicts(t, other)))
+    return "Waiting for overlapping work";
+  if (t.kind === "build" && boardAssignment(t)) {
+    // A build in review and its independent reviewer reserve one assignment.
+    const issues = new Set(
+      peers
+        .filter((p) => p.project === t.project && boardAssignment(p))
+        .map((p) => p.issue),
+    );
+    if (issues.size >= jobLimit) return "Project build limit";
+  }
+}
+
 export function conflicts(a: Task, b: Task) {
   if (a.project !== b.project) return false;
   if (a.specialist || b.specialist || a.planning || b.planning) return false;
   if (a.kind === "audit" || b.kind === "audit") return true;
-  if (a.work || b.work) return true;
+  if (a.work || b.work) return !parallelBoard(a, b);
   if (a.base !== b.base || risk(a) >= "R3" || risk(b) >= "R3") return true;
   const files = (t: Task) => [...t.paths, ...(t.reviewSources ?? [])];
   if (!files(a).length || !files(b).length) return true;

@@ -147,7 +147,11 @@ export function replay(entries: Entry[]) {
   return { history: [...history.values()], current: [...current.values()] };
 }
 
-export function decisionHistory(q: Queue, project: string, root: string) {
+export function decisionHistory(
+  q: Pick<Queue, "db">,
+  project: string,
+  root: string,
+) {
   // Inspection of a pre-cutover database must not initialize any tables.
   if (
     !q.db

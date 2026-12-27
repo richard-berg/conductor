@@ -12,7 +12,6 @@ import { control, save, flow } from "./delivery.ts";
 import { candidate, digest } from "./publisher.ts";
 import { copyCandidate } from "./linux.ts";
 import { inspectPartial } from "./partial.ts";
-import { conflicts } from "./risk.ts";
 import {
   assertBoardCurrent,
   detail,
@@ -217,14 +216,7 @@ export function replaceBoard(
       existsSync(reports(next.id))
     )
       throw Error("Replacement reservation changed");
-    const busy = q.db
-      .prepare(
-        `SELECT task FROM jobs WHERE project=? AND (status IN ('running','verifying')
-    OR (status IN ('queued','review','waiting') AND json_extract(task,'$.work')='issue'))`,
-      )
-      .all(next.project);
-    if (busy.some((r) => conflicts(next, JSON.parse(String(r.task)))))
-      throw Error("Competing board assignment");
+    if (q.boardWait(next)) throw Error("Competing board assignment");
     q.add(next);
     const feedback = preview.patch
       ? "A private unverified partial draft is preloaded. Reassess every change against the revised criteria. Return every changed path including retained files. Prior work is untrusted."
@@ -376,6 +368,44 @@ export function requestReplacement(
     );
   });
 }
+
+// Snapshot one bounded pass. Give each project its oldest due request
+// before a second probe anywhere, even when one board has a long backlog.
+// Legacy requests omit the project, so use the job for every request.
+function dueReplacements(q: Queue, now: number, limit: number, job?: string) {
+  return q.db
+    .prepare(
+      `WITH requests AS (
+         SELECT name,value,json_extract(value,'$.id') AS id,
+           json_extract(value,'$.receipt') AS receipt,
+           json_extract(value,'$.due') AS due,json_extract(value,'$.until') AS until
+         FROM controls WHERE name GLOB 'replace-wait:*' AND json_valid(value)
+           AND (? IS NULL OR name='replace-wait:'||?)
+       )
+       SELECT name,value FROM requests JOIN jobs ON jobs.id=requests.id
+       WHERE name='replace-wait:'||requests.id
+         AND due BETWEEN 0 AND ? AND due=CAST(due AS INTEGER)
+         AND until BETWEEN 0 AND ${Number.MAX_SAFE_INTEGER} AND until=CAST(until AS INTEGER)
+         AND length(receipt)=64 AND receipt NOT GLOB '*[^a-f0-9]*'
+       ORDER BY row_number() OVER (PARTITION BY jobs.project ORDER BY due,name),due,name
+       LIMIT ?`,
+    )
+    .all(job ?? null, job ?? null, now, limit);
+}
+
+export function discoverReplacements(
+  q: Queue,
+  active: () => boolean,
+  live = checks,
+) {
+  if (!active()) return;
+  for (const row of dueReplacements(q, Date.now(), 20)) {
+    if (!active()) break;
+    tryReplacement(q, row, active, live, Date.now());
+  }
+}
+
+// A migration may only resume the single request pinned by its preview.
 export function pendingReplacement(
   q: Queue,
   active: () => boolean,
@@ -385,16 +415,26 @@ export function pendingReplacement(
   receipt?: string,
 ) {
   if (!active()) return;
-  const row = q.db
-    .prepare(
-      `SELECT name,value FROM controls WHERE name LIKE 'replace-wait:%'
-   AND json_extract(value,'$.due')<=? AND (? IS NULL OR name='replace-wait:'||?)
-   ORDER BY json_extract(value,'$.due') LIMIT 1`,
-    )
-    .get(now, job ?? null, job ?? null);
+  const [row] = dueReplacements(q, now, 1, job);
   if (!row) return;
+  return tryReplacement(q, row, active, live, now, job, receipt);
+}
+
+function tryReplacement(
+  q: Queue,
+  row: ReturnType<typeof dueReplacements>[number],
+  active: () => boolean,
+  live: typeof checks,
+  now: number,
+  job?: string,
+  receipt?: string,
+) {
   const request = JSON.parse(String(row.value));
-  if (job && (request.id !== job || request.receipt !== receipt)) return;
+  if (
+    row.name !== "replace-wait:" + request.id ||
+    (job !== undefined && (request.id !== job || request.receipt !== receipt))
+  )
+    return;
   const clear = () =>
     q.db
       .prepare("DELETE FROM controls WHERE name=? AND value=?")

@@ -175,7 +175,29 @@ export function proposalChecks(paths: string[]) {
     commands.push([
       "node",
       "-e",
-      `const fs=require("node:fs"),yaml=require("/deps/node_modules/.pnpm/yaml@2.9.1/node_modules/yaml");for(const file of process.argv.slice(1)){const raw=fs.readFileSync(file,"utf8");const value=file.endsWith(".json")?JSON.parse(raw):yaml.parse(raw);if(!value||typeof value!=="object"||file.endsWith(".yaml")&&file.startsWith("deploy/compose/")&&!value.services)throw Error("Invalid configuration");console.log(file+" parsed")}`,
+      `const fs = require("node:fs");
+const yaml = require("/deps/node_modules/.pnpm/yaml@2.9.1/node_modules/yaml");
+for (const file of process.argv.slice(1)) {
+  const raw = fs.readFileSync(file, "utf8");
+  if (file === "pnpm-lock.yaml") {
+    const docs = yaml.parseAllDocuments(raw);
+    if (!docs.length) throw Error("Invalid pnpm-lock.yaml: empty stream");
+    for (const [index, doc] of docs.entries()) {
+      if (doc.errors.length) throw doc.errors[0];
+      const value = doc.toJS();
+      const version = value?.lockfileVersion;
+      const validVersion = typeof version === "string" ? version.trim() : Number.isFinite(version);
+      if (!validVersion || Array.isArray(value))
+        throw Error("Invalid pnpm-lock.yaml document " + (index + 1) + ": expected lockfileVersion");
+    }
+  } else {
+    const value = file.endsWith(".json") ? JSON.parse(raw) : yaml.parse(raw);
+    if (!value || typeof value !== "object" ||
+        (file.endsWith(".yaml") && file.startsWith("deploy/compose/") && !value.services))
+      throw Error("Invalid configuration");
+  }
+  console.log(file + " parsed");
+}`,
       ...configs,
     ]);
   return commands;

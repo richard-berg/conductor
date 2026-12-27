@@ -5,12 +5,13 @@ import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { env, root, data } from "./host.ts";
 import { scan, type Source, type Point } from "./session-reader.ts";
+import { scanCodex } from "./codex-sessions.ts";
 import type { Workspace } from "./openrouter.ts";
 
 const image =
   "sha256:98f9bb5782a822b7a796239bc6f7d3d649566e92eaa07bdd0ba0abbd7539b634";
 const cache = join(data, "session-usage.json");
-const inputs = [
+const inputs: { location: string; source: Source | "Local Codex" }[] = [
   "Windows",
   ...projectNames.filter((p) =>
     ["synthetic", "engines"].includes(spec(p).legacy ?? ""),
@@ -18,6 +19,7 @@ const inputs = [
 ].flatMap((location) =>
   (["Claude Code", "Pi"] as const).map((source) => ({ location, source })),
 );
+inputs.push({ location: "Windows", source: "Local Codex" });
 type Input = (typeof inputs)[number];
 type Snapshot = Record<
   string,
@@ -39,6 +41,13 @@ function collect(
   { location, source }: Input,
   prior: string,
 ): ReturnType<typeof scan> {
+  if (source === "Local Codex")
+    return scanCodex(
+      join(homedir(), ".codex"),
+      prior,
+      Date.now(),
+      sessionAliases,
+    );
   const claude = source === "Claude Code",
     path = claude ? "projects" : "agent/sessions";
   if (location === "Windows")
@@ -156,7 +165,8 @@ export function sessionReport(
     string,
     {
       job: string;
-      source: Source | "Unknown client";
+      source:
+        Input["source"] | "Codex TUI" | "Codex Desktop" | "Unknown client";
       provider: string;
       project: string;
       model: string;
@@ -181,10 +191,11 @@ export function sessionReport(
       if (match) remote.delete(e.key);
       const model = match?.model ?? e.model;
       const environment = location === "Windows" ? "Windows" : "Devcontainer";
-      const key = [name, e.job, e.provider, model].join("|");
+      const client = e.client ?? source;
+      const key = [name, client, e.job, e.provider, model, e.project].join("|");
       if (!runs.has(key))
         runs.set(key, {
-          source,
+          source: client,
           environment,
           provider: e.provider,
           job: e.job,

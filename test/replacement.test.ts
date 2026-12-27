@@ -3,7 +3,10 @@ import { preview } from "../src/recovery-preview.ts";
 import { migrate } from "../src/upgrade.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
+import { join } from "node:path";
 import type { Task } from "../src/policy.ts";
+import { Queue } from "../src/state.ts";
+import { work } from "../src/projects.ts";
 import { scenario } from "./scenario.ts";
 import * as recovery from "../src/replacement.ts";
 import { enqueue, prerequisiteWait } from "../src/intake.ts";
@@ -74,6 +77,137 @@ const live = {
   partial: () => ({ state: "empty" as const }),
   current: () => {},
 };
+function profiles(q: Queue, now: number) {
+  return (["premium-1", "premium-2", "premium-3"] as const).map((lane) => {
+    const m = {
+      at: now,
+      owner: lane,
+      windows: [
+        {
+          windowDurationMins: 10080,
+          usedPercent: 3,
+          resetsAt: now / 1000 + 500000,
+        },
+      ],
+    };
+    q.connect(lane, m, now);
+    return { lane, m };
+  });
+}
+test("Tactus #71 and #122 recover and run together across queue connections", (ctx) => {
+  const { q, root, now } = fixture(ctx);
+  const seed = {
+    ...next,
+    id: "board-tactus-122",
+    issue: 122,
+    objective: "Seed CLI",
+    boardDigest: "e".repeat(64),
+  };
+  q.add({ ...seed, base: prior.base });
+  q.db
+    .prepare(
+      "UPDATE jobs SET status='held',reason='Worker reported a blocker. See result.md' WHERE id=?",
+    )
+    .run(seed.id);
+  const authLive = {
+    ...live,
+    plan: () => ({ ...next, objective: "Authentication" }),
+  };
+  const seedLive = { ...live, plan: () => seed };
+  const other = new Queue(join(root, "queue.sqlite"));
+  try {
+    const readings = profiles(q, now);
+    const a = recovery.previewReplacement(q, prior.id, authLive);
+    const b = recovery.previewReplacement(other, seed.id, seedLive);
+    const authId = recovery.replaceBoard(
+      q,
+      prior.id,
+      a.receipt,
+      () => true,
+      authLive,
+    );
+    const first = q.route(readings, now, authId)!;
+    assert.equal(first.task.issue, 71);
+    const seedId = recovery.replaceBoard(
+      other,
+      seed.id,
+      b.receipt,
+      () => true,
+      seedLive,
+    );
+    assert.notEqual(work(authId), work(seedId));
+    assert.equal(other.route(readings, now, seedId, new Set()), undefined);
+    assert.equal(
+      other.preview(now).find((r) => r.task.id === seedId)?.wait,
+      null,
+    );
+    const second = other.route(readings, now, seedId)!;
+    assert.equal(second.task.issue, 122);
+    assert.notEqual(first.lane, second.lane);
+    assert.equal(q.status().filter((j) => j.status === "running").length, 2);
+    const third = { ...next, id: "third", issue: 123 };
+    for (let i = 0; i < 18; i++) {
+      const t = { ...next, id: "peer-" + i, issue: 200 + i };
+      assert.ok(enqueue(other, t));
+      assert.equal(other.route(readings, now, t.id)?.task.id, t.id);
+    }
+    assert.equal(enqueue(other, third), false);
+    q.add(third);
+    assert.equal(q.preview(now)[0]?.wait, "Project build limit");
+    assert.equal(other.route(readings, now), undefined);
+    q.release(first.task, first.lane, now);
+    assert.equal(other.route(readings, now), undefined);
+  } finally {
+    other.db.close();
+  }
+});
+test("an active manual build keeps its project reservation across board recovery", (ctx) => {
+  const { q, now } = fixture(ctx);
+  const readings = profiles(q, now);
+  const plan = recovery.previewReplacement(q, prior.id, live);
+  q.add({
+    id: "tactus-122-operator",
+    project: next.project,
+    base: next.base,
+    kind: "build",
+    manual: true,
+    paths: ["packages/domain/src/index.ts"],
+    priority: 1,
+    objective: "Local prototype",
+  });
+  assert.ok(q.route(readings, now)?.task.manual);
+  assert.throws(
+    () => recovery.replaceBoard(q, prior.id, plan.receipt, () => true, live),
+    /Competing board assignment/,
+  );
+  assert.equal(q.db.prepare("SELECT job FROM deliveries").get()?.job, prior.id);
+});
+test("a board review and its subject reserve one issue even with overlapping files", (ctx) => {
+  const { q, now } = scenario(ctx);
+  const readings = profiles(q, now);
+  const auth = {
+    ...next,
+    objective: "Authentication",
+    paths: ["packages/domain/src/index.ts"],
+    create: [],
+  };
+  const seed = {
+    ...auth,
+    id: "board-tactus-122",
+    issue: 122,
+    objective: "Seed CLI",
+  };
+  q.add(auth);
+  q.recordLocal(auth, "verified");
+  assert.ok(enqueue(q, seed));
+  assert.equal(enqueue(q, { ...seed, id: "duplicate", issue: 122 }), false);
+  assert.equal(q.route(readings, now, seed.id)?.task.id, seed.id);
+  const review = q.route(readings, now)!;
+  assert.equal(review.task.parent, auth.id);
+  q.add({ ...auth, id: "duplicate" });
+  assert.equal(q.preview(now)[0]?.wait, "Waiting for overlapping work");
+  assert.equal(q.route(readings, now, "duplicate"), undefined);
+});
 test("pending authority expires or resumes exactly once after a prerequisite lands", (ctx) => {
   const s = fixture(ctx);
   let image = "needs reviewed validation image";
@@ -166,7 +300,6 @@ test("a private partial requires a different receipt from a rebuild after data l
 });
 
 import { writeFileSync } from "node:fs";
-import { join } from "node:path";
 test("a deferred benchmark can reuse actual private bytes on a clean tip only", (ctx) => {
   const s = scenario(ctx);
   const { git, cwd } = s.repo();

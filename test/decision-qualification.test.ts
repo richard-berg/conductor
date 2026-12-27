@@ -369,6 +369,13 @@ for (const outcome of ["pass", "fail"])
       assert.equal(lookup().status, 200);
       let during: ReturnType<typeof lookup> | undefined;
       let id = "";
+      const images = {
+        id: "sha256:" + "2".repeat(64),
+        engine: "sha256:" + "3".repeat(64),
+      };
+      const key = "image:tactus:" + digest("synthetic inputs");
+      const approval = JSON.stringify(images);
+      save(q, key, approval);
       const run = checkReplay(
         q,
         replay.id,
@@ -378,7 +385,7 @@ for (const outcome of ["pass", "fail"])
         () => true,
         {
           read: () => bytes,
-          preflight: () => {},
+          preflight: () => ({ key, approval, images }),
           verify: async (task, patch) => {
             id = task.id;
             during = lookup();

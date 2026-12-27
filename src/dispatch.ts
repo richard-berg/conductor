@@ -18,7 +18,7 @@ type Options = {
 // Recheck usage on each refill, including a build's independent review.
 export async function dispatch(db: Queue, options: Options) {
   const { stopped, read, execute, deadline, limit, clock = Date.now } = options;
-  const running = new Map<Lane, Promise<Lane>>();
+  const running = new Map<number, Promise<number>>();
   const failed = new Set<Lane>();
   const readyBuilds = new Set<string>();
   const followups = new Set<string>();
@@ -33,7 +33,7 @@ export async function dispatch(db: Queue, options: Options) {
     (clock() < deadline || (followups.size > 0 && clock() < reviewDeadline));
   try {
     if (open()) db.recover(clock());
-    while (open()) {
+    refill: while (open()) {
       const queued = db.db
         .prepare("SELECT task FROM jobs WHERE status='queued'")
         .all()
@@ -83,16 +83,13 @@ export async function dispatch(db: Queue, options: Options) {
         open()
       ) {
         const profiles = (db.routes() ?? []).filter(
-          (lane) =>
-            !running.has(lane) &&
-            !failed.has(lane) &&
-            !db.db
-              .prepare("SELECT 1 FROM jobs WHERE status='running' AND lane=?")
-              .get(lane),
+          (lane) => !failed.has(lane),
         );
-        const readings = await available(db, profiles, read, clock);
+        const readings = (await available(db, profiles, read, clock)).filter(
+          ({ lane }) => !failed.has(lane),
+        );
         idle = !profiles.length
-          ? "no free native profile"
+          ? "no available native profile"
           : !readings.length
             ? "no verified profile with quota"
             : "waiting for quota, project or worker capacity";
@@ -114,30 +111,31 @@ export async function dispatch(db: Queue, options: Options) {
           if (!claim) break;
           const { task, lane, before } = claim;
           const followup = followups.delete(task.id);
-          readings.splice(
-            readings.findIndex((r) => r.lane === lane),
-            1,
-          );
-          started++;
+
+          const turn = ++started;
           running.set(
-            lane,
+            turn,
             execute(task, lane, before).then(
               (result) => {
                 if (result === null) {
                   if (followup) followups.add(task.id);
                   results.push(task.id + " requeued after quota exhaustion");
-                  return lane;
+                  return turn;
                 }
                 if (task.kind === "build") followups.add(task.id + "-review");
                 results.push(result);
-                return lane;
+                return turn;
               },
               () => {
                 failed.add(lane);
-                return lane;
+                return turn;
               },
             ),
           );
+          // Re-probe on each claim. A settled turn may have exhausted
+          // the profile or queued its own review in this interval.
+          await Promise.resolve();
+          continue refill;
         }
       } else
         idle = queued.length
