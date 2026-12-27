@@ -10,7 +10,7 @@ import { digest } from "./publisher.ts";
 import { recoveryRestrictions } from "./recovery-restrictions.ts";
 import { spec } from "./registry.ts";
 import { ceiling } from "./repair-budget.ts";
-import { history } from "./review-history.ts";
+import { history, type Pin } from "./review-history.ts";
 import { panel } from "./risk.ts";
 import type { Queue } from "./state.ts";
 
@@ -129,47 +129,14 @@ export function previewDirectedRepair(
     throw Error("Saved repair candidate changed");
 
   const rounds = history(q, f.root);
-  const last = rounds.at(-1);
-  if (!last || last.pin.job !== id || last.phase !== "panel")
-    throw Error("Missing current revision-bound specialist decision");
-  const { revision, ...pin } = last.pin;
-  if (
-    !isDeepStrictEqual(pin, {
-      root: f.root,
-      job: id,
-      base,
-      patch: f.digest,
-      head: null,
-      attempt: 2,
-    }) ||
-    digest(JSON.stringify(pin)) !== revision ||
-    last.decision.revision !== revision
-  )
-    throw Error("Stale review revision");
-  const roles = panel(t);
-  const results = q.db
-    .prepare(
-      `SELECT p.job,p.role,p.decision,p.report,c.value
-    FROM panel_results p JOIN jobs j ON j.id=p.job AND j.status='complete'
-    JOIN controls c ON c.name='review-input:'||p.job
-    WHERE p.subject=? ORDER BY p.role`,
-    )
-    .all(id);
-  if (
-    results.length !== roles.length ||
-    last.inputs.length !== roles.length ||
-    !roles.every((role) => results.some((r) => r.role === role)) ||
-    results.some((r, i) => {
-      const input = last.inputs[i]!;
-      return (
-        input.job !== r.job ||
-        input.role !== r.role ||
-        !isDeepStrictEqual(JSON.parse(String(r.value)), { revision, input }) ||
-        r.decision !== (input.verdict === "changes" ? "repair" : "complete")
-      );
-    })
-  )
-    throw Error("Incomplete or changed specialist evidence");
+  const { last, results } = directedPanel(q, t, rounds.at(-1), {
+    root: f.root,
+    job: id,
+    base,
+    patch: f.digest,
+    head: null,
+    attempt: 2,
+  });
 
   // At the limit, structured findings require independent adjudication.
   // Unresolved adjudication installs review-hold. There is currently no
@@ -210,4 +177,50 @@ export function previewDirectedRepair(
       ]),
     ),
   };
+}
+
+// Both private inspection and draft repair require the complete panel saved
+// for these exact bytes. Never synthesize a decision from legacy reports.
+export function directedPanel(
+  q: Queue,
+  t: Task,
+  last: ReturnType<typeof history>[number] | undefined,
+  expected: Omit<Pin, "revision">,
+) {
+  if (!last || last.pin.job !== t.id || last.phase !== "panel")
+    throw Error("Missing current revision-bound specialist decision");
+  const { revision, ...pin } = last.pin;
+  if (
+    !isDeepStrictEqual(pin, expected) ||
+    digest(JSON.stringify(pin)) !== revision ||
+    last.decision.revision !== revision
+  )
+    throw Error("Stale review revision");
+  const roles = panel(t);
+  const results = q.db
+    .prepare(
+      `SELECT p.job,p.role,p.decision,p.report,c.value
+    FROM panel_results p JOIN jobs j ON j.id=p.job AND j.status='complete'
+    JOIN controls c ON c.name='review-input:'||p.job
+    WHERE p.subject=? AND j.project=? AND json_extract(j.task,'$.base')=?
+      AND json_extract(j.task,'$.subject')=p.subject
+      AND json_extract(j.task,'$.specialist')=p.role ORDER BY p.role`,
+    )
+    .all(t.id, t.project, t.base);
+  if (
+    results.length !== roles.length ||
+    last.inputs.length !== roles.length ||
+    !roles.every((role) => results.some((r) => r.role === role)) ||
+    results.some((r, i) => {
+      const input = last.inputs[i]!;
+      return (
+        input.job !== r.job ||
+        input.role !== r.role ||
+        !isDeepStrictEqual(JSON.parse(String(r.value)), { revision, input }) ||
+        r.decision !== (input.verdict === "changes" ? "repair" : "complete")
+      );
+    })
+  )
+    throw Error("Incomplete or changed specialist evidence");
+  return { last, results };
 }

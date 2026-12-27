@@ -1,4 +1,6 @@
+import { isDeepStrictEqual } from "node:util";
 import { snapshots } from "./candidates.ts";
+import { directedPanel } from "./directed-repair.ts";
 import { activity, untracked } from "./discussion.ts";
 import { mergeFeedback } from "./integration.ts";
 import {
@@ -45,6 +47,8 @@ import {
   type Pull,
 } from "./publisher.ts";
 import { recoveryRestrictions } from "./recovery-restrictions.ts";
+import { classify } from "./review-convergence.ts";
+import { history } from "./review-history.ts";
 import { spec } from "./registry.ts";
 import { risk } from "./risk.ts";
 import type { Queue } from "./state.ts";
@@ -98,6 +102,54 @@ const pin = (receipt: DraftReceipt, branch: string) =>
   digest(JSON.stringify([receipt, branch]));
 
 type Flow = NonNullable<ReturnType<typeof flow>>;
+
+// A legacy panel can put the delivery in repair without a structured ruling.
+// Require the actual decision and its inputs again when spending the attempt.
+function checkRepairDecision(q: Queue, t: Task, f: Flow) {
+  const rounds = history(q, f.root);
+  const latest = rounds.at(-1);
+  const final = latest?.phase === "review";
+  const { last: panel } = directedPanel(q, t, rounds.at(final ? -2 : -1), {
+    root: f.root,
+    job: f.job,
+    base: t.base,
+    patch: f.digest!,
+    head: f.head,
+    attempt: f.attempt,
+  });
+  if (final) {
+    const reviewer = t.id + "-review";
+    if (
+      panel.decision.action !== "final-review" ||
+      !isDeepStrictEqual(latest.pin, panel.pin) ||
+      latest.inputs.length !== 1 ||
+      latest.inputs[0]?.role !== "review" ||
+      latest.inputs[0].job !== reviewer ||
+      !q.db
+        .prepare(
+          "SELECT 1 FROM jobs WHERE id=? AND status='held' AND json_extract(task,'$.parent')=? AND json_extract(task,'$.kind')='review' AND json_extract(task,'$.base')=?",
+        )
+        .get(reviewer, t.id, t.base)
+    )
+      throw Error("Incomplete or changed final review evidence");
+  }
+  if (
+    latest?.decision.action !== "repair" ||
+    latest.decision.revision !== panel.pin.revision ||
+    !latest.decision.blockers.length ||
+    !latest.decision.blockers.every((id) =>
+      latest.inputs.some(
+        (input) =>
+          input.verdict === "changes" &&
+          input.disposition === "repair" &&
+          input.findings.some(
+            (finding) => finding.id === id && classify(finding) === "block",
+          ),
+      ),
+    )
+  )
+    throw Error("Missing current directed repair decision");
+}
 
 // The managed revision row pins the remote bytes. Preserve the public
 // contract and publisher across attempts even if local settings change.
@@ -369,13 +421,18 @@ export function advanceDirectedDraft(q: Queue, id: string, host: DraftHost) {
       pullConflict(issue, others)
     )
       throw Error("Competing issue link or PR");
+  };
+  const checkTip = () => {
     if (host.trustedTip(project) !== t.base) throw Error("Main advanced");
   };
-  // Read the draft and complete discussion again after file enumeration.
-  // expectedHeadOid protects the subsequent mutation against concurrent pushes.
-  const checkDraft = () => {
-    const prior = inspectPublished(dest, host.api, null, undefined, expected);
-    if (conflicting(prior)) throw Error("Draft conflicts with main");
+  const preflight = () => {
+    checkIssue(f.pr ?? undefined);
+    if (f.pr) {
+      const prior = inspectPublished(dest, host.api, null, undefined, expected);
+      if (conflicting(prior)) throw Error("Draft conflicts with main");
+    }
+    // Keep this the last remote read. expectedHeadOid guards only the topic.
+    checkTip();
   };
   if (f.stage === "repair") {
     const grant = host.correction(id);
@@ -391,12 +448,12 @@ export function advanceDirectedDraft(q: Queue, id: string, host: DraftHost) {
     )
       throw Error("Missing current directed correction permission");
     const permission = JSON.stringify(grant);
-    checkIssue(f.pr);
-    checkDraft();
+    preflight();
     repair(q, t, f, f.feedback, patch, (next) => {
-      check("repair");
+      const live = check("repair");
       if (JSON.stringify(host.correction(id)) !== permission)
         throw Error("Directed correction permission changed");
+      checkRepairDecision(q, t, live);
       q.db.prepare("INSERT INTO controls VALUES(?,?)").run(
         "directed-correction:" + next.id,
         JSON.stringify({
@@ -418,8 +475,7 @@ export function advanceDirectedDraft(q: Queue, id: string, host: DraftHost) {
     const api: Endpoint = (path, method, body) => {
       if (method === "POST") {
         identity();
-        checkIssue(f.pr ?? undefined);
-        if (f.pr) checkDraft();
+        preflight();
         if (!reserved) {
           q.tx(() => stage(q, check("draft"), "publishing"));
           reserved = true;
@@ -460,6 +516,7 @@ export function advanceDirectedDraft(q: Queue, id: string, host: DraftHost) {
   );
   if (conflicting(confirmed)) throw Error("Draft conflicts with main");
   checkIssue(confirmed.number);
+  checkTip();
   q.tx(() => {
     const live = check("publishing");
     if (!live.pr) {

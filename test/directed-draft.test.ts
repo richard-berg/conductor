@@ -13,8 +13,13 @@ import {
 } from "../src/delivery.ts";
 import { holdDeclinedCommand } from "../src/command-hold.ts";
 import { CommandDeclined } from "../src/host.ts";
-import { resolvePanel } from "../src/quality.ts";
-import { history, reviewPin, storeInput } from "../src/review-history.ts";
+import { finishReview, resolvePanel } from "../src/quality.ts";
+import {
+  finalPlan,
+  history,
+  reviewPin,
+  storeInput,
+} from "../src/review-history.ts";
 import type { Task } from "../src/policy.ts";
 import {
   advanceDirectedDraft,
@@ -207,34 +212,32 @@ function pilot(ctx: TestContext) {
     correction,
     repo,
     patch,
-    requestRepair() {
+    requestRepair(source: "legacy" | "panel" | "review" = "panel") {
       const q = s.q;
+      const finding = {
+        id: "heading-refresh",
+        kind: "acceptance",
+        severity: "major",
+        scope: "assignment",
+        evidence: feedback,
+        impact: "The operator cannot identify the active table.",
+        resolution: "Keep both headings visible after a refresh.",
+      } as const;
       for (const row of q.db
         .prepare("SELECT task FROM jobs WHERE json_extract(task,'$.subject')=?")
         .all(t.id)) {
         const audit: Task = JSON.parse(String(row.task));
-        const fix = audit.specialist === "architecture";
+        const fix = source !== "review" && audit.specialist === "architecture";
         q.recordLocal(audit, "scripted reviewer");
-        storeInput(q, t, audit, {
-          verdict: fix ? "changes" : "complete",
-          disposition: fix ? "repair" : "operator",
-          review: {
-            findings: fix
-              ? [
-                  {
-                    id: "heading-refresh",
-                    kind: "acceptance",
-                    severity: "major",
-                    scope: "assignment",
-                    evidence: feedback,
-                    impact: "The operator cannot identify the active table.",
-                    resolution: "Keep both headings visible after a refresh.",
-                  },
-                ]
-              : [],
-            resolved: [],
-          },
-        });
+        if (source !== "legacy")
+          storeInput(q, t, audit, {
+            verdict: fix ? "changes" : "complete",
+            disposition: fix ? "repair" : "operator",
+            review: {
+              findings: fix ? [finding] : [],
+              resolved: [],
+            },
+          });
         q.db
           .prepare("INSERT INTO panel_results VALUES(?,?,?,?,?)")
           .run(
@@ -245,6 +248,32 @@ function pilot(ctx: TestContext) {
             fix ? feedback : "No issues detected.",
           );
         resolvePanel(q, t.id);
+      }
+      if (source === "review") {
+        const reviewer = claim()!;
+        assert.equal(reviewer.kind, "review");
+        const answer = {
+          verdict: "changes",
+          disposition: "repair",
+          report: feedback,
+          review: { findings: [finding], resolved: [] },
+        };
+        const plan = finalPlan(q, reviewer, answer);
+        q.finish(
+          reviewer,
+          "premium-1",
+          plan.status,
+          "scripted reviewer",
+          1,
+          meter,
+          undefined,
+          s.now,
+          () => {
+            assert.equal(finishReview(q, reviewer, answer, plan), false);
+            onOutcome(q, reviewer, plan.status, "", answer, true);
+          },
+        );
+        correction.feedback = digest(feedback);
       }
       assert.equal(flow(q, t)?.stage, "repair");
     },
@@ -387,6 +416,107 @@ test("a draft grant alone, changed findings or revoked permission cannot spend a
   assert.equal(flow(x.s.q, x.t)?.attempt, 0);
   assert.equal(x.claim(), undefined);
   assert.equal(x.s.effects.length, 3);
+});
+
+test("legacy panel results cannot authorize a directed draft repair without a structured decision", (ctx) => {
+  const x = pilot(ctx);
+  x.finish(x.receipt);
+  x.advance();
+  x.requestRepair("legacy");
+  x.s.restart();
+  assert.deepEqual(history(x.s.q, x.t.id), []);
+  assert.throws(x.advance, /specialist decision/);
+  assert.equal(flow(x.s.q, x.t)?.attempt, 0);
+  assert.equal(x.claim(), undefined);
+  assert.equal(x.s.effects.length, 3);
+});
+
+test("a final review correction needs the matching completed panel and reviewer", (ctx) => {
+  const x = pilot(ctx);
+  x.finish(x.receipt);
+  x.advance();
+  x.requestRepair("review");
+  const q = x.s.q;
+  const key = "review-round:" + x.t.id + ":" + x.t.id + ":review";
+  const round = history(q, x.t.id).at(-1)!;
+  save(
+    q,
+    key,
+    JSON.stringify({
+      ...round,
+      inputs: [{ ...round.inputs[0], job: "other-review" }],
+    }),
+  );
+  assert.throws(x.advance, /final review evidence/);
+  assert.equal(flow(q, x.t)?.attempt, 0);
+  save(q, key, JSON.stringify(round));
+  x.s.restart();
+  x.advance();
+  const build = x.claim()!;
+  assert.equal(build.kind, "build");
+  assert.equal(flow(x.s.q, build)?.attempt, 1);
+  assert.equal(x.s.effects.length, 3);
+});
+
+test("repair reservation rechecks the current decision and every specialist input", (ctx) => {
+  const x = pilot(ctx);
+  x.finish(x.receipt);
+  x.advance();
+  x.requestRepair();
+  const q = x.s.q;
+  const round = history(q, x.t.id)[0]!;
+  const key = "review-round:" + x.t.id + ":" + x.t.id + ":panel";
+  save(
+    q,
+    key,
+    JSON.stringify({ ...round, pin: { ...round.pin, head: "f".repeat(40) } }),
+  );
+  assert.throws(x.advance, /Stale review revision/);
+  save(
+    q,
+    key,
+    JSON.stringify({
+      ...round,
+      decision: { ...round.decision, action: "held" },
+    }),
+  );
+  assert.throws(x.advance, /repair decision/);
+  save(q, key, JSON.stringify(round));
+  const api = x.host.api;
+  x.host.api = <T>(path: string, method?: string, body?: unknown) => {
+    if (path.startsWith("pulls/33/reviews"))
+      q.db
+        .prepare("DELETE FROM controls WHERE name=?")
+        .run("review-input:" + round.inputs[1]!.job);
+    return api<T>(path, method, body);
+  };
+  assert.throws(x.advance, /specialist evidence/);
+  assert.equal(flow(q, x.t)?.attempt, 0);
+  assert.equal(x.claim(), undefined);
+  assert.equal(x.s.effects.length, 3);
+});
+
+test("main moving during the final discussion read prevents reservation and publication", (ctx) => {
+  const x = repairing(ctx);
+  const update = x.verify(x.build);
+  const api = x.host.api;
+  let filesRead = false;
+  let moved = false;
+  x.host.api = <T>(path: string, method?: string, body?: unknown) => {
+    if (path.startsWith("pulls/33/files")) filesRead = true;
+    if (filesRead && path.startsWith("pulls/33/reviews")) moved = true;
+    return api<T>(path, method, body);
+  };
+  x.host.trustedTip = () => (moved ? "d".repeat(40) : x.t.base);
+  assert.throws(x.revise, /Main advanced/);
+  assert.ok(moved);
+  assert.equal(x.s.effects.length, 3);
+  assert.equal(x.pull.head.sha, x.head);
+  const f = flow(x.s.q, x.build)!;
+  assert.equal(f.stage, "draft");
+  assert.equal(f.attempt, 1);
+  assert.equal(f.digest, update.patch);
+  assert.equal(x.claim(), undefined);
 });
 
 test("an unrelated main change after verification preserves the repair without updating the draft", (ctx) => {
