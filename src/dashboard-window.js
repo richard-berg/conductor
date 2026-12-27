@@ -18,7 +18,7 @@ const dashboardWindow = (() => {
   function sync() {
     range = read();
     for (const link of links) {
-      link.hash = "range=" + range;
+      if (link.pathname !== "/inbox") link.hash = "range=" + range;
       if (link.pathname === location.pathname)
         link.setAttribute("aria-current", "page");
     }
