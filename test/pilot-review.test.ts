@@ -112,6 +112,62 @@ test("a failed pilot fetch before review can request one exact replay without an
   assert.equal(reviewedPilotBase(q, next, base), undefined);
 });
 
+test("a repaired pilot replay uses its actual predecessor and keeps its repair charge", (ctx) => {
+  const q = new Queue(":memory:");
+  ctx.after(() => q.db.close());
+  admit(q, build, "operator");
+  q.db.exec("UPDATE jobs SET status='review'");
+  registerBuildReview(q, build, "original", true);
+  stopPanel(q, build.id);
+  const repair = { ...build, id: build.id + "-fix-1" };
+  q.add(repair, build.id);
+  q.db
+    .prepare(
+      "UPDATE deliveries SET job=?,attempt=1,stage='repairing',digest=NULL",
+    )
+    .run(repair.id);
+  q.db.prepare("UPDATE jobs SET status='running' WHERE id=?").run(repair.id);
+  rememberBuild(q, repair);
+  const hash = digest("corrected");
+  recordExport(q, repair, "corrected");
+  const replay = refreshed(repair, base);
+  pinPilot(q, repair, replay);
+  q.add(replay, repair.id);
+  q.db
+    .prepare("INSERT INTO integrations VALUES(?,?,?,?)")
+    .run(replay.id, repair.id, hash, "replay");
+  q.db.prepare("UPDATE deliveries SET job=?").run(replay.id);
+  q.db.prepare("UPDATE jobs SET status='held' WHERE id=?").run(repair.id);
+  q.db.prepare("UPDATE jobs SET status='running' WHERE id=?").run(replay.id);
+  rememberBuild(q, replay);
+  recordReplayExport(q, replay, "corrected", "corrected");
+  q.db.prepare("UPDATE jobs SET status='review' WHERE id=?").run(replay.id);
+  registerBuildReview(q, replay, "corrected", true);
+  stopPanel(q, replay.id);
+  q.db
+    .prepare(
+      "UPDATE jobs SET reason=? WHERE json_extract(task,'$.subject')=? AND json_extract(task,'$.specialist')='security'",
+    )
+    .run(
+      "Command failed: git fetch --no-write-fetch-head --depth=1 https://github.com/richard-berg/conductor.git refs/heads/main",
+      replay.id,
+    );
+  const candidate = "c".repeat(40);
+  assert.equal(
+    requestPilotReview(
+      q,
+      replay.id,
+      hash,
+      candidate,
+      () => true,
+      () => {},
+    ).attempt,
+    1,
+  );
+  assert.equal(flow(q, replay)?.stage, "refresh");
+  assert.equal(flow(q, replay)?.attempt, 1);
+});
+
 test("the exact review pin accepts only unrelated supervisor TypeScript churn", () => {
   const check = (path: string, pin?: string) =>
     compatibleBase(

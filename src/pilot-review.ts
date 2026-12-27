@@ -46,7 +46,10 @@ function checkPanel(q: Queue, t: Task, hash: string, stage: string) {
   )
     throw Error("Expected an unpublished pilot interrupted before review");
   checkTask(t);
-  checkPilot(q, t, f.root);
+  const replay = q.db
+    .prepare("SELECT previous FROM integrations WHERE job=? AND mode='replay'")
+    .get(t.id);
+  checkPilot(q, t, replay ? String(replay.previous) : f.root);
   checkIntent(q, t);
   const saved = JSON.parse(control(q, "export:" + t.id) ?? "null");
   const grant = JSON.parse(control(q, pilotKey(t.brief.issue)) ?? "null");
