@@ -1,26 +1,21 @@
 import { consumeWakeups } from "./issues.ts";
 import { sample, writeReport } from "./report.ts";
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { data, root, node, stopFile, env } from "./host.ts";
 import { cutoff } from "./policy.ts";
 import { Queue } from "./state.ts";
 import { dashboard } from "./dashboard.ts";
 import { notify } from "./notify.ts";
+import { boundState, installed, selectedRelease } from "./writer.ts";
 const q = new Queue(join(data, "conductor.sqlite"));
 const server = dashboard(q);
 const children = new Map<string, ReturnType<typeof spawn>>();
 const clock = new Map<string, number>();
 let draining = false;
 let nextProbe = 0;
-const release = join(root, "release.json");
-const pointer = join(root, "../../current.txt");
-const switching = () =>
-  existsSync(release) &&
-  existsSync(pointer) &&
-  readFileSync(pointer, "utf8").trim() !==
-    JSON.parse(readFileSync(release, "utf8")).version;
+let disconnected = false;
 const pulse = q.db.prepare("INSERT OR REPLACE INTO pulses VALUES(?,?,?,?)");
 function launch(key: string, command: string, period: number, minutes: number) {
   if (children.has(key) || (clock.get(key) ?? 0) > Date.now()) return;
@@ -34,17 +29,21 @@ function launch(key: string, command: string, period: number, minutes: number) {
   clock.set(key, Date.now() + period);
   const watchdog = setTimeout(() => {
     if (child.exitCode === null && child.pid) {
-      q.notice(
-        key,
-        "Worker exceeded its time limit. Inspect the job and Docker resources.",
-      );
+      if (!disconnected)
+        q.notice(
+          key,
+          "Worker exceeded its time limit. Inspect the job and Docker resources.",
+        );
       child.kill();
     }
   }, minutes * 60000);
-  child.on("error", () => q.notice(key, "Cannot launch supervisor child"));
+  child.on("error", () => {
+    if (!disconnected) q.notice(key, "Cannot launch supervisor child");
+  });
   child.on("close", (code) => {
     clearTimeout(watchdog);
     children.delete(key);
+    if (disconnected) return;
     if (command === "work") {
       if (code === 0) {
         clock.set(key, 0);
@@ -60,7 +59,16 @@ function launch(key: string, command: string, period: number, minutes: number) {
 let nextAlert = 0;
 function step() {
   const now = Date.now();
-  if (now >= cutoff || switching()) draining = true;
+  const version = selectedRelease();
+  if (!version && (installed || boundState(data))) {
+    // Stop serving new controls and writing pulses. The launcher still
+    // waits for this process, including children already admitted.
+    disconnected = true;
+    clearInterval(interval);
+    server.close(() => q.db.close());
+    return;
+  }
+  if (now >= cutoff) draining = true;
   pulse.run(
     "@supervisor",
     now,
@@ -104,12 +112,10 @@ function step() {
     notify(q);
   }
   if (
-    existsSync(release) &&
+    version &&
     !q.db
       .prepare("SELECT 1 FROM controls WHERE name=?")
-      .get(
-        "observed-upgrade:" + JSON.parse(readFileSync(release, "utf8")).version,
-      )
+      .get("observed-upgrade:" + version)
   )
     launch("recovery", "observe-upgrade", 300000, 8);
   launch("meters", "meters", 60000, 1);

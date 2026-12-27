@@ -50,7 +50,8 @@ function init(q: Queue) {
  CREATE TABLE IF NOT EXISTS incident_history(target TEXT NOT NULL,incident TEXT NOT NULL,recovery TEXT NOT NULL);`);
 }
 export function health(q: Queue, t: Target): Health | undefined {
-  init(q);
+  if (q.readOnly && !q.hasTable("target_health")) return;
+  if (!q.readOnly) init(q);
   const row = q.db
     .prepare("SELECT value FROM target_health WHERE target=?")
     .get(targetKey(t));

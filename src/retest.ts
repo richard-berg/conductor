@@ -31,7 +31,8 @@ function init(q: Queue) {
  PRIMARY KEY(project,pr,incident,head,tip))`);
 }
 export function results(q: Queue, project: string) {
-  init(q);
+  if (q.readOnly && !q.hasTable("retests")) return [];
+  if (!q.readOnly) init(q);
   return q.db
     .prepare(
       "SELECT * FROM retests WHERE project=? ORDER BY updated DESC LIMIT 100",

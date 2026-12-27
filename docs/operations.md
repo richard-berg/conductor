@@ -194,6 +194,38 @@ from the selected release directory during development. On a fresh installation
 only, bootstrap the windowless legacy task with `./register.ps1` while paused
 and migrate it with `./deploy.ps1 -Install` once idle.
 
+### Which code can open the queue for writing
+
+The first selection using this guard records the installation directory in
+`data/supervisor-home.txt` after validation and before replacing `current.txt`.
+Staging alone leaves the binding untouched. Later selections and rollbacks
+must agree with it. Keep it with the state backup. An interruption can leave
+the binding in place before the first pointer exists. Inspect both files and
+retry through the serialized selector. Never remove the binding to recover.
+
+For bound state, run legacy controls such as `stop`, `resume`, `reverify JOB`
+and `migrate-recovery` from the selected release. The CLI, supervisor, its
+children and the live route diagnostic check admission before a writable
+SQLite open. The selected directory, inventoried manifest, clean source pin
+and configured state must agree. A refusal leaves the command unexecuted.
+Check the pointer and installation before retrying. When selection changes,
+the old supervisor closes its dashboard on its next tick and waits for
+existing children to exit. During that gap use the selected CLI for pause.
+
+`status`, `report`, `review-history`, `inbox` without acknowledgement and
+`main-health` without polling can inspect a compatible local queue read-only.
+`decision` still uses the running dashboard. Private worktrees have their own
+data by default. An unbound development queue can still start from scratch.
+
+This guard covers new writable opens by participating code. It cannot revoke
+open handles, make pointer replacement atomic with SQLite open, protect an
+unbound installation, or constrain older binaries and other programs running
+as the operator. Before live request cutover, drain and inventory direct
+writers including fallback tasks and rollback versions, isolate the state
+under a supervisor-only OS identity, route legacy controls through authenticated
+requests and prove interruption and reconciliation on a disposable copy.
+Keep installed Reverify requests disabled pending separate qualification.
+
 ### Recovering an interrupted release selection
 
 If deployment stops, record the contents of `current.txt` and inspect the

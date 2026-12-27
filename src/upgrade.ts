@@ -1,6 +1,4 @@
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
-import { root } from "./host.ts";
+export { selectedRelease } from "./writer.ts";
 import { control, save } from "./delivery.ts";
 import { inventory, type Item } from "./inventory.ts";
 import { preview, github, planKey } from "./recovery-preview.ts";
@@ -15,27 +13,6 @@ type Read = (items: Item[]) => ReturnType<typeof github>;
 const key = (release: string, project: string) =>
   "upgrade:" + release + ":" + project;
 const fingerprint = (row: Row) => digest(JSON.stringify(row));
-
-export function selectedRelease() {
-  try {
-    const manifest = JSON.parse(
-      readFileSync(join(root, "release.json"), "utf8"),
-    );
-    const selected = readFileSync(
-      join(root, "../../current.txt"),
-      "utf8",
-    ).trim();
-    if (
-      selected &&
-      selected === manifest.version &&
-      manifest.source?.dirty === false &&
-      /^[a-f0-9]{40}$/.test(manifest.source.commit)
-    )
-      return selected;
-  } catch {
-    /* A source checkout, interrupted switch or rollback cannot migrate. */
-  }
-}
 
 function snapshot(q: Queue, folder: string, project: string, read: Read) {
   const items = inventory(q.db, folder, project);

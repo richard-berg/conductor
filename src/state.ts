@@ -10,6 +10,7 @@ import { rankQueue } from "./ranking.ts";
 import { capacityOrder } from "./capacity.ts";
 import { conflicts } from "./risk.ts";
 import { DatabaseSync } from "node:sqlite";
+import { admitWriter } from "./writer.ts";
 import {
   checkTask,
   eligible,
@@ -59,9 +60,17 @@ function pendingView(db: DatabaseSync) {
 export class Queue {
   db: DatabaseSync;
   readonly impactScheduling: boolean;
-  constructor(path: string, impactScheduling = false) {
+  readonly readOnly: boolean;
+  constructor(
+    path: string,
+    impactScheduling = false,
+    { readOnly = false } = {},
+  ) {
     this.impactScheduling = impactScheduling;
-    this.db = new DatabaseSync(path);
+    this.readOnly = readOnly;
+    this.db = readOnly
+      ? new DatabaseSync(path, { readOnly: true })
+      : new DatabaseSync(admitWriter(path));
     // Existing events retain their original links after a transfer. Only
     // recognize the personal URL and the currently registered destination.
     this.db.function("manual_handoff", (detail, project, pr) => {
@@ -74,6 +83,7 @@ export class Queue {
             detail === prefix + current + "/pull/" + pr),
       );
     });
+    if (readOnly) return;
     this.db.exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;
  CREATE TABLE IF NOT EXISTS meter_status(lane TEXT PRIMARY KEY, verified INTEGER, checked INTEGER NOT NULL, problem TEXT);
  CREATE TABLE IF NOT EXISTS pull_status(job TEXT PRIMARY KEY, checked INTEGER NOT NULL, state TEXT NOT NULL, verified INTEGER);
@@ -116,6 +126,12 @@ export class Queue {
       this.tx(() =>
         this.db.exec("DROP VIEW IF EXISTS pending_notices; " + sql),
       );
+  }
+  // Optional feature tables may not exist yet on a fresh installation.
+  hasTable(name: string) {
+    return !!this.db
+      .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?")
+      .get(name);
   }
   record(job: string, phase: string) {
     this.db

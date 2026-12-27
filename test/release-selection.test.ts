@@ -96,9 +96,11 @@ test("release selection survives contention, moved main and interruption on both
   };
   const state = snapshot();
   const base = join(root, "selection");
+  const owner = join(data, "supervisor-home.txt");
   const read = (path: string) => readFileSync(path, "utf8").trim();
   const log = (name: string) => read(join(root, name)).split(/\r?\n/);
   const selected = (commit: string) => {
+    assert.equal(read(owner), base);
     const version = read(join(base, "current.txt"));
     assert.match(version, /^20261227-120000-[0-9a-f]{8}$/);
     const manifest = JSON.parse(
@@ -162,7 +164,14 @@ test("release selection survives contention, moved main and interruption on both
     }
   }
 
-  await pause("before", () => run(/deploy\.lock/), "select");
+  await pause(
+    "before",
+    () => {
+      assert.ok(!readdirSync(data).includes("supervisor-home.txt"));
+      run(/deploy\.lock/);
+    },
+    "select",
+  );
   const previous = selected(old);
   const current = advance("current");
   run(/current GitHub main/);
@@ -205,5 +214,9 @@ test("release selection survives contention, moved main and interruption on both
   writeFileSync(join(base, "releases", staged, "release.json"), "damaged");
   run(/checksum mismatch/, "-Rollback", staged);
   assert.equal(selected(old), previous);
+  assert.deepEqual(log("started"), [previous, previous]);
+  writeFileSync(owner, root);
+  run(/Unexpected supervisor installation/, "-Rollback", previous);
+  assert.equal(read(owner), root);
   assert.deepEqual(log("started"), [previous, previous]);
 });
