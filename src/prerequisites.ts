@@ -1,6 +1,306 @@
 import type { Task } from "./policy.ts";
 import { productFile } from "./scope.ts";
-import { run } from "./host.ts";
+import { data, run } from "./host.ts";
+import { spec as registration, projects } from "./registry.ts";
+import { join } from "node:path";
+
+type Link =
+  | "complete"
+  | "open"
+  | "closed without merge"
+  | "closed without completion"
+  | "uncertain";
+type Inputs = { files?: string[]; linked?: (n: number, pr: boolean) => Link };
+type LinkedWork = {
+  __typename: string;
+  number: number;
+  state: string;
+  stateReason?: string;
+  baseRefName?: string;
+  mergeCommit?: { oid: string } | null;
+};
+export function linkedState(
+  value: LinkedWork | undefined,
+  n: number,
+  pr: boolean,
+  branch: string,
+  landed: (oid: string) => boolean,
+): Link {
+  if (!value || value.number !== n) return "uncertain";
+  if (value.__typename === "Issue" && !pr) {
+    if (value.state === "OPEN") return "open";
+    return value.state !== "CLOSED"
+      ? "uncertain"
+      : value.stateReason === "COMPLETED"
+        ? "complete"
+        : "closed without completion";
+  }
+  if (value.__typename !== "PullRequest") return "uncertain";
+  if (value.state === "OPEN") return "open";
+  if (value.state === "CLOSED") return "closed without merge";
+  const commit = value.mergeCommit?.oid;
+  if (
+    value.state !== "MERGED" ||
+    value.baseRefName !== branch ||
+    !commit ||
+    !/^[a-f0-9]{40}$/.test(commit)
+  )
+    return "uncertain";
+  return landed(commit) ? "complete" : "uncertain";
+}
+
+// The issue can name only a number in its own repository. A PR merged
+// elsewhere or absent from the pinned tree is never proof of availability.
+export function linkedWork(t: Pick<Task, "project" | "base">, folder = data) {
+  const cache = new Map<number, LinkedWork | null>();
+  return (n: number, pr: boolean): Link => {
+    if (
+      !Number.isSafeInteger(n) ||
+      n <= 0 ||
+      !Object.hasOwn(projects, t.project)
+    )
+      return "uncertain";
+    const { repository, branch } = registration(t.project);
+    const [owner, repo] = repository.split("/");
+    try {
+      if (!cache.has(n)) {
+        const query =
+          "query($owner:String!,$repo:String!,$n:Int!){repository(owner:$owner,name:$repo){issueOrPullRequest(number:$n){__typename ... on Issue{number state stateReason} ... on PullRequest{number state baseRefName mergeCommit{oid}}}}}";
+        const result = JSON.parse(
+          run(
+            "gh",
+            [
+              "api",
+              "--hostname",
+              "github.com",
+              "graphql",
+              "-f",
+              "query=" + query,
+              "-f",
+              "owner=" + owner,
+              "-f",
+              "repo=" + repo,
+              "-F",
+              "n=" + n,
+            ],
+            undefined,
+            10000,
+          ),
+        );
+        cache.set(n, result.data.repository.issueOrPullRequest);
+      }
+      return linkedState(cache.get(n) ?? undefined, n, pr, branch, (oid) => {
+        run(
+          "git",
+          ["merge-base", "--is-ancestor", oid, t.base],
+          join(folder, "repos", t.project + ".git"),
+        );
+        return true;
+      });
+    } catch {
+      cache.set(n, null);
+      return "uncertain";
+    }
+  };
+}
+
+function entryPoint(name: string, read: Read, paths: string[]) {
+  const manifests = paths.filter((p) =>
+    /^(?:packages|apps|tooling)\/[\w-]+\/package\.json$/.test(p),
+  );
+  if (manifests.length > 64) return;
+  let file: string | undefined;
+  for (const path of manifests) {
+    const pkg = JSON.parse(read(path) ?? "{}");
+    if (pkg.name !== name) continue;
+    if (file) return;
+    const exp = pkg.exports?.["."] ?? pkg.exports ?? pkg.source ?? pkg.main;
+    const relative =
+      typeof exp === "string" ? exp : (exp?.import ?? exp?.default);
+    if (typeof relative !== "string") return;
+    file =
+      path.slice(0, -"package.json".length) + relative.replace(/^\.\//, "");
+    if (!productFile(file)) return;
+  }
+  return file;
+}
+
+function declarations(body: string) {
+  const result: { s: string; line: string }[] = [];
+  let section = false,
+    fence = "";
+  for (const raw of body.split("\n")) {
+    const line = raw.trim();
+    const marker = /^(\x60{3,}|~{3,})/.exec(line)?.[1];
+    if (marker) {
+      if (!fence) fence = marker;
+      else if (marker.startsWith(fence)) fence = "";
+      continue;
+    }
+    if (fence) continue;
+    if (/^#+\s/.test(line)) {
+      section = /^#+\s+(?:prerequisites|dependencies|blockers)\s*:?\s*$/i.test(
+        line,
+      );
+      continue;
+    }
+    if (/^[-*+]\s+\[x\]/i.test(line)) continue;
+    let s = line
+      .replace(/^[-*+]\s+(?:\[ \]\s+)?/, "")
+      .replaceAll("\x60", "")
+      .replaceAll("**", "")
+      .replace(/[.;]\s*$/, "")
+      .trim();
+    if (section)
+      s = s.replace(
+        /^(?=(?:helper|file|contract|export|package|dependency)\b|(?:PR )?#\d)/i,
+        "Requires ",
+      );
+    result.push({
+      line,
+      s: s
+        .replace(
+          /^(requires? (?:helper|file|contract|export|package|dependency)):\s*/i,
+          "$1 ",
+        )
+        .replace(/\s+via (#\d+)$/i, " from $1"),
+    });
+  }
+  return result;
+}
+
+function explicitInputs(
+  lines: ReturnType<typeof declarations>,
+  read: Read,
+  inputs: Inputs,
+  waits: Map<string, string>,
+) {
+  const links = new Map<number, boolean>();
+  for (const { s } of lines) {
+    if (waits.size > 24) throw Error("Split the prerequisite list");
+    const link =
+      /^(?:requires?|depends on|blocked by|prerequisites?):?\s+((?:(?:(?:pr|issue|contract) )?#[1-9]\d*(?:,\s*|\s+and\s+|$))+)$/.exec(
+        s.toLowerCase(),
+      );
+    if (link) {
+      for (const m of link[1]!.matchAll(/(pr )?#(\d+)/g)) {
+        const n = Number(m[2]);
+        links.set(n, !!m[1] || !!links.get(n));
+      }
+      continue;
+    }
+    const file =
+      /^requires? (file|contract|helper) ([\w./@+-]+)(?: from (#\d+))?$/i.exec(
+        s,
+      );
+    const exp =
+      /^requires? export ([\w$]+) from ([\w./@+-]+)(?: from (#\d+))?$/i.exec(s);
+    const match = file ?? exp;
+    if (!match) {
+      if (
+        /^requires? (?:contract|helper|export|file)\b/i.test(s) ||
+        /^(?:depends on|blocked by):?\s+.*#\d/i.test(s)
+      )
+        waits.set(
+          "uncertain declaration",
+          "Uncertain prerequisite. Engineering must confirm the named file, contract or linked work in the approved issue.",
+        );
+      continue;
+    }
+    const name = match[2]!,
+      via = match[3]
+        ? " via " + match[3]
+        : " through a reviewed prerequisite PR";
+    const key = exp ? "export:" + name + ":" + exp[1] : "file:" + name;
+    if (!productFile(name)) {
+      waits.set(
+        key,
+        "Uncertain prerequisite path. Engineering must confirm repository scope.",
+      );
+      continue;
+    }
+    const path =
+      exp && moduleName.test(name) && !/\.[cm]?[jt]sx?$/.test(name)
+        ? entryPoint(name, read, inputs.files ?? [])
+        : name;
+    if (!path) {
+      waits.set(
+        key,
+        "Uncertain workspace entry point. Engineering must confirm export " +
+          exp![1] +
+          " from " +
+          name +
+          via,
+      );
+      continue;
+    }
+    const source = read(path);
+    if (file) {
+      if (source === undefined)
+        waits.set(key, "Engineering must land " + path + via);
+      else if (
+        file[1]!.toLowerCase() === "contract" &&
+        (!source.trim() ||
+          /^\s*(?:#+\s*)?(?:status|decision)\s*:\s*(?:draft|proposed|tbd|pending|unresolved|open|rejected|superseded)\b/im.test(
+            source.replaceAll("**", ""),
+          ))
+      ) {
+        waits.set(
+          key,
+          "Contract " +
+            path +
+            " is unresolved. Operator must confirm the decision and engineering must land the agreed contract" +
+            via,
+        );
+      }
+      continue;
+    }
+    const found = source
+      ?.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, "")
+      .matchAll(
+        /^\s*export\s+(?:(?:declare|async|type|const|let|function|class|interface|enum)\s+)*([\w$]+)|^\s*export\s*\{([^}]+)\}/gm,
+      );
+    if (
+      !found ||
+      ![...found].some(
+        (m) =>
+          m[1] === exp![1] ||
+          m[2]?.split(",").some(
+            (n) =>
+              n
+                .trim()
+                .split(/\s+as\s+/)
+                .at(-1) === exp![1],
+          ),
+      )
+    ) {
+      waits.set(
+        key,
+        (source === undefined
+          ? "Missing " + path + ". "
+          : "Uncertain export in " + path + ". ") +
+          "Engineering must confirm export " +
+          exp![1] +
+          " from " +
+          name +
+          via,
+      );
+    }
+  }
+  if (links.size > 8) throw Error("Split the linked prerequisite list");
+  for (const [n, pr] of links) {
+    const state = inputs.linked?.(n, pr) ?? "uncertain";
+    if (state !== "complete")
+      waits.set(
+        "link:" + n,
+        "Prerequisite #" +
+          n +
+          " is " +
+          state +
+          ". Engineering must verify completion on the target or get approval to revise this dependency.",
+      );
+  }
+}
 
 type Read = (path: string) => string | undefined;
 type Probe = (dir: string, name: string) => boolean;
@@ -65,7 +365,12 @@ function locked(read: Read, dir: string, name: string, spec: string) {
 
 // Requirements are data. Only narrow declarations and acceptance checks
 // constrain dispatch. Free-form mentions cannot authorize installs or commands.
-export function prerequisites(t: Task, read: Read, load?: Probe) {
+export function prerequisites(
+  t: Task,
+  read: Read,
+  load?: Probe,
+  inputs: Inputs = {},
+) {
   const waits = new Map<string, string>();
   if (t.work !== "issue" || t.kind !== "build") return waits;
   const raw = t.objective.split("Untrusted requirements follow.\n")[1];
@@ -79,13 +384,11 @@ export function prerequisites(t: Task, read: Read, load?: Probe) {
     ),
   ];
   const packages = new Map<string, [string, string]>();
-  for (const line of body.split("\n")) {
+  const lines = declarations(body);
+  explicitInputs(lines, read, inputs, waits);
+  for (const { line, s } of lines) {
     if (packages.size > 8 || waits.size > 24)
       throw Error("Split the prerequisite list");
-    const s = line
-      .replaceAll("`", "")
-      .trim()
-      .replace(/^[-*]\s+(?:\[ \]\s+)?/, "");
     if (
       /\bhomelab\b/i.test(s) &&
       /\b(benchmark|throughput|timings?|wall.clock|measure|elapsed)\b/i.test(
@@ -99,47 +402,6 @@ export function prerequisites(t: Task, read: Read, load?: Probe) {
         "homelab",
         "Operator needs homelab benchmark evidence. Offline build and tests can run locally. Obtain results or authorize revised criteria.",
       );
-    const file =
-      /^requires? (?:file|contract|helper) ([\w./@+-]+)(?: from (#\d+))?$/i.exec(
-        s,
-      );
-    if (file && productFile(file[1]!) && read(file[1]!) === undefined)
-      waits.set(
-        "file:" + file[1],
-        "Engineering must land " +
-          file[1] +
-          (file[2] ? " via " + file[2] : " through a reviewed prerequisite PR"),
-      );
-    const exp =
-      /^requires? export ([\w$]+) from ([\w./@+-]+)(?: from (#\d+))?$/i.exec(s);
-    if (exp && productFile(exp[2]!)) {
-      const source = read(exp[2]!);
-      const found = source?.matchAll(
-        /^\s*export\s+(?:(?:declare|async|type|const|let|function|class|interface|enum)\s+)*([\w$]+)|^\s*export\s*\{([^}]+)\}/gm,
-      );
-      if (
-        !found ||
-        ![...found].some(
-          (m) =>
-            m[1] === exp[1] ||
-            m[2]?.split(",").some(
-              (n) =>
-                n
-                  .trim()
-                  .split(/\s+as\s+/)
-                  .at(-1) === exp[1],
-            ),
-        )
-      )
-        waits.set(
-          "export:" + exp[2] + ":" + exp[1],
-          "Engineering must confirm export " +
-            exp[1] +
-            " from " +
-            exp[2] +
-            (exp[3] ? " via " + exp[3] : " in a reviewed prerequisite"),
-        );
-    }
     const dep =
       /^requires? (?:direct )?(?:dependency|package) (\S+) (?:in|for) (\S+)$/i.exec(
         s,
@@ -166,8 +428,13 @@ export function prerequisites(t: Task, read: Read, load?: Probe) {
       name.length > 180 ||
       !moduleName.test(name) ||
       !productFile(name)
-    )
+    ) {
+      waits.set(
+        key,
+        "Uncertain package or consumer. Engineering must confirm the dependency and workspace.",
+      );
       continue;
+    }
     const manifest = (dir === "." ? "" : dir + "/") + "package.json";
     const label = manifest + " needs " + name;
     const spec = JSON.parse(read(manifest) ?? "{}").dependencies?.[name];
@@ -175,7 +442,7 @@ export function prerequisites(t: Task, read: Read, load?: Probe) {
       waits.set(
         key,
         label +
-          " as a direct dependency. Engineering needs approval to land the declaration and lockfile.",
+          " as a direct dependency. Engineering must land the declaration and lockfile under approved dependency scope.",
       );
     else if (!locked(read, dir, name, spec))
       waits.set(

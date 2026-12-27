@@ -918,6 +918,20 @@ issue body. For example, use these forms with the real package and paths.
 - `Requires contract docs/api.md`
 - `Requires helper packages/db/src/shared.ts from #41`
 
+A **Prerequisites** or **Dependencies** section also accepts bullet items such
+as `Contract: docs/api.md`, `#42` and `PR #81`. Outside the section, use
+`Depends on #42` or `Requires PR #81`. These refer to the same repository.
+Issues need a completed closure. PRs need a merge into the target branch
+with the merge commit reachable from the pinned tip. Missing history in a
+shallow mirror requires inspection. A trailing `from #41` identifies a source
+for a helper or export. Its presence on the target is checked independently.
+
+An empty contract or one explicitly marked draft, pending or unresolved
+needs confirmation. A named workspace export can use a static package
+entry point, as in `Requires export seed from @acme/db`. Unclear evidence
+is reported for inspection. Fenced examples are ignored. These checks cover
+explicit declarations and do not infer approval from comments.
+
 An explicit new workspace and a named dependency list can also identify the
 consumer. For npm and pnpm, verify a direct production declaration and the
 matching lockfile entry. Live intake tests module loading in a disposable
