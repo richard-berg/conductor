@@ -421,7 +421,7 @@ test("dashboard and retry both honor review holds and in-flight integration owne
     .prepare("DELETE FROM controls WHERE name=?")
     .run("review-hold:" + job.id);
   q.db.exec(
-    "CREATE TABLE merge_entries(project TEXT PRIMARY KEY,job TEXT UNIQUE NOT NULL,payload TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS merge_entries(project TEXT PRIMARY KEY,job TEXT UNIQUE NOT NULL,payload TEXT NOT NULL)",
   );
   q.db
     .prepare("INSERT INTO merge_entries VALUES(?,?,?)")

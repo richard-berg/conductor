@@ -13,6 +13,8 @@ import {
 import { spec } from "./registry.ts";
 import {
   assertPull,
+  conflicting,
+  MergeConflict,
   inspect,
   merge,
   type Target,
@@ -48,16 +50,128 @@ export type Entry = {
     evidence: string;
   };
 };
-export function entry(q: Queue, project: string): Entry | undefined {
-  if (q.readOnly && !q.hasTable("merge_entries")) return;
-  if (!q.readOnly)
-    q.db.exec(
-      "CREATE TABLE IF NOT EXISTS merge_entries(project TEXT PRIMARY KEY,job TEXT UNIQUE NOT NULL, payload TEXT NOT NULL)",
+function reservations(q: Queue, project: string, job?: string) {
+  if (!q.hasTable("merge_entries")) return [];
+  return q.db
+    .prepare(
+      `SELECT job,payload FROM merge_entries WHERE project=? AND (? IS NULL OR job=?) ORDER BY rowid`,
+    )
+    .all(project, job ?? null, job ?? null)
+    .map((row) => {
+      const payload = String(row.payload);
+      const value: Entry = JSON.parse(payload);
+      if (value.project !== project || value.job !== row.job)
+        throw Error("Merge reservation identity changed");
+      return { value, payload };
+    });
+}
+export function entries(q: Queue, project: string): Entry[] {
+  return reservations(q, project).map((r) => r.value);
+}
+// Project-only lookup remains available for existing status readers.
+export function entry(
+  q: Queue,
+  project: string,
+  job?: string,
+): Entry | undefined {
+  return reservations(q, project, job)[0]?.value;
+}
+function owns(q: Queue, e: Entry, payload: string) {
+  return !!q.db
+    .prepare(
+      `SELECT 1 FROM merge_entries m JOIN deliveries d ON d.job=m.job AND d.project=m.project
+     WHERE m.project=? AND m.job=? AND m.payload=? AND d.stage='merging'
+     AND d.root=? AND d.pr=? AND d.head=? AND d.tree=? AND d.digest=?`,
+    )
+    .get(e.project, e.job, payload, e.root, e.pr, e.head, e.tree, e.digest);
+}
+// Read every owned reservation in the inbox snapshot. Admission alone does
+// not establish that GitHub accepted a submission.
+export function integrationObservations(q: Queue) {
+  const result = new Map<string, string>();
+  if (!q.hasTable("merge_entries")) return result;
+  const state = q.db.prepare("SELECT value FROM controls WHERE name=?");
+  for (const row of q.db
+    .prepare("SELECT DISTINCT project FROM merge_entries")
+    .all()) {
+    for (const { value: e, payload } of reservations(q, String(row.project))) {
+      if (!owns(q, e, payload)) continue;
+      const observed =
+        e.mode === "native" && state.get("native-state:" + e.job)?.value;
+      const status =
+        observed === "waiting" ||
+        observed === "failing or conflicting" ||
+        observed === "conflicting"
+          ? "last observed " + observed
+          : "reserved, awaiting confirmation";
+      result.set(
+        e.root,
+        `${e.mode} queue · PR #${e.pr} · ${e.branch} · ${e.head} · ${status}`,
+      );
+    }
+  }
+  return result;
+}
+// This is an advisory scheduling check until repeated under BEGIN IMMEDIATE.
+// Only fully accounted native peers on this exact target may coexist.
+export function integrationBusy(
+  q: Queue,
+  project: string,
+  pr: number | null,
+  mode: Route["mode"],
+) {
+  const pending = reservations(q, project);
+  const merging = q.db
+    .prepare(
+      "SELECT count(*) n FROM deliveries WHERE project=? AND stage='merging'",
+    )
+    .get(project)!;
+  if (merging.n !== pending.length) return true;
+  if (!pending.length) return false;
+  const target = targetFor(project);
+  return (
+    mode !== "native" ||
+    !target ||
+    pending.some(
+      ({ value: peer, payload }) =>
+        peer.mode !== "native" ||
+        peer.repository !== target.repositoryId ||
+        peer.branch !== target.branch ||
+        !Number.isSafeInteger(peer.pr) ||
+        peer.pr <= 0 ||
+        peer.pr === pr ||
+        !owns(q, peer, payload),
+    )
+  );
+}
+function release(
+  q: Queue,
+  e: Entry,
+  payload: string,
+  stage: "merged" | "held",
+) {
+  if (
+    !owns(q, e, payload) ||
+    !q.db
+      .prepare(
+        "DELETE FROM merge_entries WHERE project=? AND job=? AND payload=?",
+      )
+      .run(e.project, e.job, payload).changes ||
+    !q.db
+      .prepare(
+        "UPDATE deliveries SET stage=?,updated=? WHERE job=? AND stage='merging'",
+      )
+      .run(stage, Date.now(), e.job).changes
+  )
+    throw Error("Merge reservation changed");
+}
+function ejected(q: Queue, e: Entry) {
+  return !!q.db
+    .prepare("SELECT 1 FROM controls WHERE name IN (?,?)")
+    .get(
+      "ejected:" + e.root + ":" + e.head,
+      "native-ejected:" + e.repository + ":" + e.pr + ":" + e.head,
     );
-  const row = q.db
-    .prepare("SELECT payload FROM merge_entries WHERE project=?")
-    .get(project);
-  return row ? JSON.parse(String(row.payload)) : undefined;
 }
 export function verifyCandidate(
   e: Pick<Entry, "project" | "branch" | "mode" | "base" | "head">,
@@ -134,18 +248,22 @@ export function reserveIntegration(q: Queue, e: Entry, allowed: () => boolean) {
       throw Error("Inspect outstanding PR feedback before integration");
     const permitted = allowed();
     checkTarget(q, e.project, e.root);
+    if (integrationBusy(q, e.project, e.pr, e.mode))
+      throw new TargetHold("Integration waiting for pending writes");
+    // A route change cannot clear an ejection of this exact revision.
+    if (ejected(q, e))
+      throw Error("Queue ejected this revision. Inspect before a new review");
     requireRepairProof(q, e.project, e.root, e.job, e.base, e.digest);
     if (
       !permitted ||
       assignmentBlocked(q, e.root) ||
       inspectionRequired(q, e.root) ||
       q.paused(e.project) ||
-      entry(q, e.project) ||
       !q.db
         .prepare(
           `UPDATE deliveries SET stage='merging',updated=? WHERE stage=? AND job=? AND root=? AND project=? AND head=? AND tree=? AND digest=? AND pr=?
  AND NOT EXISTS(SELECT 1 FROM controls WHERE name IN ('freeze:'||deliveries.root,'ambiguous:'||deliveries.job,'local:'||deliveries.root))
- AND NOT EXISTS(SELECT 1 FROM deliveries other WHERE other.project=deliveries.project AND other.stage='merging')`,
+ AND NOT EXISTS(SELECT 1 FROM merge_entries WHERE job=deliveries.job)`,
         )
         .run(
           e.at,
@@ -180,7 +298,13 @@ export function reserveIntegration(q: Queue, e: Entry, allowed: () => boolean) {
     );
   });
 }
-function complete(q: Queue, e: Entry, sha: string, api: Endpoint) {
+function complete(
+  q: Queue,
+  e: Entry,
+  sha: string,
+  api: Endpoint,
+  payload = JSON.stringify(e),
+) {
   // A squash object can exist without being on the target. Accept a later
   // tip only if it still contains the result, including after a lost reply.
   const result = api<{ merge_base_commit: { sha: string } }>(
@@ -189,19 +313,7 @@ function complete(q: Queue, e: Entry, sha: string, api: Endpoint) {
   if (result.merge_base_commit.sha !== sha)
     throw Error("Queue result missing on target");
   q.tx(() => {
-    if (
-      !q.db
-        .prepare(
-          "DELETE FROM merge_entries WHERE project=? AND job=? AND payload=?",
-        )
-        .run(e.project, e.job, JSON.stringify(e)).changes ||
-      !q.db
-        .prepare(
-          "UPDATE deliveries SET stage='merged',updated=? WHERE job=? AND stage='merging' AND head=? AND digest=?",
-        )
-        .run(Date.now(), e.job, e.head, e.digest).changes
-    )
-      throw Error("Merge reservation changed");
+    release(q, e, payload, "merged");
     recordIntegration(q, e, sha);
     if (e.handoff)
       q.db
@@ -256,16 +368,10 @@ export function integrate(
   requireClear(q, t.project, t.root, "merge");
   const target = targetFor(t.project);
   checkTarget(q, t.project, t.root);
-  if (
-    !target ||
-    !t.head ||
-    !t.pr ||
-    !t.tree ||
-    t.draft ||
-    !digest ||
-    entry(q, t.project)
-  )
+  if (!target || !t.head || !t.pr || !t.tree || t.draft || !digest)
     throw Error("Check integration configuration and pending writes");
+  if (integrationBusy(q, t.project, t.pr, policy.mode))
+    throw new TargetHold("Check integration configuration and pending writes");
   const e: Entry = {
     project: t.project,
     repository: target.repositoryId,
@@ -283,11 +389,22 @@ export function integrate(
   assertReviewAllowed(q, e);
   const p = api<Remote>("pulls/" + e.pr);
   same(e, p);
-  const admit = () => {
+  verifyCandidate(e, api);
+  if (
+    api<{ sha: string }>("commits/" + encodeURIComponent(e.branch)).sha !==
+    e.base
+  )
+    throw Error("Main advanced");
+  // Both publishers must inspect discussion after their last remote
+  // preflight, including lists whose PR counters still report zero.
+  function reserveSubmission(nodeId?: string) {
     api.prepareWrite?.();
     const live = api<Remote>("pulls/" + e.pr);
     same(e, live);
     assertPull(t, live);
+    if (nodeId !== undefined && live.node_id !== nodeId)
+      throw Error("Native PR identity changed");
+    if (conflicting(live)) throw new MergeConflict();
     if (live.mergeable !== true || live.mergeable_state !== "clean")
       throw Error("PR mergeability changed");
     if (refreshDiscussion(q, t, live, api).length)
@@ -300,19 +417,14 @@ export function integrate(
       );
     e.feedbackEnforced = true;
     reserveIntegration(q, e, allowed);
-  };
-  verifyCandidate(e, api);
-  if (
-    api<{ sha: string }>("commits/" + encodeURIComponent(e.branch)).sha !==
-    e.base
-  )
-    throw Error("Main advanced");
+  }
   if (policy.mode === "native") {
     if (
       spec(e.project).checks.some((name) => !policy.groupChecks.includes(name))
     )
       throw Error("Verify required merge_group workflows before activation");
     const live = inspect(t, api);
+    if (conflicting(live)) throw new MergeConflict();
     if (
       live.mergeable !== true ||
       !live.node_id ||
@@ -323,15 +435,19 @@ export function integrate(
     if (node.id !== live.node_id || node.isInMergeQueue)
       throw Error("Reconcile existing native queue entry");
     const prior = node.timelineItems.nodes[0];
-    if (
-      prior?.beforeCommit?.oid === e.head ||
-      q.db
-        .prepare("SELECT 1 FROM controls WHERE name=?")
-        .get("ejected:" + e.root + ":" + e.head)
-    )
+    if (prior?.beforeCommit?.oid === e.head || ejected(q, e))
       throw Error("Queue ejected this revision. Inspect before a new review");
-    if (prior) e.priorRemoval = prior.id;
-    admit();
+    if (prior) {
+      if (!prior.id || !prior.beforeCommit?.oid)
+        throw Error("Inspect incomplete native queue removal evidence");
+      e.priorRemoval = prior.id;
+    }
+    if (
+      api<{ sha: string }>("commits/" + encodeURIComponent(e.branch)).sha !==
+      e.base
+    )
+      throw Error("Main advanced");
+    reserveSubmission(node.id);
     enqueue(api, e, node.id);
     return;
   }
@@ -349,25 +465,37 @@ export function integrate(
     ) {
       if (method !== "PUT" || path !== "pulls/" + e.pr + "/merge")
         throw Error("Unexpected mutation");
-      // Comment counters can lag behind publication. Read all three lists
-      // after the last base check, even when the PR reports no comments.
-      admit();
+      reserveSubmission();
     }
     return api<T>(path, method, body);
   });
   complete(q, e, sha, api);
 }
 
-export function reconcileEntry(q: Queue, project: string, api: Endpoint) {
-  const e = entry(q, project);
-  if (!e) return;
+export function reconcileEntry(
+  q: Queue,
+  project: string,
+  api: Endpoint,
+  job?: string,
+) {
+  const pending = reservations(q, project, job);
+  if (pending.length > 1) throw Error("Select a merge reservation by job");
+  const reservation = pending[0];
+  if (!reservation) return;
+  const { value: e, payload } = reservation;
   if (
     project !== e.project ||
-    (project === "conductor" && (!e.handoff || e.mode !== "managed"))
+    (project === "conductor") !== !!e.handoff ||
+    (e.handoff && e.mode !== "managed")
   )
     throw Error("Missing protected integration evidence");
+  if (!owns(q, e, payload)) throw Error("Merge reservation changed");
   const p = api<Remote>("pulls/" + e.pr);
-  same(e, p);
+  const changed = e.mode === "native" && p.head.sha !== e.head;
+  // A replacement head can corroborate removal of the old revision only.
+  // Never adopt it as the reviewed candidate or accept its merge result.
+  const observedEntry = changed ? { ...e, head: p.head.sha } : e;
+  same(observedEntry, p);
   if (
     e.handoff &&
     (p.head.ref !== e.handoff.topic ||
@@ -413,17 +541,48 @@ export function reconcileEntry(q: Queue, project: string, api: Endpoint) {
       });
   }
   if (e.mode === "native") {
-    if (p.merged && p.state === "closed" && p.merge_commit_sha) {
-      complete(q, e, p.merge_commit_sha, api);
+    if (changed)
+      q.tx(() => {
+        if (!owns(q, e, payload)) throw Error("Merge reservation changed");
+        q.db
+          .prepare("DELETE FROM controls WHERE name=?")
+          .run("approved:" + e.root);
+      });
+    if (p.merged) {
+      if (changed || p.state !== "closed" || !p.merge_commit_sha)
+        throw Error("Merged PR or reviewed revision changed");
+      complete(q, e, p.merge_commit_sha, api, payload);
       return p.merge_commit_sha;
     }
-    const node = nativeState(api, e);
+    if (p.merged !== false) throw Error("Unconfirmed native merge state");
+    const node = nativeState(api, observedEntry);
+    if (!p.node_id || node.id !== p.node_id)
+      throw Error("Native PR identity changed");
     const removed = node.timelineItems.nodes[0];
+    const confirmed =
+      !!removed?.id &&
+      removed.id !== e.priorRemoval &&
+      removed.beforeCommit?.oid === e.head;
+    if (changed && (node.mergeQueueEntry || !confirmed))
+      throw Error(
+        "Reviewed head changed. Inspect the original queue reservation",
+      );
     if (node.mergeQueueEntry) {
       const status = node.mergeQueueEntry.state;
       const hold = blocked(q, e.project, e.root);
-      if (status === "UNMERGEABLE") {
-        q.tx(() => {
+      const observed = conflicting(p)
+        ? "conflicting"
+        : status === "UNMERGEABLE"
+          ? "failing or conflicting"
+          : "waiting";
+      q.tx(() => {
+        if (!owns(q, e, payload)) return;
+        q.db
+          .prepare(
+            `INSERT INTO controls VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value WHERE controls.value IS NOT excluded.value`,
+          )
+          .run("native-state:" + e.job, observed);
+        if (observed !== "waiting") {
           if (
             q.db
               .prepare("INSERT OR IGNORE INTO controls VALUES(?,?)")
@@ -433,11 +592,9 @@ export function reconcileEntry(q: Queue, project: string, api: Endpoint) {
               e.job,
               "Combined candidate failing or conflicting. Inspect queue checks",
             );
-        });
-      } else if (hold) {
-        // The incident already alerts the operator. Keep the reservation
-        // until GitHub confirms integration or removal.
-        q.tx(() => {
+        } else if (hold) {
+          // The incident already alerts the operator. Keep the reservation
+          // until GitHub confirms integration or removal.
           if (
             q.db
               .prepare("INSERT OR IGNORE INTO controls VALUES(?,?)")
@@ -447,31 +604,28 @@ export function reconcileEntry(q: Queue, project: string, api: Endpoint) {
               e.job,
               "Target incident during native wait. Inspect in-flight entry",
             );
-        });
-      }
+        }
+      });
       return "waiting";
     }
-    if (p.state === "closed" || (removed && removed.id !== e.priorRemoval)) {
+    if (p.state === "closed" || confirmed) {
       q.tx(() => {
-        if (
-          !q.db
-            .prepare(
-              "DELETE FROM merge_entries WHERE project=? AND job=? AND payload=?",
-            )
-            .run(e.project, e.job, JSON.stringify(e)).changes ||
-          !q.db
-            .prepare(
-              "UPDATE deliveries SET stage='held',updated=? WHERE job=? AND stage='merging' AND head=?",
-            )
-            .run(Date.now(), e.job, e.head).changes
-        )
-          throw Error("Queue ownership changed");
+        release(q, e, payload, "held");
         q.db
           .prepare("DELETE FROM controls WHERE name=?")
           .run("approved:" + e.root);
         q.db
           .prepare("INSERT OR REPLACE INTO controls VALUES(?,?)")
-          .run("ejected:" + e.root + ":" + e.head, removed?.id ?? "closed");
+          .run(
+            "ejected:" + e.root + ":" + e.head,
+            confirmed ? removed!.id : "closed",
+          );
+        q.db
+          .prepare("INSERT OR REPLACE INTO controls VALUES(?,?)")
+          .run(
+            "native-ejected:" + e.repository + ":" + e.pr + ":" + e.head,
+            confirmed ? removed!.id : "closed",
+          );
         q.notice(
           e.job,
           "Native queue ejected or closed PR #" +
@@ -493,7 +647,7 @@ export function reconcileEntry(q: Queue, project: string, api: Endpoint) {
     commit.parents[0]?.sha !== e.base
   )
     throw Error("Merged result changed. Inspect tree and parent");
-  complete(q, e, p.merge_commit_sha, api);
+  complete(q, e, p.merge_commit_sha, api, payload);
   return p.merge_commit_sha;
 }
 

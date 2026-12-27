@@ -7,6 +7,7 @@ import { history as reviewHistory } from "./review-history.ts";
 import type { Task } from "./policy.ts";
 import { workDetails, workLabel } from "./work-label.ts";
 import { initiativeLink } from "./delivery.ts";
+import { integrationObservations } from "./integration.ts";
 import { pilotProject } from "./pilot-scope.ts";
 import { projectNames, spec } from "./registry.ts";
 import { boardImpact, dependencyProblem, issueRestricted } from "./issues.ts";
@@ -1149,6 +1150,7 @@ async function snapshot(
     q.db.exec("BEGIN");
     const data = sources(q);
     const { graph, sources: blockers } = boardSources(q, readImpact(q, now));
+    const integrations = integrationObservations(q);
     const counts = objectiveImpact(q, graph);
     const impactEnabled = q.impactScheduling;
     const represented = new Set<string>();
@@ -1217,6 +1219,11 @@ async function snapshot(
         v && build
           ? assignment(q, v, build, g, now, data.links.get(id))
           : sourceStatus(q, id, g, data, now);
+      const integration = integrations.get(id);
+      if (integration)
+        row.observation = [row.observation, integration]
+          .filter(Boolean)
+          .join(" · ");
       const key = row.issue ? spec(g.project).repository + "#" + row.issue : "";
       // Leaf dependents have no standalone blocker source. Their queued
       // assignments still need the same fresh dependency explanation.
