@@ -59,4 +59,38 @@ test("pilot clock starts once, separates saved replay from work, and keeps legac
   assert.doesNotMatch(JSON.stringify(report), /private/);
   assert.deepEqual(pilotReport(s.q.db, 7), report);
   assert.throws(() => pilotReport(s.q.db, 0));
+  assert.equal(report.buildTiming.coveredMs, null);
+  // Two overlapping builds, a saved replay, a failed verification and
+  // a duplicate marker. Insert in reverse order and replay after restart.
+  const timingDb = s.q.db;
+  timingDb.exec("DELETE FROM history");
+  const insert = timingDb.prepare("INSERT INTO history VALUES(?,?,?)");
+  for (const [id, phase, offset] of [
+    [root, "held", 80],
+    [root, "verifying", 60],
+    [root, "model", 30],
+    [root, "model", 30],
+    [root, "running", 10],
+    [root, "queued", 0],
+    [next.id, "review", 100],
+    [next.id, "verifying", 70],
+    [next.id, "queued", 50],
+    [next.id, "queued", 150],
+  ] as const)
+    insert.run(id, phase, start + offset);
+  const measured = pilotReport(timingDb, 7)!.buildTiming;
+  assert.equal(measured.coveredMs, 100);
+  assert.equal(measured.overlapMs, 30);
+  assert.equal(measured.incomplete, 1);
+  assert.deepEqual(measured.durations.modelToVerification, {
+    samples: 1,
+    p50Ms: 30,
+    p95Ms: 30,
+    totalMs: 30,
+  });
+  assert.equal(measured.durations.verificationToReview!.totalMs, 30);
+  assert.equal(measured.durations.verificationToHold!.totalMs, 20);
+  assert.equal(measured.durations.savedQueueToVerification!.totalMs, 20);
+  s.restart();
+  assert.deepEqual(pilotReport(s.q.db, 7)!.buildTiming, measured);
 });

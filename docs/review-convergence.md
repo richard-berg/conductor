@@ -97,3 +97,16 @@ the delivery counter. Count adjudications and private follow-ups separately.
 Compare the stage and linked PR with GitHub and the recovery preview.
 Record human intervention, rendered checks, merge and deployment separately.
 A local approval alone cannot establish delivery or unattended operation.
+
+Build timing uses adjacent milestones on one job, in timestamp order.
+Exact duplicate markers count once. A missing successor, conflicting
+phases at one timestamp or an unexpected transition increments the
+incomplete count. Empty samples have null durations. Percentiles use the
+nearest rank. Model time includes launch and handoff to verification.
+Verification ending in a hold is separate from verification reaching
+review. A saved recheck can skip both claim and model execution.
+
+Covered milliseconds count the union of measured intervals across builds.
+Overlap is the sum of job durations less that union. This leaves gaps
+between attempts unclassified. These measures cannot identify operator
+waits, time spent on independent reviews or a full delivery critical path.

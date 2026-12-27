@@ -1,5 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
+import { pilotTiming } from "./pilot-timing.ts";
 
 // Read only the supervisor's structured evidence. In particular, an old grant
 // can point at a refreshed build. The admission clock belongs to the root.
@@ -64,6 +65,7 @@ export function pilotReport(db: DatabaseSync, issue: number) {
     issue,
     admittedAt: stats.admitted,
     firstVerifiedMs: elapsed(stats.verified),
+    buildTiming: pilotTiming(db, root, issue),
     finalReviewMs: final ? elapsed(last.at) : null,
     writerJobs: stats.writers,
     verifiedBuilds: stats.verifiedBuilds,
