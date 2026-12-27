@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta name="referrer" content="no-referrer" />
+  <title>Inbox · Conductor</title>
+  <link rel="stylesheet" href="/table-tools.css" />
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      background: #0d151e;
+      color: #e6edf2;
+      font: 15px/1.5 system-ui;
+      margin: auto;
+      max-width: 1280px;
+      padding: 0 clamp(16px, 4vw, 62px) 40px;
+    }
+    h1 {
+      font-size: 28px;
+      letter-spacing: -1px;
+      margin: 0;
+    }
+    h2 {
+      font-size: 18px;
+      margin: 4px 0;
+    }
+    p {
+      margin: 4px 0;
+    }
+    a {
+      color: #85ead6;
+    }
+    small,
+    #status,
+    #summary,
+    label {
+      color: #adc3d3;
+      font-size: 14px;
+    }
+    #error {
+      color: #ffbb99;
+    }
+    .bar,
+    #categories {
+      display: flex;
+      align-items: end;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin: 16px 0;
+    }
+    label {
+      display: grid;
+      gap: 4px;
+    }
+    .search {
+      flex: 1;
+      min-width: min(260px, 100%);
+    }
+    input,
+    select,
+    button {
+      font: inherit;
+      background: #142230;
+      border: 1px solid #385268;
+      color: #eef6ff;
+      border-radius: 7px;
+      padding: 8px 12px;
+      color-scheme: dark;
+      min-width: 0;
+    }
+    button,
+    select {
+      cursor: pointer;
+    }
+    button:disabled {
+      cursor: default;
+      opacity: 0.5;
+    }
+    button:hover:enabled,
+    button[aria-pressed="true"] {
+      background: #204340;
+      border-color: #64dfc0;
+      color: #85ead6;
+    }
+    article {
+      border-top: 1px solid #385268;
+      padding: 16px 0;
+      overflow-wrap: anywhere;
+    }
+    .meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px 14px;
+      align-items: baseline;
+    }
+    .tag {
+      color: #ffd09b;
+      font-weight: 600;
+    }
+    .pager {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin: 14px 0;
+      flex-wrap: wrap;
+    }
+    .pager span {
+      margin-right: auto;
+    }
+    ul {
+      padding-left: 20px;
+    }
+    li {
+      margin: 6px 0;
+    }
+    #detail {
+      margin-top: 18px;
+    }
+  </style>
+  <header>
+    <nav aria-label="Dashboard">
+      <strong class="brand"><i></i>Conductor</strong>
+      <a href="/inbox" aria-current="page">Inbox</a>
+      <a href="/">Throughput &amp; queueing</a>
+      <a href="/projects">Project status</a>
+      <a href="/activity">Token activity</a>
+    </nav>
+    <span id="status" role="status"></span>
+  </header>
+  <main>
+    <div class="page-heading">
+      <div>
+        <h1>Inbox</h1>
+        <p id="period">
+          Private · Read only · Independent of Activity time ranges
+        </p>
+      </div>
+      <button id="refresh">Refresh</button>
+    </div>
+    <p id="error" role="alert"></p>
+    <section id="list" aria-label="Inbox filters and results">
+      <div class="bar">
+        <label
+          >Project<select id="project">
+            <option value="">All projects</option>
+          </select></label
+        >
+        <label class="search"
+          >Search all records<input
+            type="search"
+            id="search"
+            placeholder="Issue or PR link, assignment, receipt, notice or evidence"
+        /></label>
+        <label
+          >Age<select id="age">
+            <option value="0">Any age</option>
+            <option value="1">At least a day</option>
+            <option value="7">At least a week</option>
+            <option value="30">At least 30 days</option>
+          </select></label
+        >
+        <label
+          >Sort by<select id="sort">
+            <option>Impact then oldest</option>
+            <option>Oldest first</option>
+            <option>Newest first</option>
+          </select></label
+        >
+      </div>
+      <div id="categories" role="group" aria-label="Category"></div>
+      <p id="summary" aria-live="polite"></p>
+      <div id="results"></div>
+      <div id="pages" class="pager"></div>
+    </section>
+    <section id="detail" hidden>
+      <a href="#">Back to results</a>
+      <div id="item"></div>
+    </section>
+  </main>
+  <script nonce="NONCE_VALUE" src="/github-links.js"></script>
+  <script nonce="NONCE_VALUE" src="/inbox.js"></script>
+</html>

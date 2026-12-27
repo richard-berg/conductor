@@ -11,6 +11,7 @@ import {
 import { selectedRelease } from "./upgrade.ts";
 import { readHandoffs } from "./operator-queue.ts";
 import { decisionResponse } from "./decision-api.ts";
+import { inbox } from "./inbox.ts";
 import type { Context } from "./decision.ts";
 import {
   Refused,
@@ -438,6 +439,7 @@ export function dashboard(
       if (
         req.method === "GET" &&
         (req.url === "/github-links.js" ||
+          req.url === "/inbox.js" ||
           req.url === "/issues.js" ||
           req.url === "/table-tools.js" ||
           req.url === "/dashboard-help.js" ||
@@ -457,6 +459,7 @@ export function dashboard(
         req.method === "GET" &&
         (req.url === "/" ||
           req.url === "/projects" ||
+          req.url === "/inbox" ||
           req.url === "/activity" ||
           (requests && req.url === "/reverify"))
       ) {
@@ -465,11 +468,13 @@ export function dashboard(
           readFileSync(
             join(
               root,
-              req.url === "/reverify"
-                ? "src/reverify.html"
-                : req.url === "/activity"
-                  ? "src/activity.html"
-                  : "src/dashboard.html",
+              req.url === "/inbox"
+                ? "src/inbox.html"
+                : req.url === "/reverify"
+                  ? "src/reverify.html"
+                  : req.url === "/activity"
+                    ? "src/activity.html"
+                    : "src/dashboard.html",
             ),
             "utf8",
           ).replaceAll("NONCE_VALUE", nonce),
@@ -592,6 +597,26 @@ export function dashboard(
         const result = requests.submit(reverify[1]!, selection, key, source);
         res.statusCode = result.state === "recorded" ? 202 : 200;
         res.end(JSON.stringify(result));
+        return;
+      }
+      if (path === "/api/v1/inbox") {
+        if (req.method !== "GET" || req.headers["x-control"] !== nonce)
+          return reject();
+        const simulated = context();
+        const release = simulated?.release ?? selected();
+        if (!release) throw Error("Supervisor release unavailable");
+        const now = Date.now();
+        const rows = await inbox(
+          q,
+          simulated ?? {
+            release,
+            paused: existsSync(stopFile),
+            delivery: existsSync(join(data, "delivery")),
+          },
+          now,
+        );
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ now, repositories, rows }));
         return;
       }
       const decisions = "/api/v1/decisions/";

@@ -1,0 +1,113 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
+import { setImmediate } from "node:timers/promises";
+
+// Exercise the shipped script and poll callback without a browser dependency.
+class Element {
+  value = "";
+  textContent = "";
+  children: (Element | string)[] = [];
+  onclick?: () => void;
+  oninput?: () => void;
+  onchange?: () => void;
+  setAttribute() {}
+  append(...children: (Element | string)[]) {
+    this.children.push(...children);
+  }
+  replaceChildren(...children: Element[]) {
+    this.children = children;
+  }
+  text(): string {
+    return (
+      this.textContent +
+      this.children.map((c) => (typeof c === "string" ? c : c.text())).join(" ")
+    );
+  }
+}
+
+test("search reaches older notices and keeps project, page and detail across failed polls", async () => {
+  const elements = new Map<string, Element>();
+  const get = (id: string) => {
+    if (!elements.has(id)) elements.set(id, new Element());
+    return elements.get(id)!;
+  };
+  const rows = Array.from({ length: 125 }, (_, i) => ({
+    id: "build-" + i,
+    issue: i + 1,
+    project: i ? "one" : "two",
+    category: "Investigate",
+    title: "Assignment " + i,
+    source: "Maintenance",
+    stage: "held",
+    next: { owner: "engineering", action: "Inspect" },
+    schedule: "No job scheduled",
+    unread: 1,
+    evidence: [],
+    since: i + 1,
+    history: [
+      { text: i === 124 ? "Old private notice" : "Other symptom", at: 1 },
+    ],
+  }));
+  let broken = false;
+  let poll!: () => Promise<void>;
+  const location = { hash: "" };
+  const window = { scrollTo() {}, onhashchange() {} };
+  runInNewContext(
+    readFileSync(new URL("../src/inbox.js", import.meta.url), "utf8"),
+    {
+      window,
+      location,
+      github: { link: (_repo: string, label: string) => label },
+      AbortSignal,
+      Option: Element,
+      document: {
+        getElementById: get,
+        currentScript: { nonce: "fixture" },
+        createElement: () => new Element(),
+      },
+      setInterval(fn: typeof poll) {
+        poll = fn;
+      },
+      fetch: async () => ({
+        ok: true,
+        json: async () => ({
+          now: 1000,
+          repositories: { one: "org/one", two: "org/two" },
+          rows: broken ? [null] : structuredClone(rows),
+        }),
+      }),
+    },
+  );
+  await setImmediate();
+  assert.equal(get("results").children.length, 15);
+  get("project").value = "one";
+  get("project").onchange!();
+  (get("pages").children[2] as Element).onclick!();
+  assert.match(get("pages").text(), /16–30 of 124/);
+  broken = true;
+  await poll();
+  assert.match(get("error").text(), /unavailable/);
+  assert.equal(get("results").children.length, 0);
+  broken = false;
+  await poll();
+  assert.match(get("pages").text(), /16–30 of 124/);
+  get("search").value = "https://github.com/org/one/issues/12";
+  get("search").oninput!();
+  assert.equal(get("results").children.length, 1);
+  assert.match(get("results").text(), /Assignment 11/);
+  get("search").value = "PRIVATE NOTICE";
+  get("search").oninput!();
+  assert.equal(get("results").children.length, 1);
+  assert.match(get("results").text(), /Assignment 124/);
+  location.hash = "#build-124";
+  window.onhashchange();
+  assert.match(get("item").text(), /Old private notice/);
+  broken = true;
+  await poll();
+  assert.equal(get("item").text(), "");
+  broken = false;
+  await poll();
+  assert.match(get("item").text(), /Old private notice/);
+});
