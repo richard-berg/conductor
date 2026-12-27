@@ -399,6 +399,38 @@ export function ensureMirror(project: Project) {
     ]);
   return { dir, url };
 }
+// Read all three coordinates from the same Git process. Do not retain
+// results between checkouts, attempts, verification or independent reviews.
+export function checkoutCoordinates(cwd: string, read = git) {
+  const fields = read(
+    cwd,
+    "rev-parse",
+    "--path-format=absolute",
+    "--git-common-dir",
+    "--show-toplevel",
+    "HEAD",
+  ).split(/\r?\n/);
+  if (fields.length !== 3 || fields.some((field) => !field))
+    throw Error("Unexpected checkout");
+  return { common: fields[0]!, top: fields[1]!, head: fields[2]! };
+}
+
+export function assertCheckoutIdentity(
+  cwd: string,
+  dir: string,
+  base: string,
+  read = git,
+) {
+  const identity = checkoutCoordinates(cwd, read);
+  if (
+    identity.head !== base ||
+    read(cwd, "branch", "--show-current") ||
+    resolve(identity.common) !== resolve(dir) ||
+    resolve(identity.top) !== resolve(cwd)
+  )
+    throw Error("Unexpected checkout");
+}
+
 export function checkout(t: Task) {
   checkTask(t);
   const { dir, url } = ensureMirror(t.project);
@@ -414,21 +446,7 @@ export function checkout(t: Task) {
       "refs/heads/" + spec(t.project).branch,
     );
   git(dir, "worktree", "add", "--detach", work(t.id), t.base);
-  if (
-    git(work(t.id), "rev-parse", "HEAD") !== t.base ||
-    git(work(t.id), "branch", "--show-current") ||
-    resolve(
-      git(
-        work(t.id),
-        "rev-parse",
-        "--path-format=absolute",
-        "--git-common-dir",
-      ),
-    ) !== resolve(dir) ||
-    resolve(git(work(t.id), "rev-parse", "--show-toplevel")) !==
-      resolve(work(t.id))
-  )
-    throw Error("Unexpected checkout");
+  assertCheckoutIdentity(work(t.id), dir, t.base);
   if (t.kind === "build")
     for (const file of t.paths)
       sourceDestination(work(t.id), file, creates(t, file));

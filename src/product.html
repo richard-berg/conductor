@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<meta name="referrer" content="no-referrer"/>
+<title>Product decisions · Conductor</title>
+<style>
+body{font:16px/1.5 system-ui;background:#0d151e;color:#e6edf2;margin:2rem auto;padding:0 1rem;max-width:60rem}
+a{color:#85ead6} article{border-top:1px solid #385268;padding:1em 0;overflow-wrap:anywhere}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;font:14px/1.5 monospace;background:#142230;padding:1rem}
+input,textarea,button,select{display:block;max-width:100%;box-sizing:border-box;background:#142230;color:inherit;font:inherit;border:1px solid #385268;border-radius:.4rem;padding:.5rem;margin:.5rem 0 1rem}
+input,textarea{width:100%} button{cursor:pointer;background:#205347}button:disabled{opacity:.55}
+#status{color:#ffcf92;overflow-wrap:anywhere}
+</style>
+<nav><a href="/inbox">Inbox</a> · <a href="/product">All product decisions</a></nav>
+<h1>Product decisions</h1>
+<p>Private · A decision never starts a worker, publishes a change, closes a PR or grants permission.</p>
+<form id="find"><label>Assignment, proposal, receipt or GitHub issue or PR URL<input id="target" required /></label><button>Inspect</button></form>
+<p id="status" role="status"></p>
+<main></main>
+<script nonce="NONCE_VALUE">
+const $=id=>document.getElementById(id), main=document.querySelector("main"),headers={"x-control":document.currentScript.nonce};
+function add(tag,text,parent=main){const n=document.createElement(tag);n.textContent=text;parent.append(n);return n}
+function link(id,text,parent=main){add("a",text,parent).href="#"+encodeURIComponent(id)}
+function renderList(view){
+  const search=add("input","");search.type="search";search.placeholder="Filter by project, behavior, rationale or state";search.setAttribute("aria-label",search.placeholder);
+  const list=add("section","");
+  search.oninput=()=>{
+    list.replaceChildren();
+    for(const r of [...view.records,...view.sources]){
+      if(!JSON.stringify(r).toLowerCase().includes(search.value.toLowerCase()))continue;
+      const row=add("article","",list);
+      link(r.target||r.id,r.project+" · "+(r.action||r.state)+" · "+(r.title||r.scope.behavior),row);
+      if(r.recorded)add("p",new Date(r.recorded).toLocaleString()+" · "+r.rationale,row);
+    }
+  };search.oninput();
+}
+function show(view){
+  if(view.records)return renderList(view);
+  if(view.choices){for(const r of view.choices)link(r,r,add("p",""));return}
+  if(view.id){add("pre",JSON.stringify(view,null,2));link(view.target,"Inspect current decision");return}
+  add("h2",view.project+" · "+view.target+" · "+view.state);
+  add("p",view.title);
+  add("pre",JSON.stringify({...view,title:undefined,offers:undefined},null,2));
+  for(const r of view.history)if(r.target!==view.target)link(r.target,"Inspect prior decision "+r.id,add("p",""));
+  if(!view.offers.length){add("p","No current product action. Inspect remaining holds and history.");return}
+  const form=add("form",""),select=add("select","",add("label","Action",form));
+  for(const offer of view.offers)add("option",offer.label,select);
+  const affected=add("pre","",form);
+  const change=add("textarea","",add("label","Requirement or assumption changed",form));
+  const issue=add("input","",add("label","Follow-up issue number in this project",form));issue.type="number";issue.min=1;issue.max=999999999;
+  const reason=add("textarea","",add("label","Private rationale",form));reason.required=true;reason.maxLength=change.maxLength=2000;
+  const send=add("button","",form),notice=add("p","",form);notice.setAttribute("role","status");
+  select.onchange=()=>{
+    const o=view.offers[select.selectedIndex];
+    affected.textContent="Affected targets and revisions\n"+JSON.stringify(o.affected,null,2);
+    change.required=["resolve","defer"].includes(o.action);change.parentElement.hidden=!change.required;
+    issue.required=o.action==="defer";issue.parentElement.hidden=!issue.required;
+    send.textContent=o.label;
+  };select.onchange();
+  form.onsubmit=async event=>{
+    event.preventDefault();
+    const request=crypto.randomUUID(),o=view.offers[select.selectedIndex];
+    send.disabled=true;notice.textContent="Recording "+request;
+    try{
+      const response=await fetch("/api/v1/product/"+view.target,{method:"POST",headers:{...headers,"x-source":"dashboard","x-protocol":"1","x-request":request,"content-type":"application/json"},
+      body:JSON.stringify({selection:o.selection,rationale:reason.value,...(change.required?{change:change.value}:{}),...(issue.required?{followUp:Number(issue.value)}:{})}),signal:AbortSignal.timeout(5000)});
+      const result=await response.json();
+      if(!response.ok){notice.textContent=result.error;send.disabled=false;return}
+      if(result.protocol!==1||!result.id)throw Error();
+      if(main.contains(form))location.hash=result.id;
+    }catch{notice.textContent="Outcome unknown. Inspect retry key "+request;}
+  };
+}
+let serial=0;
+async function inspect(){
+  const n=++serial;main.replaceChildren();$("status").textContent="Loading…";
+  try{
+    const id=decodeURIComponent(location.hash.slice(1));$("target").value=id;
+    const path=id.replace(/^https:\/\/github\.com\/([a-z0-9-]+\/[a-z0-9-]+\/(?:issues|pull)\/[1-9]\d{0,8})\/?$/,"$1");
+    if(path&&!/^[-a-z0-9]{1,80}$|^[a-z0-9-]+\/[a-z0-9-]+\/(issues|pull)\/[1-9]\d{0,8}$/.test(path))throw Error();
+    const response=await fetch("/api/v1/product/"+path,{headers});
+    const view=await response.json();if(n!==serial)return;
+    if(view.protocol!==1||view.error)throw Error();
+    $("status").textContent="Release "+(view.release||"· select an assignment");show(view);
+  }catch{if(n===serial)$("status").textContent="Target unavailable. Check the link and refresh the dashboard."}
+}
+$("find").onsubmit=e=>{e.preventDefault();location.hash=encodeURIComponent($("target").value.trim());inspect()};
+window.onhashchange=inspect;inspect();
+</script>
+</html>

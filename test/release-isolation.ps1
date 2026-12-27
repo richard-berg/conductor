@@ -1,11 +1,14 @@
 #Requires -Version 7.4
 # All external operations are stubs. Use only a private empty directory.
-param([Parameter(Mandatory)][string]$Node)
+param([Parameter(Mandatory)][string]$Node,
+  [ValidateSet('blocked','suite','compete','crash','resume')][string]$Trial = 'suite')
 $ErrorActionPreference = 'Stop'
 $root = $PWD.Path
-if (!(Test-Path -LiteralPath "$root/disposable") -or (Test-Path -LiteralPath "$root/selection")) { throw 'Expected private fixture' }
+if (!(Test-Path -LiteralPath "$root/disposable") -or
+    (($Trial -in @('blocked','suite')) -eq (Test-Path -LiteralPath "$root/selection"))) { throw 'Expected private fixture' }
+$script:fixturePath = $PSCommandPath
 . "$PSScriptRoot/../src/release-selection.ps1"
-$base = Join-Path $root 'selection'
+$base = Join-Path $root $(if ($Trial -eq 'blocked') {'blocked-selection'} else {'selection'})
 $pointer = Join-Path $base 'current.txt'
 $storage = Join-Path $root 'data'
 $tools = 'a' * 40
@@ -15,13 +18,33 @@ $new = 'd' * 40
 $target = $old
 $script:starts = 0
 $script:probes = 0
-function Get-ReleaseHead { $tools }
+$script:checks = 0
+$script:contended = $false
+$script:events = @()
+function Set-FixtureApproval($Action = 'activate') {
+  [IO.Directory]::CreateDirectory($base) | Out-Null
+  [IO.File]::WriteAllText((Join-Path $base 'release-approval.txt'), "$Action 1511736007 main $tools $target $image 1/1")
+}
+function Get-ReleaseHead {
+  if (($fault -eq 'tools' -and $script:checks -eq 1) -or $script:toolsChanged) { return ('f' * 40) }
+  $tools
+}
 function Assert-PublishedMain($Commit) {
+  $script:events += 'main'
   if ($Commit -cne $target -or ($fault -eq 'stale' -and $script:checks -eq 2)) { throw 'Stale main' }
+  if ($script:checks -eq 2) {
+    if ($fault -eq 'late-revoked') { Set-FixtureApproval 'stage' }
+    if ($fault -eq 'late-resumed') { [IO.File]::Move("$storage/STOP", "$storage/paused-fixture") }
+    if ($fault -eq 'late-tools') { $script:toolsChanged = $true }
+    if ($fault -eq 'late-inventory') { Add-Content -LiteralPath "$script:archivePath/inventory.json" -Value ' ' }
+  }
 }
 function Get-MainChecks($Node, $Commit) {
   if ($Commit -cne $target) { throw 'Wrong check target' }
   $script:checks++
+  $script:events += 'proof'
+  if ($fault -eq 'revoked' -and $script:checks -eq 2) { Set-FixtureApproval 'stage' }
+  if ($fault -eq 'resumed' -and $script:checks -eq 2) { [IO.File]::Move("$storage/STOP", "$storage/paused-fixture") }
   if ($fault -eq 'rerun' -and $script:checks -eq 2) {return '1/2'}
   '1/1'
 }
@@ -37,6 +60,7 @@ function New-ReleaseArchive($Folder, $Commit, $Isolated) {
     return
   }
   if (!$Isolated -or $Commit -cne $target) { throw 'Wrong archive' }
+  $script:archivePath = $Folder
   Set-Content -LiteralPath "$Folder/probe" -Value $Commit
 }
 function Test-ReleaseFiles($Node, $Folder, $Version, $Storage, $ImageId) {
@@ -53,9 +77,20 @@ function Set-ReleasePointer($Temporary, $Pointer) {
   $script:preparedVersion = [IO.File]::ReadAllText($Temporary).Trim()
   if ($fault -eq 'prepared') { throw 'Interrupted before pointer' }
   & $originalSwitch $Temporary $Pointer
+  if ($Trial -eq 'crash') {
+    [Diagnostics.Process]::GetCurrentProcess().Kill()
+    throw 'Expected process termination'
+  }
   if ($fault -eq 'switched') { throw 'Interrupted after pointer' }
 }
-function Initialize-ReleaseLauncher { $false }
+function Initialize-ReleaseLauncher($Version, $Isolated) {
+  if (!$Isolated) { throw 'Missing managed launcher check' }
+  $action = @{ WorkingDirectory=$base; Execute='private-pythonw'; Arguments=('-I -S "private-launcher" "{0}"' -f $Node) }
+  $task = @{ State='Ready'; Actions=@($action) }
+  if ($fault -eq 'launcher') { $action.Arguments = 'unexpected' }
+  Assert-ManagedLauncher $task 'private-pythonw' 'private-launcher' $Node $base
+  $false
+}
 function Start-ReleaseLauncher {
   $script:starts++
   if ($fault -eq 'after') { throw 'Interrupted handoff' }
@@ -66,6 +101,11 @@ function Get-ReleaseDashboard {
   catch [IO.IOException] {}
   if ($lock) { $lock.Dispose(); throw 'Lock lost before confirmation' }
   $script:probes++
+  if ($Trial -eq 'suite' -and $script:probes -eq 1) {
+    $pwsh = (Get-Process -Id $PID).Path
+    $answer = & $pwsh -NoProfile -NonInteractive -File $script:fixturePath -Node $Node -Trial compete
+    $script:contended = $LASTEXITCODE -eq 0 -and $answer -is [string] -and $answer -ceq 'Competing activation refused'
+  }
   $version = [IO.File]::ReadAllText($pointer).Trim()
   $release = Get-Content -Raw -LiteralPath "$base/releases/$version/release.json" | ConvertFrom-Json
   if ($script:probes -eq 1) { return @{version='previous';readOnly=$false} }
@@ -84,25 +124,79 @@ function Assert-Refused($Pattern) {
   throw "Expected refusal $Pattern"
 }
 
+if ($Trial -eq 'compete') {
+  $before = [IO.File]::ReadAllText($pointer)
+  try { Invoke-Fixture -ApprovedCommit $target -ImageId $image }
+  catch [IO.IOException] {
+    if ($_.Exception.Message -notmatch 'deploy\.lock' -or $script:checks -ne 0 -or $script:starts -ne 0 -or
+        [IO.File]::ReadAllText($pointer) -cne $before) { throw }
+    Write-Output 'Competing activation refused'
+    return
+  }
+  throw 'Competing activation entered the selector'
+}
+if ($Trial -eq 'blocked') {
+  Set-FixtureApproval
+  Assert-Refused 'jobs to drain' -ApprovedCommit $target -ImageId $image
+  if ((Test-Path -LiteralPath $pointer) -or $script:starts -ne 0) { throw 'Selected while busy' }
+  return
+}
+if ($Trial -eq 'crash') {
+  $target = $new
+  Set-FixtureApproval
+  Invoke-Fixture -ApprovedCommit $target -ImageId $image
+  throw 'Missed interruption boundary'
+}
+if ($Trial -eq 'resume') {
+  $selected = [IO.File]::ReadAllText($pointer).Trim()
+  $priorVersion = [IO.File]::ReadAllText("$root/first-version").Trim()
+  if (!(Test-Path -LiteralPath "$base/pending-$selected.json")) { throw 'Missing interrupted receipt' }
+  Invoke-Fixture -Rollback $selected
+  if ([IO.File]::ReadAllText($pointer).Trim() -cne $selected -or $script:starts -ne 1) { throw 'Could not restart selected version' }
+  Invoke-Fixture -Rollback $priorVersion
+  if ([IO.File]::ReadAllText($pointer).Trim() -cne $priorVersion -or $script:starts -ne 2) { throw 'Could not return to previous version' }
+  return
+}
+
 Assert-Refused 'exact operator-approved' -ApprovedCommit $target
 Assert-Refused 'exact operator-approved' -ImageId $image
+Assert-Refused 'independent release approval' -ApprovedCommit $target -ImageId $image
+Set-FixtureApproval 'stage'
+Assert-Refused 'independent release approval' -ApprovedCommit $target -ImageId $image
+if ((Test-Path -LiteralPath $pointer) -or (Test-Path -LiteralPath "$base/releases")) { throw 'Archived an unauthorized candidate' }
+Set-FixtureApproval
+$script:events = @()
 $script:checks = 0
 Invoke-Fixture -ApprovedCommit $old -ImageId $image
 $previous = [IO.File]::ReadAllText($pointer).Trim()
+[IO.File]::WriteAllText("$root/first-version", $previous)
+if (!$script:contended -or ($script:events -join ',') -cne 'main,proof,proof,main') { throw 'Missing contention or ordered rechecks' }
 $record = Get-Content -Raw -LiteralPath "$base/selected-$previous.json" | ConvertFrom-Json
 if ($record.tools -cne $tools -or $record.commit -cne $old -or $record.checks -cne '1/1' -or
     $script:probes -ne 3 -or $script:checks -ne 2) { throw 'Unconfirmed first selection' }
 $target = $new
+Assert-Refused 'independent release approval' -ApprovedCommit $new -ImageId $image -StageOnly
+Set-FixtureApproval 'stage'
 $staged = Invoke-Fixture -ApprovedCommit $new -ImageId $image -StageOnly
 Assert-Refused 'No prior selection' -Rollback $staged
+Set-FixtureApproval
 foreach ($case in @(
+  @('tools','Release tools changed'), @('launcher','Unexpected managed launcher'),
+  @('revoked','independent release approval'), @('resumed','jobs to drain'),
+  @('late-revoked','independent release approval'), @('late-resumed','jobs to drain'),
+  @('late-tools','Release tools changed'), @('late-inventory','Release changed during validation'),
   @('test','Guest failure'), @('stale','Stale main'), @('rerun','Workflow attempt changed'),
   @('extra','non-zero exit code')
 )) {
   $fault = $case[0]
   $script:checks = 0
-  Assert-Refused $case[1] -ApprovedCommit $new -ImageId $image
-  if ([IO.File]::ReadAllText($pointer).Trim() -cne $previous -or $script:starts -ne 1) { throw 'Unexpected replacement' }
+  $script:toolsChanged = $false
+  $script:preparedVersion = $null
+  try { Assert-Refused $case[1] -ApprovedCommit $new -ImageId $image }
+  catch { throw "Release refusal case '$fault' failed. $_" }
+  if ($fault -in @('revoked','late-revoked')) { Set-FixtureApproval }
+  if ($fault -in @('resumed','late-resumed')) { [IO.File]::Move("$storage/paused-fixture", "$storage/STOP") }
+  if ($null -ne $script:preparedVersion -or [IO.File]::ReadAllText($pointer).Trim() -cne $previous -or $script:starts -ne 1) { throw "Unexpected replacement during '$fault'" }
 }
 $fault = 'after'
 Assert-Refused 'Interrupted handoff' -ApprovedCommit $new -ImageId $image
