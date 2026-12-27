@@ -1,23 +1,55 @@
 import { createHash } from "node:crypto";
-import { health, observe, type Run, type Target } from "./main-health.ts";
+import {
+  concurrentFailures,
+  health,
+  observe,
+  type Health,
+  type Poll,
+  type Run,
+  type Target,
+} from "./main-health.ts";
 import { projectNames, spec } from "./registry.ts";
 import type { Queue } from "./state.ts";
 import { run } from "./host.ts";
 import { identities } from "./repository-identity.ts";
 export { identities };
-type Source = Target & { repositoryId: number };
+type Source = Target & { repositoryId: number; project: string };
+// Push coverage is reviewed separately from PR and merge_group checks.
+// Keep the existing ordering for persisted target keys.
+const pushJobs: Record<string, string[]> = {
+  "beancount-household:main": ["lint", "test", "typecheck"],
+  "cantori-attendance:main": ["typecheck", "lint", "test"],
+  "conductor:main": ["check (ubuntu-24.04)", "check (windows-2025)"],
+  "honest-onions:main": [
+    "typecheck",
+    "lint",
+    "test",
+    "fixtures",
+    "format",
+    "action-pins",
+  ],
+  "monday-to-azure:main": ["typecheck", "lint", "test"],
+  "tactus:main": [
+    "typecheck",
+    "lint",
+    "test",
+    "format",
+    "action-pins",
+    "migrations",
+  ],
+};
 export function targetFor(project: string): Source | undefined {
   const entry = spec(project),
     ids = identities[project];
-  if (!ids || entry.branch !== "main" || !entry.checks.length) return;
+  const jobs = pushJobs[project + ":" + entry.branch];
+  if (!ids || !jobs?.length) return;
   return {
+    project,
     repo: entry.repository,
     branch: entry.branch,
     repositoryId: ids[0],
     workflow: ids[1],
-    jobs: entry.checks.filter(
-      (name) => project !== "honest-onions" || name !== "docker",
-    ),
+    jobs: [...jobs],
   };
 }
 type Get = <T>(path: string) => T;
@@ -36,6 +68,7 @@ export type Summary = {
 };
 type Job = {
   id: number;
+  status?: string;
   name: string;
   run_id: number;
   run_attempt: number;
@@ -44,6 +77,8 @@ type Job = {
 };
 const sha = /^[a-f0-9]{40}$/;
 const valid = (n: number) => Number.isSafeInteger(n) && n > 0;
+const failed = (result: string | null) =>
+  result === "failure" || result === "timed_out";
 
 export function failureSignal(get: Get, id: number) {
   const notes = get<
@@ -70,6 +105,7 @@ export function evidence(t: Source, get: Get, r: Summary): Run {
     attempt: r.run_attempt,
     event: r.event,
     workflow: r.workflow_id,
+    conclusion: r.conclusion ?? null,
     jobs,
     signals,
   };
@@ -85,7 +121,13 @@ export function evidence(t: Source, get: Get, r: Summary): Run {
       r.run_attempt +
       "/jobs?per_page=100",
   );
-  if (page.jobs.length !== page.total_count) return result;
+  // A partial rerun can have a complete page with only a subset of jobs.
+  // Retry truncated failed pushes before advancing the history cursor.
+  if (page.jobs.length !== page.total_count) {
+    if (r.event === "push" && failed(r.conclusion))
+      throw Error("Truncated attempt jobs");
+    return result;
+  }
   for (const j of page.jobs) {
     if (!t.jobs.includes(j.name)) continue;
     if (
@@ -96,100 +138,327 @@ export function evidence(t: Source, get: Get, r: Summary): Run {
       Object.hasOwn(jobs, j.name)
     )
       throw Error("Untrusted job");
-    jobs[j.name] = j.conclusion ?? "pending";
-    if (j.conclusion === "failure") {
-      const signal = failureSignal(get, j.id);
-      if (signal) signals[j.name] = signal;
+    jobs[j.name] =
+      j.status !== undefined && j.status !== "completed"
+        ? "pending"
+        : (j.conclusion ?? "pending");
+    if (jobs[j.name] === "failure") {
+      try {
+        const signal = failureSignal(get, j.id);
+        if (signal) signals[j.name] = signal;
+      } catch (error) {
+        // Push failures stand on their own. PR retests require annotations.
+        if (r.event !== "push") throw error;
+      }
     }
   }
   return result;
 }
+function trusted(t: Source, r: Summary) {
+  const repo = (r: Repo) => r?.id === t.repositoryId && r.full_name === t.repo;
+  return (
+    repo(r.repository) &&
+    repo(r.head_repository) &&
+    r.head_branch === t.branch &&
+    r.event === "push" &&
+    r.workflow_id === t.workflow &&
+    sha.test(r.head_sha) &&
+    valid(r.id) &&
+    valid(r.run_attempt)
+  );
+}
+
 export function pollMain(q: Queue, t: Source, get: Get, now: number) {
   const previous = health(q, t);
-  const tip = () =>
-    get<{ sha: string }>("commits/" + encodeURIComponent(t.branch)).sha;
+  const tip = () => {
+    const value = get<{ sha: string }>(
+      "commits/" + encodeURIComponent(t.branch),
+    ).sha;
+    if (!sha.test(value)) throw Error("Unexpected tip");
+    return value;
+  };
+  const path =
+    "actions/workflows/" +
+    t.workflow +
+    "/runs?event=push&branch=" +
+    encodeURIComponent(t.branch) +
+    "&per_page=100";
+  const page = (n: number) =>
+    get<{ workflow_runs: Summary[] }>(path + (n === 1 ? "" : "&page=" + n))
+      .workflow_runs;
+  const observed = { ...previous?.observed };
+  const unfinished = new Map(previous?.unfinished?.map((r) => [r.id, r]));
+  const poll: Poll = {
+    project: t.project,
+    missed: [],
+    observed,
+    unfinished: [],
+    cursor: previous?.cursor ?? 0,
+  };
+  const scan = previous?.scanPage ?? 1;
   let current = previous?.tip ?? "";
-  try {
-    const start = tip();
-    if (!sha.test(start)) throw Error("Unexpected tip");
-    current = start;
-    const repo = (r: Repo) =>
-      r?.id === t.repositoryId && r.full_name === t.repo;
-    const page = get<{ workflow_runs: Summary[] }>(
-      "actions/workflows/" +
-        t.workflow +
-        "/runs?event=push&branch=" +
-        encodeURIComponent(t.branch) +
-        (previous?.cursor ? "&per_page=100" : "&per_page=20"),
-    );
-    const runs = page.workflow_runs
-      .filter(
-        (r) =>
-          repo(r.repository) &&
-          repo(r.head_repository) &&
-          r.head_branch === t.branch &&
-          r.event === "push" &&
-          r.workflow_id === t.workflow &&
-          sha.test(r.head_sha) &&
-          valid(r.id) &&
-          valid(r.run_attempt),
-      )
-      .sort((a, b) => b.id - a.id || b.run_attempt - a.run_attempt);
-    const latest = runs.find((r) => r.head_sha === current);
-    const cursor = previous?.cursor ?? 0;
-    // Replay missed failures only. A historical success may never release a hold.
-    const missed = runs
-      .filter(
-        (r) =>
-          (r.id > cursor ||
-            (previous?.observed?.[r.id] ?? Infinity) < r.run_attempt) &&
-          r.head_sha !== current &&
-          r.status === "completed" &&
-          r.conclusion === "failure",
-      )
-      .reverse();
-    const batch = missed.slice(0, 4).map((r) => evidence(t, get, r));
-    const backlog = missed.length > batch.length;
-    const live = latest && !backlog ? [evidence(t, get, latest)] : [];
-    // Keep unfinished and rerun attempts below the high-water mark visible.
-    // An unprocessed failure must remain eligible until its evidence is saved.
-    const observed: Record<number, number> = { ...previous?.observed };
-    for (const r of runs) {
-      if (
-        r.status !== "completed" ||
-        (missed.includes(r) && !batch.some((b) => b.id === r.id))
-      )
-        observed[r.id] = r.run_attempt - 1;
-      else observed[r.id] = Math.max(r.run_attempt, observed[r.id] ?? 0);
+  let live: Run[] | null = null;
+  const readAttempt = (r: Summary, liveTip = false) => {
+    const run = evidence(t, get, r);
+    const reported = Object.values(run.jobs);
+    if (reported.some(failed)) poll.missed.push(run);
+    // Older workflows and partial reruns can legitimately report fewer jobs.
+    // History supplies failures only. A truncated page still fails in evidence()
+    // and only observe() can verify recovery against the full required set.
+    const expected =
+      liveTip && r.run_attempt === 1
+        ? t.jobs.map((job) => run.jobs[job])
+        : reported;
+    if (
+      r.status === "completed" &&
+      failed(r.conclusion) &&
+      expected.some((result) => !result || result === "pending")
+    )
+      throw Error("Incomplete failed attempt");
+    return run;
+  };
+  // Keep unresolved attempts independently of the rolling list. Pin their SHA
+  // before further reads can fail, including during the recovery recheck.
+  const known = Object.keys(observed)
+    .map(Number)
+    .sort((a, b) => b - a);
+  const floor = known[99] ?? 0;
+  const seenAttempt = (r: Summary) =>
+    observed[r.id] ?? (r.id <= poll.cursor && r.id < floor ? r.run_attempt : 0);
+  const complete = (id: number, attempt: number) => {
+    observed[id] = attempt;
+    if ((unfinished.get(id)?.attempt ?? 0) <= attempt) unfinished.delete(id);
+  };
+  const track = (r: Summary) => {
+    const pending = unfinished.get(r.id);
+    if (pending && pending.sha !== r.head_sha)
+      throw Error("Conflicting push SHA");
+    if (pending && pending.attempt >= r.run_attempt) {
+      if (pending.attempt === r.run_attempt && r.status === "completed")
+        pending.completed = true;
+      return;
     }
-    for (const id of Object.keys(observed)
-      .map(Number)
-      .sort((a, b) => b - a)
-      .slice(100))
-      delete observed[id];
-    if (tip() !== current) throw Error("Changed tip");
-    return q.tx(() => {
-      const prior = health(q, t);
-      if (prior && prior.at >= now) return prior;
-      for (const run of batch) observe(q, t, run.sha, [run], now);
-      return observe(
-        q,
-        t,
-        current,
-        live,
-        now,
-        backlog
-          ? batch.at(-1)!.id
-          : Math.max(
-              cursor,
-              ...runs.filter((r) => r.status === "completed").map((r) => r.id),
-            ),
-        observed,
-      );
-    });
+    const seen = seenAttempt(r);
+    const completed = r.status === "completed";
+    if (
+      seen < r.run_attempt &&
+      (!completed || failed(r.conclusion) || seen + 1 < r.run_attempt)
+    ) {
+      observed[r.id] = seen;
+      unfinished.set(r.id, {
+        id: r.id,
+        sha: r.head_sha,
+        attempt: r.run_attempt,
+        completed,
+      });
+    }
+  };
+  const readTipAttempt = (r: Summary) => {
+    // Keep trusted ordering even if jobs or the final ref read fail.
+    // Only completed history advances observed.
+    poll.tipAttempt = { sha: r.head_sha, id: r.id, attempt: r.run_attempt };
+    track(r);
+    return readAttempt(r, true);
+  };
+  const replay = (id: number, sha: string, attempt: number) => {
+    const prior = get<Summary>("actions/runs/" + id + "/attempts/" + attempt);
+    if (
+      !trusted(t, prior) ||
+      prior.id !== id ||
+      prior.head_sha !== sha ||
+      prior.run_attempt !== attempt
+    )
+      throw Error("Invalid previous attempt");
+    if (prior.status !== "completed") return false;
+    track(prior);
+    if (failed(prior.conclusion)) readAttempt(prior);
+    complete(id, attempt);
+    return true;
+  };
+  const unique = new Map<number, Summary>();
+  let latest: Summary | undefined;
+  let result: Run | undefined;
+  const collect = (items: Summary[]) => {
+    for (const r of items) {
+      if (!trusted(t, r)) continue;
+      track(r);
+      const prior = unique.get(r.id);
+      if (
+        prior &&
+        (prior.head_sha !== r.head_sha ||
+          (prior.run_attempt === r.run_attempt &&
+            prior.status === "completed" &&
+            r.status === "completed" &&
+            prior.conclusion !== r.conclusion))
+      )
+        throw Error("Conflicting push evidence");
+      if (
+        !prior ||
+        prior.run_attempt < r.run_attempt ||
+        (prior.run_attempt === r.run_attempt && prior.status !== "completed")
+      )
+        unique.set(r.id, r);
+    }
+    const runs = [...unique.values()].sort((a, b) => a.id - b.id);
+    const tipRun = runs.findLast((r) => r.head_sha === current);
+    if (tipRun !== latest) {
+      latest = tipRun;
+      result =
+        latest && latest.run_attempt >= (observed[latest.id] ?? 0)
+          ? readTipAttempt(latest)
+          : undefined;
+    }
+    return runs;
+  };
+  try {
+    current = tip();
+    // Capture page one's tip before an older page can time out. Overlapping
+    // pages still share conflict checks and can supply a newer attempt.
+    let older = page(1);
+    let runs = collect(older);
+    if (scan > 1) {
+      older = page(scan);
+      runs = collect(older);
+    }
+    const more =
+      poll.cursor > 0 &&
+      older.length === 100 &&
+      !older.some((r) => trusted(t, r) && r.id <= poll.cursor);
+    let budget = 4;
+    // Rotate off-page attempts even on errors. Reserve at least half the
+    // history budget for listed pushes so a long-running build cannot starve them.
+    let unavailable = false;
+    for (const r of previous?.unfinished ?? []) {
+      if (unique.has(r.id)) continue;
+      if (budget <= 2) break;
+      budget--;
+      unfinished.delete(r.id);
+      unfinished.set(r.id, r);
+      try {
+        replay(r.id, r.sha, (observed[r.id] ?? 0) + 1);
+      } catch {
+        unavailable = true;
+      }
+    }
+    const order = new Map(
+      [...unfinished.keys()].map((id, index) => [id, index]),
+    );
+    for (const r of runs.sort(
+      (a, b) => (order.get(a.id) ?? Infinity) - (order.get(b.id) ?? Infinity),
+    )) {
+      const seen = seenAttempt(r);
+      if (seen >= r.run_attempt) continue;
+      // The list exposes only the newest attempt. A cancelled or pending
+      // rerun can otherwise hide a failure completed during an outage.
+      try {
+        let attempt = seen;
+        while (attempt + 1 < r.run_attempt && budget > 0) {
+          budget--;
+          if (!replay(r.id, r.head_sha, ++attempt))
+            throw Error("Incomplete previous attempt");
+        }
+        if (attempt + 1 < r.run_attempt || r.status !== "completed") continue;
+        if (r !== latest && failed(r.conclusion)) {
+          if (!budget) continue;
+          budget--;
+          readAttempt(r);
+        }
+        complete(r.id, r.run_attempt);
+      } catch {
+        unavailable = true;
+        const retry = unfinished.get(r.id);
+        if (retry) {
+          unfinished.delete(r.id);
+          unfinished.set(r.id, retry);
+        }
+      }
+    }
+    // An unresolved completed attempt or gap cannot be treated as just a
+    // pending build while waiting its turn in the off-page rotation.
+    const backlog = [...unfinished.values()].some(
+      (r) => r.completed || (observed[r.id] ?? 0) + 1 < r.attempt,
+    );
+    if (more || backlog) {
+      poll.scanPage = backlog ? scan : scan + 1;
+      poll.reason = "Catching up on earlier push attempts";
+    } else {
+      poll.cursor = Math.max(poll.cursor, ...runs.map((r) => r.id));
+      for (const id of Object.keys(observed)
+        .map(Number)
+        .sort((a, b) => b - a)
+        .slice(100))
+        if (!unfinished.has(id)) delete observed[id];
+    }
+    if (unavailable)
+      poll.reason = "GitHub access or evidence validation failed";
+    // A rerun can supersede a successful response without moving the ref.
+    // Confirm that it is still the latest attempt before releasing a hold.
+    if (
+      !poll.reason &&
+      result?.conclusion === "success" &&
+      (previous?.open.length || poll.missed.length)
+    ) {
+      const latestNow = page(1)
+        .filter((r) => trusted(t, r) && r.head_sha === current)
+        .sort((a, b) => b.id - a.id || b.run_attempt - a.run_attempt)[0];
+      if (
+        latestNow?.id !== result.id ||
+        latestNow.run_attempt !== result.attempt ||
+        latestNow.status !== "completed" ||
+        latestNow.conclusion !== "success"
+      ) {
+        poll.reason = "Push evidence changed during recovery";
+        if (
+          latestNow &&
+          (latestNow.id > result.id ||
+            (latestNow.id === result.id &&
+              latestNow.run_attempt > result.attempt))
+        )
+          result = readTipAttempt(latestNow);
+      }
+    }
+    const end = tip();
+    if (end !== current) {
+      current = end;
+      poll.reason = "Target changed during observation";
+      live = [];
+    } else if (unavailable) {
+      live = null;
+    } else if (latest && !result) {
+      live = [];
+      poll.reason = "Older attempt returned by GitHub";
+    } else {
+      live = result ? [result] : [];
+    }
   } catch {
-    return observe(q, t, current, null, now);
+    if (scan > 1) poll.scanPage = scan;
+    poll.reason = "GitHub access or evidence validation failed";
   }
+  poll.unfinished = [...unfinished.values()];
+  // Keep database errors outside the API catch. Failure to persist the alert
+  // must roll back the incident, cursor and recovery together.
+  return q.tx(() => {
+    const prior = health(q, t);
+    if (prior && (prior.at >= now || prior.at !== previous?.at))
+      return concurrentFailures(q, t, prior, poll);
+    poll.missed.sort((a, b) => a.id - b.id || a.attempt - b.attempt);
+    return observe(q, t, current, live, now, poll);
+  });
+}
+
+export function targetAction(state: Health | undefined, stale: boolean) {
+  if (state?.open.length)
+    return {
+      owner: "operator",
+      action:
+        "Inspect failing push jobs and in-flight integrations. External and already submitted merges can still land. Verify all required checks on the current tip.",
+    };
+  if (stale || state?.status !== "green")
+    return {
+      owner: "operator",
+      action: "Verify push workflow, job coverage and access",
+    };
+  return { owner: "supervisor", action: "Observe next push" };
 }
 
 export function mainReport(q: Queue, poll = false, deadline = Infinity) {
@@ -202,7 +471,13 @@ export function mainReport(q: Queue, poll = false, deadline = Infinity) {
     .map((project) => {
       const target = targetFor(project);
       if (!target)
-        return { project, status: "Configure trusted post-merge workflow" };
+        return {
+          project,
+          branch: spec(project).branch,
+          hold: false,
+          owner: "operator",
+          status: "Configure trusted post-merge workflow",
+        };
       const prior = health(q, target);
       const now = Date.now();
       const state =
@@ -210,8 +485,9 @@ export function mainReport(q: Queue, poll = false, deadline = Infinity) {
           ? pollMain(
               q,
               target,
-              (path) =>
-                JSON.parse(
+              (path) => {
+                if (Date.now() >= deadline) throw Error("Polling deadline");
+                return JSON.parse(
                   run(
                     "gh",
                     [
@@ -223,19 +499,27 @@ export function mainReport(q: Queue, poll = false, deadline = Infinity) {
                     undefined,
                     Math.max(1, Math.min(10000, deadline - Date.now())),
                   ),
-                ),
+                );
+              },
               now,
             )
           : prior;
+      const stale = !!state && now > state.next;
+      const hold = !!state?.open.length && spec(project).automaticDelivery;
       return {
         project,
         branch: target.branch,
+        repository: target.repo,
+        workflow: target.workflow,
+        event: "push",
+        jobs: target.jobs,
         ...state,
-        action: state?.open.length
-          ? "Inspect failing push jobs"
-          : !state || state.status !== "green"
-            ? "Verify push workflow, job coverage and access"
-            : "Observe next push",
+        hold,
+        ...targetAction(state, stale),
+        status: stale ? "stale" : (state?.status ?? "missing"),
+        reason: stale
+          ? "Observation overdue. Check discovery and GitHub access"
+          : state?.reason,
       };
     });
 }

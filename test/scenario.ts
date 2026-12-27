@@ -13,8 +13,11 @@ export function scenario(t: TestContext) {
   const db = join(root, "queue.sqlite");
   const replies: { at: number; channel: string; value: unknown }[] = [];
   const effects: { at: number; kind: string; value: unknown }[] = [];
-  let q = new Queue(db),
-    now = Date.UTC(2026, 11, 26);
+  let now = Date.UTC(2026, 11, 26);
+  // Queue persistence uses Date.now even when dispatch receives a clock.
+  // Scope the override to this test and leave real I/O timers alone.
+  t.mock.method(Date, "now", () => now);
+  let q = new Queue(db);
   const trace: string[] = [];
   function record(label: string) {
     trace.push(now - Date.UTC(2026, 11, 26) + " " + label);
@@ -34,6 +37,9 @@ export function scenario(t: TestContext) {
     },
     root,
     effects,
+    get trace() {
+      return [...trace];
+    },
     advance(ms: number) {
       if (!Number.isSafeInteger(ms) || ms < 0) throw Error("Invalid tick");
       now += ms;
@@ -90,7 +96,8 @@ export function scenario(t: TestContext) {
           if (status !== "held" && status !== "complete")
             throw Error("Expected scripted worker outcome");
           // Let dispatch claim other eligible work before finishing this turn.
-          await Promise.resolve();
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          record("finish " + task.id);
           q.finish(
             task,
             lane,

@@ -1,3 +1,4 @@
+import { requireClear } from "./denials.ts";
 import { isDeepStrictEqual } from "node:util";
 import { snapshots } from "./candidates.ts";
 import { directedPanel } from "./directed-repair.ts";
@@ -516,9 +517,15 @@ export function advanceDirectedDraft(q: Queue, id: string, host: DraftHost) {
             throw Error("Directed branch changed before draft creation");
         }
         if (!reserved) {
-          q.tx(() => stage(q, check("draft"), "publishing"));
+          q.tx(() => {
+            requireClear(q, f.project, f.root, "publishDraft");
+            stage(q, check("draft"), "publishing");
+          });
           reserved = true;
-        } else check("publishing");
+        } else {
+          check("publishing");
+          requireClear(q, f.project, f.root, "publishDraft");
+        }
       }
       return host.api(path, method, body);
     };

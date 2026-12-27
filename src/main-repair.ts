@@ -1,6 +1,12 @@
 import { checkRecovered, type RetestPolicy } from "./retest.ts";
 import { createHash } from "node:crypto";
-import { health, type Incident, type Health } from "./main-health.ts";
+import {
+  health,
+  incidentId,
+  alertIncident,
+  type Incident,
+  type Health,
+} from "./main-health.ts";
 import { targetFor } from "./watch-main.ts";
 import { autonomy, spec, projectNames } from "./registry.ts";
 import type { Task } from "./policy.ts";
@@ -14,15 +20,16 @@ export type Authority = {
   repair?: Grant;
   retest?: RetestPolicy;
 };
-// Operator-reviewed rollout. No target leaves observation as a side effect of installation.
+// Repair and retest grants remain opt-in, independent of the integration hold.
 const rollout: Record<string, Authority> = {};
 export function authority(project: string): Authority {
-  return rollout[project] ?? { protect: false };
+  return (
+    rollout[project] ?? {
+      protect: spec(project).automaticDelivery && !!targetFor(project),
+    }
+  );
 }
 const hash = (s: string) => createHash("sha256").update(s).digest("hex");
-function incidentId(project: string, i: Incident) {
-  return hash(JSON.stringify([project, i.first.id, i.first.attempt, i.key]));
-}
 // Consume the full run and optional attempt numbers before comparing URLs.
 const runReference =
   /https:\/\/github\.com\/[\w-]+\/[\w.-]+\/actions\/runs\/\d+(?:\/attempts\/\d+)?/g;
@@ -72,15 +79,19 @@ export function blocked(
   q: Queue,
   project: string,
   root: string,
-  policy = authority(project),
+  policy?: Authority,
   now = Date.now(),
 ) {
-  const e = effort(q, project);
+  const explicit = policy ?? rollout[project];
+  policy ??= authority(project);
   const repair = root.startsWith("main-fix-");
   if (!repair && !policy.protect) return false;
   const h = current(q, project);
-  if (!h) return true;
+  // Ordinary integration holds start on confirmed failure. Keep stricter
+  // admission for projects explicitly enrolled in managed recovery.
+  if (!h) return repair || !!explicit;
   if (!repair) return h.open.length > 0;
+  const e = effort(q, project);
   return (
     !policy.protect ||
     !policy.repair ||
@@ -114,12 +125,14 @@ export function diagnosis(h: Health) {
   if (h.status === "unavailable")
     return "Check GitHub access and CI availability";
   if (h.status !== "red") return "Wait for current push checks";
+  if (h.scanPage !== undefined) return "Wait for earlier push attempts";
   if (h.open.length !== 1)
     return "Separate independent failures before commissioning a repair";
   const i = h.open[0]!;
   if (!h.good || h.good === h.tip)
     return "Check for flaky results and establish a known good baseline";
-  if (!h.run?.signals?.[i.job])
+  const signal = h.run?.signals?.[i.job];
+  if (!signal || i.key !== JSON.stringify([i.job, signal]))
     return "Inspect CI infrastructure, prerequisites and missing source annotations";
   if (i.first.id === i.last.id || i.first.sha === i.last.sha)
     return "Substantiate failure on a second independent push";
@@ -186,6 +199,7 @@ export function coordinate(
     g &&
     g.expires > now &&
     h.status === "red" &&
+    h.scanPage === undefined &&
     h.open.length === 1 &&
     h.good &&
     h.good !== h.tip &&
@@ -193,6 +207,7 @@ export function coordinate(
     i.first.sha !== i.last.sha &&
     i.last.sha === h.tip &&
     h.run?.signals?.[i.job] === g.signal &&
+    i.key === JSON.stringify([i.job, g.signal]) &&
     /^[a-f0-9]{64}$/.test(g.signal) &&
     g.paths.length &&
     autonomy(project) !== "directed" &&
@@ -297,20 +312,8 @@ export function coordinate(
     q.db
       .prepare("INSERT OR REPLACE INTO controls VALUES(?,?)")
       .run(key, JSON.stringify(e));
-    for (const open of h.open) {
-      const id = incidentId(project, open);
-      if (
-        q.db
-          .prepare("INSERT OR IGNORE INTO controls VALUES(?,?)")
-          .run("main-alert:" + id, open.first.link).changes
-      )
-        q.notice(
-          "main-" + project,
-          project +
-            " target failed. Operator should inspect main-health. " +
-            open.first.link,
-        );
-    }
+    for (const open of h.open)
+      alertIncident(q, project, spec(project).branch, open);
   });
 }
 function competing(api: Endpoint, g: Grant, link: string) {
@@ -351,8 +354,8 @@ function competing(api: Endpoint, g: Grant, link: string) {
 }
 export function recoverTargets(q: Queue, active: () => boolean) {
   for (const project of projectNames) {
-    const policy = authority(project);
-    if (!policy.protect || !active()) continue;
+    const policy = rollout[project];
+    if (!policy?.protect || !active()) continue;
     const h = current(q, project);
     if (!h) continue;
     if (policy.retest && h.status === "green")

@@ -1,3 +1,4 @@
+import { denialNotice } from "./denials.ts";
 import type { Queue } from "./state.ts";
 import { decision, type Context } from "./decision.ts";
 import {
@@ -128,6 +129,18 @@ export function decisionRecorder(
           event.id,
           fingerprint,
           JSON.stringify(entry),
+        );
+      if (reason === "merge-denied")
+        denialNotice(
+          q,
+          target.root,
+          event.id,
+          "External merge denial on " +
+            target.project +
+            " PR #" +
+            target.pr +
+            ". Reconcile possible writes and verify fresh clearance in the originating system. No PR approval can override it.",
+          recorded,
         );
       return event;
     });

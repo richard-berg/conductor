@@ -176,9 +176,9 @@ export function proposalChecks(paths: string[]) {
       "node",
       "-e",
       `const fs = require("node:fs");
-const yaml = require("/deps/node_modules/.pnpm/yaml@2.9.1/node_modules/yaml");
 for (const file of process.argv.slice(1)) {
   const raw = fs.readFileSync(file, "utf8");
+  const yaml = file.endsWith(".json") ? undefined : require("/deps/node_modules/.pnpm/yaml@2.9.1/node_modules/yaml");
   if (file === "pnpm-lock.yaml") {
     const docs = yaml.parseAllDocuments(raw);
     if (!docs.length) throw Error("Invalid pnpm-lock.yaml: empty stream");

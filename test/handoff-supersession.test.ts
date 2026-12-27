@@ -7,7 +7,9 @@ import {
   control,
   flow,
   holdConflict,
+  onOutcome,
   queueNotice,
+  repair,
   revision,
   save,
 } from "../src/delivery.ts";
@@ -271,7 +273,7 @@ function rereview(
   bytes?: string,
 ) {
   const next = refreshed(previous, base, true);
-  save(q, "rereview:" + previous.id, original);
+  save(q, "rereview:" + previous.id, flow(q, previous)!.head!);
   q.add(next);
   q.db.prepare("UPDATE jobs SET status='held' WHERE id=?").run(next.id);
   q.db
@@ -440,6 +442,167 @@ test("a same-base rereview cannot change the patch or contradict a saved export"
       save(q, "export:" + next.id, control(q, "export:" + job)!);
     assert.equal(poll().resolved, 0);
     assert.equal(delivery().stage, "held");
+  }
+});
+
+const repaired = "f".repeat(40);
+function publishedRepair(t: TestContext, reviewFirst = false) {
+  const held = fixture(t);
+  const { s, q } = held;
+  const clock = t.mock.method(Date, "now", () => s.now - 30000);
+  q.notice(job, request);
+  const previous = reviewFirst ? rereview(q) : task;
+  if (reviewFirst) q.notice(previous.id, request);
+  queueNotice(q, root, "approve");
+  q.db.exec("UPDATE deliveries SET stage='repair'");
+  let next!: Task;
+  repair(
+    q,
+    previous,
+    flow(q, previous)!,
+    "Correct the first edit",
+    edits,
+    (t) => {
+      next = t;
+    },
+  );
+  onOutcome(q, next, "review", "corrected edit", undefined, true);
+  q.db.prepare("UPDATE jobs SET status='held' WHERE id=?").run(next.id);
+  q.db
+    .prepare("UPDATE deliveries SET stage='held',head=?,tree=? WHERE job=?")
+    .run(repaired, "1".repeat(40), next.id);
+  revision(q, next, flow(q, next)!);
+  q.notice(next.id, request);
+  clock.mock.restore();
+  return { ...held, next, previous };
+}
+
+test("an external merge after a published repair retires requests on both revisions", async (t) => {
+  const { s, q, poll, pending, delivery } = publishedRepair(t);
+  const warning = "Check GitHub before retrying review publication" + url;
+  q.notice(job, warning);
+  q.notice(job, request + "0");
+  q.notice("another", request);
+  save(q, "ambiguous:" + job, "reserved");
+  const history = q.db
+    .prepare("SELECT * FROM revisions ORDER BY created")
+    .all();
+  assert.equal(history.length, 2);
+  assert.equal(pending().length, 5);
+  assert.deepEqual(poll(), { checked: 1, resolved: 1 });
+  assert.equal(delivery().stage, "superseded");
+  assert.equal(delivery().head, repaired);
+  s.restart();
+  assert.deepEqual(pending(), [warning, request + "0", request]);
+  assert.equal(control(s.q, "pr-action:" + root), undefined);
+  assert.equal(control(s.q, "ambiguous:" + job), "reserved");
+  assert.deepEqual(
+    s.q.db.prepare("SELECT * FROM revisions ORDER BY created").all(),
+    history,
+  );
+  const view = decision(s.q, root, context, s.now)!;
+  assert.equal(view.candidate.head, repaired);
+  assert.equal(view.externalMerge?.head, revised);
+  const row = (await inbox(s.q, context, s.now)).find((r) => r.id === root)!;
+  assert.equal(row.category, "Investigate");
+  assert.ok(row.next.action.includes(original));
+  assert.ok(!row.next.action.includes(repaired));
+  assert.match(row.next.action, /Do not replay/);
+  assert.deepEqual(poll(), { checked: 0, resolved: 0 });
+});
+
+test("a rereview of the repair keeps the earlier publication in scope and preserves receipts", (t) => {
+  const { s, q, next, poll, pending } = publishedRepair(t);
+  const notice = { head: original, receipts: ["Operator command rejected"] };
+  save(
+    q,
+    "pr-action:" + root,
+    JSON.stringify({ ...notice, action: "approve" }),
+  );
+  const last = rereview(q, next);
+  q.notice(last.id, request);
+  save(q, "approved:" + root, [original, task.base, patch].join(":"));
+  assert.equal(poll().resolved, 1);
+  assert.deepEqual(pending(), []);
+  assert.deepEqual(JSON.parse(control(q, "pr-action:" + root)!), notice);
+  const view = decision(q, root, context, s.now)!;
+  assert.equal(view.candidate.head, repaired);
+  assert.equal(view.candidate.patch, digest("corrected edit"));
+  assert.equal(view.approval, false);
+});
+
+test("an uncertain rereview of a repair cannot be hidden by an earlier publication marker", (t) => {
+  const { s, q, poll, next } = publishedRepair(t);
+  const last = rereview(q, next);
+  for (const id of [job, last.id]) save(q, "ambiguous:" + id, "reserved");
+  assert.equal(poll().resolved, 1);
+  s.restart();
+  const view = decision(s.q, root, context, s.now)!;
+  assert.match(view.next.action, /across revisions/);
+  assert.match(view.next.action, /Do not replay/);
+  for (const id of [job, last.id])
+    assert.equal(control(s.q, "ambiguous:" + id), "reserved");
+  assert.equal(poll().checked, 0);
+});
+
+test("a rereview before repair retires its request and retains its uncertain write", (t) => {
+  const { s, q, poll, previous, pending } = publishedRepair(t, true);
+  const warning = "Check GitHub before retrying review publication" + url;
+  q.notice(previous.id, warning);
+  save(q, "ambiguous:" + previous.id, "reserved");
+  assert.deepEqual(pending(), [request, request, request, warning]);
+  assert.equal(poll().resolved, 1);
+  s.restart();
+  assert.deepEqual(pending(), [warning]);
+  assert.equal(control(s.q, "ambiguous:" + previous.id), "reserved");
+  const view = decision(s.q, root, context, s.now)!;
+  assert.equal(view.candidate.head, repaired);
+  assert.equal(view.externalMerge?.head, revised);
+  assert.match(view.next.action, /across revisions/);
+  assert.match(view.next.action, /Do not replay/);
+  assert.equal(poll().checked, 0);
+});
+
+test("damaged historical rereview bindings leave their requests pending", (t) => {
+  for (const change of [
+    "UPDATE controls SET value='other' WHERE name='rereview:repair'",
+    "UPDATE integrations SET mode='conflict' WHERE previous='repair'",
+    "UPDATE integrations SET digest='broken' WHERE previous='repair'",
+    "UPDATE jobs SET task=json_set(task,'$.objective','unrelated') WHERE id=(SELECT job FROM integrations WHERE previous='repair')",
+    "INSERT INTO controls SELECT 'export:'||job,'broken' FROM integrations WHERE previous='repair'",
+  ]) {
+    const { q, poll, pending } = publishedRepair(t, true);
+    assert.equal(q.db.prepare(change).run().changes, 1);
+    assert.equal(poll().resolved, 1, change);
+    assert.deepEqual(pending(), [request], change);
+  }
+});
+
+test("uncertain writes on different published heads require inspection across revisions", (t) => {
+  const { s, q, poll, next } = publishedRepair(t);
+  for (const id of [job, next.id]) save(q, "ambiguous:" + id, "reserved");
+  assert.equal(poll().resolved, 1);
+  const view = decision(q, root, context, s.now)!;
+  assert.match(view.next.action, /across revisions/);
+  for (const id of [job, next.id])
+    assert.equal(control(q, "ambiguous:" + id), "reserved");
+});
+
+test("a repair cannot retire requests for an unrelated or damaged publication", (t) => {
+  for (const change of [
+    "UPDATE revisions SET root='other' WHERE job='repair'",
+    "UPDATE revisions SET pr=pr+1 WHERE job='repair'",
+    "UPDATE revisions SET base=head WHERE job='repair'",
+    "UPDATE revisions SET tree=NULL WHERE job='repair'",
+    "UPDATE jobs SET project='tactus' WHERE id='repair'",
+    "UPDATE jobs SET task=json_set(task,'$.id','other') WHERE id='repair'",
+  ]) {
+    const { q, poll, pending } = publishedRepair(t);
+    const before = control(q, "pr-action:" + root);
+    assert.equal(q.db.prepare(change).run().changes, 1);
+    assert.equal(poll().resolved, 1, change);
+    assert.deepEqual(pending(), [request], change);
+    assert.equal(control(q, "pr-action:" + root), before, change);
   }
 });
 
