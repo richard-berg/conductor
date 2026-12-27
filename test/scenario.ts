@@ -105,7 +105,7 @@ export function scenario(t: TestContext) {
         },
       });
     },
-    repo() {
+    repo(commitTime?: number) {
       const cwd = mkdtempSync(join(root, "git-"));
       const git = (...args: string[]) =>
         execFileSync("git", args, {
@@ -124,8 +124,8 @@ export function scenario(t: TestContext) {
             GIT_AUTHOR_EMAIL: "test@example.invalid",
             GIT_COMMITTER_NAME: "Fixture",
             GIT_COMMITTER_EMAIL: "test@example.invalid",
-            GIT_AUTHOR_DATE: new Date(now).toISOString(),
-            GIT_COMMITTER_DATE: new Date(now).toISOString(),
+            GIT_AUTHOR_DATE: new Date(commitTime ?? now).toISOString(),
+            GIT_COMMITTER_DATE: new Date(commitTime ?? now).toISOString(),
           },
         }).trim();
       git("init", "-q", "-b", "main", "--template=");

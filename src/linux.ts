@@ -47,15 +47,53 @@ export function imageReady(task: Task) {
   }
 }
 
+export type GuestImages = { id: string; engine: string };
+export class UncertainGuest extends Error {}
+
+export function checkGuestImages(t: Task, images: GuestImages) {
+  const id = /^sha256:[a-f0-9]{64}$/;
+  if (
+    !id.test(images.id) ||
+    (isolatedEngine(t.project) ? !id.test(images.engine) : images.engine !== "")
+  )
+    throw Error("Expected exact validation image identities");
+}
+
 export async function inWorker<T>(
   task: Task,
   fn: (id: string) => Promise<T>,
   candidate: string[] = [],
+  images?: GuestImages,
 ) {
   checkTask(task);
   if (task.kind !== "build") throw Error("Expected a build");
   if (candidate.some((file) => !task.paths.includes(file)))
     throw Error("Unapproved candidate");
+  if (images) checkGuestImages(task, images);
+  let id: string;
+  try {
+    id = await launchWorker(task, candidate, images);
+  } catch (error) {
+    if (images) throw new UncertainGuest("Guest launch unconfirmed");
+    throw error;
+  }
+  try {
+    return await fn(id);
+  } finally {
+    try {
+      stopWorker(task, id);
+    } catch (error) {
+      if (images) throw new UncertainGuest("Guest cleanup unconfirmed");
+      throw error;
+    }
+  }
+}
+
+async function launchWorker(
+  task: Task,
+  candidate: string[],
+  images?: GuestImages,
+) {
   // Waiting for a cold VM must not block other model streams and heartbeats.
   const { stdout } = await promisify(execFile)(
     "pwsh",
@@ -70,6 +108,8 @@ export async function inWorker<T>(
       task.id,
       "-Base",
       task.base,
+      ...(images ? ["-ImageId", images.id] : []),
+      ...(images?.engine ? ["-EngineId", images.engine] : []),
       ...(task.manual || task.work ? ["-Manual"] : []),
       ...(isolatedEngine(task.project) &&
       task.paths.some((p) => p.startsWith("infra/"))
@@ -87,25 +127,25 @@ export async function inWorker<T>(
   );
   const id = stdout.trim();
   if (!/^[a-f0-9]{64}$/.test(id)) throw Error("Invalid worker ID");
+  return id;
+}
+
+function stopWorker(task: Task, id: string) {
   try {
-    return await fn(id);
-  } finally {
-    try {
-      if (isolatedEngine(task.project)) {
-        const vm = run("docker", [
-          "ps",
-          "-q",
-          "--no-trunc",
-          "--filter",
-          "label=conductor.engine=" + id,
-        ]);
-        if (!/^[a-f0-9]{64}$/.test(vm))
-          throw Error("Missing dedicated database engine");
-        run("docker", ["stop", "--timeout", "2", vm]);
-      }
-    } finally {
-      run("docker", ["stop", "--timeout", "2", id]);
+    if (isolatedEngine(task.project)) {
+      const vm = run("docker", [
+        "ps",
+        "-q",
+        "--no-trunc",
+        "--filter",
+        "label=conductor.engine=" + id,
+      ]);
+      if (!/^[a-f0-9]{64}$/.test(vm))
+        throw Error("Missing dedicated database engine");
+      run("docker", ["stop", "--timeout", "2", vm]);
     }
+  } finally {
+    run("docker", ["stop", "--timeout", "2", id]);
   }
 }
 

@@ -6,7 +6,9 @@ param(
   [string]$Candidate,
   [switch]$Manual,
   [switch]$Tofu,
-  [switch]$Test
+  [switch]$Test,
+  [ValidatePattern('\Asha256:[0-9a-f]{64}\z')][string]$ImageId,
+  [ValidatePattern('\Asha256:[0-9a-f]{64}\z')][string]$EngineId
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
@@ -26,6 +28,15 @@ if ([IO.Path]::GetFullPath($common) -ne [IO.Path]::GetFullPath($repo)) {
 $sha = git -C $dir rev-parse HEAD
 if ($Base -and $Base -ne $sha) { throw 'Unexpected worktree revision' }
 $image = "conductor-${Project}:$sha"
+$enginePins = @{}
+if ($ImageId) {
+  if (!$Base -or !$Candidate -or !$Manual -or $Test -or
+      [bool]$EngineId -ne $workerProfile.engine) { throw 'Invalid saved verification inputs' }
+  if ($EngineId) { $enginePins = @{ WorkerTag = $image; EngineId = $EngineId } }
+  # Reverify launches the approved immutable image even if a tag moves
+  # between the board check and devcontainer up.
+  $image = $ImageId
+} elseif ($EngineId) { throw 'Missing worker image pin' }
 docker image inspect --format '{{.Os}}' $image | Out-Null
 # Only tracked source edits may override the committed snapshot. No .git,
 # ignored local settings, secrets, untracked files or host dependency trees.
@@ -50,7 +61,8 @@ try {
   }
   $id = $result.containerId
   $info = docker inspect $id | ConvertFrom-Json
-  if ($info.HostConfig.Privileged -or !$info.HostConfig.ReadonlyRootfs -or
+  if (($ImageId -and $info.Image -cne $ImageId) -or
+      $info.HostConfig.Privileged -or !$info.HostConfig.ReadonlyRootfs -or
       $info.HostConfig.NetworkMode -ne 'none' -or $info.Config.User -ne 'nobody' -or
       ($info.Mounts | Where-Object Type -ne 'tmpfs')) {
     throw 'Unexpected container isolation settings'
@@ -86,7 +98,7 @@ try {
     }
   }
   if ($workerProfile.engine) {
-    $vm = & "$PSScriptRoot/engine/start.ps1" -Worker $id
+    $vm = & "$PSScriptRoot/engine/start.ps1" -Worker $id @enginePins
   }
   if ($Test) {
     $seconds = if ($workerProfile.engine) { 1800 } else { 600 }

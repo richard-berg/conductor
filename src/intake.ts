@@ -579,6 +579,38 @@ function prepareImage(
   live: boolean,
   observed?: Map<string, string>,
 ) {
+  const result = checkImage(
+    t,
+    tree,
+    live,
+    (key) =>
+      q.db.prepare("SELECT value FROM controls WHERE name=?").get(key)?.value,
+    observed,
+  );
+  return typeof result === "string" ? result : "eligible";
+}
+
+// Reverify can check the approved image and probe offline dependencies, but
+// cannot create a missing tag. The verifier has no queue connection.
+export function checkSavedImage(
+  t: Task,
+  approvals: ReadonlyMap<string, string>,
+) {
+  const tree = treeAt(t.project, t.base);
+  const invalid = scopeError(t, tree);
+  if (invalid) throw Error(invalid);
+  const result = checkImage(t, tree, "existing", (key) => approvals.get(key));
+  if (typeof result === "string") throw Error(result);
+  return result;
+}
+
+function checkImage(
+  t: Task,
+  tree: string,
+  live: boolean | "existing",
+  approval: (key: string) => unknown,
+  observed?: Map<string, string>,
+) {
   const { project, base } = t;
   const cache = new Map<string, string>();
   const paths = new Set(
@@ -604,11 +636,9 @@ function prepareImage(
   } catch {
     return "Prerequisite • Engineering must inspect uncertain dependency inputs.";
   }
-  const row = q.db
-    .prepare("SELECT value FROM controls WHERE name=?")
-    .get(fingerprint(project, base, tree));
+  const row = approval(fingerprint(project, base, tree));
   if (!row) return "needs reviewed validation image";
-  const expected = JSON.parse(String(row.value));
+  const expected: { id: string; engine: string } = JSON.parse(String(row));
   if (
     engine(project) !== expected.engine ||
     imageId(expected.id) !== expected.id
@@ -629,10 +659,11 @@ function prepareImage(
   const tag = "conductor-" + project + ":" + base;
   if (!imageReady(t)) {
     if (!live) return "eligible with matching local dependencies";
+    if (live === "existing") return "approved validation tag unavailable";
     run("docker", ["image", "tag", expected.id, tag]);
   }
   return imageId(tag) === expected.id
-    ? "eligible"
+    ? { id: expected.id, engine: expected.engine }
     : "image tag differs from approved image";
 }
 // Metadata only. An old local hold may have been closed or replaced outside

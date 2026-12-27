@@ -37,6 +37,9 @@ import {
 import { createHash } from "node:crypto";
 import {
   inWorker,
+  checkGuestImages,
+  UncertainGuest,
+  type GuestImages,
   sourceDestination,
   copyCandidate,
   type prewarm,
@@ -470,8 +473,14 @@ export async function verify(
   expectedPatch?: string,
   warm?: ReturnType<typeof prewarm>,
   saved?: (patch: string) => void,
+  images?: GuestImages,
 ) {
   checkTask(t);
+  if (images) {
+    if (!expectedPatch || warm || t.regression || t.work !== "issue")
+      throw Error("Expected a saved board candidate");
+    checkGuestImages(t, images);
+  }
   const cwd = work(t.id);
   const paths = assertScope(t);
   if (t.kind !== "build") throw Error("No verification adapter");
@@ -495,7 +504,7 @@ export async function verify(
       if (check.status === "rejected") throw check.reason;
   } else {
     if (t.regression) verifyRegression(t);
-    await validate(t, paths);
+    await validate(t, paths, images);
   }
   assertScope(t);
   if (patch(cwd, paths) !== diff) throw Error("Tests changed the patch");
@@ -545,7 +554,7 @@ export function observedFailure(log: string) {
     !log.includes("_FailedTest")
   );
 }
-function runTests(t: Task, source: string) {
+function runTests(t: Task, source: string, images?: GuestImages) {
   if (!pythonProject(t.project)) throw Error("No runner for this project");
   const result = spawnSync(
     "docker",
@@ -564,7 +573,7 @@ function runTests(t: Task, source: string) {
       "/tmp:rw,nosuid,nodev,size=128m",
       "--mount",
       "type=bind,source=" + source + ",target=/source,readonly",
-      "conductor-" + t.project + ":" + t.base,
+      images?.id ?? "conductor-" + t.project + ":" + t.base,
     ],
     {
       cwd: root,
@@ -574,6 +583,11 @@ function runTests(t: Task, source: string) {
       windowsHide: true,
     },
   );
+  if (
+    images &&
+    (result.error || result.status === null || result.status >= 125)
+  )
+    throw new UncertainGuest("Docker run completion unconfirmed");
   const log = String(result.stdout ?? "") + String(result.stderr ?? "");
   return { status: result.status, log };
 }
@@ -709,7 +723,7 @@ async function verifyTypeScriptRegression(
   if (status !== 1 || !regressionEvidence(t.project, log, paths))
     throw Error("Missing regression. See before.log");
 }
-function runSuite(t: Task) {
+function runSuite(t: Task, images?: GuestImages) {
   const paths = assertScope(t);
   return inWorker(
     t,
@@ -762,13 +776,14 @@ function runSuite(t: Task) {
       return result;
     },
     paths,
+    images,
   );
 }
-async function validate(t: Task, paths: string[]) {
+async function validate(t: Task, paths: string[], images?: GuestImages) {
   const { status, log } =
     spec(t.project).legacy !== "python"
-      ? await runSuite(t)
-      : runTests(t, work(t.id));
+      ? await runSuite(t, images)
+      : runTests(t, work(t.id), images);
   writeFileSync(join(reports(t.id), "tests.log"), log);
   if (status !== 0 || !testEvidence(t.project, log, { task: t, paths }))
     throw Error("Offline verification failed or skipped. See tests.log");
