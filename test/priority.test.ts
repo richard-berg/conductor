@@ -9,7 +9,7 @@ import { intakeOrder, priority } from "../src/ranking.ts";
 import { snapshot } from "../src/dashboard.ts";
 import { summary } from "../src/report.ts";
 import { spec } from "../src/registry.ts";
-import { dependencyGraph } from "../src/issues.ts";
+import { dependencyGraph, observation } from "../src/issues.ts";
 import { join } from "node:path";
 const project = "tactus",
   repo = spec(project).repository;
@@ -394,6 +394,61 @@ test("a newly blocked P0 loses its proposed slot without blocking independent wo
       q.db.close();
     }
   }
+});
+
+test("a queued issue yields intake to its Ready prerequisite on a newer base", (t) => {
+  const { q, now } = scenario(t);
+  q.setImpactScheduling(true);
+  const dependent = job(1, { priority: 1 });
+  const prerequisite = job(2, { base: "c".repeat(40) });
+  recordIntake(q, project, [], now, [board(1)]);
+  assert.ok(enqueue(q, dependent));
+
+  // Intake enqueues before saving this pass's observations.
+  const rows = [board(1, [2], "P0"), board(2), board(3)];
+  const current = observation(rows, [], now);
+  assert.equal(enqueue(q, job(3, { base: prerequisite.base }), current), false);
+  assert.ok(enqueue(q, prerequisite, current));
+  assert.equal(
+    enqueue(q, { ...prerequisite, id: "duplicate" }, current),
+    false,
+  );
+  recordIntake(q, project, [], now, rows);
+  const reading = profile(now);
+  q.connect(reading.lane, reading.m, now);
+  assert.equal(q.route([reading], now)?.task.id, prerequisite.id);
+
+  // Even if the dependency clears early, execution still checks overlap.
+  recordIntake(q, project, [], now, [board(1), board(2)]);
+  assert.match(q.preview(now)[0]!.wait!, /overlapping work/);
+  assert.equal(q.route([reading], now), undefined);
+});
+
+test("only a queued build with an open dependency in this repository yields its reservation", (t) => {
+  const { q, now } = scenario(t);
+  const prerequisite = job(2, { base: "c".repeat(40) });
+  assert.ok(enqueue(q, job(1)));
+  const rows = [board(1, [2]), board(2)];
+  recordIntake(q, project, [], now, rows);
+  assert.equal(enqueue(q, prerequisite), false);
+  q.setImpactScheduling(true);
+  const edge = rows[0]!.Dependencies[0]!;
+  edge.repository = spec("honest-onions").repository;
+  assert.equal(enqueue(q, prerequisite, observation(rows, [], now)), false);
+  edge.repository = repo;
+  edge.closed = true;
+  assert.equal(enqueue(q, prerequisite, observation(rows, [], now)), false);
+  const status = q.db.prepare("UPDATE jobs SET status=? WHERE id='work-1'");
+  for (const phase of ["running", "verifying", "review"]) {
+    status.run(phase);
+    assert.equal(enqueue(q, prerequisite), false);
+  }
+  status.run("queued");
+  q.add(job(3));
+  q.db.exec("UPDATE jobs SET status='running' WHERE id='work-3'");
+  assert.equal(enqueue(q, prerequisite), false);
+  q.db.exec("UPDATE jobs SET status='complete' WHERE id='work-3'");
+  assert.ok(enqueue(q, prerequisite));
 });
 
 test("a stale departure from Ready cannot strand a reverified review or clear dependencies", async (t) => {

@@ -1,7 +1,7 @@
 import { checkExportPin, pinPilot, directedBuild } from "./pilot-scope.ts";
 import { checkIntent, rememberBuild } from "./inflight.ts";
 import { observeFinding, verifyFinding } from "./commission.ts";
-import { observation, updateImpact } from "./issues.ts";
+import { observation, scans, updateImpact } from "./issues.ts";
 import { intakeOrder } from "./ranking.ts";
 import { pgSetup, dependencyInputs } from "../adapters/legacy-images.ts";
 export { dependencyInputs } from "../adapters/legacy-images.ts";
@@ -272,7 +272,32 @@ export function trackedIssue(q: Queue, project: Project, n: number) {
     )
     .get(project, n, String(n));
 }
-export function enqueue(q: Queue, t: Task) {
+function intakeDependents(
+  q: Queue,
+  t: Task,
+  current?: ReturnType<typeof observation>,
+) {
+  if (!q.impactScheduling || t.work !== "issue") return;
+  // The current pass is recorded only after admission. Never let an older
+  // scan override a dependency added or removed on this board read.
+  const scan = current ?? scans(q).get(t.project);
+  if (!scan || scan.error) return;
+  const repo = spec(t.project).repository;
+  return new Set(
+    scan.items
+      .filter((item) =>
+        item.dependencies.some(
+          (d) => !d.closed && d.repository === repo && d.issue === t.issue,
+        ),
+      )
+      .map((item) => item.issue),
+  );
+}
+export function enqueue(
+  q: Queue,
+  t: Task,
+  current?: ReturnType<typeof observation>,
+) {
   return q.tx(() => {
     if (!t.boardDigest || !t.issue || t.kind !== "build")
       throw Error("Expected a board build");
@@ -280,7 +305,7 @@ export function enqueue(q: Queue, t: Task) {
       q.paused(t.project) ||
       !discoveryAllowed(t.project, t.work) ||
       trackedIssue(q, t.project, t.issue) ||
-      q.boardWait(t)
+      q.boardWait(t, intakeDependents(q, t, current))
     )
       return false;
     q.add(t);
@@ -822,6 +847,7 @@ export function intake(q: Queue, active?: () => boolean) {
                 : "blocked by " + r.BlockedBy,
           });
       const rows = intakeOrder(q, project, observed, Date.now());
+      const current = observation(observed, [], Date.now());
       if (rows.length) {
         stage = "verified owner-authored main";
         const base = trustedTip(project);
@@ -857,7 +883,7 @@ export function intake(q: Queue, active?: () => boolean) {
           let decision = prepare(q, task, !!active, waits);
           stage = "queue for #" + issue;
           if (active && active() && decision === "eligible")
-            decision = enqueue(q, task)
+            decision = enqueue(q, task, current)
               ? "queued"
               : "already tracked or project busy";
           result.push({

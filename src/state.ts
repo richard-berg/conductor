@@ -172,10 +172,10 @@ export class Queue {
   }
   // Check inside the same write transaction that reserves the assignment.
   // Frozen work releases its place only once the worker has stopped.
-  boardWait(t: Task) {
+  boardWait(t: Task, dependents?: ReadonlySet<number>) {
     const peers = this.db
       .prepare(
-        `SELECT task FROM jobs j WHERE project=? AND (
+        `SELECT task,status FROM jobs j WHERE project=? AND (
           status IN ('running','verifying') OR (
             status IN ('queued','review','waiting') AND json_extract(task,'$.work')='issue'
             AND NOT EXISTS (SELECT 1 FROM deliveries d JOIN controls c ON c.name='freeze:'||d.root
@@ -183,7 +183,17 @@ export class Queue {
           ))`,
       )
       .all(t.project)
-      .map((row) => JSON.parse(String(row.task)) as Task);
+      .flatMap((row) => {
+        const peer = JSON.parse(String(row.task)) as Task;
+        if (
+          row.status === "queued" &&
+          peer.kind === "build" &&
+          peer.issue !== undefined &&
+          dependents?.has(peer.issue)
+        )
+          return [];
+        return [peer];
+      });
     return projectWait(t, peers);
   }
   release(t: Task, lane: Lane, now = Date.now()) {
