@@ -1,4 +1,5 @@
 import { consumeWakeups } from "./issues.ts";
+import { trackSupervisorPause } from "./assignment-preflight.ts";
 import { sample, writeReport } from "./report.ts";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
@@ -17,6 +18,7 @@ import {
 } from "./writer.ts";
 import { DatabaseSync } from "node:sqlite";
 const q = new Queue(join(data, "conductor.sqlite"));
+const trackPause = trackSupervisorPause(q);
 const children = new Map<string, ReturnType<typeof spawn>>();
 const clock = new Map<string, number>();
 let draining = false;
@@ -150,17 +152,19 @@ function step() {
   const version = currentRelease();
   if (!version) return;
   if (now >= cutoff) draining = true;
+  const paused = existsSync(stopFile);
+  trackPause(paused);
   pulse.run(
     "@supervisor",
     now,
-    draining ? "draining" : existsSync(stopFile) ? "paused" : "online",
+    draining ? "draining" : paused ? "paused" : "online",
     process.pid,
   );
   if (draining) {
     if (!children.size) closeDashboard();
     return;
   }
-  if (existsSync(stopFile)) return;
+  if (paused || existsSync(stopFile)) return;
   if (installed && pendingWork(q))
     launch("new-work", "new-work", 1000, workLimitMinutes);
   if (now >= nextAlert) {

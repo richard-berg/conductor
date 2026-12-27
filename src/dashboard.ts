@@ -1,4 +1,5 @@
 import { assignmentApi } from "./assignment-api.ts";
+import { registerDashboard } from "./assignment-preflight.ts";
 import { AssignmentRefused } from "./assignment-control.ts";
 import {
   assignmentIssues,
@@ -974,6 +975,7 @@ function serve(
       res.end();
     }
   });
+  registerDashboard(server);
   if (requests) server.once("listening", () => requests.resume());
   return server.listen(port, "127.0.0.1");
 }
