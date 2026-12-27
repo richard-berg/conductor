@@ -8,6 +8,7 @@ import type { Task } from "./policy.ts";
 import { workDetails, workLabel } from "./work-label.ts";
 import { initiativeLink } from "./delivery.ts";
 import { integrationObservations } from "./integration.ts";
+import { pilotObservation } from "./pilot-merge.ts";
 import { pilotProject } from "./pilot-scope.ts";
 import { projectNames, spec } from "./registry.ts";
 import { boardImpact, dependencyProblem, issueRestricted } from "./issues.ts";
@@ -630,6 +631,25 @@ function assignment(
     `Repairs spent ${repairs.spent} · ordinary limit ${repairs.ordinary} · ceiling ${repairs.ceiling} · follow-ups ${v.followUps}`,
   ];
   if (details.summary) evidence.push(details.summary);
+  const pilot =
+    t.project === pilotProject && !target.pr
+      ? pilotObservation(q, target.root, target.attempt, candidate.patch)
+      : undefined;
+  if (pilot?.reason && !v.retired) evidence.unshift(pilot.reason);
+  if (pilot?.match && v.stage === "merged") {
+    const { at, head, pr, sha } = pilot.match;
+    g.history.push({
+      at,
+      head,
+      pr,
+      text:
+        "Operator PR #" +
+        pr +
+        " merged as " +
+        sha +
+        ". Original review results and repair count preserved.",
+    });
+  }
   let saved: string | null = null;
   if (
     !target.pr &&

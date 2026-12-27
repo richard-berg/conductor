@@ -42,6 +42,22 @@ numbers also match. Opening an item can narrow its history to matches.
 Use **Show full history** to remove that restriction. **Daily summary**
 opens the latest private digest and earlier summaries.
 
+### Privately developed pilots published by the operator
+
+The supervisor's handoffs scan checks one due private dashboard pilot per
+pass, with a 30-minute interval per observation. Closed issues with a
+held or locally finished candidate require one operator PR for the exact
+saved commit. The scan checks repository identity, target, base, head,
+tree, merger and reachability on main, including single-parent squashes.
+A match moves the item to History and links the PR. The original job,
+findings, decisions and repair count remain. Conductor does not adopt
+the operator's branch or acquire any publication permission.
+
+If the evidence is ambiguous, inspect the saved commit and closing PR
+in GitHub. The next handoffs pass after the interval rechecks the
+evidence. Closing the issue alone cannot retire the item. Paused work
+and pending requests stay untouched.
+
 ## Actions and restrictions
 
 Expand **CLI commands and action limits** on a card to inspect blocked

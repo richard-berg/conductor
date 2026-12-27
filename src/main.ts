@@ -100,6 +100,7 @@ import {
   type Meter,
 } from "./policy.ts";
 import { migrate, observeUpgrade, selectedRelease } from "./upgrade.ts";
+import { reconcilePilot } from "./pilot-merge.ts";
 import { reconcileHandoffs } from "./handoffs.ts";
 import {
   available,
@@ -944,7 +945,10 @@ async function main() {
     return;
   }
   if (command === "handoffs") {
-    if (!stopped()) console.log(reconcileHandoffs(db, () => !stopped()));
+    if (!stopped()) {
+      console.log(reconcileHandoffs(db, () => !stopped()));
+      reconcilePilot(db, () => !stopped());
+    }
     return;
   }
   if (command === "check-routes") {
