@@ -55,7 +55,9 @@ export function refreshed(t: Task, base: string, repeat = false): Task {
     base,
     generation,
     lineage,
-    id: (directedBuild(t) ? "draft-dashboard-refresh-" : "refresh-") + digest(t.id + ":" + base).slice(0, 28),
+    id:
+      (directedBuild(t) ? "draft-dashboard-refresh-" : "refresh-") +
+      digest(t.id + ":" + base).slice(0, 28),
     priority: 0,
   };
   checkTask(task);
@@ -124,10 +126,35 @@ export function recordReplayExport(
     throw Error("Replayed patch changed. Inspect the original export.");
   recordExport(q, t, bytes);
 }
-export async function reconcile(q: Queue, active: () => boolean) {
+// The private pilot can use an isolated repository and verifier. Keep the
+// reservation, replay algorithm, authority checks and completion transaction
+// here so an offline exercise follows the same scheduler transitions.
+export type PrivateReplayHost = {
+  trustedTip: typeof trustedTip;
+  readTree: NonNullable<Parameters<typeof compatibleBase>[2]>;
+  inputs: NonNullable<Parameters<typeof compatibleBase>[3]>;
+  reviewedBase: (
+    q: Queue,
+    t: Task,
+    base: string,
+  ) => ReturnType<typeof reviewedPilotBase> | undefined;
+  load: (t: Task, hash: string) => string;
+  work: (id: string) => string;
+  assertCurrent: (t: Task) => void;
+  prepare: (q: Queue, t: Task) => string;
+  current: (q: Queue, t: Task) => void;
+  materialize: (previous: Task, next: Task, patch: string) => void;
+  verify: (t: Task, exported: (bytes: string) => void) => Promise<string>;
+};
+
+export async function reconcile(
+  q: Queue,
+  active: () => boolean,
+  host?: PrivateReplayHost,
+) {
   if (!active()) return;
   q.holdMaintenance(Date.now());
-  interruptedExport(q);
+  interruptedExport(q, host?.load);
   // Only image preflight can enter this state, before replay creates a checkout.
   q.db
     .prepare(
@@ -143,6 +170,18 @@ export async function reconcile(q: Queue, active: () => boolean) {
   if (!row || !active()) return;
   const previous: Task = JSON.parse(String(row.task));
   const f = flow(q, previous)!;
+  if (
+    host &&
+    (previous.project !== "conductor" ||
+      !previous.brief ||
+      directedBuild(previous) ||
+      f.pr !== null ||
+      f.head !== null ||
+      f.tree !== null)
+  )
+    throw Error("Expected an unpublished private dashboard pilot");
+  const reviewedBase = host?.reviewedBase ?? reviewedPilotBase;
+  const checkCurrent = host?.current ?? current;
   let id = f.job;
   if (
     !q.db
@@ -160,7 +199,9 @@ export async function reconcile(q: Queue, active: () => boolean) {
   if (replaying.stage !== "replaying") return;
   let targetBase = "";
   try {
-    const base = (targetBase = trustedTip(previous.project));
+    const base = (targetBase = (host?.trustedTip ?? trustedTip)(
+      previous.project,
+    ));
     const grant = q.db
       .prepare("SELECT value FROM controls WHERE name=?")
       .get("restore:" + previous.id);
@@ -192,9 +233,9 @@ export async function reconcile(q: Queue, active: () => boolean) {
       compatibleBase(
         previous,
         base,
-        undefined,
-        undefined,
-        reviewedPilotBase(q, previous, base),
+        host?.readTree,
+        host?.inputs,
+        reviewedBase(q, previous, base),
       );
     } else if (previous.project === "conductor")
       throw Error("Missing original pilot intent. Reassess the assignment.");
@@ -220,7 +261,7 @@ export async function reconcile(q: Queue, active: () => boolean) {
       t.id += "-retry-" + attempt;
     const gate = () => {
       if (t.boardDigest) assertBoardCurrent(t, f);
-      else assertCurrent(t);
+      else (host?.assertCurrent ?? assertCurrent)(t);
     };
     gate();
     if (
@@ -230,8 +271,10 @@ export async function reconcile(q: Queue, active: () => boolean) {
       )
     )
       return holdConflict(q, replaying);
-    const original = sealedPatch(previous, f.digest!);
-    const ready = prepare(q, t, true);
+    const original = (host?.load ?? sealedPatch)(previous, f.digest!);
+    if (!original || digest(original) !== f.digest)
+      throw Error("Sealed replay export changed");
+    const ready = host ? host.prepare(q, t) : prepare(q, t, true);
     if (ready === "needs reviewed validation image") {
       q.db
         .prepare("UPDATE refresh_budget SET tries=tries-1 WHERE root=?")
@@ -257,7 +300,7 @@ export async function reconcile(q: Queue, active: () => boolean) {
       previous,
       t,
       original,
-      work(previous.id),
+      (host?.work ?? work)(previous.id),
     );
     const clean = !files.length;
     if ((inflight || directed) && (!clean || patch !== original))
@@ -271,7 +314,8 @@ export async function reconcile(q: Queue, active: () => boolean) {
       if (f.head) throw Error("Unexpected unpublished branch head");
     }
     const materialize = () => {
-      measure(q.db,t.id,"checkout",()=>checkout(t));
+      if (host) return host.materialize(previous, t, patch);
+      measure(q.db, t.id, "checkout", () => checkout(t));
       mkdirSync(reports(t.id), { recursive: true });
       const priorReport = join(reports(previous.id), "result.md");
       if (existsSync(priorReport))
@@ -311,10 +355,10 @@ export async function reconcile(q: Queue, active: () => boolean) {
       if (inflight || directed) {
         if (directed) checkDraftReplay(q, previous);
         else checkIntent(q, previous);
-        reviewedPilotBase(q, previous, base);
+        reviewedBase(q, previous, base);
         pinPilot(q, previous, t);
       }
-      q.add(t, previous.id, {previous:previous.id,reason:"refresh"});
+      q.add(t, previous.id, { previous: previous.id, reason: "refresh" });
       if (clean)
         q.db.prepare("UPDATE jobs SET status='held' WHERE id=?").run(t.id);
       q.db
@@ -348,19 +392,40 @@ export async function reconcile(q: Queue, active: () => boolean) {
         t.id,
         async () => {
           id = t.id;
-          current(q, t);
+          checkCurrent(q, t);
           materialize();
-          actual = await verify(t, undefined, undefined, (bytes) =>
-            recordReplayExport(q, t, bytes, inflight || directed ? original : undefined),
-          );
+          const exported = (bytes: string) =>
+            recordReplayExport(
+              q,
+              t,
+              bytes,
+              inflight || directed ? original : undefined,
+            );
+          actual = host
+            ? await host.verify(t, exported)
+            : await verify(t, undefined, undefined, exported);
           if ((inflight || directed) && actual !== original)
             throw Error("Replayed patch changed. Inspect the original export.");
-          current(q, t);
+          checkCurrent(q, t);
         },
         () => {
           if (!active()) throw Error("Reconciliation paused");
           checkIntent(q, t);
-          if (directed) return verifiedDraft(q,t,actual);
+          if (inflight || directed) {
+            const saved = JSON.parse(
+              String(
+                q.db
+                  .prepare("SELECT value FROM controls WHERE name=?")
+                  .get("export:" + t.id)?.value ?? "null",
+              ),
+            );
+            if (
+              saved?.task !== digest(JSON.stringify(t)) ||
+              saved.patch !== digest(actual)
+            )
+              throw Error("Missing or changed replay export");
+          }
+          if (directed) return verifiedDraft(q, t, actual);
           if (f.pr) carryRepair(q, f, t, actual);
           onOutcome(q, t, "review", actual);
           if (feedback) {
