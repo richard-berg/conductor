@@ -7,6 +7,7 @@ import { branch, pythonProject, spec } from "./registry.ts";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { snapshots } from "./candidates.ts";
+import { checkMigrationExport, checkReplayMigrations } from "./migrations.ts";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -30,7 +31,7 @@ export type Candidate = {
 };
 // Reconstruct from the verified bytes in a private index. Never stage a worktree,
 // trust current file contents, or send Git credentials to product code.
-export function candidate(t: Task, patch: string, cwd = work(t.id)): Candidate {
+function reconstruct(t: Task, patch: string, cwd: string) {
   checkTask(t);
   if (t.kind !== "build" || !patch || patch.length > 80000)
     throw Error("Invalid publication");
@@ -116,6 +117,26 @@ export function candidate(t: Task, patch: string, cwd = work(t.id)): Candidate {
       throw Error("Expected UTF-8 source");
     return { path, contents: bytes.toString("base64") };
   });
+  const paths = additions.map((a) => a.path);
+  const read = (path: string) =>
+    Buffer.from(additions.find((a) => a.path === path)!.contents, "base64");
+  return { git, additions, paths, read };
+}
+
+// A conflict seed can be checked but must never produce a candidate tree.
+export function checkPartialReplay(
+  t: Task,
+  patch: string,
+  cwd: string,
+  conflicts: string[],
+): void {
+  const { paths, read } = reconstruct(t, patch, cwd);
+  checkReplayMigrations(t, paths, read, cwd, conflicts);
+}
+
+export function candidate(t: Task, patch: string, cwd = work(t.id)): Candidate {
+  const { git, additions, paths, read } = reconstruct(t, patch, cwd);
+  checkMigrationExport(t, paths, read, cwd);
   return { tree: git(["write-tree"]).toString().trim(), additions };
 }
 export type Check = {

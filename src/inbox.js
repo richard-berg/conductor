@@ -113,25 +113,44 @@ function card(r, expanded) {
 }
 function detail(r) {
   const box = card(r, true);
-  if (r.evidence.some(line=>line.startsWith("Assignment "))) {
-    const controls=node("a","Assignment controls and receipts");
-    controls.href="/assignments#"+encodeURIComponent(r.id);
+  if (r.evidence.some((line) => line.startsWith("Assignment "))) {
+    const controls = node("a", "Assignment controls and receipts");
+    controls.href = "/assignments#" + encodeURIComponent(r.id);
     box.append(controls);
+  }
+  if (r.denialTarget) {
+    const denials = node("a", "External denials and clearance");
+    denials.href = "/denials#" + encodeURIComponent(r.id);
+    box.append(denials);
+  }
+  function evidenceLine(value) {
+    const text =
+      typeof value === "string"
+        ? value
+        : (value.at ? time(value.at) + " · " : "") + value.text;
+    const item = node("li", text);
+    // Only link exact Actions attempts belonging to this registered target.
+    const attempt =
+      r.targetHealth &&
+      / · (https:\/\/github\.com\/([\w-]+\/[\w.-]+)\/actions\/runs\/[1-9]\d*\/attempts\/[1-9]\d*)$/.exec(
+        text,
+      );
+    if (attempt && attempt[2] === snapshot.repositories[r.project]) {
+      const link = node("a", "View attempt");
+      link.href = attempt[1];
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      item.textContent = text.slice(0, attempt.index) + " · ";
+      item.append(link);
+    }
+    return item;
   }
   function section(name, records, index, go) {
     box.append(node("h2", name + " (" + records.length + ")"));
     const list = node("ul"),
       pager = node("div", "", "pager");
     const view = paginate(records, index, pager, go);
-    for (const value of view.items)
-      list.append(
-        node(
-          "li",
-          typeof value === "string"
-            ? value
-            : (value.at ? time(value.at) + " · " : "") + value.text,
-        ),
-      );
+    for (const value of view.items) list.append(evidenceLine(value));
     box.append(list);
     if (records.length > 15) box.append(pager);
     return view.current;

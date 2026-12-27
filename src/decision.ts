@@ -1,3 +1,4 @@
+import { denialState, effects, remedy } from "./denials.ts";
 import type { Queue } from "./state.ts";
 import { evidence, type Evidence } from "./decision-evidence.ts";
 import { decisionHistory } from "./decision-history.ts";
@@ -38,6 +39,7 @@ export type Context = { paused: boolean; delivery: boolean; release: string };
 function project(
   input: Evidence,
   journal: ReturnType<typeof decisionHistory>,
+  denials: ReturnType<typeof denialState>,
   context: Context,
 ) {
   const { target, stage, jobs, restrictions, externalMerge } = input;
@@ -160,6 +162,13 @@ function project(
               : "Resolve the explicit veto independently of any product answer.",
           );
           break;
+        case "rejected":
+          block(
+            rule,
+            "operator",
+            "The operator rejected the proposal. External clearance cannot reverse that decision.",
+          );
+          break;
         case "review-hold":
           block(
             rule,
@@ -248,15 +257,15 @@ function project(
           question.id,
         );
     }
+    for (const e of denials.open)
+      block(
+        e.operation + "-denied:" + e.id,
+        "external approver",
+        effects[e.operation] + " was denied. " + remedy(e.reason),
+        [e.operation],
+        e.id,
+      );
     for (const { event } of journal.current) {
-      if (event.reason === "merge-denied")
-        block(
-          "merge-denied:" + event.id,
-          "external approver",
-          "Reconcile the denied merge and obtain fresh clearance.",
-          ["merge"],
-          event.id,
-        );
       if (event.reason === "image-missing" && event.attempt === target.attempt)
         block(
           "image-missing:" + event.id,
@@ -418,6 +427,7 @@ function project(
     blockers,
     operations,
     history: journal.history,
+    denials,
   };
 }
 
@@ -484,9 +494,11 @@ function recommend(blockers: Blocker[], operations: Assessment[]) {
         "freeze",
         "project-pause",
         "veto",
+        "rejected",
       ].includes(b.id),
     ) ??
     blockers.find((b) => b.id.startsWith("question:")) ??
+    blockers.find((b) => b.owner === "external approver") ??
     blockers.find((b) => b.id === "image") ??
     blockers.find((b) => b.id === "in-flight") ??
     blockers.find((b) => b.id === "feedback") ??
@@ -517,7 +529,12 @@ export function decision(
     const input = evidence(q, root, now);
     if (!input) return;
     const journal = decisionHistory(q, input.target.project, root);
-    const view = project(input, journal, context);
+    const view = project(
+      input,
+      journal,
+      denialState(q, input.target.project, root, journal),
+      context,
+    );
     return { ...view, revision: digest(JSON.stringify(view)) };
   } finally {
     if (own) q.db.exec("ROLLBACK");

@@ -25,6 +25,10 @@ async function choose(prompt: string) {
 // back to checkout policy if the installed dashboard is unavailable.
 export async function decisionCli(args: string[], confirm = choose) {
   const [target = ""] = args;
+  if (args[1] === "--denial") {
+    const { denialCli } = await import("./denial-cli.ts");
+    return denialCli(target, decisionLink(target)?.path, args.slice(2));
+  }
   const reverify = args[1] === "--reverify",
     receipt = args[1] === "--receipt";
   const rest = args.slice(reverify || receipt ? 2 : 1);
@@ -39,7 +43,7 @@ export async function decisionCli(args: string[], confirm = choose) {
     Number(port) > 65535
   ) {
     console.error(
-      "Use decision ROOT_OR_GITHUB_URL, decision ISSUE_URL --reverify or decision KEY --receipt [--port PORT]",
+      "Use decision ROOT_OR_GITHUB_URL, decision ISSUE_URL --reverify or decision KEY --receipt or decision TARGET --denial [--port PORT]",
     );
     return 2;
   }

@@ -41,6 +41,10 @@ function check(files: Record<string, string>, yaml: object) {
           },
         };
       assert.equal(id, "/deps/node_modules/.pnpm/yaml@2.9.1/node_modules/yaml");
+      assert.ok(
+        paths.some((p) => /\.ya?ml$/.test(p)),
+        "JSON checks must not require YAML",
+      );
       return yaml;
     },
   });
@@ -71,6 +75,19 @@ function checkLock(docs: ReturnType<typeof doc>[], raw = splitLock) {
 test("proposal checks accept the split pnpm lock and legacy single documents", () => {
   checkLock([doc(importers), doc(settings)]);
   checkLock([doc({ lockfileVersion: 5.4 })], "lockfileVersion: 5.4\n");
+});
+
+test("migration metadata still receives JSON proposal checks without a YAML dependency", () => {
+  const dir = "packages/db/migrations/meta/";
+  const files = {
+    [dir + "_journal.json"]: '{"entries":[]}',
+    [dir + "0068_snapshot.json"]: "{}",
+  };
+  check(files, {});
+  for (const path of Object.keys(files))
+    assert.throws(() => check({ ...files, [path]: "{" }, {}), {
+      name: "SyntaxError",
+    });
 });
 
 test("pnpm checks reject empty streams and invalid documents anywhere", () => {

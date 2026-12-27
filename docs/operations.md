@@ -462,6 +462,10 @@ the file list. The **Pull requests** table shows only numbered PRs.
 **Changes without a recorded PR** shows local work, review and publication
 status. **Execution** links each job to its issue and PR when known.
 
+On **Throughput & queueing**, **Worker profiles** stays below both job
+lists as jobs start and finish. It shows each profile's name and current
+status on every refresh, or a message when no profiles are configured.
+
 Select the **i** beside a table title to see what it measures
 and how to use it. Each table filters and sorts all matching rows before
 showing ten per page. Search with space-separated terms, click a column
@@ -484,8 +488,15 @@ once a minute while the supervisor is enabled, even with an empty queue.
   pinned. Conductor then marks the original delivery superseded and records
   the external head, merge commit and time separately. It gives neither
   head credit for a verified delivery. A freeze or pending integration
-  prevents supersession. For an uncertain write, check the original head's
-  reviews and comments in GitHub against the publisher and expected content.
+  prevents supersession.
+
+  Supersession retires obsolete requests for the same delivery and PR,
+  including requests from earlier recorded revisions when a repair
+  published a new head. The original notices, reviews and receipts remain
+  in history. Unrelated alerts and unresolved safety holds stay visible.
+  For an uncertain write, check the reviews and comments on the revision
+  identified in the investigation. Check across revisions if the head is
+  uncertain. Match the publisher and expected content in GitHub.
   Keep the marker until the evidence or an explicit operator decision
   resolves it. Do not repeat the write. Closed requests are checked every
   15 minutes for seven days in case they reopen. An open PR returns to
