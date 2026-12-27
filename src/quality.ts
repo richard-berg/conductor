@@ -643,6 +643,11 @@ export function finishReview(
   const { pin, phase, input, decision } = plan;
   saveReview(q, pin, phase, [input], decision);
   if (decision.action === "held") {
+    if (decision.reason === "confirmed budget limit" && phase === "adjudication") {
+      stopPanel(q,pin.job,"Independent correction confirmed. Ordinary repairs exhausted.");
+      q.notice(pin.job,"One more correction requires a local operator decision on these findings.");
+      return true;
+    }
     holdReview(q, pin.job, decision.reason);
     return true;
   }
