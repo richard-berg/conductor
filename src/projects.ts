@@ -467,6 +467,7 @@ export async function verify(
   t: Task,
   expectedPatch?: string,
   warm?: ReturnType<typeof prewarm>,
+  saved?: (patch: string) => void,
 ) {
   checkTask(t);
   const cwd = work(t.id);
@@ -477,7 +478,10 @@ export async function verify(
   const diff = patch(cwd, paths);
   if (expectedPatch !== undefined) {
     if (diff !== expectedPatch) throw Error("Candidate changed since export");
-  } else snapshots(t).save(diff);
+  } else {
+    snapshots(t).save(diff);
+    saved?.(diff);
+  }
   if (t.regression && !pythonProject(t.project)) {
     // Separate one-use guests let the baseline and candidate run concurrently.
     // Always wait for teardown of both, even on the first failure.

@@ -255,3 +255,148 @@ test("verified bytes go through specialists, bounded repair and independent loca
   assert.equal(final.stage, "local");
   assert.equal(final.pr, null);
 });
+import { scenario } from "./scenario.ts";
+import { refreshed } from "../src/reconcile.ts";
+import {
+  rememberBuild,
+  checkIntent,
+  recordExport,
+  staleBuild,
+  interruptedExport,
+} from "../src/inflight.ts";
+import { pinPilot } from "../src/pilot-scope.ts";
+import { compatibleBase } from "../src/intake.ts";
+test("pilot #7 replays verified edits across #28 and #29 without another writer or approval", async (ctx) => {
+  const s = scenario(ctx);
+  admit(s.q, task, "operator");
+  s.q.db.exec("UPDATE jobs SET status='running'");
+  rememberBuild(s.q, task);
+  recordExport(s.q, task, "candidate");
+  s.q.db.exec("UPDATE jobs SET status='held'");
+  s.restart();
+  assert.ok(staleBuild(s.q, task, "candidate"));
+  let prior = task;
+  for (const base of ["b".repeat(40), "c".repeat(40)]) {
+    const q = s.q;
+    checkIntent(q, prior);
+    const f = flow(q, prior)!;
+    assert.equal(f.stage, "refresh");
+    assert.equal(f.digest, digest("candidate"));
+    compatibleBase(
+      prior,
+      base,
+      (_, pin) => pin + "\tprojects/beancount-household.json\0",
+      () => "same",
+    );
+    q.db.exec("UPDATE deliveries SET stage='replaying'");
+    const next = refreshed(prior, base);
+    assert.throws(() => q.add(next, prior.id), /assignment changed/);
+    q.tx(() => {
+      pinPilot(q, prior, next);
+      q.add(next, prior.id);
+      q.db
+        .prepare("UPDATE jobs SET status='held' WHERE id=? OR status='queued'")
+        .run(next.id);
+      q.db
+        .prepare("UPDATE deliveries SET stage='repairing',job=?,digest=NULL")
+        .run(next.id);
+      rememberBuild(q, next);
+    });
+    await q.reverify(
+      next.id,
+      async () => {
+        recordExport(q, next, "candidate");
+      },
+      () => registerBuildReview(q, next, "candidate", true),
+    );
+    assert.equal(flow(q, next)?.stage, "review");
+    assert.equal(flow(q, next)?.attempt, 0);
+    assert.equal(
+      q.db.prepare("SELECT count(*) n FROM jobs WHERE status='queued'").get()
+        ?.n,
+      3,
+    );
+    assert.ok(!eligible(q, next, flow(q, next)!));
+    assert.equal(next.publish, undefined);
+    s.restart();
+    if (base.startsWith("b")) {
+      assert.ok(
+        staleBuild(
+          s.q,
+          { ...next, id: next.id + "-review", parent: next.id, kind: "review" },
+          "",
+        ),
+      );
+    }
+    prior = next;
+  }
+  assert.equal(s.effects.length, 0);
+  assert.equal(
+    s.q.db
+      .prepare(
+        "SELECT count(*) n FROM jobs WHERE status='queued' AND json_extract(task,'$.kind')='build'",
+      )
+      .get()?.n,
+    0,
+  );
+});
+
+test("interruption after export recovers once and keeps a spent repair allowance", (ctx) => {
+  const s = scenario(ctx);
+  admit(s.q, task, "operator");
+  onOutcome(s.q, task, "review", "old", undefined, true);
+  s.q.db.exec(
+    "UPDATE deliveries SET attempt=4,stage='repairing',digest=NULL; UPDATE jobs SET status='running'",
+  );
+  rememberBuild(s.q, task);
+  recordExport(s.q, task, "new");
+  s.q.db.exec(
+    "UPDATE jobs SET status='held',reason='Interrupted. Inspect checkout before requeue.'",
+  );
+  s.restart();
+  const load = () => {
+    s.effect("inspect", task.id);
+    return "new";
+  };
+  interruptedExport(s.q, load);
+  s.restart();
+  interruptedExport(s.q, load);
+  assert.equal(s.effects.length, 1);
+  assert.equal(flow(s.q, task)?.attempt, 4);
+  assert.equal(flow(s.q, task)?.stage, "refresh");
+  assert.equal(flow(s.q, task)?.digest, digest("new"));
+});
+test("changed inputs, expired grants, partial exports and passive holds cannot resume", (ctx) => {
+  const s = scenario(ctx);
+  admit(s.q, task, "operator");
+  s.q.db.exec("UPDATE jobs SET status='held'");
+  assert.equal(staleBuild(s.q, task, "unknown"), false);
+  rememberBuild(s.q, task);
+  assert.equal(staleBuild(s.q, task, "unknown"), false);
+  const next = "b".repeat(40);
+  assert.throws(
+    () =>
+      compatibleBase(
+        task,
+        next,
+        (_, pin) => pin + "\tsrc/dashboard.html\0",
+        () => "fixed",
+      ),
+    /scope/,
+  );
+  assert.throws(
+    () =>
+      compatibleBase(
+        task,
+        next,
+        () => "",
+        (_, pin) => pin,
+      ),
+    /Installation/,
+  );
+  recordExport(s.q, task, "known");
+  assert.equal(staleBuild(s.q, task, "changed"), false);
+  s.q.db.prepare("DELETE FROM controls WHERE name=?").run(pilotKey(7));
+  assert.equal(staleBuild(s.q, task, "known"), false);
+  assert.equal(flow(s.q, task), undefined);
+});

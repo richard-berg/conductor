@@ -5,6 +5,14 @@ import {
   reserveConflict,
 } from "./replay.ts";
 import { snapshots } from "./candidates.ts";
+import {
+  checkIntent,
+  interruptedExport,
+  rememberBuild,
+  recordExport,
+} from "./inflight.ts";
+import { pinPilot } from "./pilot-scope.ts";
+import { compatibleBase } from "./intake.ts";
 import { restored } from "./recovery.ts";
 import { execFileSync } from "node:child_process";
 import { readFileSync, mkdirSync, existsSync, writeFileSync } from "node:fs";
@@ -104,6 +112,7 @@ export function adopt(q: Queue, id: string) {
 export async function reconcile(q: Queue, active: () => boolean) {
   if (!active()) return;
   q.holdMaintenance(Date.now());
+  interruptedExport(q);
   // Only image preflight can enter this state, before replay creates a checkout.
   q.db
     .prepare(
@@ -123,12 +132,13 @@ export async function reconcile(q: Queue, active: () => boolean) {
   if (
     !q.db
       .prepare(
-        `UPDATE deliveries SET stage='replaying',updated=? WHERE job=? AND stage='refresh'
+        `UPDATE deliveries SET stage='replaying',updated=? WHERE job=? AND stage='refresh' AND digest IS ? AND head IS ? AND updated=?
+         AND NOT EXISTS (SELECT 1 FROM controls WHERE name IN ('freeze:'||deliveries.root,'ambiguous:'||deliveries.job))
          AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.project=deliveries.project AND j.status IN ('running','verifying'))
          AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.stage='replaying')
          AND (SELECT count(*) FROM jobs WHERE status IN ('running','verifying')) < 7`,
       )
-      .run(Date.now(), id).changes
+      .run(Date.now(), id, f.digest, f.head ?? null, f.updated).changes
   )
     return;
   const replaying = flow(q, previous)!;
@@ -153,15 +163,36 @@ export async function reconcile(q: Queue, active: () => boolean) {
       (recovery.hash !== f.digest || f.root !== previous.id || f.pr)
     )
       throw Error("Stale recovery grant");
+    const inflight =
+      !f.pr &&
+      !!q.db
+        .prepare("SELECT 1 FROM controls WHERE name=?")
+        .get("intent:" + previous.id);
+    if (inflight) {
+      checkIntent(q, previous);
+      compatibleBase(previous, base);
+    } else if (previous.project === "conductor")
+      throw Error("Missing original pilot intent. Reassess the assignment.");
     const t = refreshed(
       recovery ? restored(previous, recovery) : previous,
       base,
-      !!f.pr &&
+      (inflight &&
         q.db
           .prepare("SELECT value FROM controls WHERE name=?")
-          .get("rereview:" + previous.id)?.value === f.head,
+          .get("interrupted:" + previous.id)?.value === "reserved") ||
+        (!!f.pr &&
+          q.db
+            .prepare("SELECT value FROM controls WHERE name=?")
+            .get("rereview:" + previous.id)?.value === f.head),
     );
-    beginRefresh(q, f.root, Date.now());
+    const attempt = beginRefresh(q, f.root, Date.now());
+    if (
+      inflight &&
+      q.db
+        .prepare("SELECT 1 FROM controls WHERE name=?")
+        .get("retry-replay:" + previous.id)
+    )
+      t.id += "-retry-" + attempt;
     const gate = () => {
       if (t.boardDigest) assertBoardCurrent(t, f);
       else assertCurrent(t);
@@ -204,6 +235,8 @@ export async function reconcile(q: Queue, active: () => boolean) {
       work(previous.id),
     );
     const clean = !files.length;
+    if (inflight && (!clean || patch !== original))
+      throw Error("Patch changed or conflicted. Inspect the original export.");
     if (!clean) {
       q.event(
         previous.id,
@@ -212,7 +245,7 @@ export async function reconcile(q: Queue, active: () => boolean) {
       if (f.pr) return holdConflict(q, replaying, files);
       if (f.head) throw Error("Unexpected unpublished branch head");
     }
-    if (clean) {
+    const materialize = () => {
       checkout(t);
       mkdirSync(reports(t.id), { recursive: true });
       const priorReport = join(reports(previous.id), "result.md");
@@ -224,8 +257,6 @@ export async function reconcile(q: Queue, active: () => boolean) {
             ". Observations and timings predate the refreshed revision.\n" +
             readFileSync(priorReport, "utf8").slice(0, 20000),
         );
-    }
-    if (clean)
       execFileSync("git", ["apply", "--whitespace=error", "-"], {
         cwd: work(t.id),
         env: env(),
@@ -233,6 +264,7 @@ export async function reconcile(q: Queue, active: () => boolean) {
         stdio: "pipe",
         windowsHide: true,
       });
+    };
     const register = () => {
       // Queued reviews belong to the old bytes. Never let them escape
       // the draft gate when the delivery moves to a different job.
@@ -249,7 +281,13 @@ export async function reconcile(q: Queue, active: () => boolean) {
             .prepare("INSERT OR REPLACE INTO controls VALUES(?,?)")
             .run("correction:" + t.id, feedback);
       }
-      q.add(t);
+      if (!active() || q.paused(t.project) || q.maintenanceHold(previous))
+        throw Error("Recovery paused");
+      if (inflight) {
+        checkIntent(q, previous);
+        pinPilot(q, previous, t);
+      }
+      q.add(t, previous.id);
       if (clean)
         q.db.prepare("UPDATE jobs SET status='held' WHERE id=?").run(t.id);
       q.db
@@ -275,6 +313,7 @@ export async function reconcile(q: Queue, active: () => boolean) {
           id,
         );
       if (!changed.changes) throw Error("Lost integration ownership");
+      if (clean) rememberBuild(q, t);
     };
     if (clean) {
       let actual = "";
@@ -283,10 +322,17 @@ export async function reconcile(q: Queue, active: () => boolean) {
         async () => {
           id = t.id;
           current(q, t);
-          actual = await verify(t);
+          materialize();
+          actual = await verify(t, undefined, undefined, (bytes) =>
+            recordExport(q, t, bytes),
+          );
+          if (inflight && actual !== original)
+            throw Error("Replayed patch changed. Inspect the original export.");
           current(q, t);
         },
         () => {
+          if (!active()) throw Error("Reconciliation paused");
+          checkIntent(q, t);
           if (f.pr) carryRepair(q, f, t, actual);
           onOutcome(q, t, "review", actual);
           if (feedback) {

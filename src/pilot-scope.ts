@@ -45,6 +45,12 @@ export function checkPilot(q: Queue, t: Task, retryOf?: string) {
   // Only the host retry and repair paths supply a predecessor. Review
   // tasks inherit the same issue from their recorded build.
   const predecessor = t.kind === "build" ? retryOf : (t.parent ?? t.subject);
+  const parent = q.db
+    .prepare("SELECT value FROM controls WHERE name=?")
+    .get("pilot-parent:" + t.id);
+  const pins = parent ? JSON.parse(String(parent.value)) : undefined;
+  const previousBase =
+    pins && pins[0] === predecessor && pins[2] === t.base ? pins[1] : t.base;
   if (
     ((t.kind !== "build" || t.id !== grant.id) &&
       (!predecessor ||
@@ -52,10 +58,57 @@ export function checkPilot(q: Queue, t: Task, retryOf?: string) {
           .prepare(
             "SELECT 1 FROM jobs WHERE id=? AND project=? AND json_extract(task,'$.kind')='build' AND json_extract(task,'$.brief.issue')=? AND json_extract(task,'$.base')=? AND json_extract(task,'$.brief.hash')=?",
           )
-          .get(predecessor, pilotProject, n, t.base, grant.hash))) ||
+          .get(predecessor, pilotProject, n, previousBase, grant.hash))) ||
     grant.hash !== t.brief!.hash ||
-    grant.base !== t.base ||
+    (grant.base !== t.base &&
+      !q.db
+        .prepare("SELECT 1 FROM controls WHERE name=? AND value=?")
+        .get("pilot-pin:" + n + ":" + t.base, row.value!)) ||
     (!t.specialist && grant.objective !== t.objective)
   )
     throw Error("Pilot assignment changed");
+}
+// A replay derives a private pin only from an existing assignment and its
+// original grant. The operator's grant is immutable, including the old base.
+export function pinPilot(q: Queue, prior: Task, next: Task) {
+  if (prior.project !== "conductor") return;
+  const n = prior.brief?.issue;
+  const grant =
+    n &&
+    q.db.prepare("SELECT value FROM controls WHERE name=?").get(pilotKey(n))
+      ?.value;
+  const source = q.db.prepare("SELECT task FROM jobs WHERE id=?").get(prior.id);
+  if (
+    !grant ||
+    source?.task !== JSON.stringify(prior) ||
+    q.paused(prior.project) ||
+    next.publish ||
+    next.project !== prior.project ||
+    next.objective !== prior.objective ||
+    next.brief?.issue !== n ||
+    next.brief?.hash !== prior.brief?.hash ||
+    JSON.stringify(next.paths) !== JSON.stringify(prior.paths) ||
+    JSON.stringify(next.create) !== JSON.stringify(prior.create)
+  )
+    throw Error("Pilot replay scope changed");
+  const old = JSON.parse(String(grant));
+  if (
+    old.hash !== prior.brief?.hash ||
+    old.objective !== prior.objective ||
+    (old.base !== prior.base &&
+      !q.db
+        .prepare("SELECT 1 FROM controls WHERE name=? AND value=?")
+        .get("pilot-pin:" + n + ":" + prior.base, grant))
+  )
+    throw Error("Pilot grant changed");
+  q.db
+    .prepare("INSERT OR REPLACE INTO controls VALUES(?,?)")
+    .run("pilot-pin:" + n + ":" + next.base, grant);
+  if (prior.id !== next.id)
+    q.db
+      .prepare("INSERT INTO controls VALUES(?,?)")
+      .run(
+        "pilot-parent:" + next.id,
+        JSON.stringify([prior.id, prior.base, next.base]),
+      );
 }
