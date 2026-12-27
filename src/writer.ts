@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { validQueueFile } from "./queue-file.ts";
 
 export const root = resolve(import.meta.dirname, "..");
 const release = join(root, "release.json");
@@ -58,8 +59,7 @@ export function admitWriter(path: string) {
     );
   };
   if (/^file:/i.test(path) || path.includes("\0")) refuse();
-  const entry = lstatSync(file, { throwIfNoEntry: false });
-  if (entry && (!entry.isFile() || entry.nlink !== 1)) refuse();
+  if (!validQueueFile(file, { allowMissing: true })) refuse();
   // Isolated databases (including those in the staged test suite) do not
   // use the release's data directory. An installed host never bootstraps it.
   if (boundState(folder) || (installed && relative(data, folder) === "")) {

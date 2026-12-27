@@ -2,12 +2,15 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import {
+  existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -164,6 +167,19 @@ test("release selection survives contention, moved main and interruption on both
     }
   }
 
+  // A healthy SQLite file can still be inadmissible to the supervisor.
+  const alias = join(root, "linked.sqlite");
+  linkSync(database, alias);
+  run(/regular file with a single link/);
+  for (const path of [
+    owner,
+    join(base, "current.txt"),
+    join(root, "prepared"),
+    join(root, "started"),
+  ])
+    assert.ok(!existsSync(path), path);
+  unlinkSync(alias);
+
   await pause(
     "before",
     () => {
@@ -174,14 +190,20 @@ test("release selection survives contention, moved main and interruption on both
   );
   const previous = selected(old);
   const current = advance("current");
+  const releases = join(base, "releases");
+  const before = readdirSync(releases);
   run(/current GitHub main/);
-  assert.deepEqual(readdirSync(join(base, "releases")), [previous]);
+  assert.deepEqual(readdirSync(releases), before);
   git("-C", "source", "pull", "--quiet", "--ff-only");
   run(/release-check\.ts/, "-FailValidation");
   assert.equal(selected(old), previous);
   const staged = run(undefined, "-StageOnly");
   assert.match(staged, /^20261227-120000-[0-9a-f]{8}$/);
+  linkSync(database, alias);
+  run(/regular file with a single link/, "-Rollback", staged);
+  unlinkSync(alias);
   assert.deepEqual(log("prepared"), [previous]);
+  assert.deepEqual(log("started"), [previous]);
   assert.equal(selected(old), previous);
   await pause(
     "before",
