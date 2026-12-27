@@ -1,7 +1,7 @@
 import type { Queue } from "./state.ts";
 import type { SnapshotExport } from "./candidates.ts";
 import { checkTask, type Task } from "./policy.ts";
-import { pilotKey, directedBuild } from "./pilot-scope.ts";
+import { pilotKey, directedBuild, permitsDraftReplay } from "./pilot-scope.ts";
 import { digest, sealedPatch } from "./publisher.ts";
 import { control, flow, onOutcome, save } from "./delivery.ts";
 import { bindFiles, discoveryAllowed } from "./scope.ts";
@@ -129,12 +129,12 @@ export function recordExport(
 // Called from the existing finish transaction. Only a specific stale-base
 // failure can select this path. Failed checks and vetoes stay held.
 export function staleBuild(q: Queue, t: Task, patch: string) {
-  if (directedBuild(t)) return false;
   const job = t.subject ?? t.parent ?? t.id;
   const build: Task = JSON.parse(
     String(q.db.prepare("SELECT task FROM jobs WHERE id=?").get(job)?.task),
   );
   const f = flow(q, build);
+  if (directedBuild(t) && !permitsDraftReplay(q,build)) return false;
   if (
     control(q, "single:" + job) ||
     control(q, "review-hold:" + job) ||
@@ -143,7 +143,7 @@ export function staleBuild(q: Queue, t: Task, patch: string) {
     return false;
   if (f?.stage === "refresh" && !patch) return true;
   if (f && f.stage !== (patch ? "repairing" : "review")) return false;
-  if (!f?.pr) {
+  if (!f?.pr || (directedBuild(t) && patch)) {
     try {
       checkIntent(q, build);
       const exported = JSON.parse(control(q, "export:" + job) ?? "null");

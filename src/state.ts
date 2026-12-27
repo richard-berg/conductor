@@ -4,7 +4,8 @@ import {
   observer,
   projects as registrations,
 } from "./registry.ts";
-import { checkPilot, isConductorReport, pilotProject } from "./pilot-scope.ts";
+import { checkPilot, directedBuild, isConductorReport, pilotProject } from "./pilot-scope.ts";
+import { recoveryRestrictions } from "./recovery-restrictions.ts";
 import { discoveryAllowed, maintenanceBlock } from "./scope.ts";
 import { rankQueue } from "./ranking.ts";
 import { capacityOrder } from "./capacity.ts";
@@ -796,6 +797,12 @@ export class Queue {
             )
         )
           return "Waiting for draft or operator";
+        if(directedBuild(t)){
+          const job=t.subject ?? t.parent ?? t.id;
+          const root=this.db.prepare("SELECT root FROM deliveries WHERE job=?").get(job)?.root;
+          if(recoveryRestrictions(this.db,t.project,String(root??job),job).length)
+            return "Directed assignment restricted";
+        }
         if (replaying.has(t.project)) return "Waiting for integration";
         const wait = projectWait(t, running);
         if (wait) return wait;

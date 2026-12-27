@@ -730,6 +730,7 @@ export function reportBlockers(
   api: Endpoint,
   patch: string,
   notes = reviewNotes(q, t, patch),
+  expectedAuthor?: string,
 ) {
   if (
     !f.head ||
@@ -760,7 +761,7 @@ export function reportBlockers(
   if (fresh.size) {
     postReview(q, dest, api, "Please address the following findings.", [
       ...fresh.values(),
-    ]);
+    ],expectedAuthor);
     for (const id of fresh.keys()) save(q, id, "posted");
   }
   save(q, "reported:" + t.id, f.head!);
@@ -770,10 +771,11 @@ export function validatePatch(
   patch: string,
   context = reviewContext,
   repo?: string,
+  reconstruct = candidate,
 ) {
   context({ ...t, kind: "review", parent: t.id, id: t.id + "-review" });
   checkPrivateMaterial(t, patch);
-  return candidate(t, patch, repo);
+  return reconstruct(t, patch, repo);
 }
 export function checkPrivateMaterial(t: Task, patch: string) {
   // Graph mock routes contain a URL segment that resembles a macOS home.

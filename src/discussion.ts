@@ -199,9 +199,10 @@ export function postReview(
   api: Endpoint,
   summary: string,
   notes: Note[],
+  expectedAuthor?: string,
 ) {
   if (!notes.length) return;
-  inspect(t, api);
+  inspect(t, api,undefined,expectedAuthor);
   const comments = notes.filter((n) => n.path);
   const body = [
     summary,
@@ -216,7 +217,7 @@ export function postReview(
   });
   const ours = (c: Comment) =>
     c.user.type === "Bot" &&
-    c.user.login === author() &&
+    c.user.login === (expectedAuthor ?? author()) &&
     c.commit_id === t.head;
   if (
     !ours(review) ||
