@@ -489,8 +489,9 @@ Open [Project status](http://127.0.0.1:43127/projects) or read
 24-hour report every five minutes. `node src/main.ts report` prints current
 JSON. Active or queued time samples one minute at a time while the supervisor
 is enabled. The reserve counts queued builds excluding paused projects and
-known image waits. A queued item can still wait for a lane or a conflicting
-change. After 15 minutes without execution, the inbox gets one alert per idle
+known image waits. With impact scheduling enabled, it also excludes held or
+frozen deliveries and builds restricted by the dispatcher's issue checks.
+A queued item can still wait for a lane or a conflicting change. After 15 minutes without execution, the inbox gets one alert per idle
 period. Detailed history remains available with `node src/main.ts inbox all`.
 
 **Building now** shows the assignment, role, profile, elapsed time and
@@ -942,13 +943,13 @@ Board P0 and explicit priority-zero build and audit requests get a 24-hour
 head start. A generated review or repair priority alone grants no urgency.
 After 24 hours of waiting, eligible product work goes ahead of later
 urgent arrivals. Urgent requests win an exact tie.
-Next come assignments affecting at least three distinct downstream issues,
+Next come assignments with at least three distinct downstream targets,
 reviews and first repairs, then other product work. Verification already
 reserved by a build continues in place. For equal substantial
 impact, more immediate unlocks win. Repeat repairs follow other routine
 product work until they age or qualify independently for higher priority.
 For routine work at equal priority, intake and dispatch both prefer
-more downstream issues. Remaining ties preserve capacity order.
+more distinct downstream targets. Remaining ties preserve capacity order.
 Proactive maintenance always uses spare capacity under the existing policy
 and weights. Queue age uses the first recorded enqueue of this job. Missing
 history adds no age. A successful scan stays fresh through four minutes
@@ -974,13 +975,27 @@ checks worker compatibility, overlap, pauses, quota and capacity again
 inside the claim transaction. After the new-work deadline, only reviews of
 builds finished by that cycle can compete during its remaining review window.
 
-The graph uses repository and issue number as the available proxy for
-an objective. Potential impact counts distinct reachable issues, including
-backlog items. A diamond counts its shared descendant once. Different roots can
-overlap, so never sum those numbers. Immediate impact counts Ready items
-losing their final known open dependency. It excludes incomplete lists,
-cycles through the parent and missing parents. Validation, approval,
-worker availability and other gates can still block those issues.
+The dependency graph retains repository and issue identities. Intake,
+proposed ranks, trial dispatch and inbox impact counts group issues when
+all their recorded build bindings identify the same objective stream within
+a project. Missing or ambiguous bindings leave each issue as a separate
+proxy. Titles and descriptions never establish identity. An issue in the
+source's own objective adds no impact. Assignment histories remain separate.
+
+Potential impact includes reachable backlog items. A diamond counts its
+shared descendant once. Different roots can overlap, so never sum their
+counts. Immediate impact counts distinct targets with at least one fresh
+Ready issue losing its final known open dependency. It excludes incomplete
+lists, cycles through the parent and missing parents. Other issues in that
+objective may still be blocked. Validation, approval and worker availability
+still apply. The inbox lists the underlying issues for inspection.
+
+In the trial, dependency-restricted queued builds leave room for authorized
+independent planning at both the project and global thresholds. A blocked
+review can yield when no reviewer is running, verifying or waiting. Omission
+alone preserves the review reservation. Running and verifying builds retain
+priority over planning. The supervisor rechecks reserve eligibility before
+queueing a planner. Maintenance consent and product scope remain unchanged.
 
 The private inbox shows **Board dependency** sources even before admission.
 Inspect the owner and next step for a missing prerequisite, cycle, readiness
@@ -990,29 +1005,42 @@ Stale observations remain visible for investigation. Only fresh edges count
 toward immediate impact and dispatch rank.
 
 Run `node --test test/priority.test.ts` for a disposable trial of both policies.
-The six-minute fixture supplies verified outcomes for each distinct
-objective, including work admitted as dependencies close. It reports
-cumulative minutes waiting for a first turn through the end of the window
-(including open waits), admissions, idle worker minutes and objectives
-waiting the entire window.
+Both synthetic comparisons use the [#13 journal replay](objective-report.md)
+for `completedObjectives` and cumulative queue time including open waits.
+The fixtures supply candidate-matched verification evidence and measure idle
+minutes with a simulated worker. Each policy also runs with a database
+restart after two minutes. The tables give the expected regression results.
 
-The five-minute replay runs the dispatcher with one simulated worker, a
-project pause, an aged assignment and a PR in review. Each fixture objective
-requires one verified merge. The [#13 report](objective-report.md) supplies
-first recorded merges and build queue waits. The fixture separately measures
-review wait and idle time. Removing a matching revision removes merge credit.
+The six-minute diamond admits additional work as prerequisites clear.
+More objectives enter the trial queue, so cumulative wait can increase.
+
+| Six-minute diamond | Baseline | Impact |
+| --- | ---: | ---: |
+| Verified objectives | 3 | 5 |
+| Admitted objectives | 5 | 8 |
+| Queue wait (minutes) | 15 | 18 |
+| Idle worker minutes | 0 | 0 |
+| Waiting the whole window | 2 | 1 |
+
+The five-minute dispatcher replay includes a project pause, an aged
+assignment and a PR in review. The investigation and unfinished build earn
+no completion credit. The fixture checks that a merge alone earns none and
+that repeating a confirmation adds no second objective. Removing a matching
+revision removes historical merge credit while preserving the independently
+recorded objective confirmation.
 
 | Five-minute replay | Baseline | Impact |
 | --- | ---: | ---: |
+| Verified objectives | 2 | 3 |
 | First recorded merges | 2 | 3 |
-| Total wait including open waits (minutes) | 16 | 15 |
+| Queue wait including review (minutes) | 16 | 15 |
 | Idle worker minutes | 1 | 1 |
 | Waiting the whole window | 2 | 1 |
 
-These are synthetic outcomes. Before broader activation, compare equal
-windows on the same authorized offline backup. Check first recorded merges,
-open waits, unknown intervals and issues waiting the full period. Establish
-actual objective completion separately when outcomes span issues or PRs.
+These fixtures do not establish live throughput or starvation rates. Before
+broader activation, compare equal windows on the same authorized offline
+backup. Check verified objectives, confirmation coverage, invalid or unknown
+streams, open waits and objectives waiting the full period.
 Use independent worker availability evidence to assess idle capacity and
 distinguish eligible work passed over from time spent blocked. Leave missing
 outcomes and unobserved capacity unknown.
