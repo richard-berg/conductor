@@ -194,6 +194,41 @@ from the selected release directory during development. On a fresh installation
 only, bootstrap the windowless legacy task with `./register.ps1` while paused
 and migrate it with `./deploy.ps1 -Install` once idle.
 
+### Recovering an interrupted release selection
+
+If deployment stops, record the contents of `current.txt` and inspect the
+selected release's `release.json` and inventory. The release lock is held by
+an open file handle. The presence of `deploy.lock` alone does not indicate
+an active deployment. Leave the lock and pointer alone. A staged directory
+or `pointer-*.tmp` file does not establish which version was selected.
+
+Before pointer replacement the prior selection remains in effect. After
+replacement the new version can be selected even if the launcher handoff
+never finished. Check the scheduled task and compare the dashboard version
+with the selected manifest. Read the source commit from that manifest.
+If the supervisor is down,
+the operator can still inspect the files and run the release script from
+a trusted checkout. Recheck current main before retrying a deployment.
+Before rollback, confirm the earlier version can read the current queue and
+artifacts. SQLite integrity alone cannot establish schema compatibility.
+If selection or compatibility is unclear, stop and investigate. Do not
+replay jobs or integrations to recover a launcher handoff.
+
+Run `node --test test/release-selection.test.ts test/release-check.test.ts`
+with PowerShell 7.4+ for the disposable checks. The selection test uses
+local Git repositories, synthetic release files and a private queue. It
+exercises the deployment lock, both main checks, inventory and validation,
+stage-only mode, interruption on either side of pointer replacement and
+operator rollback. It compares job and integration rows and counts simulated
+launcher handoffs. Linux workers without PowerShell skip the selection test.
+
+Remaining work for [#22](https://github.com/richard-berg/conductor/issues/22)
+includes independent trust and host isolation, qualification of the real
+archive and Windows task handoff, supervisor drain and restart, running SHA
+confirmation, cross-version state compatibility and proof against duplicate
+remote integrations. The fixture covers process interruption. Power loss
+and main movement after the final remote read remain outside its scope.
+
 ### Onboarding a project
 
 Run discovery from the Conductor source checkout. Replace `example` with
