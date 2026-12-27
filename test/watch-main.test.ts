@@ -1,7 +1,250 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { scenario } from "./scenario.ts";
-import { pollMain, targetFor } from "../src/watch-main.ts";
+import {
+  mainReport,
+  pollMain,
+  targetFor,
+  type Summary,
+} from "../src/watch-main.ts";
+import { authority, blocked } from "../src/main-repair.ts";
+import { health } from "../src/main-health.ts";
+
+const project = "honest-onions";
+const target = targetFor(project)!;
+const source = { id: target.repositoryId, full_name: target.repo };
+function push(id: number, conclusion: string, attempt = 1): Summary {
+  return {
+    id,
+    run_attempt: attempt,
+    head_sha: id.toString(16).padStart(40, "0"),
+    head_branch: "main",
+    repository: source,
+    head_repository: source,
+    workflow_id: target.workflow,
+    event: "push",
+    status: conclusion === "pending" ? "in_progress" : "completed",
+    conclusion,
+  };
+}
+
+function watcher(s: ReturnType<typeof scenario>) {
+  const calls: string[] = [];
+  const failures = new Map<number, string[]>();
+  const prior = new Map<string, Summary>();
+  function poll(tip: Summary, runs: Summary[], refresh = runs) {
+    s.advance(180000);
+    let reads = 0;
+    calls.length = 0;
+    return pollMain(
+      s.q,
+      target,
+      (path: string): any => {
+        calls.push(path);
+        if (path === "commits/main") return { sha: tip.head_sha };
+        if (
+          path.startsWith(
+            "actions/workflows/" +
+              target.workflow +
+              "/runs?event=push&branch=main&per_page=100",
+          )
+        ) {
+          if (path.endsWith("&page=2"))
+            return { workflow_runs: runs.slice(100, 200) };
+          return { workflow_runs: (reads++ ? refresh : runs).slice(0, 100) };
+        }
+        if (path.includes("annotations"))
+          return [
+            {
+              annotation_level: "failure",
+              path: "fixture.ts",
+              start_line: 68,
+              message: "PRIVATE",
+            },
+          ];
+        const [, , id, , attempt] = path.split("/");
+        const key = id + "/" + attempt;
+        if (!path.includes("/jobs?")) return prior.get(key);
+        const r =
+          prior.get(key) ??
+          runs.find(
+            (x) => x.id === Number(id) && x.run_attempt === Number(attempt),
+          )!;
+        const jobs = target.jobs.map((name, i) => ({
+          id: i + 1,
+          name,
+          head_sha: r.head_sha,
+          run_id: r.id,
+          run_attempt: r.run_attempt,
+          conclusion: (failures.get(r.id) ?? ["test"]).includes(name)
+            ? r.conclusion
+            : "success",
+        }));
+        return { jobs, total_count: jobs.length };
+      },
+      s.now,
+    );
+  }
+  return { poll, calls, failures, prior };
+}
+
+test("late failure below the cursor commits with its notice or retries intact", (t) => {
+  const s = scenario(t);
+  t.mock.method(Date, "now", () => s.now);
+  const { poll } = watcher(s);
+  const cancelled = push(5, "cancelled"),
+    late = push(4, "failure");
+  assert.equal(poll(cancelled, [cancelled]).open.length, 0);
+  const initial = health(s.q, target);
+  s.q.db.exec(
+    "CREATE TEMP TRIGGER interrupt_alert BEFORE INSERT ON notices BEGIN SELECT RAISE(ABORT, 'interrupted alert'); END",
+  );
+  assert.throws(() => poll(cancelled, [cancelled, late]), /interrupted alert/);
+  s.restart();
+  assert.deepEqual(health(s.q, target), initial);
+  assert.equal(
+    mainReport(s.q).find((row) => row.project === project)?.status,
+    "stale",
+  );
+  const retry = poll(cancelled, [late, cancelled]);
+  assert.equal(retry.open[0]?.first.id, 4);
+  assert.equal(retry.status, "cancelled");
+  assert.equal(s.q.db.prepare("SELECT count(*) n FROM notices").get()?.n, 1);
+});
+
+test("production push monitoring holds exactly one target, groups repeated failures and clears only on verified recovery", (t) => {
+  const s = scenario(t);
+  t.mock.method(Date, "now", () => s.now);
+  const { poll, failures } = watcher(s);
+  const good = push(1, "success"),
+    red = push(4, "failure"),
+    cancelled = push(5, "cancelled");
+  const counts = () => [
+    health(s.q, target)?.open.length,
+    s.q.db.prepare("SELECT count(*) n FROM notices").get()?.n,
+    mainReport(s.q).filter((row) => row.hold).length,
+    s.q.db.prepare("SELECT count(*) n FROM jobs").get()?.n,
+  ];
+  assert.ok(!target.jobs.includes("docker"));
+  assert.deepEqual(authority(project), { protect: true });
+  assert.equal(poll(good, [good]).good, good.head_sha);
+  const prs = [600, 624].map((id) => ({
+    ...push(id, "success"),
+    event: "pull_request",
+  }));
+  const deploy = {
+    ...red,
+    id: 99,
+    event: "schedule",
+    workflow_id: 99,
+    conclusion: "success",
+  };
+  const first = poll(red, [deploy, ...prs, red, red]);
+  assert.equal(first.open[0]?.first.sha, red.head_sha);
+  assert.equal(first.goodEvidence?.sha, good.head_sha);
+  assert.deepEqual(counts(), [1, 1, 1, 0]);
+  assert.equal(blocked(s.q, project, "other"), true);
+  assert.equal(blocked(s.q, "tactus", "other"), false);
+  assert.equal(health(s.q, { ...target, branch: "release" }), undefined);
+  assert.equal(poll(cancelled, [cancelled, red]).status, "cancelled");
+  s.restart();
+  s.advance(180000);
+  const outage = pollMain(
+    s.q,
+    target,
+    () => {
+      throw Error("PRIVATE");
+    },
+    s.now,
+  );
+  assert.equal(outage.status, "unavailable");
+  assert.ok(outage.reason && outage.next > s.now);
+  assert.deepEqual(counts(), [1, 1, 1, 0]);
+  s.q.db
+    .prepare(
+      "INSERT INTO deliveries(root,project,job,stage,branch,pr,updated) VALUES('r',?,'j','ci','topic',636,?)",
+    )
+    .run(project, s.now);
+  const next = push(6, "failure");
+  const repeated = poll(next, [next, red, next, good]);
+  assert.equal(repeated.open[0]?.last.sha, next.head_sha);
+  assert.deepEqual(repeated.open[0]?.affectedPRs, [636]);
+  assert.equal(repeated.open[0]?.first.at, first.at);
+  assert.deepEqual(counts(), [1, 1, 1, 0]);
+  const second = push(7, "failure");
+  failures.set(7, ["test", "lint"]);
+  poll(second, [second, next]);
+  assert.deepEqual(counts(), [2, 2, 1, 0]);
+  const fix = push(8, "success");
+  assert.equal(poll(fix, [good, deploy]).status, "missing");
+  assert.equal(
+    poll(fix, [{ ...fix, head_repository: { ...source, id: 1 } }]).status,
+    "missing",
+  );
+  assert.equal(poll(fix, [push(8, "pending")]).status, "pending");
+  assert.equal(poll(fix, [push(8, "skipped")]).status, "missing");
+  const rerun = push(8, "success", 2);
+  assert.match(poll(fix, [rerun], [push(8, "pending", 3)]).reason!, /changed/);
+  assert.deepEqual(counts(), [2, 2, 1, 0]);
+  s.q.db.prepare("INSERT INTO paused_projects VALUES(?)").run(project);
+  s.q.db.exec("INSERT INTO controls VALUES('freeze:r','yes')");
+  s.restart();
+  assert.equal(poll(fix, [rerun, second]).status, "stale");
+  const green = poll(fix, [push(8, "success", 3), second]);
+  assert.equal(green.status, "green");
+  assert.equal(green.goodEvidence?.attempt, 3);
+  assert.equal(blocked(s.q, project, "other"), false);
+  assert.equal(s.q.paused(project), true);
+  assert.ok(
+    s.q.db.prepare("SELECT 1 FROM controls WHERE name='freeze:r'").get(),
+  );
+  assert.deepEqual(counts(), [0, 2, 0, 0]);
+  assert.equal(
+    s.q.db.prepare("SELECT count(*) n FROM incident_history").get()?.n,
+    2,
+  );
+  assert.doesNotMatch(
+    JSON.stringify(s.q.db.prepare("SELECT detail FROM notices").all()),
+    /PRIVATE|600|624/,
+  );
+});
+
+test("cancelled rerun recovers missed failure, rejects a stale attempt and never duplicates the alert", (t) => {
+  const s = scenario(t);
+  const { poll, prior } = watcher(s);
+  const old = push(2, "failure"),
+    rerun = push(2, "cancelled", 2);
+  prior.set("2/1", old);
+  const state = poll(rerun, [rerun]);
+  assert.equal(state.status, "cancelled");
+  assert.equal(state.open[0]?.first.attempt, 1);
+  s.restart();
+  assert.equal(poll(rerun, [push(2, "success")]).open.length, 1);
+  assert.equal(poll(rerun, [rerun]).open.length, 1);
+  assert.equal(poll(rerun, [push(2, "success", 3)]).open.length, 0);
+  assert.equal(s.q.db.prepare("SELECT count(*) n FROM notices").get()?.n, 1);
+});
+
+test("a missed page and a bounded failure backlog survive restart", (t) => {
+  const s = scenario(t);
+  const { poll, calls } = watcher(s);
+  const old = push(1, "success"),
+    tip = push(110, "cancelled");
+  poll(old, [old]);
+  const runs = Array.from({ length: 110 }, (_, i) =>
+    push(110 - i, i >= 100 && i < 106 ? "failure" : "cancelled"),
+  );
+  assert.equal(poll(tip, runs).scanPage, 2);
+  s.restart();
+  assert.equal(poll(tip, runs).scanPage, 2);
+  assert.equal(calls.filter((p) => p.includes("/jobs?")).length, 4);
+  s.restart();
+  const caught = poll(tip, runs);
+  assert.equal(caught.scanPage, undefined);
+  assert.equal(caught.open.length, 1);
+  assert.equal(caught.open[0]?.bases?.length, 6);
+  assert.equal(s.q.db.prepare("SELECT count(*) n FROM notices").get()?.n, 1);
+});
 
 test("trusted push history catches up after an outage without clearing red on a cancelled successor", (t) => {
   const s = scenario(t);

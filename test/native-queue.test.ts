@@ -14,10 +14,16 @@ import assert from "node:assert/strict";
 import { scenario } from "./scenario.ts";
 import { description, type Target, type Endpoint } from "../src/publisher.ts";
 import { spec } from "../src/registry.ts";
-import { integrate, reconcileEntry, entry } from "../src/integration.ts";
+import {
+  integrate,
+  reconcileEntry,
+  entry,
+  TargetHold,
+} from "../src/integration.ts";
+import { targetFor, pollMain } from "../src/watch-main.ts";
 import { route } from "../src/native-queue.ts";
 
-for (const outcome of ["ejected", "merged", "changed"])
+for (const outcome of ["ejected", "merged", "changed", "incident"])
   test(
     "native queue " + outcome + " across restart without managed fallback",
     (t) => {
@@ -75,6 +81,7 @@ for (const outcome of ["ejected", "merged", "changed"])
         owner: { __typename: "User" },
         pullRequest: pr,
       };
+      let managed = false;
       const api: Endpoint = <T>(
         path: string,
         method?: string,
@@ -93,12 +100,19 @@ for (const outcome of ["ejected", "merged", "changed"])
         const data: Record<string, unknown> = {
           "pulls/11": p,
           "pulls/11/reviews": [],
+          "issues/11/comments?per_page=100": [],
+          "pulls/11/comments?per_page=100": [],
+          "pulls/11/reviews?per_page=100": [],
+          ["compare/" + base + "..." + head]: {
+            merge_base_commit: { sha: base },
+          },
           ["git/commits/" + head]: { tree: { sha: d.tree } },
           "rules/branches/main": [
-            { type: "merge_queue" },
+            ...(managed ? [] : [{ type: "merge_queue" }]),
             {
               type: "required_status_checks",
               parameters: {
+                strict_required_status_checks_policy: managed,
                 required_status_checks: config.checks.map((context) => ({
                   context,
                   integration_id: 15368,
@@ -138,6 +152,84 @@ for (const outcome of ["ejected", "merged", "changed"])
       p.mergeable = false;
       assert.throws(send, /conflict/);
       p.mergeable = true;
+      if (outcome === "incident") {
+        const source = targetFor(project)!;
+        let id = 0;
+        const check = (conclusion: string) => {
+          id++;
+          s.advance(1000);
+          return pollMain(
+            s.q,
+            source,
+            (path: string): any => {
+              if (path === "commits/main") return { sha: base };
+              if (path.startsWith("actions/workflows/"))
+                return {
+                  workflow_runs: [
+                    {
+                      id,
+                      repository: repo,
+                      head_repository: repo,
+                      workflow_id: source.workflow,
+                      run_attempt: 1,
+                      head_sha: base,
+                      head_branch: "main",
+                      event: "push",
+                      status: "completed",
+                      conclusion,
+                    },
+                  ],
+                };
+              if (path.includes("annotations")) return [];
+              const jobs = source.jobs.map((name, i) => ({
+                id: i + 1,
+                name,
+                run_attempt: 1,
+                run_id: id,
+                head_sha: base,
+                conclusion: name === "test" ? conclusion : "success",
+              }));
+              return { jobs, total_count: jobs.length };
+            },
+            s.now,
+          );
+        };
+        for (managed of [true, false]) {
+          const submit = managed
+            ? () => integrate(s.q, d, api, "job", "digest", () => true, s.now)
+            : send;
+          // Health changes after all remote preflight reads, just before reservation.
+          api.prepareWrite = () => {
+            check("failure");
+          };
+          assert.throws(submit, TargetHold);
+          delete api.prepareWrite;
+          s.restart();
+          assert.throws(submit, TargetHold);
+          assert.equal(entry(s.q, project), undefined);
+          assert.equal(
+            s.q.db.prepare("SELECT stage FROM deliveries").get()?.stage,
+            "ci",
+          );
+          assert.equal(s.effects.length, 0);
+          assert.equal(check("success").open.length, 0);
+        }
+        assert.throws(send, /timeout/);
+        const reserved = entry(s.q, project);
+        assert.ok(reserved);
+        assert.deepEqual(check("failure").open[0]?.affectedPRs, [11]);
+        s.restart();
+        assert.equal(reconcileEntry(s.q, project, api), "waiting");
+        assert.equal(reconcileEntry(s.q, project, api), "waiting");
+        assert.throws(send, TargetHold);
+        assert.deepEqual(entry(s.q, project), reserved);
+        assert.equal(s.effects.length, 1);
+        assert.equal(
+          s.q.db.prepare("SELECT count(*) n FROM notices").get()?.n,
+          3,
+        );
+        return;
+      }
       assert.throws(send, /timeout/);
       s.restart();
       assert.equal(reconcileEntry(s.q, project, api), "waiting");

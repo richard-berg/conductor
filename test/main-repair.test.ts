@@ -41,6 +41,8 @@ function run(sha: string, id: number, result = "failure"): Run {
 }
 test("one confirmed main repair across restart, a failed fix and external recovery", (t) => {
   const s = scenario(t);
+  assert.equal(blocked(s.q, project, "unrelated", permission), true);
+  assert.equal(blocked(s.q, project, "unrelated"), false);
   const record = (r: Run) => {
     s.advance(1);
     return observe(s.q, target, r.sha, [r], s.now);
@@ -57,7 +59,7 @@ test("one confirmed main repair across restart, a failed fix and external recove
   record(run(good, 1, "success"));
   record(run(bad, 2));
   assert.equal(blocked(s.q, project, "unrelated", permission), true);
-  assert.equal(blocked(s.q, project, "unrelated"), false);
+  assert.equal(blocked(s.q, project, "unrelated"), true);
   send();
   assert.equal(s.q.db.prepare("SELECT count(*) n FROM jobs").get()?.n, 0);
   record(run(next, 3));

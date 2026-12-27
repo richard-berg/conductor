@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { Queue } from "./state.ts";
 
 export type Target = {
@@ -15,6 +16,7 @@ export type Run = {
   workflow: number;
   jobs: Record<string, string>;
   signals?: Record<string, string>;
+  conclusion?: string | null;
 };
 export type Evidence = {
   sha: string;
@@ -29,15 +31,28 @@ export type Incident = {
   first: Evidence;
   last: Evidence;
   bases?: string[];
+  affectedPRs?: number[];
 };
 export type Health = {
   cursor?: number;
   observed?: Record<number, number>;
+  scanPage?: number;
   tip: string;
   good?: string;
+  goodEvidence?: Evidence;
+  evidence?: Evidence;
+  reason?: string;
+  uncertainSince?: number;
   at: number;
   next: number;
-  status: "green" | "red" | "pending" | "missing" | "cancelled" | "unavailable";
+  status:
+    | "green"
+    | "red"
+    | "pending"
+    | "missing"
+    | "cancelled"
+    | "unavailable"
+    | "stale";
   run?: Run;
   open: Incident[];
 };
@@ -57,17 +72,92 @@ export function health(q: Queue, t: Target): Health | undefined {
     .get(targetKey(t));
   return row ? JSON.parse(String(row.value)) : undefined;
 }
-function newer(a: Run, b: Run) {
+type Attempt = Pick<Run, "id" | "attempt">;
+function newer(a: Attempt, b: Attempt) {
   return a.id > b.id || (a.id === b.id && a.attempt > b.attempt);
 }
+export function incidentId(project: string, i: Incident) {
+  return createHash("sha256")
+    .update(JSON.stringify([project, i.first.id, i.first.attempt, i.key]))
+    .digest("hex");
+}
+
+export function alertIncident(
+  q: Queue,
+  project: string,
+  branch: string,
+  i: Incident,
+) {
+  if (
+    q.db
+      .prepare("INSERT OR IGNORE INTO controls VALUES(?,?)")
+      .run("main-alert:" + incidentId(project, i), i.first.link).changes
+  )
+    q.notice(
+      "main-" + project,
+      project +
+        "/" +
+        branch +
+        " push failed (" +
+        i.job +
+        "). Operator should inspect the failure and any in-flight integrations in main-health. " +
+        i.first.link,
+    );
+}
+
+function link(t: Target, r: Run, at: number): Evidence {
+  return {
+    sha: r.sha,
+    id: r.id,
+    attempt: r.attempt,
+    at,
+    link:
+      "https://github.com/" +
+      t.repo +
+      "/actions/runs/" +
+      r.id +
+      "/attempts/" +
+      r.attempt,
+  };
+}
+function failures(t: Target, state: Health, run: Run) {
+  const failed = t.jobs.filter(
+    (job) => run.jobs[job] === "failure" || run.jobs[job] === "timed_out",
+  );
+  const evidence = link(t, run, state.at);
+  for (const job of failed) {
+    const key = JSON.stringify([job, run.signals?.[job] ?? null]);
+    const current = state.open.find(
+      (i) =>
+        i.key === key ||
+        (i.job === job &&
+          i.last.id === run.id &&
+          i.last.attempt === run.attempt),
+    );
+    if (current) {
+      if (newer(run, current.last)) current.last = evidence;
+      current.bases = [
+        ...new Set([...(current.bases ?? [current.first.sha]), run.sha]),
+      ].slice(-100);
+    } else state.open.push({ key, job, first: evidence, last: evidence });
+  }
+  return failed.length > 0;
+}
+export type Poll = {
+  project: string;
+  missed: Run[];
+  cursor: number;
+  observed: Record<number, number>;
+  scanPage?: number;
+  reason?: string;
+};
 export function observe(
   q: Queue,
   t: Target,
   sha: string,
   runs: Run[] | null,
   now: number,
-  cursor?: number,
-  observed?: Record<number, number>,
+  poll?: Poll,
 ) {
   const save = () => {
     const previous = health(q, t);
@@ -80,77 +170,107 @@ export function observe(
       status: runs ? "missing" : "unavailable",
       open: previous?.open ?? [],
     };
-    if (observed) state.observed = observed;
-    if (cursor !== undefined) state.cursor = cursor;
-    if (previous?.tip !== sha) delete state.run;
-    let matching = false;
-    for (const run of runs ?? []) {
-      if (
-        run.sha !== sha ||
-        run.workflow !== t.workflow ||
-        run.event !== "push"
-      )
-        continue;
-      matching = true;
-      const old = state.run;
-      if (
-        old &&
-        (newer(old, run) ||
-          (!newer(run, old) &&
-            previous?.status !== "pending" &&
-            previous?.status !== "missing" &&
-            previous?.status !== "unavailable"))
-      )
-        continue;
-      state.run = run;
+    delete state.reason;
+    delete state.evidence;
+    if (poll) {
+      state.observed = poll.observed;
+      state.cursor = poll.cursor;
+      if (poll.scanPage) state.scanPage = poll.scanPage;
+      else delete state.scanPage;
+      // History supplies negative evidence only. Never replace the live tip
+      // or its attempt watermark while replaying an older failure.
+      for (const r of poll.missed) failures(t, state, r);
     }
-    const run = state.run;
-    if (run && matching) {
-      const evidence = {
-        sha,
-        id: run.id,
-        attempt: run.attempt,
-        at: now,
-        link:
-          "https://github.com/" +
-          t.repo +
-          "/actions/runs/" +
-          run.id +
-          "/attempts/" +
-          run.attempt,
-      };
-      const failed = t.jobs.filter((job) => run.jobs[job] === "failure");
+    if (previous?.tip !== sha) delete state.run;
+    const matching = runs
+      ?.filter(
+        (r) => r.sha === sha && r.workflow === t.workflow && r.event === "push",
+      )
+      .sort((a, b) => b.id - a.id || b.attempt - a.attempt);
+    const run = matching?.[0];
+    if (run && state.run && newer(state.run, run)) {
+      state.status = previous?.status === "cancelled" ? "cancelled" : "stale";
+    } else if (run) {
+      const old = state.run;
+      state.run = run;
+      state.evidence = link(t, run, now);
       const results = t.jobs.map((job) => run.jobs[job]);
-      state.status = failed.length
-        ? "red"
-        : results.length && results.every((r) => r === "success")
-          ? "green"
-          : results.includes("pending")
-            ? "pending"
-            : results.includes("cancelled")
-              ? "cancelled"
-              : "missing";
-      for (const job of failed) {
-        const key = JSON.stringify([job, run.signals?.[job] ?? null]);
-        const current = state.open.find((i) => i.key === key);
-        if (current) {
-          current.last = evidence;
-          current.bases = [
-            ...new Set([...(current.bases ?? [current.first.sha]), sha]),
-          ].slice(-100);
-        } else state.open.push({ key, job, first: evidence, last: evidence });
+      const red = failures(t, state, run);
+      // A completed failure cannot turn green on the same attempt, even
+      // after an outage. A rerun needs its own complete evidence.
+      const conflict =
+        old &&
+        !newer(run, old) &&
+        t.jobs.some(
+          (job) =>
+            ["failure", "timed_out", "cancelled"].includes(old.jobs[job]!) &&
+            old.jobs[job] !== run.jobs[job],
+        );
+      if (conflict) state.run = old;
+      if (red) state.status = "red";
+      else if (conflict) state.status = "stale";
+      else if (results.includes("pending")) state.status = "pending";
+      else if (results.includes("cancelled")) state.status = "cancelled";
+      else if (
+        !poll?.reason &&
+        results.length &&
+        results.every((r) => r === "success") &&
+        (run.conclusion === undefined || run.conclusion === "success")
+      )
+        state.status = state.open.some((i) => !newer(run, i.last))
+          ? "stale"
+          : "green";
+    }
+    if (state.status === "green") {
+      state.good = sha;
+      state.goodEvidence = state.evidence!;
+      for (const incident of state.open) {
+        q.db
+          .prepare("INSERT INTO incident_history VALUES(?,?,?)")
+          .run(
+            targetKey(t),
+            JSON.stringify(incident),
+            JSON.stringify(state.evidence),
+          );
       }
-      if (state.status === "green") {
-        state.good = sha;
-        for (const incident of state.open)
-          q.db
-            .prepare("INSERT INTO incident_history VALUES(?,?,?)")
-            .run(
-              targetKey(t),
-              JSON.stringify(incident),
-              JSON.stringify(evidence),
-            );
-        state.open = [];
+      if (poll && state.open.length)
+        q.event(
+          "main-" + poll.project,
+          "Verified target recovery on " + sha + " " + state.evidence!.link,
+        );
+      state.open = [];
+    }
+    if (state.status === "green" || state.status === "red")
+      delete state.uncertainSince;
+    else {
+      state.uncertainSince ??= now;
+      state.reason =
+        poll?.reason ??
+        {
+          unavailable: "GitHub access or evidence validation failed",
+          missing: run
+            ? "Incomplete required push jobs or unsuccessful workflow"
+            : "No matching push run for the target tip",
+          pending: "Waiting for push checks",
+          cancelled: "Push run cancelled. Await a complete run",
+          stale: "Older or inconsistent run attempt",
+        }[state.status];
+    }
+    if (poll && state.open.length) {
+      // These PRs are waiting behind the hold. This is not attribution.
+      const prs = q.db
+        .prepare(
+          "SELECT DISTINCT pr FROM deliveries WHERE project=? AND stage IN ('ci','merging') AND pr IS NOT NULL ORDER BY pr",
+        )
+        .all(poll.project);
+      for (const incident of state.open) {
+        incident.affectedPRs = [
+          ...new Set([
+            ...(incident.affectedPRs ?? []),
+            ...prs.map((p) => Number(p.pr)),
+          ]),
+        ];
+        alertIncident(q, poll.project, t.branch, incident);
       }
     }
     q.db
