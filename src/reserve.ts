@@ -16,6 +16,7 @@ import { productFile, discoveryAllowed, maintenanceBlock } from "./scope.ts";
 import { intakeFlag, trustedTip, prepare, treeAt } from "./intake.ts";
 import { createHash } from "node:crypto";
 import { priorFinding, productHold } from "./product-policy.ts";
+import { issueEligibility, rankingScans } from "./ranking.ts";
 
 function canPlan(project: Project) {
   return (
@@ -27,29 +28,65 @@ export function queueTarget(q: Queue) {
   const enabled = projectNames.filter((p) => !q.paused(p) && canPlan(p)).length;
   return Math.min(target, 4 * enabled);
 }
-export function backlog(q: Queue, project?: Project) {
-  return Number(
-    q.db
-      .prepare(
-        "SELECT count(*) n FROM jobs j WHERE status='queued' AND (? IS NULL OR j.project=?) AND json_extract(task,'$.kind')='build' AND project NOT IN (SELECT project FROM paused_projects) AND NOT EXISTS(SELECT 1 FROM controls WHERE name='blocked:'||j.id)",
+// Count the same eligible builds for the global threshold, project ceiling
+// and board preference. Recompute inside the transaction before admission.
+function reserveLoad(q: Queue, now: number) {
+  const context = q.impactScheduling ? rankingScans(q, now) : undefined;
+  const queued = new Map<string, number>();
+  const active = new Set<string>();
+  let total = 0;
+  for (const row of q.db
+    .prepare(
+      `SELECT j.project,j.task,j.status,
+      EXISTS(SELECT 1 FROM deliveries d LEFT JOIN controls c ON c.name='freeze:'||d.root
+        WHERE d.job=j.id AND (d.stage IN ('held','image-wait') OR c.name IS NOT NULL)) held,
+      j.status='review' AND EXISTS(SELECT 1 FROM jobs r WHERE r.project=j.project
+        AND r.status IN ('running','verifying','waiting')
+        AND coalesce(json_extract(r.task,'$.subject'),json_extract(r.task,'$.parent'))=j.id) reviewing
+    FROM jobs j WHERE json_extract(j.task,'$.kind')='build'
+      AND (j.status='queued' OR (j.status IN ('running','verifying','review') AND json_extract(j.task,'$.work')='issue'))
+      AND j.project NOT IN (SELECT project FROM paused_projects)
+      AND NOT EXISTS(SELECT 1 FROM controls WHERE name='blocked:'||j.id)`,
+    )
+    .iterate()) {
+    const project = String(row.project);
+    const build: Task = JSON.parse(String(row.task));
+    if (
+      context &&
+      (row.status === "queued" || (row.status === "review" && !row.reviewing))
+    ) {
+      if (row.held) continue;
+      const { restricted, unresolved, item } = issueEligibility(
+        context,
+        project,
+        build,
+      );
+      // Omission alone cannot release a review. Keep active workers reserved.
+      if (
+        restricted &&
+        (row.status === "queued" ||
+          unresolved ||
+          item?.dependencies.some((ref) => !ref.closed))
       )
-      .get(project ?? null, project ?? null)!.n,
-  );
+        continue;
+    }
+    if (row.status === "queued") {
+      total++;
+      queued.set(project, (queued.get(project) ?? 0) + 1);
+    }
+    if (build.work === "issue" && !row.held) active.add(project);
+  }
+  return { total, queued, active };
+}
+export function backlog(q: Queue, project?: Project, now = Date.now()) {
+  const load = reserveLoad(q, now);
+  return project === undefined ? load.total : (load.queued.get(project) ?? 0);
 }
 
 // Do not spend a planning turn or consume a source citation while a board
 // build can advance. Blocked and frozen work must still allow a fallback.
-function boardActive(q: Queue, project: Project) {
-  return q.db
-    .prepare(
-      `SELECT 1 FROM jobs j WHERE j.project=? AND json_extract(j.task,'$.work')='issue'
-       AND json_extract(j.task,'$.kind')='build' AND j.status IN ('queued','running','verifying','review')
-       AND NOT EXISTS(SELECT 1 FROM controls WHERE name='blocked:'||j.id)
-       AND NOT EXISTS(SELECT 1 FROM deliveries d LEFT JOIN controls c ON c.name='freeze:'||d.root
-                      WHERE d.job=j.id AND (d.stage IN ('held','image-wait') OR c.name IS NOT NULL))
-       LIMIT 1`,
-    )
-    .get(project);
+function boardActive(load: ReturnType<typeof reserveLoad>, project: Project) {
+  return load.active.has(project);
 }
 
 // A citation is evidence for a proposal, never a file or permission grant.
@@ -68,10 +105,11 @@ export function acceptReserve(
     (!productOnly && !t.id.startsWith("reserve-")) ||
     maintenanceBlock(t) ||
     q.paused(project) ||
-    (level === "directed" && !isConductorReport(t)) ||
-    boardActive(q, project)
+    (level === "directed" && !isConductorReport(t))
   )
     return 0;
+  const load = reserveLoad(q, Date.now());
+  if (boardActive(load, project)) return 0;
   const choices = JSON.parse(report);
   if (!Array.isArray(choices) || choices.length > 4)
     throw Error("Invalid planning response");
@@ -80,7 +118,7 @@ export function acceptReserve(
     const m = /^100644 blob ([a-f0-9]{40})\t(.+)$/.exec(line);
     if (m) blobs.set(m[2]!, m[1]!);
   }
-  const room = 4 - backlog(q, project);
+  const room = 4 - (load.queued.get(project) ?? 0);
   let count = 0;
   const used = new Set<string>();
   for (const item of choices) {
@@ -131,7 +169,8 @@ export function acceptReserve(
     const key = "explored:" + project + ":" + blobs.get(item.source);
     const id = (initiative ? "idea-" : "maintenance-") + identity.slice(0, 30);
     if (
-      (q.db.prepare("SELECT 1 FROM controls WHERE name=?").get(key) && (initiative || !item.benefit || !priorFinding(q,project,item))) ||
+      (q.db.prepare("SELECT 1 FROM controls WHERE name=?").get(key) &&
+        (initiative || !item.benefit || !priorFinding(q, project, item))) ||
       q.db.prepare("SELECT 1 FROM jobs WHERE id=?").get(id)
     )
       continue;
@@ -166,9 +205,18 @@ export function acceptReserve(
     } catch {
       continue;
     }
-    const hold = productHold(q,task);
+    const hold = productHold(q, task);
     if (hold) {
-      q.db.prepare("INSERT OR IGNORE INTO proposals VALUES(?,?,?,?,?,?)").run(id,project,t.base,JSON.stringify({item,reason:hold}),"suppressed",Date.now());
+      q.db
+        .prepare("INSERT OR IGNORE INTO proposals VALUES(?,?,?,?,?,?)")
+        .run(
+          id,
+          project,
+          t.base,
+          JSON.stringify({ item, reason: hold }),
+          "suppressed",
+          Date.now(),
+        );
       continue;
     }
     q.add(task);
@@ -180,12 +228,20 @@ export function acceptReserve(
 }
 // Look ahead while the last build is in flight. Retain the longer
 // backoff after an empty, invalid or failed pass.
-export function nextReserve(q: Queue, project: Project) {
+export function nextReserve(q: Queue, project: Project, now = Date.now()) {
+  if (q.paused(project) || !canPlan(project)) return;
+  return reserveDue(q, project, reserveLoad(q, now));
+}
+function reserveDue(
+  q: Queue,
+  project: Project,
+  load: ReturnType<typeof reserveLoad>,
+) {
   if (
     q.paused(project) ||
     !canPlan(project) ||
-    backlog(q, project) > 1 ||
-    boardActive(q, project)
+    (load.queued.get(project) ?? 0) > 1 ||
+    boardActive(load, project)
   )
     return;
   if (
@@ -209,9 +265,11 @@ export function nextReserve(q: Queue, project: Project) {
     : 0;
 }
 export function replenish(q: Queue, now = Date.now()) {
-  if (!existsSync(intakeFlag) || backlog(q) >= queueTarget(q) * 0.75) return;
+  if (!existsSync(intakeFlag)) return;
+  const load = reserveLoad(q, now);
+  if (load.total >= queueTarget(q) * 0.75) return;
   const due = projectNames
-    .map((project) => ({ project, at: nextReserve(q, project) }))
+    .map((project) => ({ project, at: reserveDue(q, project, load) }))
     .filter(({ at }) => at !== undefined && at <= now)
     .sort((a, b) => a.at! - b.at!);
   for (const { project } of due) {
@@ -232,9 +290,10 @@ export function replenish(q: Queue, now = Date.now()) {
       }
       const enqueue = (task: Task) =>
         q.tx(() => {
+          const current = reserveLoad(q, now);
           if (
-            (nextReserve(q, project) ?? Infinity) <= now &&
-            backlog(q) < queueTarget(q) * 0.75
+            (reserveDue(q, project, current) ?? Infinity) <= now &&
+            current.total < queueTarget(q) * 0.75
           )
             q.add(task);
         });

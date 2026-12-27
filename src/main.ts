@@ -1,3 +1,9 @@
+import { assignmentCli } from "./assignment-cli.ts";
+import {
+  checkExtraDispatch,
+  processAssignments,
+} from "./assignment-execution.ts";
+import { taskBlocked } from "./assignment-gates.ts";
 import { measure, measureAsync, timer } from "./outcomes.ts";
 import { jobLimit } from "./risk.ts";
 import { configuredRoute } from "./native-queue.ts";
@@ -139,6 +145,12 @@ import { notify } from "./notify.ts";
 import { githubReport } from "./github.ts";
 import { decisionCli } from "./decision-cli.ts";
 import { admitWriter, installed } from "./writer.ts";
+if (process.argv[2] === "assignment" || process.argv[2]?.startsWith("https://"))
+  process.exit(
+    await assignmentCli(
+      process.argv.slice(process.argv[2] === "assignment" ? 3 : 2),
+    ),
+  );
 if (process.argv[2] === "decision")
   process.exit(await decisionCli(process.argv.slice(3)));
 const [command = "status", arg] = process.argv.slice(2);
@@ -192,7 +204,14 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
   const evidenceFor = () =>
     [
       readBrief(t),
-      productContext(db,t),
+      productContext(db, t),
+      t.kind === "build"
+        ? String(
+            db.db
+              .prepare("SELECT value FROM controls WHERE name=?")
+              .get("writer-instruction:" + t.id)?.value ?? "",
+          )
+        : "",
       feedbackContext(db, t),
       t.kind === "build"
         ? buildContext(db, t)
@@ -212,12 +231,14 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
     if (!t.boardDigest) assertCurrent(t);
     if (t.id.startsWith("main-fix-") && blocked(db, t.project, t.id))
       throw Error("Recovery no longer authorized");
-    measure(db.db,t.id,"checkout",()=>checkout(t));
-    const provisioned = t.kind === "build" ? timer(db.db,t.id,"provisioning") : undefined;
+    measure(db.db, t.id, "checkout", () => checkout(t));
+    const provisioned =
+      t.kind === "build" ? timer(db.db, t.id, "provisioning") : undefined;
     const executeModel = async (worker?: string) => {
       provisioned?.(true);
       if (t.boardDigest || t.finding) current(db, t);
       if (t.kind === "review") checkEvidence(db, t);
+      checkExtraDispatch(db, t);
       const effort = modelEffort(db, t);
       if (worker && !conflicts) seedReplacement(db, t, worker);
       if (worker && effort === "max" && !conflicts)
@@ -230,7 +251,8 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
         !db.routes()?.includes(lane) ||
         cancel() ||
         db.maintenanceHold(t) ||
-        db.paused(t.project)
+        db.paused(t.project) ||
+        taskBlocked(db, t)
       )
         throw Error("Stopped or reading expired before dispatch");
       if (worker && t.regression && !pythonProject(t.project))
@@ -241,23 +263,23 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
         .prepare("INSERT OR REPLACE INTO controls VALUES(?,?)")
         .run("effort:" + t.id, effort);
       try {
-        const startup = timer(db.db,t.id,"startup");
+        const startup = timer(db.db, t.id, "startup");
         let execution: ReturnType<typeof timer> | undefined;
         try {
-        tokens = await runCodex(
-          t,
-          work(t.id),
-          reports(t.id),
-          evidence,
-          db.home(lane),
-          worker,
-          effort,
-          () => {
-            startup(true);
-            execution = timer(db.db,t.id,"model");
-          },
-        );
-        execution?.(true);
+          tokens = await runCodex(
+            t,
+            work(t.id),
+            reports(t.id),
+            evidence,
+            db.home(lane),
+            worker,
+            effort,
+            () => {
+              startup(true);
+              execution = timer(db.db, t.id, "model");
+            },
+          );
+          execution?.(true);
         } catch (error) {
           if (execution) execution(false);
           else startup(false);
@@ -309,12 +331,15 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
       phase = "verification";
       beat();
     }
-    if (t.specialist === "challenge") await measureAsync(db.db,t.id,"offline",()=>challenge(db,t));
+    if (t.specialist === "challenge")
+      await measureAsync(db.db, t.id, "offline", () => challenge(db, t));
     let outcome: "complete" | "review" | "ready" | "held" = "complete";
     if (t.kind === "build") {
-      patch = await measureAsync(db.db,t.id,"offline",()=>verify(t, undefined, warm, (bytes, snapshot) =>
-        recordExport(db, t, bytes, snapshot),
-      ));
+      patch = await measureAsync(db.db, t.id, "offline", () =>
+        verify(t, undefined, warm, (bytes, snapshot) =>
+          recordExport(db, t, bytes, snapshot),
+        ),
+      );
       outcome = "review";
     } else {
       assertScope(t);
@@ -420,8 +445,12 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
       after,
       Date.now(),
       () => {
-        if(e instanceof WorkerBlocker && e.question)
-          workerQuestion(db,t,e.question,{release:selectedRelease()??"development",paused:stopped(),delivery:deliveryEnabled()});
+        if (e instanceof WorkerBlocker && e.question)
+          workerQuestion(db, t, e.question, {
+            release: selectedRelease() ?? "development",
+            paused: stopped(),
+            delivery: deliveryEnabled(),
+          });
         if (
           e instanceof WorkerBlocker &&
           (t.specialist || t.kind === "review")
@@ -1051,7 +1080,17 @@ async function main() {
     return;
   }
   if (command === "integrate") {
-    advance(db, () => !stopped() && deliveryEnabled(), Date.now() + 45000);
+    const current = () => {
+      const release = installed ? selectedRelease() : "development";
+      if (release)
+        return { release, paused: stopped(), delivery: deliveryEnabled() };
+    };
+    processAssignments(db, current, undefined, Date.now() + 15000);
+    advance(
+      db,
+      () => !!current() && !stopped() && deliveryEnabled(),
+      Date.now() + 45000,
+    );
     return;
   }
   if (command === "cycle" || command === "discover") {

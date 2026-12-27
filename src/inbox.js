@@ -121,6 +121,11 @@ function detail(r) {
   const product = node("a", "Inspect product decisions");
   product.href = "/product#" + encodeURIComponent(r.id);
   box.append(product);
+  if (r.evidence.some((line) => line.startsWith("Assignment "))) {
+    const controls = node("a", "Assignment controls and receipts");
+    controls.href = "/assignments#" + encodeURIComponent(r.id);
+    box.append(" · ", controls);
+  }
   if (r.denialTarget) {
     const denials = node("a", "External denials and clearance");
     denials.href = "/denials#" + encodeURIComponent(r.id);
