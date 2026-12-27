@@ -1,4 +1,4 @@
-import { spec } from "./registry.ts";
+import { projects as registrations } from "./registry.ts";
 import { recoveryLines } from "./recovery-report.ts";
 import { join } from "node:path";
 import { writeFileSync, renameSync } from "node:fs";
@@ -8,6 +8,12 @@ import { backlog, queueTarget } from "./reserve.ts";
 import { projects } from "./policy.ts";
 import { readHandoffs } from "./operator-queue.ts";
 
+export function reportPull(project: string, pr: number) {
+  const slug = registrations[project]?.repository;
+  return slug
+    ? "[PR " + pr + "](https://github.com/" + slug + "/pull/" + pr + ")"
+    : "PR " + pr;
+}
 const minute = 60000;
 export function sample(q: Queue, now = Date.now()) {
   const n = backlog(q),
@@ -361,15 +367,7 @@ export function writeReport(q: Queue) {
         r.origin +
         " · " +
         r.status +
-        (r.pr
-          ? " · [PR " +
-            r.pr +
-            "](https://github.com/" +
-            spec(String(r.project)).repository +
-            "/pull/" +
-            r.pr +
-            ")"
-          : ""),
+        (r.pr ? " · " + reportPull(String(r.project), Number(r.pr)) : ""),
     ),
     "",
     "Full evidence is under `data/runs/<job>`. CI outcomes include verified merges and manual handoffs. Older failed CI runs may be missing.",

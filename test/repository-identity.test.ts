@@ -1,7 +1,15 @@
 import test from "node:test";
+import { once } from "node:events";
+import { decisionLink } from "../src/decision-cli.ts";
+import { dashboard } from "../src/dashboard.ts";
+import { reportPull } from "../src/report.ts";
+import { DatabaseSync } from "node:sqlite";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Queue } from "../src/state.ts";
 import assert from "node:assert/strict";
-import { scopedToken, checkedApp } from "../src/identity.ts";
+import { scopedToken, checkedApp, publisherPin } from "../src/identity.ts";
 import { spec, validateConfig, projects } from "../src/registry.ts";
 import { configuredRoute } from "../src/native-queue.ts";
 import { targetFor } from "../src/watch-main.ts";
@@ -12,35 +20,127 @@ const app = {
   ...personal,
   organizations: { "honest-onions": 11, "tactus-project": 12 },
 };
+const personalRepo = "richard-berg/honest-onions";
 const project = "honest-onions";
 const orgRepo = "honest-onions/honest-onions";
 const permissions = { contents: "write", pull_requests: "write" };
 
-test("a transferred PR retires notices for its old and current links only", (t) => {
-  const q = new Queue(":memory:");
+test("decision URLs preserve the owner and reject malformed selectors", () => {
+  for (const repo of [personalRepo, orgRepo, "tactus-project/tactus"]) {
+    for (const kind of ["issues", "pull"]) {
+      const link = decisionLink(
+        "https://github.com/" + repo + "/" + kind + "/71/",
+      );
+      assert.deepEqual(link, {
+        kind,
+        path: repo + "/" + kind + "/71",
+        selector: repo.split("/")[1] + "/" + kind + "/71",
+      });
+    }
+  }
+  for (const raw of [
+    "http://github.com/o/r/issues/1",
+    "https://github.com.evil/o/r/issues/1",
+    "https://github.com/o/r/pulls/2",
+    "https://github.com/o/r/issues/0",
+    "https://github.com/o/r/issues/01",
+    "https://github.com/o/r/issues/2?x",
+    "https://github.com/o/r%2Fp/issues/2",
+    "https://github.com/o/r/pull/1\n",
+  ])
+    assert.equal(decisionLink(raw), undefined);
+});
+
+test("the serving dashboard rejects stale owners before lookup in both directions", async (t) => {
   const previous = spec(project);
+  const q = new Queue(":memory:");
+  const server = dashboard(q, 0);
   t.after(() => {
     projects[project] = previous;
+    server.close();
     q.db.close();
+  });
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const origin = "http://127.0.0.1:" + address.port;
+  const html = await (await fetch(origin)).text();
+  const headers = {
+    origin,
+    "x-control": html.match(/nonce="([a-f0-9]{48})"/)![1]!,
+  };
+  for (const repository of [orgRepo, personalRepo]) {
+    projects[project] = validateConfig(project, { ...previous, repository });
+    for (const repo of [personalRepo, orgRepo, "other/honest-onions"]) {
+      const link = decisionLink("https://github.com/" + repo + "/issues/71")!;
+      const response = await fetch(origin + "/api/v1/decisions/" + link.path, {
+        headers,
+      });
+      assert.equal(response.status, repo === repository ? 404 : 403);
+      if (repo !== repository)
+        assert.equal(
+          (
+            await fetch(origin + "/api/v1/reverify/" + link.path, {
+              headers,
+              method: "POST",
+            })
+          ).status,
+          403,
+        );
+    }
+  }
+});
+
+test("a transferred PR retires notices for its old and current links only", (t) => {
+  const previous = spec(project);
+  const dir = mkdtempSync(join(tmpdir(), "conductor-notices-"));
+  const file = join(dir, "queue.sqlite");
+  t.after(() => {
+    projects[project] = previous;
   });
   projects[project] = validateConfig(project, {
     ...previous,
+    repository: personalRepo,
+  });
+  const old = new Queue(file);
+  old.db.close();
+  projects[project] = validateConfig(project, {
+    ...previous,
     repository: orgRepo,
+  });
+  const q = new Queue(file);
+  const reader = new DatabaseSync(file, { readOnly: true });
+  t.after(() => {
+    reader.close();
+    q.db.close();
+    rmSync(dir, { recursive: true, force: true });
   });
   q.db
     .prepare(
       "INSERT INTO deliveries(root,project,job,stage,pr,updated,branch) VALUES(?,?,?,'held',12,0,'conductor/test')",
     )
     .run("root", project, "job");
-  for (const repo of [previous.repository, orgRepo, "another/honest-onions"])
+  for (const repo of [personalRepo, orgRepo, "another/honest-onions"])
     q.notice(
       "job",
       "Green PR requires operator approval and merge https://github.com/" +
         repo +
         "/pull/12",
     );
-  const pending = q.db.prepare("SELECT detail FROM pending_notices");
+  const pending = reader.prepare(
+    "SELECT detail FROM pending_notices ORDER BY id",
+  );
   assert.equal(pending.all().length, 3);
+  assert.match(
+    String(pending.get()?.detail),
+    /honest-onions\/honest-onions\/pull\/12$/,
+  );
+  assert.match(
+    String(
+      reader.prepare("SELECT detail FROM events ORDER BY rowid").get()?.detail,
+    ),
+    /richard-berg\/honest-onions\/pull\/12$/,
+  );
   q.db.exec("UPDATE deliveries SET stage='merged'");
   assert.deepEqual(
     pending.all().map((r) => r.detail),
@@ -48,6 +148,45 @@ test("a transferred PR retires notices for its old and current links only", (t) 
       "Green PR requires operator approval and merge https://github.com/another/honest-onions/pull/12",
     ],
   );
+});
+
+test("unrelated registrations remain usable when organization pins collide", (t) => {
+  const original = spec(project),
+    other = spec("tactus");
+  t.after(() => {
+    projects[project] = original;
+    projects.tactus = other;
+  });
+  projects[project] = validateConfig(project, {
+    ...original,
+    repository: orgRepo,
+  });
+  projects.tactus = validateConfig("tactus", {
+    ...other,
+    repository: "tactus-project/tactus",
+  });
+  const collision = {
+    ...personal,
+    organizations: { "honest-onions": 11, "tactus-project": 11 },
+  };
+  assert.equal(publisherPin("conductor", collision).id, 10);
+  for (const name of [project, "tactus"]) {
+    assert.throws(() => publisherPin(name, collision), /Duplicate/);
+    assert.throws(() => publisherPin(name, personal), /Missing/);
+  }
+  assert.throws(
+    () =>
+      publisherPin(project, {
+        ...personal,
+        organizations: { "honest-onions": 10 },
+      }),
+    /Duplicate/,
+  );
+  assert.equal(
+    reportPull(project, 7),
+    "[PR 7](https://github.com/honest-onions/honest-onions/pull/7)",
+  );
+  assert.equal(reportPull("retired", 7), "PR 7");
 });
 
 test("only approved names and distinct installations are valid", () => {
@@ -61,12 +200,7 @@ test("only approved names and distinct installations are valid", () => {
       validateConfig(project, { ...spec(project), repository }),
     );
   }
-  for (const organizations of [
-    { someone: 13 },
-    { "honest-onions": 10 },
-    { "tactus-project": 0 },
-    { "tactus-project": 11, "honest-onions": 11 },
-  ])
+  for (const organizations of [{ someone: 13 }, { "tactus-project": 0 }])
     assert.throws(() => checkedApp({ ...personal, organizations }));
 });
 
@@ -85,8 +219,8 @@ test("the registered owner selects exactly one installation, repository and boar
   ] as const;
   for (const [name, login, ownerId, id, repoId, workflow] of cases) {
     const repository = login + "/" + name;
+    projects[name] = validateConfig(name, { ...spec(name), repository });
     if (login !== "richard-berg") {
-      projects[name] = validateConfig(name, { ...spec(name), repository });
       assert.equal(configuredRoute(name), undefined);
       assert.throws(
         () => scopedToken(name, personal, false, () => assert.fail()),
@@ -131,7 +265,7 @@ test("the registered owner selects exactly one installation, repository and boar
       ]);
     }
   }
-  const items = [original.repository, orgRepo].map((nameWithOwner, number) => ({
+  const items = [personalRepo, orgRepo].map((nameWithOwner, number) => ({
     isArchived: false,
     content: {
       state: "OPEN",
@@ -178,7 +312,7 @@ test("a wrong account, App, installation, repository or permission never yields 
   }
   for (const change of [
     { repositories: [{ ...repo, id: 23 }] },
-    { repositories: [{ ...repo, full_name: previous.repository }] },
+    { repositories: [{ ...repo, full_name: personalRepo }] },
     { repositories: [repo, repo] },
     { permissions: { contents: "write" } },
     { permissions: { ...permissions, actions: "write" } },

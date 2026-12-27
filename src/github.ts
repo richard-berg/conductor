@@ -2,7 +2,7 @@ import { spec } from "./registry.ts";
 import { identities, accountFor } from "./repository-identity.ts";
 import { configuredRoute } from "./native-queue.ts";
 import { queueProblem } from "./queue-policy.ts";
-import { publisherApp } from "./identity.ts";
+import { publisherApp, publisherPin } from "./identity.ts";
 import { run } from "./host.ts";
 import type { Project as Product } from "./policy.ts";
 
@@ -68,6 +68,7 @@ export function checkBranchRules(
   const lock = restriction === undefined ? undefined : sets.get(restriction);
   const refs = lock?.conditions.ref_name;
   const app = publisherApp();
+  if (app) publisherPin(project, app);
   const actors = lock?.bypass_actors ?? [];
   const actor = actors.find((a) => a.actor_type === "RepositoryRole");
   const publisher = actors.find((a) => a.actor_type === "Integration");

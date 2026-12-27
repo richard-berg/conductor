@@ -249,7 +249,10 @@ observer. No discovery command installs dependencies or changes GitHub.
 Review the default branch, board (zero uses the Ready label), check names,
 guide contents and hashes, test command, test floor and dependency inputs.
 The [adapter guide](projects.md#standard-adapters) describes supported
-layouts. Use the full reviewed commit ID printed by discovery.
+layouts. Before enabling publication, pin the repository ID and Actions
+workflow ID in [repository-identity.ts](../src/repository-identity.ts).
+Verify both against GitHub and run `check-github` before the first delivery.
+Use the full reviewed commit ID printed by discovery.
 
 ```powershell
 $sha = '<reviewed 40-character SHA>'

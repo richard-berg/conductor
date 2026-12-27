@@ -528,7 +528,12 @@ export function dashboard(
         );
       if (qualified) {
         const [, action, owner, project, kind, number] = qualified;
-        if (repositories[project!] !== owner + "/" + project) return reject();
+        if (
+          !project ||
+          !projectNames.includes(project) ||
+          spec(project).repository !== owner + "/" + project
+        )
+          return reject();
         path = "/api/v1/" + action + "/" + project + "/" + kind + "/" + number;
       }
       const reverify =

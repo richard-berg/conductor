@@ -40,7 +40,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { data } from "./host.ts";
-import { author, publisherApp } from "./identity.ts";
+import { author, publisherApp, publisherPin } from "./identity.ts";
 import { detail, assertBoardCurrent, trustedTip } from "./intake.ts";
 import { reports, assertCurrent, reviewContext } from "./projects.ts";
 import { checkTask, localOnly, type Task } from "./policy.ts";
@@ -1009,8 +1009,10 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
     throw Error("Local-only job");
   const api = github(t.project, active);
   const dest = target(q, t, f);
-  if (!publisherApp() || api<{ id: number }>("user").id !== operator)
+  const app = publisherApp();
+  if (!app || api<{ id: number }>("user").id !== operator)
     throw Error("GitHub identity mismatch");
+  publisherPin(t.project, app);
   const project = t.project;
   if (t.work === "initiative") {
     if (t.idea?.goal !== spec(t.project).productGoal)

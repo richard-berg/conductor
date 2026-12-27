@@ -13,10 +13,11 @@ $slug = "richard-berg/$Project"
 if ($Project -cne 'conductor') {
   $spec = Get-Content -Raw -LiteralPath "$PSScriptRoot/projects/$Project.json" | ConvertFrom-Json
   $destinations = @{ 'honest-onions' = 'honest-onions/honest-onions'; 'tactus' = 'tactus-project/tactus' }
-  if ($destinations.ContainsKey($Project) -and $spec.repository -ceq $destinations[$Project]) {
+  if ($spec.repository -isnot [string]) { throw 'Expected one repository name' }
+  if ($destinations.ContainsKey($Project) -and [string]::Equals($spec.repository, $destinations[$Project], [StringComparison]::Ordinal)) {
     $slug = $destinations[$Project]
   }
-  if ($spec.repository -cne $slug -or $spec.branch -cne 'main' -or $spec.folder -cnotmatch '^[A-Za-z0-9-]+$') {
+  if (![string]::Equals($spec.repository, $slug, [StringComparison]::Ordinal) -or $spec.branch -cne 'main' -or $spec.folder -cnotmatch '^[A-Za-z0-9-]+$') {
     throw 'Unexpected project configuration'
   }
   $repo = Join-Path $parent $spec.folder

@@ -40,9 +40,6 @@ export function checkedApp(a: Installation) {
         )))
   )
     throw Error("Invalid publisher settings");
-  const pins = [a.installationId, ...Object.values(orgs ?? {})];
-  if (new Set(pins).size !== pins.length)
-    throw Error("Duplicate publisher installation");
   return a;
 }
 export function publisherApp(): Installation | undefined {
@@ -102,12 +99,9 @@ type AppResponse = {
   permissions?: Record<string, string>;
   token?: string;
 };
-export function scopedToken(
-  project: Project,
-  app: Installation,
-  issuesOnly: boolean,
-  request: (path: string, body?: unknown) => AppResponse,
-) {
+// Validate local pins before a delivery reserves a GitHub write. A conflict
+// between organization IDs must not disable the personal installation.
+export function publisherPin(project: Project, app: Installation) {
   checkedApp(app);
   const { repository } = spec(project);
   const account = accountFor(project, repository);
@@ -118,6 +112,24 @@ export function scopedToken(
       ? app.installationId
       : app.organizations?.[account.login];
   if (!positive(id)) throw Error("Missing publisher installation");
+  if (
+    account.login !== owner &&
+    (id === app.installationId ||
+      Object.entries(app.organizations ?? {}).some(
+        ([name, other]) => name !== account.login && other === id,
+      ))
+  )
+    throw Error("Duplicate publisher installation");
+  return { id, account, repository, repoId };
+}
+
+export function scopedToken(
+  project: Project,
+  app: Installation,
+  issuesOnly: boolean,
+  request: (path: string, body?: unknown) => AppResponse,
+) {
+  const { id, account, repository, repoId } = publisherPin(project, app);
   const path = "app/installations/" + id;
   const installation = request(path);
   if (
