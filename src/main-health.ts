@@ -28,6 +28,7 @@ export type Incident = {
   job: string;
   first: Evidence;
   last: Evidence;
+  intermediateLinks?: string[];
   bases?: string[];
 };
 export type Health = {
@@ -134,6 +135,12 @@ export function observe(
         const key = JSON.stringify([job, run.signals?.[job] ?? null]);
         const current = state.open.find((i) => i.key === key);
         if (current) {
+          // A single poll can replay several failures before recovery checks queued jobs.
+          const link = current.last.link;
+          if (link !== current.first.link && link !== evidence.link) {
+            const links = (current.intermediateLinks ??= []);
+            if (!links.includes(link)) links.push(link);
+          }
           current.last = evidence;
           current.bases = [
             ...new Set([...(current.bases ?? [current.first.sha]), sha]),
