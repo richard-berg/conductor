@@ -18,6 +18,7 @@ import { capacityOrder } from "./capacity.ts";
 import { parallelBoard, jobLimit, projectWait } from "./risk.ts";
 import { DatabaseSync } from "node:sqlite";
 import { admitWriter, selectedRelease } from "./writer.ts";
+import { productHold } from "./product-policy.ts";
 import {
   admitOutcome,
   capacityWait,
@@ -630,6 +631,9 @@ export class Queue {
     });
   }
   maintenanceHold(t: Task) {
+    return productHold(this, t) ?? this.sourceHold(t);
+  }
+  sourceHold(t: Task) {
     if (t.finding) {
       const row = this.db
         .prepare(
@@ -693,7 +697,9 @@ export class Queue {
         .all();
       for (const row of pending) {
         const t: Task = JSON.parse(String(row.task));
-        const reason = maintenanceBlock(t, String(row.root));
+        const reason =
+          productHold(this, t, String(row.root)) ??
+          maintenanceBlock(t, String(row.root));
         if (!reason || t.id !== row.job) continue;
         this.db
           .prepare("UPDATE deliveries SET stage='held',updated=? WHERE job=?")

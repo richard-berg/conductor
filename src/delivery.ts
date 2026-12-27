@@ -40,6 +40,7 @@ import { issueCopy, publication, type Publication } from "./publication.ts";
 import { conflictFiles, deferRefresh } from "./replay.ts";
 import { wakeIntake } from "./issues.ts";
 import { spec } from "./registry.ts";
+import { productHold } from "./product-policy.ts";
 import { discoveryAllowed, maintenanceBlock } from "./scope.ts";
 import { kind } from "./report.ts";
 import { projects } from "./registry.ts";
@@ -130,6 +131,7 @@ export function openInitiative(
   if (
     t.work !== "initiative" ||
     !idea ||
+    productHold(q,t,root) ||
     !discoveryAllowed(t.project, t.work) ||
     !spec(t.project).automaticDelivery ||
     idea.goal !== spec(t.project).productGoal
@@ -632,7 +634,7 @@ export function repair(
   patch: string,
   reserve?: (next: Task) => void,
 ) {
-  const hold = maintenanceBlock(t, f.root);
+  const hold = productHold(q,t,f.root) ?? maintenanceBlock(t, f.root);
   if (hold) throw Error(hold);
   if (!f.digest || digest(patch) !== f.digest || !feedback.trim())
     throw Error("Missing repair evidence");
@@ -1077,6 +1079,7 @@ function deliveryPolicy(q: Queue, t: Task, f: Flow) {
     !localOnly(t) &&
     control(q, "local:" + f.root) === undefined &&
     risk(t) !== "R4" &&
+    !productHold(q,t,f.root) &&
     !maintenanceBlock(t, f.root) &&
     discoveryAllowed(t.project, t.work)
   );
@@ -1835,6 +1838,7 @@ export function recheckCI(
     !f.head ||
     !f.tree ||
     !f.digest ||
+    productHold(q,t,f.root) ||
     maintenanceBlock(t, f.root) ||
     !discoveryAllowed(t.project, t.work) ||
     t.id !== f.job ||
@@ -2279,7 +2283,7 @@ export function poll(
   active: () => boolean,
   api = github(t.project, active),
 ) {
-  if (maintenanceBlock(t, f.root)) return;
+  if (productHold(q,t,f.root) || maintenanceBlock(t, f.root)) return;
   const dest = target(q, t, f);
   const p = api<import("./publisher.ts").Pull>("pulls/" + f.pr);
   const currentBase = p.base.sha;
@@ -2477,7 +2481,7 @@ export function advance(
     }
     // Even polling a draft can send notices or schedule a repair.
     if (
-      maintenanceBlock(JSON.parse(String(row.task)), f.root) &&
+      (productHold(q,JSON.parse(String(row.task)),f.root) || maintenanceBlock(JSON.parse(String(row.task)), f.root)) &&
       !["publishing", "merging", "replaying"].includes(f.stage)
     )
       continue;

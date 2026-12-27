@@ -218,7 +218,7 @@ function offers(
 ) {
   const list: Action[] = [];
   const { root, attempt, pr } = v.target;
-  if (v.retired || v.restrictions.includes("diagnostic")) return list;
+  if (v.ended || v.restrictions.includes("diagnostic")) return list;
   const paused = control(q, pauseKey(root));
   if (paused)
     return (uncertain(v) ? ["cancel"] : ["resume", "cancel"]) as Action[];

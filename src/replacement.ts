@@ -1,3 +1,4 @@
+import { productHold } from "./product-policy.ts";
 import { recoveryRestrictions } from "./recovery-restrictions.ts";
 import { data } from "./host.ts";
 import { join } from "node:path";
@@ -169,6 +170,7 @@ function original(q: Queue, id: string) {
      (json_extract(task,'$.manual')=1 AND id LIKE ?))`,
       )
       .get(t.project, row.rowid!, t.issue, t.project + "-" + t.issue + "-%") ||
+    productHold(q,t,root) ||
     recoveryRestrictions(q.db, t.project, root, id).length ||
     [id, root].some((job) => control(q, "extra-repair:" + job))
   )
@@ -318,6 +320,7 @@ export function replaceBoard(
       existsSync(reports(next.id))
     )
       throw Error("Replacement reservation changed");
+    if (productHold(q,next,source.root)) throw Error("Review the product decision before replacement");
     if (q.boardWait(next)) throw Error("Competing board assignment");
     q.add(next, undefined, {previous:id,reason:"replacement",operator:true});
     const feedback = preview.patch

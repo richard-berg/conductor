@@ -218,15 +218,18 @@ function card(r, expanded) {
 }
 function detail(r) {
   const box = card(r, true);
+  const product = node("a", "Inspect product decisions");
+  product.href = "/product#" + encodeURIComponent(r.id);
+  box.append(product);
   if (r.evidence.some((line) => line.startsWith("Assignment "))) {
     const controls = node("a", "Assignment controls and receipts");
     controls.href = "/assignments#" + encodeURIComponent(r.id);
-    box.append(controls);
+    box.append(" · ", controls);
   }
   if (r.denialTarget) {
     const denials = node("a", "External denials and clearance");
     denials.href = "/denials#" + encodeURIComponent(r.id);
-    box.append(denials);
+    box.append(" · ", denials);
   }
   function evidenceLine(value) {
     const text =
@@ -235,17 +238,17 @@ function detail(r) {
         : (value.at ? time(value.at) + " · " : "") + value.text;
     const item = node("li", text);
     // Only link exact Actions attempts belonging to this registered target.
-    const attempt =
+    const attemptMatch =
       r.targetHealth &&
       / · (https:\/\/github\.com\/([\w-]+\/[\w.-]+)\/actions\/runs\/[1-9]\d*\/attempts\/[1-9]\d*)$/.exec(
         text,
       );
-    if (attempt && attempt[2] === snapshot.repositories[r.project]) {
+    if (attemptMatch && attemptMatch[2] === snapshot.repositories[r.project]) {
       const link = node("a", "View attempt");
-      link.href = attempt[1];
+      link.href = attemptMatch[1];
       link.target = "_blank";
       link.rel = "noopener noreferrer";
-      item.textContent = text.slice(0, attempt.index) + " · ";
+      item.textContent = text.slice(0, attemptMatch.index) + " · ";
       item.append(link);
     }
     return typeof value === "string" ? item : historyEntry(value, r, item);

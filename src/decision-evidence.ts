@@ -1,3 +1,4 @@
+import { decisionScope, requirementBindings, activeProducts,productMatch,taskScope } from "./product-policy.ts";
 import type { Queue } from "./state.ts";
 import { inspectionRequired } from "./assignment-gates.ts";
 import { spec } from "./registry.ts";
@@ -124,27 +125,7 @@ function recovery(q: Queue, t: Task, now: number) {
   return { state: "unknown" };
 }
 
-// Keep the journal and read-only recovery preview on the same scope pin.
-export function decisionScope(t: Task, root: string) {
-  const registration = spec(t.project);
-  const policy = digest(JSON.stringify(registration));
-  const issue = t.issue ?? t.brief?.issue ?? null;
-  const requirements =
-    t.boardDigest ??
-    t.brief?.hash ??
-    digest(JSON.stringify([t.objective, t.paths]));
-  const scope = digest(
-    JSON.stringify([
-      registration.repository,
-      registration.branch,
-      root,
-      issue,
-      requirements,
-      policy,
-    ]),
-  );
-  return { policy, issue, requirements, scope };
-}
+export {decisionScope};
 
 // Require an exact root. A former job, another assignment on the same issue
 // and an unrelated PR with the same number must never select a successor.
@@ -204,7 +185,7 @@ export function evidence(q: Queue, root: string, now: number) {
     restrictions.push("incomplete-delivery");
   if (!valid) restrictions.push("invalid-assignment");
   if (q.paused(project)) restrictions.push("project-pause");
-  if (q.maintenanceHold(t) || !discoveryAllowed(project, t.work))
+  if (q.sourceHold(t) || !discoveryAllowed(project, t.work))
     restrictions.push("policy");
   const partial = control(q, "partial:" + id);
   if (partial !== undefined)
@@ -427,6 +408,9 @@ export function evidence(q: Queue, root: string, now: number) {
 
   return {
     target,
+    product:q.hasTable("product_records_v1")?productMatch(q,project,taskScope(q,t,candidate.patch)):undefined,
+    requirementBindings:valid?requirementBindings(t):[],
+    obligations:issue ? activeProducts(q,project).filter(r=>r.action==="defer" && r.followUp===issue).map(r=>({id:r.id,from:r.target,topic:r.topic,change:r.change})) : [],
     candidate,
     replaySource,
     observedClosed,

@@ -73,6 +73,7 @@ import {
 } from "node:fs";
 import { finalPlan, reviewRecords } from "./review-history.ts";
 import { WorkerBlocker } from "./response.ts";
+import { workerQuestion, productContext } from "./product-questions.ts";
 import { finishReview, holdReview } from "./quality.ts";
 import { basename, join } from "node:path";
 import {
@@ -218,6 +219,7 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
   const evidenceFor = () =>
     [
       readBrief(t),
+      productContext(db, t),
       t.kind === "build"
         ? String(
             db.db
@@ -458,6 +460,12 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
       after,
       Date.now(),
       () => {
+        if (e instanceof WorkerBlocker && e.question)
+          workerQuestion(db, t, e.question, {
+            release: selectedRelease() ?? "development",
+            paused: stopped(),
+            delivery: deliveryEnabled(),
+          });
         if (
           e instanceof WorkerBlocker &&
           (t.specialist || t.kind === "review")

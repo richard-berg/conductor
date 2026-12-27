@@ -66,7 +66,7 @@ function subject(q: Queue, root: string, context: Context, now: number) {
       stage: v.stage,
       denials: v.denials,
       operations,
-      retired: v.retired,
+      retired: v.ended,
       observation: undefined,
       stop: reconcile
         ? "Reconcile the outstanding write before recording clearance."
