@@ -416,6 +416,39 @@ function card(r, expanded) {
   }
   if (r.observation) box.append(node("p", r.observation));
   if (r.receipt) box.append(node("p", r.receipt));
+  if (snapshot.reverifyProtocol === 1) {
+    const receipt = r.reverifyReceipt;
+    if (receipt && /^[a-f0-9]{64}$/.test(receipt.id)) {
+      const result = node("a", "View Reverify receipt");
+      result.href = "/reverify#" + receipt.id;
+      box.append(result, node("br"));
+    }
+    if (
+      r.assignment?.inspectVerification &&
+      !r.assignment.inspectOnly &&
+      r.category !== "History" &&
+      r.stage === "held" &&
+      !r.pr &&
+      !["recorded", "running", "reconciling"].includes(receipt?.state) &&
+      /^[a-z][a-z0-9-]{0,35}$/.test(r.project) &&
+      Number.isSafeInteger(r.issue) &&
+      r.issue > 0 &&
+      r.issue <= 999999999 &&
+      r.assignment.issue === r.issue &&
+      r.id === "board-" + r.project + "-" + r.issue &&
+      /^[a-f0-9]{64}$/.test(r.assignment.revision)
+    ) {
+      const inspect = node("a", "Inspect saved commit for Reverify");
+      inspect.href =
+        "/reverify#" +
+        r.project +
+        "/issues/" +
+        r.issue +
+        "@" +
+        r.assignment.revision;
+      box.append(inspect);
+    }
+  }
   box.append(commandPanel(r));
   const pending = r.history.find((h) => h.alert && h.unread);
   if (pending) {

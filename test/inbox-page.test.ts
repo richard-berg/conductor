@@ -311,6 +311,8 @@ test("rendered assignment workflow uses current registered URLs, live effects an
   let poll!: () => Promise<void>;
   let revision = row.assignment.revision;
   let repository = repo;
+  let verification = false;
+  let receipt: { id: string; state: string } | undefined;
   runInNewContext(
     readFileSync(new URL("../src/inbox.js", import.meta.url), "utf8"),
     {
@@ -360,7 +362,8 @@ test("rendered assignment workflow uses current registered URLs, live effects an
               now: 1000,
               release: "fixture",
               repositories: { [row.project]: repository },
-              rows: [structuredClone(row)],
+              reverifyProtocol: verification ? 1 : undefined,
+              rows: [structuredClone({ ...row, reverifyReceipt: receipt })],
             }),
           };
         assert.equal(url, "/api/v1/assignments/maintenance");
@@ -484,6 +487,41 @@ test("rendered assignment workflow uses current registered URLs, live effects an
     assert.equal(parsed?.path, `${repo}/${path}`);
     assert.equal(parsed?.selector, `${row.project}/${path}`);
   }
+  location.hash = "";
+  window.onhashchange();
+  get("search").value = "";
+  get("search").oninput!();
+  Object.assign(row, {
+    id: "board-cantori-attendance-71",
+    pr: null,
+    head: null,
+  });
+  Object.assign(row.assignment, { inspectVerification: true });
+  const inspect = "Inspect saved commit for Reverify";
+  await poll();
+  assert.ok(!results.find(inspect));
+  verification = true;
+  await poll();
+  assert.equal(
+    results.find(inspect)?.href,
+    "/reverify#cantori-attendance/issues/71@" + revision,
+  );
+  receipt = { id: "9".repeat(64), state: "running" };
+  await poll();
+  assert.ok(!results.find(inspect));
+  assert.equal(
+    results.find("View Reverify receipt")?.href,
+    "/reverify#" + receipt.id,
+  );
+  receipt.state = "failed";
+  row.assignment.issue = 72;
+  await poll();
+  assert.ok(!results.find(inspect));
+  row.assignment.issue = 71;
+  row.id = "maintenance";
+  Object.assign(row, { pr: 46, head });
+  location.hash = "#maintenance";
+  window.onhashchange();
   repository = "org/repo;unsafe";
   await poll();
   assert.match(item.text(), /URL commands unavailable/);

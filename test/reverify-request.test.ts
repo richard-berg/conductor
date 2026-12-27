@@ -551,6 +551,41 @@ async function renderSavedCommit(
   return { elements, hashes, timers };
 }
 
+test("Inbox pins the held assignment and links the reverify result after restart", async (t) => {
+  const { s, open } = fixture(t);
+  const api = await open();
+  const inbox = await (await api.get("/api/v1/inbox")).json();
+  assert.equal(inbox.reverifyProtocol, 1);
+  const row = inbox.rows.find((r: { id: string }) => r.id === build.id);
+  assert.equal(row.assignment.inspectVerification, true);
+  assert.equal(row.assignment.issue, 637);
+  const render = (revision: string) =>
+    renderSavedCommit(
+      new URL("/reverify#honest-onions/issues/637@" + revision, api.origin),
+      (path, options) =>
+        fetch(api.origin + path, {
+          ...options,
+          headers: { ...options.headers, origin: api.origin },
+        }),
+    );
+  const stale = await render("f".repeat(64));
+  assert.equal(stale.elements.button.hidden, true);
+  assert.match(stale.elements["#status"].textContent, /Refresh Inbox/);
+  const current = await render(row.assignment.revision);
+  assert.equal(current.elements.button.hidden, false);
+  assert.deepEqual(s.effects, []);
+  await current.elements.button.onclick();
+  assert.equal(current.hashes.length, 2);
+  await api.close();
+  s.restart();
+  const restarted = await open();
+  const after = await (await restarted.get("/api/v1/inbox")).json();
+  const result = after.rows.find((r: { id: string }) => r.id === build.id);
+  assert.equal(result.reverifyReceipt.id, current.hashes[1]);
+  assert.equal(result.reverifyReceipt.state, "succeeded");
+  assert.equal(s.effects.length, 1);
+});
+
 test("the real dashboard script and CLI attach distinct client keys to one private operation", async (t) => {
   const { s, open } = fixture(t);
   save(s.q, "local:" + build.id, "true");

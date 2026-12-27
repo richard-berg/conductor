@@ -40,7 +40,8 @@
       statusLine = document.querySelector("#status"),
       button = document.querySelector("button");
     const headers = { "x-control": "NONCE_VALUE" };
-    const key = location.hash.slice(1);
+    const fragment = location.hash.slice(1);
+    const [key, revision, extra] = fragment.split("@");
     const lookup = /^[a-f0-9-]{36}$|^[a-f0-9]{64}$/.test(key);
     const read = (path, options = {}) =>
       fetch("/api/v1/" + path, {
@@ -130,6 +131,11 @@
       }
     }
     async function inspect() {
+      if (
+        extra !== undefined ||
+        (revision !== undefined && (lookup || !/^[a-f0-9]{64}$/.test(revision)))
+      )
+        throw Error();
       if (!lookup && !/^[a-z][a-z0-9-]{0,35}\/issues\/[1-9]\d{0,8}$/.test(key))
         throw Error();
       const path = (lookup ? "requests/" : "reverify/") + key;
@@ -140,6 +146,16 @@
         return;
       }
       if (offer.protocol !== 1 || offer.action !== "reverify") throw Error();
+      if (
+        revision &&
+        (offer.selector !== key ||
+          offer.revision !== revision ||
+          offer.root !== "board-" + key.replace("/issues/", "-"))
+      ) {
+        statusLine.textContent =
+          "Assignment changed. Refresh Inbox before choosing Reverify.";
+        return;
+      }
       display(offer);
       if (!lookup && offer.state)
         history.replaceState(null, "", "#" + offer.id);
@@ -163,7 +179,7 @@
           });
           const r = await result.json();
           if ([400, 409].includes(result.status)) {
-            history.replaceState(null, "", "#" + key);
+            history.replaceState(null, "", "#" + fragment);
             statusLine.textContent = r.error;
             return;
           }

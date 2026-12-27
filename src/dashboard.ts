@@ -932,7 +932,16 @@ function serve(
             h.job && issues.has(h.job) && reportPath(h.job) ? [h.job] : [],
           ),
         );
-        res.end(JSON.stringify({ now, repositories, rows, reports, release }));
+        res.end(
+          JSON.stringify({
+            now,
+            repositories,
+            rows,
+            reports,
+            release,
+            reverifyProtocol: requests && !readOnly ? 1 : undefined,
+          }),
+        );
         return;
       }
       if (path === "/api/v1/product" || path.startsWith("/api/v1/product/")) {
