@@ -1,7 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { record, tracked } from "../src/discussion.ts";
-import { entry, integrate, mergeFeedback } from "../src/integration.ts";
+import {
+  entry,
+  integrate,
+  mergeFeedback,
+  reconcileEntry,
+  uncertain,
+} from "../src/integration.ts";
 import type { Endpoint } from "../src/publisher.ts";
 import { scenario } from "./scenario.ts";
 import { managedCandidate, managedIncident } from "./managed-incident.ts";
@@ -9,6 +15,89 @@ test("two green heads require fresh combined CI, strict protection and exactly o
   managedIncident(scenario(t)));
 test("an acknowledged squash outside the target stays reserved until ancestry is confirmed", (t) =>
   managedIncident(scenario(t), "acknowledged"));
+
+test("lost squash reply survives interrupted reconciliation and a stale open PR after restart", async (t) => {
+  const s = scenario(t);
+  t.mock.method(Date, "now", () => s.now);
+  const { p, api, project, send, fixed, landed, advance } = managedCandidate(s);
+  const pull = "pulls/" + p.number;
+  const read: Endpoint = <T>(path: string, method?: string) => {
+    assert.ok(!method || method === "GET");
+    return path === pull ? s.take<T>(pull) : api<T>(path, method);
+  };
+  const reconcile = () => reconcileEntry(s.q, project, read);
+  const stage = () =>
+    s.q.db.prepare("SELECT stage FROM deliveries WHERE job='managed-job'").get()
+      ?.stage;
+  const notices = () =>
+    s.q.db
+      .prepare("SELECT detail FROM notices WHERE job='managed-job' ORDER BY id")
+      .all()
+      .map((row) => String(row.detail));
+
+  // Snapshot the open PR before the PUT changes it. The older read arrives
+  // between two identical confirmations of the squash on main.
+  s.reply(pull, p, 10);
+  assert.throws(send, /lost response/);
+  uncertain(s.q, "managed-job");
+  const reserved = entry(s.q, project);
+  assert.equal(reserved?.head, fixed);
+  advance();
+  s.reply(pull, p);
+  s.reply(pull, p, 20);
+
+  // Fail after the reservation deletion and delivery update, inside the
+  // real completion transaction. The temporary trigger dies on restart.
+  s.q.db.exec(`CREATE TEMP TRIGGER interrupt_merge AFTER INSERT ON notices
+    WHEN NEW.job='managed-job' AND
+      (SELECT stage FROM deliveries WHERE job=NEW.job)='merged'
+    BEGIN SELECT RAISE(ABORT, 'interrupted merge notice'); END`);
+  assert.throws(reconcile, /interrupted merge notice/);
+  uncertain(s.q, "managed-job");
+  s.restart();
+  assert.deepEqual(entry(s.q, project), reserved);
+  assert.equal(stage(), "merging");
+  assert.equal(notices().length, 1);
+
+  s.advance(10);
+  assert.equal(reconcile(), undefined);
+  assert.throws(send, /pending writes/);
+  assert.deepEqual(entry(s.q, project), reserved);
+  assert.equal(stage(), "merging");
+
+  s.q.add({
+    id: "parallel",
+    project: "tactus",
+    kind: "audit",
+    base: "e".repeat(40),
+    priority: 1,
+    objective: "Inspect dependency contracts.",
+    paths: [],
+  });
+  s.reply("parallel", "complete");
+  assert.equal(await s.workers(1), "parallel complete");
+  assert.deepEqual(entry(s.q, project), reserved);
+
+  s.advance(10);
+  assert.equal(reconcile(), landed);
+  s.restart();
+  assert.equal(reconcile(), undefined);
+  assert.equal(entry(s.q, project), undefined);
+  assert.equal(stage(), "merged");
+  assert.equal(
+    s.q.status().find((r) => r.id === "parallel")?.status,
+    "complete",
+  );
+  const messages = notices();
+  assert.equal(messages.length, 2);
+  assert.match(messages[0]!, /unconfirmed integration/);
+  assert.ok(messages[1]!.includes(landed.slice(0, 12)));
+  assert.deepEqual(
+    s.effects.map((e) => e.kind),
+    ["merge", "worker"],
+  );
+  assert.deepEqual(s.effects[0]!.value, { merge_method: "squash", sha: fixed });
+});
 
 test("managed submission checks late discussion and retains operator feedback across heads", (t) => {
   const s = scenario(t);

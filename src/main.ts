@@ -3,6 +3,7 @@ import { entry as integrationEntry } from "./integration.ts";
 import { results as retestResults } from "./retest.ts";
 import { recoverTargets, blocked, effort, authority } from "./main-repair.ts";
 import { mainReport } from "./watch-main.ts";
+import { retryPilotExport } from "./pilot-export.ts";
 import { pilotSource, requestPilot, scanPilots } from "./pilot.ts";
 import { buildImage } from "../adapters/images.ts";
 import { summary } from "./report.ts";
@@ -479,6 +480,19 @@ async function main() {
   }
   if (command === "pilot") {
     if (!arg || !/^[1-9]\d*$/.test(arg)) throw Error("Expected issue number");
+    if (process.argv[4] === "--retry-export" && process.argv.length === 6) {
+      console.log(
+        JSON.stringify(
+          retryPilotExport(
+            db,
+            Number(arg),
+            process.argv[5]!,
+            () => !stopped() && deliveryEnabled(),
+          ),
+        ),
+      );
+      return;
+    }
     console.log(
       JSON.stringify(
         requestPilot(db, Number(arg), pilotSource(process.argv.slice(4))),
