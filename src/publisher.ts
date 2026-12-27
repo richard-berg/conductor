@@ -142,8 +142,8 @@ export type Pull = {
   state: string;
   draft: boolean;
   merged: boolean;
-  base: { repo: { full_name: string }; ref: string; sha: string };
-  head: { repo: { full_name: string }; ref: string; sha: string };
+  base: { repo: { full_name: string; id?: number }; ref: string; sha: string };
+  head: { repo: { full_name: string; id?: number }; ref: string; sha: string };
   labels: unknown[];
   assignees: unknown[];
   comments: number;
@@ -456,13 +456,15 @@ export function publish(
   t: Target,
   change: Candidate,
   api: Endpoint,
-  beforeOpen?: (head: string) => void,
+  acknowledged?: (head: string) => void,
+  expectedAuthor?: string,
 ) {
   if (!/^conductor\/[a-f0-9]{24}$/.test(t.branch) || !!t.pr !== !!t.head)
     throw Error("Invalid branch binding");
   const { title, body } = description(t);
   if (t.pr) {
-    if (conflicting(inspect(t, api))) throw new MergeConflict();
+    if (conflicting(inspectPublished(t, api, null, undefined, expectedAuthor)))
+      throw new MergeConflict();
     const files = api<{ filename: string }[]>(
       "pulls/" + t.pr + "/files?per_page=100",
     );
@@ -499,7 +501,7 @@ export function publish(
   if (!/^[a-f0-9]{40}$/.test(commit.oid) || commit.tree.oid !== change.tree)
     throw Error("Published tree mismatch");
   // Persist the acknowledged commit before the PR write can lose its reply.
-  if (!t.pr) beforeOpen?.(commit.oid);
+  acknowledged?.(commit.oid);
   const pr =
     t.pr ??
     api<Pull>("pulls", "POST", {
