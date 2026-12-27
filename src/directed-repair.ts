@@ -1,3 +1,4 @@
+import { classify } from "./review-convergence.ts";
 import { isDeepStrictEqual } from "node:util";
 import { snapshots } from "./candidates.ts";
 import { control, flow } from "./delivery.ts";
@@ -52,6 +53,8 @@ export function previewDirectedRepair(
   q: Queue,
   source: { repository: string; issue: Issue; base: string },
   repo?: string,
+  inspect = (t: Task) => snapshots(t,false,repo).inspect(),
+  request?: string,
 ) {
   const { repository, issue, base } = source;
   if (repository !== spec(pilotProject).repository)
@@ -104,7 +107,8 @@ export function previewDirectedRepair(
   const restrictions = new Set<string>();
   for (const job of new Set([id, ...writers.map((w) => w.job)]))
     for (const reason of recoveryRestrictions(q.db, pilotProject, f.root, job))
-      restrictions.add(reason);
+      if(reason!=="assignment-pending" || !request || control(q,"assignment-pending:"+f.root)!==request)
+        restrictions.add(reason);
   if (restrictions.size)
     throw Error("Pilot restricted: " + [...restrictions].join(", "));
   const replay = q.db
@@ -117,7 +121,7 @@ export function previewDirectedRepair(
   checkPilot(q, t, String(replay?.previous ?? writers[0]!.job));
   checkIntent(q, t);
   const exported = JSON.parse(control(q, "export:" + id) ?? "null");
-  const { commit, tree, patch } = snapshots(t, false, repo).inspect();
+  const { commit, tree, patch } = inspect(t);
   if (
     exported?.task !== digest(String(row.task)) ||
     exported.patch !== f.digest ||
@@ -129,7 +133,8 @@ export function previewDirectedRepair(
     throw Error("Saved repair candidate changed");
 
   const rounds = history(q, f.root);
-  const { last, results } = directedPanel(q, t, rounds.at(-1), {
+  const adjudication=rounds.at(-1)?.phase==="adjudication" ? rounds.at(-1) : undefined;
+  const { last, results } = directedPanel(q, t, rounds.at(adjudication ? -2 : -1), {
     root: f.root,
     job: id,
     base,
@@ -138,9 +143,23 @@ export function previewDirectedRepair(
     attempt: 2,
   });
 
-  // At the limit, structured findings require independent adjudication.
-  // Unresolved adjudication installs review-hold. There is currently no
-  // disposition that means only the allowance is blocking a third writer.
+  const reviewer = adjudication?.inputs[0];
+  const eligible = !!(adjudication && reviewer && f.stage==="held" &&
+    adjudication.inputs.length===1 && reviewer.job===id+"-review" &&
+    reviewer.role==="review" && reviewer.verdict==="changes" && reviewer.disposition==="budget-only" &&
+    last.decision.action==="adjudicate" && last.decision.reason==="repair limit" &&
+    adjudication.decision.action==="held" && adjudication.decision.reason==="confirmed budget limit" &&
+    isDeepStrictEqual(last.pin,adjudication.pin) && adjudication.decision.revision===last.pin.revision &&
+    isDeepStrictEqual(last.decision.blockers,adjudication.decision.blockers) &&
+    reviewer.findings.length===last.decision.blockers.length && reviewer.findings.length &&
+    !reviewer.resolved.length && last.decision.blockers.every(id=>
+      reviewer.findings.some(f=>f.id===id && classify(f)==="block") &&
+      last.inputs.some(i=>i.findings.some(f=>f.id===id && classify(f)==="block"))) &&
+    ["operator","operator-tables"].includes(grant.source) &&
+    exported.commit===commit && exported.tree===tree &&
+    q.db.prepare(`SELECT 1 FROM jobs j JOIN jobs r ON r.id=j.id||'-review'
+      WHERE j.id=? AND j.status='held' AND r.status='held' AND json_extract(r.task,'$.parent')=j.id
+      AND json_extract(r.task,'$.base')=? AND j.reason='Independent correction confirmed. Ordinary repairs exhausted.'`).get(id,t.base));
   const evidence = {
     repository,
     issue: issue.number,
@@ -162,9 +181,9 @@ export function previewDirectedRepair(
   };
   return {
     ...evidence,
-    eligible: false as const,
+    eligible,
     reason:
-      last.decision.action === "adjudicate"
+      eligible ? "Confirmed correction awaiting a one-use allowance" : last.decision.action === "adjudicate"
         ? "Independent adjudication required"
         : "No budget-only repair hold",
     version: digest(

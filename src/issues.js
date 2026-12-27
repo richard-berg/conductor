@@ -135,8 +135,13 @@ function projectIssues(nonce, repaint, reload) {
       result.href = "/reverify#" + receipt.id;
       line(result, " · ", el("code", receipt.commit), " · " + receipt.next);
     }
-    if (reverify && r.status === "held" && !r.pr && !r.matchingPr &&
-      !["recorded", "running", "reconciling"].includes(receipt?.state)) {
+    if (
+      reverify &&
+      r.status === "held" &&
+      !r.pr &&
+      !r.matchingPr &&
+      !["recorded", "running", "reconciling"].includes(receipt?.state)
+    ) {
       const inspect = el("a", "Inspect saved commit for Reverify");
       inspect.href = "/reverify#" + r.project + "/issues/" + r.issue;
       line(inspect, " · No verification scheduled");
@@ -292,6 +297,10 @@ function projectIssues(nonce, repaint, reload) {
       why.append(" ", ...r.blocked.map((id) => jump(id, r)));
     if (reverify && r.reverify)
       why.append(el("small", "Reverify · " + r.reverify.state));
+    const inboxLink = el("a", "Inbox and history");
+    inboxLink.href =
+      "/inbox#issue=" + encodeURIComponent(r.project) + "/" + r.issue;
+    title.append(inboxLink);
     action.append(
       el("small", r.category || "Next action", r.category.toLowerCase()),
       r.action,

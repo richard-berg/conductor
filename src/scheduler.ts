@@ -8,7 +8,6 @@ import { jobLimit } from "./risk.ts";
 import { cutoff } from "./policy.ts";
 import { Queue } from "./state.ts";
 import { dashboard, supervisorDashboard } from "./dashboard.ts";
-import { notify } from "./notify.ts";
 import {
   admitWriter,
   boundState,
@@ -179,7 +178,7 @@ function step() {
     } catch {
       q.event("report", "Report update failed");
     }
-    notify(q);
+    launch("notify", "notify", 30000, 2);
   }
   if (
     installed &&

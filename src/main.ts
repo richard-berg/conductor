@@ -1,4 +1,10 @@
-import { measure, measureAsync, timer } from "./outcomes.ts";
+import { assignmentCli } from "./assignment-cli.ts";
+import {
+  checkExtraDispatch,
+  processAssignments,
+} from "./assignment-execution.ts";
+import { taskBlocked } from "./assignment-gates.ts";
+import { measure, measureAsync, measureModel, timer } from "./outcomes.ts";
 import { jobLimit } from "./risk.ts";
 import { configuredRoute } from "./native-queue.ts";
 import { entry as integrationEntry } from "./integration.ts";
@@ -22,6 +28,8 @@ import { collectIncidental, processFindings } from "./tickets.ts";
 import { replenish } from "./reserve.ts";
 import {
   previewReplacement,
+  previewDraftRevision,
+  authorizeDraftRevision,
   replaceBoard,
   requestReplacement,
   discoverReplacements,
@@ -65,6 +73,7 @@ import {
 } from "node:fs";
 import { finalPlan, reviewRecords } from "./review-history.ts";
 import { WorkerBlocker } from "./response.ts";
+import { workerQuestion, productContext } from "./product-questions.ts";
 import { finishReview, holdReview } from "./quality.ts";
 import { basename, join } from "node:path";
 import {
@@ -135,15 +144,34 @@ import {
 import { migratePull } from "./migrate.ts";
 import { recheckHeld, openHeld } from "./backfill.ts";
 import { notify } from "./notify.ts";
+import { inbox } from "./inbox.ts";
+import {
+  acknowledgement,
+  acknowledgeLive,
+  inboxPage,
+  inboxUsage,
+  markRead,
+} from "./inbox-cli.ts";
 import { githubReport } from "./github.ts";
 import { decisionCli } from "./decision-cli.ts";
 import { admitWriter, installed } from "./writer.ts";
+if (process.argv[2] === "assignment" || process.argv[2]?.startsWith("https://"))
+  process.exit(
+    await assignmentCli(
+      process.argv.slice(process.argv[2] === "assignment" ? 3 : 2),
+    ),
+  );
 if (process.argv[2] === "decision")
   process.exit(await decisionCli(process.argv.slice(3)));
 const [command = "status", arg] = process.argv.slice(2);
+const marking = command === "inbox" && (arg === "ack" || arg === "ack-through");
+// Only the installed CLI may address the operator dashboard. A checkout
+// pointed at bound state must fail admission before making a network call.
+const liveInbox = marking && installed;
+if (liveInbox) admitWriter(join(data, "conductor.sqlite"));
 const inspect =
   ["status", "report", "review-history"].includes(command) ||
-  (command === "inbox" && arg !== "ack") ||
+  (command === "inbox" && (!marking || liveInbox)) ||
   (command === "main-health" && arg !== "--poll");
 const file = join(data, "conductor.sqlite");
 if (installed && command === "reverify" && !/^replace-[a-f0-9]{32}$/.test(arg ?? "")) {
@@ -156,7 +184,7 @@ if (!inspect && !existsSync(data)) {
   mkdirSync(data, { recursive: true });
 }
 const db =
-  inspect && !existsSync(file)
+  liveInbox || (inspect && !existsSync(file))
     ? new Queue(":memory:")
     : new Queue(file, undefined, { readOnly: inspect });
 function stopped() {
@@ -196,6 +224,14 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
   const evidenceFor = () =>
     [
       readBrief(t),
+      productContext(db, t),
+      t.kind === "build"
+        ? String(
+            db.db
+              .prepare("SELECT value FROM controls WHERE name=?")
+              .get("writer-instruction:" + t.id)?.value ?? "",
+          )
+        : "",
       feedbackContext(db, t),
       t.kind === "build"
         ? buildContext(db, t)
@@ -211,16 +247,20 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
           .run("single:" + t.id, "yes");
       rememberBuild(db, t);
     }
-    if (!conflicts) refreshBrief(db, t);
-    if (!t.boardDigest) assertCurrent(t);
-    if (t.id.startsWith("main-fix-") && blocked(db, t.project, t.id))
-      throw Error("Recovery no longer authorized");
-    measure(db.db,t.id,"checkout",()=>checkout(t));
-    const provisioned = t.kind === "build" ? timer(db.db,t.id,"provisioning") : undefined;
+    measure(db.db, t.id, "preflight", () => {
+      if (!conflicts) refreshBrief(db, t);
+      if (!t.boardDigest) assertCurrent(t);
+      if (t.id.startsWith("main-fix-") && blocked(db, t.project, t.id))
+        throw Error("Recovery no longer authorized");
+    });
+    measure(db.db, t.id, "checkout", () => checkout(t));
+    const provisioned =
+      t.kind === "build" ? timer(db.db, t.id, "provisioning") : undefined;
     const executeModel = async (worker?: string) => {
       provisioned?.(true);
-      if (t.boardDigest || t.finding) current(db, t);
+      if (t.boardDigest || t.finding || flow(db, t)?.pr) current(db, t);
       if (t.kind === "review") checkEvidence(db, t);
+      checkExtraDispatch(db, t);
       const effort = modelEffort(db, t);
       if (worker && !conflicts) seedReplacement(db, t, worker);
       if (worker && effort === "max" && !conflicts)
@@ -233,7 +273,8 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
         !db.routes()?.includes(lane) ||
         cancel() ||
         db.maintenanceHold(t) ||
-        db.paused(t.project)
+        db.paused(t.project) ||
+        taskBlocked(db, t)
       )
         throw Error("Stopped or reading expired before dispatch");
       if (worker && t.regression && !pythonProject(t.project))
@@ -244,42 +285,33 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
         .prepare("INSERT OR REPLACE INTO controls VALUES(?,?)")
         .run("effort:" + t.id, effort);
       try {
-        const startup = timer(db.db,t.id,"startup");
-        let execution: ReturnType<typeof timer> | undefined;
-        try {
-        tokens = await runCodex(
-          t,
-          work(t.id),
-          reports(t.id),
-          evidence,
-          db.home(lane),
-          worker,
-          effort,
-          () => {
-            startup(true);
-            execution = timer(db.db,t.id,"model");
-          },
+        tokens = await measureModel(db.db, t.id, (started) =>
+          runCodex(
+            t,
+            work(t.id),
+            reports(t.id),
+            evidence,
+            db.home(lane),
+            worker,
+            effort,
+            started,
+          ),
         );
-        execution?.(true);
-        } catch (error) {
-          if (execution) execution(false);
-          else startup(false);
-          throw error;
-        }
       } catch (e) {
         if (worker) captureBlocked(db, t, worker, e, conflicts);
         throw e;
       }
-      if (worker) {
-        if (t.work && !conflicts) {
-          const { edits } = JSON.parse(
-            readFileSync(join(reports(t.id), "answer.json"), "utf8"),
-          );
-          const bound = bindOutput(db, t, edits, treeAt(t.project, t.base));
-          Object.assign(t, bound);
-        }
-        exportWorker(t, work(t.id), worker, conflicts);
-      }
+      if (worker)
+        measure(db.db, t.id, "export", () => {
+          if (t.work && !conflicts) {
+            const { edits } = JSON.parse(
+              readFileSync(join(reports(t.id), "answer.json"), "utf8"),
+            );
+            const bound = bindOutput(db, t, edits, treeAt(t.project, t.base));
+            Object.assign(t, bound);
+          }
+          exportWorker(t, work(t.id), worker, conflicts);
+        });
     };
     if (t.kind === "build") {
       try {
@@ -303,21 +335,28 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
         db.event(t.id, "Unable to validate incidental findings");
       }
     }
-    after = await probe(db.home(lane));
-    if (!validReading(after, lane, Date.now()))
-      throw Error("Unexpected usage reading after job");
-    db.refresh(lane, after);
+    after = await measureAsync(db.db, t.id, "meter", async () => {
+      const reading = await probe(db.home(lane));
+      after = reading;
+      if (!validReading(reading, lane, Date.now()))
+        throw Error("Unexpected usage reading after job");
+      db.refresh(lane, reading);
+      return reading;
+    });
     if (t.kind === "build" || t.specialist === "challenge") {
       db.release(t, lane);
       phase = "verification";
       beat();
     }
-    if (t.specialist === "challenge") await measureAsync(db.db,t.id,"offline",()=>challenge(db,t));
+    if (t.specialist === "challenge")
+      await measureAsync(db.db, t.id, "offline", () => challenge(db, t));
     let outcome: "complete" | "review" | "ready" | "held" = "complete";
     if (t.kind === "build") {
-      patch = await measureAsync(db.db,t.id,"offline",()=>verify(t, undefined, warm, (bytes, snapshot) =>
-        recordExport(db, t, bytes, snapshot),
-      ));
+      patch = await measureAsync(db.db, t.id, "offline", () =>
+        verify(t, undefined, warm, (bytes, snapshot) =>
+          recordExport(db, t, bytes, snapshot),
+        ),
+      );
       outcome = "review";
     } else {
       assertScope(t);
@@ -423,6 +462,12 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
       after,
       Date.now(),
       () => {
+        if (e instanceof WorkerBlocker && e.question)
+          workerQuestion(db, t, e.question, {
+            release: selectedRelease() ?? "development",
+            paused: stopped(),
+            delivery: deliveryEnabled(),
+          });
         if (
           e instanceof WorkerBlocker &&
           (t.specialist || t.kind === "review")
@@ -476,7 +521,22 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
     await warm?.dispose();
   }
 }
+function inboxContext() {
+  return {
+    release: selectedRelease() ?? "development",
+    paused: stopped(),
+    delivery: deliveryEnabled(),
+  };
+}
+async function sendAlerts() {
+  const context = inboxContext();
+  await notify(db, context, {
+    active: () =>
+      !stopped() && (!installed || selectedRelease() === context.release),
+  });
+}
 async function main() {
+  if (command === "notify") return sendAlerts();
   if (command === "migrate-pr" && arg && process.argv.length === 5) {
     console.log(
       migratePull(
@@ -635,16 +695,47 @@ async function main() {
     if (rebuild) args.shift();
     const active = () =>
       !stopped() && deliveryEnabled() && existsSync(intakeFlag);
+    if (!rebuild && args[0] === "--revise-draft") {
+      if (args.length === 1)
+        console.log(JSON.stringify(previewDraftRevision(db, arg), null, 2));
+      else if (args.length === 3 && args[1] === "--draft-ci" && args[2])
+        console.log(authorizeDraftRevision(db, arg, args[2], active));
+      else
+        throw Error(
+          "Use recover-board JOB --revise-draft [--draft-ci RECEIPT]",
+        );
+      return;
+    }
+    const draftCI = args[0] === "--draft-ci";
+    if (draftCI) args.shift();
     if (!args.length)
-      console.log(previewReplacement(db, arg, undefined, rebuild));
+      console.log(
+        JSON.stringify(
+          previewReplacement(db, arg, undefined, rebuild, draftCI),
+          null,
+          2,
+        ),
+      );
     else if (
       args[0] === "--authorize" &&
       args[1] &&
       /^[a-f0-9]{64}$/.test(args[1]) &&
       args.length === 2
     )
-      console.log(replaceBoard(db, arg, args[1], active, undefined, rebuild));
+      console.log(
+        replaceBoard(
+          db,
+          arg,
+          args[1],
+          active,
+          undefined,
+          rebuild,
+          undefined,
+          draftCI,
+        ),
+      );
     else if (
+      !draftCI &&
       args[0] === "--until" &&
       args[1] &&
       args[2] &&
@@ -656,7 +747,7 @@ async function main() {
       console.log("Registered pending recovery");
     } else
       throw Error(
-        "Use recover-board JOB [--rebuild] [--authorize RECEIPT | --until ISO_TIME RECEIPT]",
+        "Use recover-board JOB [--rebuild] [--draft-ci] [--authorize RECEIPT] or recover-board JOB [--rebuild] --until ISO_TIME RECEIPT",
       );
     return;
   }
@@ -915,21 +1006,33 @@ async function main() {
         ? "Delivery enabled for eligible new work. No historical patches imported."
         : "Delivery paused. Existing PRs left unchanged.",
     );
-    notify(db);
     return;
   }
   if (command === "inbox") {
-    if (arg === "ack" && /^\d+$/.test(process.argv[4] ?? ""))
-      db.db
-        .prepare("UPDATE notices SET seen=1 WHERE id<=?")
-        .run(Number(process.argv[4]));
-    else if (arg && arg !== "all") throw Error("Use inbox [all | ack ID]");
-    console.table(
-      db.db
-        .prepare(
-          "SELECT id,datetime(time/1000,'unixepoch','localtime') AS time,job,detail FROM notices WHERE id IN (SELECT id FROM pending_notices) OR ?=1 ORDER BY id DESC LIMIT 100",
-        )
-        .all(arg === "all" ? 1 : 0),
+    const args = process.argv.slice(3);
+    if (marking) {
+      const selection = acknowledgement(args);
+      const result = liveInbox
+        ? await acknowledgeLive(selection)
+        : markRead(db, selection, () => "development");
+      if (!result)
+        throw Error(
+          "Notice unavailable or request refused. Refresh the inbox.",
+        );
+      console.log(JSON.stringify(result));
+      return;
+    }
+    if (arg === "--help") {
+      console.log(inboxUsage);
+      return;
+    }
+    const now = Date.now();
+    console.log(
+      JSON.stringify(
+        inboxPage(await inbox(db, inboxContext(), now), args, now),
+        null,
+        2,
+      ),
     );
     return;
   }
@@ -1052,7 +1155,17 @@ async function main() {
     return;
   }
   if (command === "integrate") {
-    advance(db, () => !stopped() && deliveryEnabled(), Date.now() + 45000);
+    const current = () => {
+      const release = installed ? selectedRelease() : "development";
+      if (release)
+        return { release, paused: stopped(), delivery: deliveryEnabled() };
+    };
+    processAssignments(db, current, undefined, Date.now() + 15000);
+    advance(
+      db,
+      () => !!current() && !stopped() && deliveryEnabled(),
+      Date.now() + 45000,
+    );
     return;
   }
   if (command === "cycle" || command === "discover") {
@@ -1160,14 +1273,14 @@ async function main() {
     return;
   }
   throw Error(
-    "Use pilot ISSUE [--scheduled], resume-board BUILD_ID REVIEWED_MAIN_SHA, authorize-repair BUILD_ID PATCH_SHA256 --effort max, approve-pr BUILD_ID PATCH_SHA256, status, report, review-history ROOT, meters, handoffs, strategize [PROJECT], goal FILE, reconcile JOB, inbox [all | ack ID], delivery on|off, check-project [PROJECT], recheck-ci PROJECT PR... [--resume], check-github, check-routes [--all], connect-all [--resume], connect LANE, disable LANE, once LANE JOB, scan, plan, board-builds on|off, impact-scheduling on|off, add FILE [--deliver | --reviewed-manifest], recover-patches FILE [--deliver], reverify JOB [--inspected-commit FULL_SHA], tick, cycle, stop or resume",
+    "Use pilot ISSUE [--scheduled], resume-board BUILD_ID REVIEWED_MAIN_SHA, authorize-repair BUILD_ID PATCH_SHA256 --effort max, approve-pr BUILD_ID PATCH_SHA256, status, report, review-history ROOT, meters, handoffs, strategize [PROJECT], goal FILE, reconcile JOB, inbox --help, delivery on|off, check-project [PROJECT], recheck-ci PROJECT PR... [--resume], check-github, check-routes [--all], connect-all [--resume], connect LANE, disable LANE, once LANE JOB, scan, plan, board-builds on|off, impact-scheduling on|off, add FILE [--deliver | --reviewed-manifest], recover-patches FILE [--deliver], reverify JOB [--inspected-commit FULL_SHA], tick, cycle, stop or resume",
   );
 }
 try {
   await main();
 } catch (e) {
   const msg = e instanceof Error ? e.message.slice(0, 300) : "command failed";
-  if (!inspect) db.event("error", msg);
+  if (!inspect && !marking) db.event("error", msg);
   if (
     ["cycle", "integrate", "strategize", "refresh", "discover"].includes(
       command,
@@ -1178,6 +1291,6 @@ try {
   console.error(msg);
   process.exitCode = 1;
 } finally {
-  if (command === "cycle" && !stopped()) notify(db);
+  if (command === "cycle" && !stopped()) await sendAlerts();
   db.db.close();
 }
