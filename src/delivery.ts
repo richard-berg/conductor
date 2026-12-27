@@ -920,8 +920,8 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
     return;
   }
   if (f.stage === "repair" && trustedTip(t.project) !== t.base) {
-    if (t.project === "conductor")
-      throw Error("Pilot base moved. Request operator reassessment.");
+    if (t.project === "conductor" && !control(q, "intent:" + t.id))
+      throw Error("Missing original pilot intent. Reassess the assignment.");
     sealedPatch(t, f.digest!);
     q.tx(() => {
       if (f.pr) {
@@ -1814,8 +1814,18 @@ export function advance(
       continue;
     }
     if (f.stage === "replaying") {
-      if (Date.now() - f.updated > 45 * 60000)
-        stage(q, f, "held", "Recovery needed for interrupted integration");
+      if (Date.now() - f.updated > 45 * 60000) {
+        if (
+          !f.pr &&
+          !f.head &&
+          f.digest &&
+          control(q, "intent:" + f.job) &&
+          !control(q, "single:" + f.job) &&
+          !control(q, "ambiguous:" + f.job)
+        )
+          stage(q, f, "refresh", "Retry interrupted unpublished replay");
+        else stage(q, f, "held", "Recovery needed for interrupted integration");
+      }
       continue;
     }
     if (

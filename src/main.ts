@@ -31,7 +31,8 @@ import {
 import { reconcile, adopt } from "./reconcile.ts";
 import { planned, registerGoal, strategize } from "./planner.ts";
 import { qualityContext, challenge, finishPanel } from "./quality.ts";
-import { head, readBrief } from "./projects.ts";
+import { rememberBuild, recordExport, staleBuild } from "./inflight.ts";
+import { readBrief } from "./projects.ts";
 import { flow } from "./delivery.ts";
 import {
   writeFileSync,
@@ -147,6 +148,13 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
       .filter(Boolean)
       .join("\n");
   try {
+    if (t.kind === "build") {
+      if (command === "once" || !deliveryEnabled())
+        db.db
+          .prepare("INSERT OR IGNORE INTO controls VALUES(?,?)")
+          .run("single:" + t.id, "yes");
+      rememberBuild(db, t);
+    }
     if (!conflicts) refreshBrief(db, t);
     if (!t.boardDigest) assertCurrent(t);
     if (t.id.startsWith("main-fix-") && blocked(db, t.project, t.id))
@@ -238,7 +246,9 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
     if (t.specialist === "challenge") await challenge(db, t);
     let outcome: "complete" | "review" | "ready" | "held" = "complete";
     if (t.kind === "build") {
-      patch = await verify(t, undefined, warm);
+      patch = await verify(t, undefined, warm, (bytes) =>
+        recordExport(db, t, bytes),
+      );
       outcome = "review";
     } else {
       assertScope(t);
@@ -321,19 +331,13 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
       e instanceof Error
         ? (e.message.split("\n")[0]?.slice(0, 230) ?? "failed")
         : "failed";
-    let stale = false;
-    if (
+    const stale =
       command !== "once" &&
-      t.project !== "conductor" &&
       deliveryEnabled() &&
-      (patch || (t.kind === "review" && flow(db, t)?.digest) || t.specialist)
-    ) {
-      try {
-        stale = head(t.project) !== t.base;
-      } catch {
-        /* ambiguous errors stay held */
-      }
-    }
+      !cancel() &&
+      message.startsWith("Base changed.") &&
+      (patch || t.kind === "review" || t.specialist) &&
+      !(decision?.disposition === "operator" && decision.verdict === "changes");
     db.finish(
       t,
       lane,
@@ -376,19 +380,9 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
           deferInfrastructure(db, t, message)
         )
           return;
+        if (stale && staleBuild(db, t, patch)) return;
         const reviewHold = finishPanel(db, t, false);
-        if (stale) {
-          if (patch) onOutcome(db, t, "review", patch, undefined, true);
-          const owner = db.db
-            .prepare("SELECT root FROM deliveries WHERE job=?")
-            .get(t.subject ?? t.parent ?? t.id);
-          if (owner) deferRefresh(db, String(owner.root), Date.now());
-          db.db
-            .prepare(
-              "UPDATE deliveries SET stage='refresh',updated=? WHERE job=? AND digest IS NOT NULL AND stage IN ('review','held')",
-            )
-            .run(Date.now(), t.subject ?? t.parent ?? t.id);
-        } else if (!reviewHold) onOutcome(db, t, "held", "");
+        if (!reviewHold) onOutcome(db, t, "held", "");
       },
     );
     throw Error(t.id + " held: " + message);
