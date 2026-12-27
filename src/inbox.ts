@@ -2,6 +2,11 @@ import { decision, type Context, type DecisionView } from "./decision.ts";
 import type { Queue } from "./state.ts";
 import type { Task } from "./policy.ts";
 import { workDetails, workLabel } from "./work-label.ts";
+import { initiativeLink } from "./delivery.ts";
+import { pilotProject } from "./pilot-scope.ts";
+import { projectNames } from "./registry.ts";
+import { targetKey } from "./main-health.ts";
+import { targetFor } from "./watch-main.ts";
 import { DatabaseSync } from "node:sqlite";
 import { setImmediate } from "node:timers/promises";
 
@@ -33,6 +38,45 @@ const date = (ms: unknown) =>
   typeof ms === "number" && ms > 0 && Number.isFinite(new Date(ms).getTime())
     ? ms
     : null;
+
+const pendingStates = new Set([
+  "operator",
+  "private",
+  "awaiting issue",
+  "filing",
+]);
+const mainKeys = new Map(
+  projectNames.map((project) => ["main-" + project, project]),
+);
+const observationInterval = 300000;
+
+// health() initializes storage. Read only recorded observations for the
+// registered target, including an open incident after its notice was seen.
+function mainIncidents(q: Queue) {
+  const open = new Map<string, boolean>();
+  if (
+    !q.db
+      .prepare(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='target_health'",
+      )
+      .get()
+  )
+    return open;
+  const targets = new Map<string, string>();
+  for (const [key, project] of mainKeys) {
+    const target = targetFor(project);
+    if (target) targets.set(targetKey(target), key);
+  }
+  for (const r of q.db
+    .prepare(
+      "SELECT target,json_array_length(value,'$.open') n FROM target_health",
+    )
+    .all()) {
+    const key = targets.get(String(r.target));
+    if (key && typeof r.n === "number") open.set(key, r.n > 0);
+  }
+  return open;
+}
 
 // Attach symptoms only through recorded identities. Never merge two assignments
 // on the same issue, or interpret a notice, title or review body as intent.
@@ -75,12 +119,41 @@ function sources(q: Queue) {
       text: `Revision · ${job} · PR #${v.pr} · ${v.head}`,
     });
   }
+  // After an interrupted replay the owning delivery can point to either
+  // endpoint. Follow recorded edges in both directions from known owners.
+  const related = new Map<string, string[]>();
   const successor = new Map<string, string>();
+  for (const row of q.db
+    .prepare("SELECT job,previous,mode FROM integrations")
+    .all()) {
+    const job = String(row.job),
+      prior = String(row.previous);
+    if (!jobs.has(job) || jobs.get(job)?.project !== jobs.get(prior)?.project)
+      continue;
+    for (const [from, to] of [
+      [job, prior],
+      [prior, job],
+    ] as const) {
+      if (!related.has(from)) related.set(from, []);
+      related.get(from)!.push(to);
+    }
+    if (row.mode === "diagnostic") successor.set(job, prior);
+    else successor.set(prior, job);
+  }
+  // Map iteration visits newly attached attempts too. Never overwrite an
+  // existing delivery or revision binding, even if the records form a cycle.
+  for (const [id, root] of roots) {
+    for (const neighbor of related.get(id) ?? []) {
+      if (
+        !roots.has(neighbor) &&
+        groups.get(root)?.project === jobs.get(neighbor)?.project
+      )
+        roots.set(neighbor, root);
+    }
+  }
   for (const r of q.db
     .prepare(
-      `SELECT previous,job FROM integrations WHERE mode IS NOT 'diagnostic'
-    UNION SELECT job,previous FROM integrations WHERE mode='diagnostic'
-    UNION SELECT substr(name,12),value FROM controls WHERE name GLOB 'superseded:*'`,
+      "SELECT substr(name,12) previous,value job FROM controls WHERE name GLOB 'superseded:*'",
     )
     .all())
     successor.set(String(r.previous), String(r.job));
@@ -120,10 +193,13 @@ function sources(q: Queue) {
     }
     return roots.get(key) ?? key;
   }
+  const assignments = new Set(groups.keys());
   for (const j of rows) {
     const root = resolve(j.id);
+    if (j.kind === "build") assignments.add(root);
     if (
       j.kind === "build" ||
+      j.status === "held" ||
       groups.has(root) ||
       jobs.get(root)?.kind === "build"
     ) {
@@ -136,7 +212,7 @@ function sources(q: Queue) {
   }
   const proposals = new Map<
     string,
-    { state: string; title: string; at: number | null }
+    { state: string; title: string; at: number | null; project: string }
   >();
   for (const r of q.db
     .prepare(
@@ -150,9 +226,9 @@ function sources(q: Queue) {
       state: String(r.state),
       title: String(r.title ?? id),
       at: date(r.created),
+      project: String(r.project),
     });
-    if (["operator", "private", "awaiting issue"].includes(String(r.state)))
-      group(id, String(r.project));
+    if (pendingStates.has(String(r.state))) group(id, String(r.project));
   }
   for (const n of q.db
     .prepare(
@@ -161,7 +237,13 @@ function sources(q: Queue) {
     )
     .iterate()) {
     const id = n.job ? resolve(String(n.job)) : "notice-" + n.id;
-    const g = group(id);
+    const g = group(
+      id,
+      jobs.get(id)?.project ??
+        proposals.get(id)?.project ??
+        mainKeys.get(id) ??
+        (id === pilotProject && projectNames.includes(id) ? id : undefined),
+    );
     if (n.pending) g.unread++;
     g.history.push({
       at: date(n.time),
@@ -189,7 +271,7 @@ function sources(q: Queue) {
       text: `Reverify receipt ${receipt.id} · ${receipt.state} · ${receipt.next} · commit ${receipt.commit} · release ${receipt.release}`,
     });
   }
-  return { groups, jobs, proposals };
+  return { groups, jobs, proposals, assignments, incidents: mainIncidents(q) };
 }
 
 function category(v: DecisionView): Category {
@@ -202,9 +284,11 @@ function category(v: DecisionView): Category {
   return "Investigate";
 }
 
-function assignment(v: DecisionView, t: Task, g: Group, now: number) {
+function assignment(q: Queue, v: DecisionView, t: Task, g: Group, now: number) {
   const { target, candidate, pull, repairs } = v;
   const details = workDetails(t);
+  // The initiative issue is bound to the root, even across attempts.
+  const issue = target.issue ?? initiativeLink(q, target.root).issue;
   const checked = date(pull?.checked);
   // Held PRs become due for observation after five minutes (handoffs.ts).
   // This says nothing about branch movement, CI results or a reserved job.
@@ -216,7 +300,7 @@ function assignment(v: DecisionView, t: Task, g: Group, now: number) {
     !v.retired &&
     !v.context.paused &&
     !v.restrictions.includes("project-pause")
-      ? checked + 300000
+      ? checked + observationInterval
       : null;
   const questions = v.history.filter(
     (h) =>
@@ -283,7 +367,7 @@ function assignment(v: DecisionView, t: Task, g: Group, now: number) {
     category: g.reconciling ? "Investigate" : category(v),
     title: workLabel(t),
     source: details.kind,
-    issue: target.issue,
+    issue: issue && Number.isSafeInteger(issue) && issue > 0 ? issue : null,
     pr: target.pr,
     base: candidate.base,
     head: candidate.head,
@@ -301,10 +385,65 @@ function assignment(v: DecisionView, t: Task, g: Group, now: number) {
   };
 }
 
+// Acknowledgement is relevant only to unmatched notices. A recorded hold,
+// open incident or pending write has its own resolution condition.
+function sourceStatus(id: string, g: Group, data: ReturnType<typeof sources>) {
+  const job = data.jobs.get(id),
+    proposal = data.proposals.get(id);
+  const incident = !job && !proposal ? data.incidents.get(id) : undefined;
+  let category: Category = "Investigate",
+    owner = "unknown",
+    action = "Inspect the source. Current assignment unconfirmed.";
+  if (proposal?.state === "filing") {
+    owner = "supervisor";
+    action = "Reconcile the pending issue creation before any retry.";
+  } else if (proposal && pendingStates.has(proposal.state)) {
+    action = "Inspect the recorded proposal.";
+    if (proposal.state === "operator") {
+      category = "Needs my decision";
+      owner = "operator";
+    }
+  } else if (job?.status === "held") {
+    action = "Inspect the held job and its recorded reason.";
+  } else if (incident) {
+    action = "Inspect the open target failure in main-health.";
+  } else if (
+    !data.assignments.has(id) &&
+    (job || proposal || incident === false || !g.unread)
+  ) {
+    category = "History";
+    action = "Inspect history only.";
+  }
+  return {
+    category,
+    title: proposal?.title ?? id,
+    source: proposal
+      ? "Proposal"
+      : job
+        ? "Job"
+        : mainKeys.has(id)
+          ? "Target health"
+          : id === pilotProject
+            ? "Dashboard pilot"
+            : "Unlinked evidence",
+    issue: null,
+    pr: null,
+    stage:
+      proposal?.state ??
+      job?.status ??
+      (incident ? "Open incident" : "Unknown"),
+    schedule: "Schedule unknown",
+    next: { owner, action },
+    observation: "",
+    evidence: [],
+    since: proposal?.at ?? null,
+  };
+}
+
 // Use a separate read-only snapshot for file-backed queues. Yield between
 // decisions without keeping a transaction on the supervisor's connection.
 // In-memory fixtures have no second connection and complete synchronously.
-export async function inbox(queue: Queue, context: Context, now = Date.now()) {
+async function snapshot(queue: Queue, context: Context, now: number) {
   const path = queue.db.location();
   const db = path ? new DatabaseSync(path, { readOnly: true }) : queue.db;
   const q: Queue = Object.create(queue, { db: { value: db } });
@@ -312,59 +451,43 @@ export async function inbox(queue: Queue, context: Context, now = Date.now()) {
     throw Error("Expected an independent inbox read");
   try {
     q.db.exec("BEGIN");
-    const { groups, jobs, proposals } = sources(q);
+    const data = sources(q);
     const task = q.db.prepare("SELECT task FROM jobs WHERE id=?");
     const impact = q.db.prepare(
       "SELECT downstream FROM issue_impact WHERE project=? AND issue=?",
     );
     const rows = [];
+    let expires = Infinity;
     let start = performance.now();
-    for (const [id, g] of groups) {
+    for (const [id, g] of data.groups) {
       if (path && performance.now() - start >= 12) {
         await setImmediate();
         start = performance.now();
       }
-      const v = decision(q, id, context, now);
-      const proposal = proposals.get(id);
-      const operator = proposal?.state === "operator";
-      const pending =
-        operator ||
-        proposal?.state === "private" ||
-        proposal?.state === "awaiting issue";
-      const investigate =
-        pending ||
-        (!proposal && (g.unread > 0 || jobs.get(id)?.kind === "build"));
+      const v = data.assignments.has(id)
+        ? decision(q, id, context, now)
+        : undefined;
+      // PR freshness, verified closure and recovery eligibility can change
+      // with time alone. Unknown recovery evidence must be reread.
+      const checked = date(v?.pull?.checked);
+      if (checked && checked > now) expires = Math.min(expires, checked);
+      if (checked && checked + observationInterval >= now)
+        expires = Math.min(expires, checked + observationInterval + 1);
+      if (v?.recovery) {
+        const { state, due, until } = v.recovery;
+        if (state === "unknown") expires = now;
+        for (const at of [due, until])
+          if (at && at > now) expires = Math.min(expires, at);
+      }
       const row = v
         ? assignment(
+            q,
             v,
             JSON.parse(String(task.get(v.target.attempt)!.task)),
             g,
             now,
           )
-        : {
-            category: operator
-              ? "Needs my decision"
-              : investigate
-                ? "Investigate"
-                : "History",
-            title: proposal?.title ?? id,
-            source: proposal ? "Proposal" : "Unlinked evidence",
-            issue: null,
-            pr: null,
-            stage: proposal?.state ?? jobs.get(id)?.status ?? "Unknown",
-            schedule: "Schedule unknown",
-            next: {
-              owner: operator ? "operator" : "unknown",
-              action: pending
-                ? "Inspect the recorded proposal."
-                : investigate
-                  ? "Inspect the source. Current assignment unconfirmed."
-                  : "Inspect history only.",
-            },
-            observation: "",
-            evidence: [],
-            since: proposal?.at ?? null,
-          };
+        : sourceStatus(id, g, data);
       g.history.sort((a, b) => (b.at ?? 0) - (a.at ?? 0));
       rows.push({
         id,
@@ -372,7 +495,7 @@ export async function inbox(queue: Queue, context: Context, now = Date.now()) {
         ...row,
         since:
           row.since ??
-          date(jobs.get(id)?.updated) ??
+          date(data.jobs.get(id)?.updated) ??
           g.history.at(-1)?.at ??
           null,
         impact: row.issue
@@ -380,9 +503,34 @@ export async function inbox(queue: Queue, context: Context, now = Date.now()) {
           : null,
       });
     }
-    return rows;
+    return { rows, expires };
   } finally {
     if (path) db.close();
     else db.exec("ROLLBACK");
   }
+}
+
+export async function inbox(q: Queue, context: Context, now = Date.now()) {
+  return (await snapshot(q, context, now)).rows;
+}
+
+// One private snapshot per dashboard. Compare data_version on the same
+// connection for other writers and total_changes for this supervisor.
+// Capture before reading so a concurrent commit invalidates the next poll.
+export function inboxReader(q: Queue) {
+  const version = q.db.prepare(
+    "SELECT data_version,schema_version,total_changes() AS writes FROM pragma_data_version,pragma_schema_version",
+  );
+  let previous:
+    | (Awaited<ReturnType<typeof snapshot>> & { key: string; at: number })
+    | undefined;
+  return async (context: Context, now = Date.now()) => {
+    if (q.db.isTransaction) throw Error("Expected an independent inbox read");
+    const key = JSON.stringify([version.get(), context]);
+    if (previous?.key === key && now >= previous.at && now < previous.expires)
+      return previous.rows;
+    const result = await snapshot(q, context, now);
+    previous = { ...result, key, at: now };
+    return result.rows;
+  };
 }

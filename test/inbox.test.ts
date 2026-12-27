@@ -1,11 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { DatabaseSync } from "node:sqlite";
 import { scenario } from "./scenario.ts";
 import { dashboard } from "../src/dashboard.ts";
-import { inbox } from "../src/inbox.ts";
+import { inbox, inboxReader } from "../src/inbox.ts";
 import { decision } from "../src/decision.ts";
 import { decisionRecorder } from "../src/decision-recorder.ts";
+import { interruptedExport } from "../src/inflight.ts";
+import { observe } from "../src/main-health.ts";
+import { targetFor } from "../src/watch-main.ts";
 import type { Task } from "../src/policy.ts";
 
 const context = { release: "fixture", paused: false, delivery: true };
@@ -19,6 +23,172 @@ const build: Task = {
   objective: "Retain the diagnostic",
   paths: [],
 };
+
+test("filing stays with its project until reconciliation, independently of notice state", async (t) => {
+  const s = scenario(t);
+  s.q.db
+    .prepare("INSERT INTO proposals VALUES(?,?,?,?,?,?)")
+    .run(
+      "finding-lost",
+      build.project,
+      build.base,
+      JSON.stringify({ item: { title: "Possible lost reply" } }),
+      "filing",
+      s.now,
+    );
+  s.q.notice("finding-lost", "Uncertain issue creation");
+  const read = async () => (await inbox(s.q, context, s.now))[0]!;
+  assert.equal((await read()).category, "Investigate");
+  s.q.db.exec("UPDATE notices SET seen=1");
+  s.restart();
+  const pending = await read();
+  assert.equal(pending.project, build.project);
+  assert.equal(pending.category, "Investigate");
+  assert.match(pending.next.action, /reconcil/i);
+  s.q.db.exec("UPDATE proposals SET state='filed'");
+  assert.equal((await read()).category, "History");
+  assert.equal((await read()).project, build.project);
+});
+
+test("standalone held jobs survive acknowledgement and include silent policy holds", async (t) => {
+  const { q, now } = scenario(t);
+  for (const id of ["audit", "policy"])
+    q.add({
+      id,
+      project: build.project,
+      kind: "audit",
+      base: build.base,
+      priority: 1,
+      paths: [],
+      planning: true,
+      objective: "Check coverage",
+    });
+  q.db.exec("UPDATE jobs SET status='held',reason='Policy hold'");
+  q.notice("audit", "Audit interrupted");
+  const read = async () =>
+    (await inbox(q, context, now))
+      .filter((r) => r.category === "Investigate")
+      .map((r) => r.id)
+      .sort();
+  assert.deepEqual(await read(), ["audit", "policy"]);
+  q.db.exec("UPDATE notices SET seen=1");
+  assert.deepEqual(await read(), ["audit", "policy"]);
+  q.db.exec("UPDATE jobs SET status='complete'");
+  assert.deepEqual(await read(), []);
+});
+
+test("abandoned replays and their notices follow the restored delivery through restart", async (t) => {
+  const s = scenario(t);
+  const { q } = s;
+  for (const id of ["sealed", "abandoned", "second"]) q.add({ ...build, id });
+  q.db
+    .exec(`UPDATE jobs SET status='held',reason='Interrupted. Inspect checkout before requeue.';
+   INSERT INTO deliveries(root,project,job,stage,branch,updated) VALUES('sealed','cantori-attendance','abandoned','repairing','fixture',1000);
+   INSERT INTO controls VALUES('intent:sealed','fixture');
+   INSERT INTO integrations VALUES('abandoned','sealed','first','replay'),('second','sealed','other','replay')`);
+  q.notice("abandoned", "Interrupted during replay");
+  interruptedExport(q, () => assert.fail("no export"));
+  s.restart();
+  const rows = await inbox(s.q, context, s.now);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0]!.id, "sealed");
+  assert.equal(rows[0]!.stage, "refresh");
+  assert.equal(rows[0]!.unread, 1);
+  assert.match(JSON.stringify(rows[0]!.history), /Interrupted during replay/);
+});
+
+test("exact host notice keys retain registered projects, including target recovery", async (t) => {
+  const { q, now } = scenario(t);
+  const target = targetFor("tactus")!;
+  const record = (status: string, id: number) =>
+    observe(
+      q,
+      target,
+      build.base,
+      [
+        {
+          id,
+          attempt: 1,
+          event: "push",
+          sha: build.base,
+          workflow: target.workflow,
+          jobs: Object.fromEntries(target.jobs.map((job) => [job, status])),
+        },
+      ],
+      now + id,
+    );
+  record("failure", 1);
+  for (const key of [
+    "main-tactus",
+    "main-tactus-other",
+    "conductor",
+    "conductor-extra",
+    "tactus",
+  ])
+    q.notice(key, "Inspect main-tactus");
+  const read = async () =>
+    new Map((await inbox(q, context, now)).map((r) => [r.id, r]));
+  const rows = await read();
+  assert.equal(rows.get("main-tactus")?.project, "tactus");
+  assert.equal(rows.get("conductor")?.project, "conductor");
+  for (const key of ["main-tactus-other", "conductor-extra", "tactus"])
+    assert.equal(rows.get(key)?.project, "Unassigned");
+  q.db.exec("UPDATE notices SET seen=1");
+  assert.equal((await read()).get("main-tactus")?.category, "Investigate");
+  record("success", 2);
+  assert.equal((await read()).get("main-tactus")?.category, "History");
+});
+
+test("an initiative's recorded issue supplies the display link and impact only", async (t) => {
+  const { q, now } = scenario(t);
+  q.add({
+    ...build,
+    work: "initiative",
+    idea: { title: "Example", body: "Fixture", goal: "Objective" },
+  });
+  q.db.exec(
+    "INSERT INTO controls VALUES('idea:proposal','123'); INSERT INTO issue_impact VALUES('cantori-attendance',123,9)",
+  );
+  const row = (await inbox(q, context, now))[0]!;
+  assert.equal(row.issue, 123);
+  assert.equal(row.impact, 9);
+  assert.equal(decision(q, build.id, context, now)?.target.issue, null);
+});
+
+test("repeat polls reuse only unchanged evidence and expire when observation becomes overdue", async (t) => {
+  const { q, now } = scenario(t);
+  q.add(build);
+  q.db
+    .prepare(
+      "INSERT INTO deliveries(root,project,job,stage,branch,pr,head,updated) VALUES(?,?,?,'held','fixture',46,?,?)",
+    )
+    .run(build.id, build.project, build.id, "b".repeat(40), now);
+  q.db
+    .prepare("INSERT INTO pull_status VALUES(?,?,'draft',?)")
+    .run(build.id, now, now);
+  const read = inboxReader(q);
+  const initial = await read(context, now);
+  assert.equal(await read(context, now + 300000), initial);
+  const overdue = await read(context, now + 300001);
+  assert.match(overdue[0]!.observation, /overdue/);
+  const paused = await read({ ...context, paused: true }, now + 300001);
+  assert.doesNotMatch(paused[0]!.observation, /overdue/);
+  assert.match(JSON.stringify(paused[0]!.evidence), /paused/);
+  await read(context, now + 300001);
+  q.notice(build.id, "New observation");
+  assert.equal((await read(context, now + 300002))[0]!.unread, 1);
+  const other = new DatabaseSync(q.db.location()!);
+  try {
+    other.exec(
+      "UPDATE notices SET seen=1; UPDATE deliveries SET stage='closed'",
+    );
+  } finally {
+    other.close();
+  }
+  const retired = await read(context, now + 300003);
+  assert.equal(retired[0]!.category, "History");
+  assert.equal(retired[0]!.unread, 0);
+});
 
 test("one question, independent failure and denial, then answer and verified closure", async (t) => {
   const s = scenario(t);

@@ -11,7 +11,7 @@ import {
 import { selectedRelease } from "./upgrade.ts";
 import { readHandoffs } from "./operator-queue.ts";
 import { decisionResponse } from "./decision-api.ts";
-import { inbox } from "./inbox.ts";
+import { inboxReader } from "./inbox.ts";
 import type { Context } from "./decision.ts";
 import {
   Refused,
@@ -415,6 +415,7 @@ export function dashboard(
       context,
     });
   const activity = activityReader(q, join(data, "runs"));
+  const readInbox = inboxReader(q);
   const nonce = randomBytes(24).toString("hex");
   const server = createServer(async (req, res) => {
     const address = "127.0.0.1:" + (port || req.socket.localPort);
@@ -606,8 +607,7 @@ export function dashboard(
         const release = simulated?.release ?? selected();
         if (!release) throw Error("Supervisor release unavailable");
         const now = Date.now();
-        const rows = await inbox(
-          q,
+        const rows = await readInbox(
           simulated ?? {
             release,
             paused: existsSync(stopFile),
