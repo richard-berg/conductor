@@ -1,5 +1,16 @@
 import { createInterface } from "node:readline/promises";
 
+export function decisionLink(target: string) {
+  const match =
+    /^https:\/\/github\.com\/([a-z0-9-]{1,39})\/([a-z][a-z0-9-]{0,35})\/(issues|pull)\/([1-9]\d{0,8})\/?$/.exec(
+      target,
+    );
+  if (!match) return;
+  const [, owner, project, kind, number] = match;
+  const selector = [project, kind, number].join("/");
+  return { kind, selector, path: owner + "/" + selector };
+}
+
 async function choose(prompt: string) {
   if (!process.stdin.isTTY) throw Error("Use an interactive terminal.");
   const cli = createInterface({ input: process.stdin, output: process.stdout });
@@ -18,13 +29,10 @@ export async function decisionCli(args: string[], confirm = choose) {
     receipt = args[1] === "--receipt";
   const rest = args.slice(reverify || receipt ? 2 : 1);
   const [flag, port = "43127"] = rest;
-  const link =
-    /^https:\/\/github\.com\/richard-berg\/([a-z][a-z0-9-]{0,35}\/(?:issues|pull)\/[1-9]\d{0,8})\/?$/.exec(
-      target,
-    );
+  const link = decisionLink(target);
   if (
     (!link && !/^[-a-z0-9]{1,80}$/.test(target)) ||
-    (reverify && !link?.[1]?.includes("/issues/")) ||
+    (reverify && link?.kind !== "issues") ||
     (receipt && !/^[a-f0-9-]{36}$|^[a-f0-9]{64}$/.test(target)) ||
     !(rest.length === 0 || (rest.length === 2 && flag === "--port")) ||
     !/^[1-9]\d{0,4}$/.test(port) ||
@@ -48,7 +56,7 @@ export async function decisionCli(args: string[], confirm = choose) {
     if (!token) throw Error();
     const headers = { origin, "x-control": token };
     const path = receipt ? "requests/" : reverify ? "reverify/" : "decisions/";
-    const url = origin + "/api/v1/" + path + (link?.[1] ?? target);
+    const url = origin + "/api/v1/" + path + (link?.path ?? target);
     let response = await fetch(url, { ...options, headers });
     if (![200, 404, 409].includes(response.status)) throw Error();
     let view = await response.json();
@@ -57,7 +65,7 @@ export async function decisionCli(args: string[], confirm = choose) {
     if (reverify && response.ok && !view.state) {
       if (
         view.action !== "reverify" ||
-        view.selector !== link?.[1] ||
+        view.selector !== link?.selector ||
         !view.selection
       )
         throw Error();

@@ -3,16 +3,8 @@ import { health, observe, type Run, type Target } from "./main-health.ts";
 import { projectNames, spec } from "./registry.ts";
 import type { Queue } from "./state.ts";
 import { run } from "./host.ts";
-
-// Pin the Actions workflow and repository independently of PR check contexts.
-export const identities: Record<string, [number, number]> = {
-  "beancount-household": [1510616676, 467316706],
-  "cantori-attendance": [699453300, 466621676],
-  conductor: [1511736007, 469590479],
-  "honest-onions": [1414638260, 433243141],
-  "monday-to-azure": [681437098, 466621631],
-  tactus: [1413816771, 381683338],
-};
+import { identities } from "./repository-identity.ts";
+export { identities };
 type Source = Target & { repositoryId: number };
 export function targetFor(project: string): Source | undefined {
   const entry = spec(project),

@@ -51,12 +51,12 @@ export function head(project: Project) {
   return run("git", [
     "ls-remote",
     "--exit-code",
-    "https://github.com/richard-berg/" + project + ".git",
+    "https://github.com/" + spec(project).repository + ".git",
     "refs/heads/" + spec(project).branch,
   ]).split(/\s/)[0];
 }
 function github(project: Project, args: string[]) {
-  return JSON.parse(run("gh", [...args, "--repo", "richard-berg/" + project]));
+  return JSON.parse(run("gh", [...args, "--repo", spec(project).repository]));
 }
 // The scheduled task must never execute scripts from a product checkout.
 const boardQuery = `query($number:Int!, $endCursor:String) {
@@ -107,7 +107,7 @@ export function observedRows(project: Project, items: BoardItem[]) {
     if (
       isArchived ||
       c?.state !== "OPEN" ||
-      c.repository.nameWithOwner !== "richard-berg/" + project ||
+      c.repository.nameWithOwner !== spec(project).repository ||
       c.blockedBy.nodes.length !== c.blockedBy.totalCount
     )
       continue;
@@ -123,7 +123,7 @@ export function observedRows(project: Project, items: BoardItem[]) {
       if (
         isArchived ||
         content?.state !== "OPEN" ||
-        content.repository.nameWithOwner !== "richard-berg/" + project
+        content.repository.nameWithOwner !== spec(project).repository
       )
         return [];
       const { nodes, totalCount } = content.blockedBy;
@@ -190,9 +190,11 @@ export function boardOverview(project: Project, board: number) {
         "--paginate",
         "--slurp",
         "-F",
+        "owner=" + spec(project).repository.split("/")[0],
+        "-f",
         "repo=" + project,
         "-f",
-        'query=query($repo:String!, $endCursor:String){repository(owner:"richard-berg",name:$repo){issues(first:50,after:$endCursor,states:OPEN){pageInfo{hasNextPage endCursor} nodes{number title state repository{nameWithOwner} labels(first:100){nodes{name}} blockedBy(first:50){totalCount nodes{number title state repository{nameWithOwner}}}}}}}',
+        "query=query($owner:String!,$repo:String!, $endCursor:String){repository(owner:$owner,name:$repo){issues(first:50,after:$endCursor,states:OPEN){pageInfo{hasNextPage endCursor} nodes{number title state repository{nameWithOwner} labels(first:100){nodes{name}} blockedBy(first:50){totalCount nodes{number title state repository{nameWithOwner}}}}}}}",
       ]),
     );
     return observedRows(
@@ -378,7 +380,7 @@ export function archiveInterrupted(t: Task, base = data) {
 
 export function ensureMirror(project: Project) {
   const dir = repo(project);
-  const url = "https://github.com/richard-berg/" + project + ".git";
+  const url = "https://github.com/" + spec(project).repository + ".git";
   mkdirSync(join(data, "repos"), { recursive: true });
   if (!existsSync(dir))
     run("git", [

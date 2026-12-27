@@ -179,6 +179,7 @@ export function openHeld(
   gate(t, f);
   if (trustedTip(t.project) !== t.base) throw Error("Main advanced");
   const dest = { ...target(q, t, f), copy };
+  api.prepareWrite?.();
   q.tx(() => {
     save(q, "publication:" + f.root, JSON.stringify(copy));
     q.db

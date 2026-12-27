@@ -58,7 +58,7 @@ type Pull = {
 };
 
 const query =
-  'query($repo:String!, $n:Int!){repository(owner:"richard-berg",name:$repo){issue(number:$n){number title body state author{login __typename} blockedBy(first:50){totalCount nodes{state}} editor{login} lastEditedAt labels(first:30){totalCount nodes{name}} assignees{totalCount} closedByPullRequestsReferences(first:1){totalCount nodes{number}}}}}';
+  "query($owner:String!,$repo:String!, $n:Int!){repository(owner:$owner,name:$repo){issue(number:$n){number title body state author{login __typename} blockedBy(first:50){totalCount nodes{state}} editor{login} lastEditedAt labels(first:30){totalCount nodes{name}} assignees{totalCount} closedByPullRequestsReferences(first:1){totalCount nodes{number}}}}}";
 export function detail(project: Project, n: number): Issue {
   return JSON.parse(
     run("gh", [
@@ -66,6 +66,8 @@ export function detail(project: Project, n: number): Issue {
       "graphql",
       "-f",
       "query=" + query,
+      "-f",
+      "owner=" + spec(project).repository.split("/")[0],
       "-f",
       "repo=" + project,
       "-F",
@@ -79,7 +81,7 @@ export function openPulls(project: Project): Pull[] {
   const pages = run("gh", [
     "api",
     "--paginate",
-    "repos/" + owner + "/" + project + "/pulls?state=open&per_page=100",
+    "repos/" + spec(project).repository + "/pulls?state=open&per_page=100",
     "--jq",
     '[.[] | {number,title,headRefName:.head.ref,body:(.body // "")}] | @json',
   ]);
@@ -94,9 +96,7 @@ export function trustedTip(project: Project): string {
     run("gh", [
       "api",
       "repos/" +
-        owner +
-        "/" +
-        project +
+        spec(project).repository +
         "/commits/" +
         encodeURIComponent(spec(project).branch),
       "--jq",
@@ -307,7 +307,7 @@ export function treeAt(project: Project, base: string) {
       "fetch",
       "--no-write-fetch-head",
       "--depth=1",
-      "https://github.com/" + owner + "/" + project + ".git",
+      "https://github.com/" + spec(project).repository + ".git",
       "refs/heads/" + spec(project).branch,
     );
     if (trustedTip(project) !== base) throw Error("Main advanced during fetch");
@@ -662,9 +662,11 @@ export function heldIssues(
         "api",
         "graphql",
         "-f",
+        "owner=" + spec(project).repository.split("/")[0],
+        "-f",
         "repo=" + project,
         "-f",
-        'query=query($repo:String!){repository(owner:"richard-berg",name:$repo){' +
+        "query=query($owner:String!,$repo:String!){repository(owner:$owner,name:$repo){" +
           fields +
           "}}",
       ]),

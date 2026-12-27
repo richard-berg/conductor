@@ -1,4 +1,9 @@
-import { isolatedEngine, autonomy, observer } from "./registry.ts";
+import {
+  isolatedEngine,
+  autonomy,
+  observer,
+  projects as registrations,
+} from "./registry.ts";
 import { checkPilot, isConductorReport, pilotProject } from "./pilot-scope.ts";
 import { discoveryAllowed, maintenanceBlock } from "./scope.ts";
 import { rankQueue } from "./ranking.ts";
@@ -21,12 +26,54 @@ import {
   type Lane,
   type Meter,
 } from "./policy.ts";
+const handoffPrefix =
+  "Green PR requires operator approval and merge https://github.com/";
+
+// Keep the view usable by read-only SQLite clients. Refresh its definition
+// only on upgrade or a change in registered ownership. Never edit events.
+function pendingView(db: DatabaseSync) {
+  const quote = db.prepare("SELECT quote(?) AS literal");
+  const aliases = Object.entries(registrations)
+    .filter(([key, p]) => p.repository !== "richard-berg/" + key)
+    .map(
+      ([key, p]) =>
+        "WHEN " +
+        quote.get(key)!.literal +
+        " THEN " +
+        quote.get(p.repository)!.literal,
+    );
+  const personal = "'richard-berg/'||d.project";
+  const active = aliases.length
+    ? "(CASE d.project " + aliases.join(" ") + " ELSE " + personal + " END)"
+    : personal;
+  const url = (repo: string) =>
+    "'" + handoffPrefix + "'||" + repo + "||'/pull/'||d.pr";
+  return `CREATE VIEW pending_notices AS
+    SELECT n.id,n.job,CASE WHEN d.job IS NULL THEN n.detail ELSE ${url(active)} END AS detail,
+           n.time,n.seen,n.notified
+    FROM notices n LEFT JOIN deliveries d ON d.job=n.job
+      AND n.detail IN (${url(personal)},${url(active)})
+    WHERE n.seen=0 AND (d.job IS NULL OR d.stage NOT IN ('merged','closed'))`;
+}
+
 export class Queue {
   db: DatabaseSync;
   readonly impactScheduling: boolean;
   constructor(path: string, impactScheduling = false) {
     this.impactScheduling = impactScheduling;
     this.db = new DatabaseSync(path);
+    // Existing events retain their original links after a transfer. Only
+    // recognize the personal URL and the currently registered destination.
+    this.db.function("manual_handoff", (detail, project, pr) => {
+      if (typeof project !== "string" || typeof pr !== "number") return 0;
+      const current = registrations[project]?.repository;
+      const prefix = handoffPrefix;
+      return Number(
+        detail === prefix + "richard-berg/" + project + "/pull/" + pr ||
+          (current !== undefined &&
+            detail === prefix + current + "/pull/" + pr),
+      );
+    });
     this.db.exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;
  CREATE TABLE IF NOT EXISTS meter_status(lane TEXT PRIMARY KEY, verified INTEGER, checked INTEGER NOT NULL, problem TEXT);
  CREATE TABLE IF NOT EXISTS pull_status(job TEXT PRIMARY KEY, checked INTEGER NOT NULL, state TEXT NOT NULL, verified INTEGER);
@@ -57,9 +104,18 @@ export class Queue {
  CREATE TABLE IF NOT EXISTS deliveries(root TEXT PRIMARY KEY,project TEXT NOT NULL,job TEXT UNIQUE NOT NULL,stage TEXT NOT NULL,attempt INTEGER DEFAULT 0,branch TEXT UNIQUE NOT NULL,pr INTEGER,head TEXT,tree TEXT,digest TEXT,feedback TEXT,updated INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS notices(id INTEGER PRIMARY KEY,job TEXT,detail TEXT,time INTEGER,seen INTEGER DEFAULT 0,notified INTEGER DEFAULT 0);
  CREATE TABLE IF NOT EXISTS events(time INTEGER,job TEXT,detail TEXT);
- CREATE VIEW IF NOT EXISTS pending_notices AS SELECT n.* FROM notices n WHERE n.seen=0 AND NOT EXISTS(
-   SELECT 1 FROM deliveries d WHERE d.job=n.job AND d.stage IN ('merged','closed')
-   AND n.detail='Green PR requires operator approval and merge https://github.com/richard-berg/'||d.project||'/pull/'||d.pr);`);
+`);
+    const sql = pendingView(this.db);
+    if (
+      this.db
+        .prepare(
+          "SELECT sql FROM sqlite_schema WHERE type='view' AND name='pending_notices'",
+        )
+        .get()?.sql !== sql
+    )
+      this.tx(() =>
+        this.db.exec("DROP VIEW IF EXISTS pending_notices; " + sql),
+      );
   }
   record(job: string, phase: string) {
     this.db

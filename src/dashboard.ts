@@ -519,9 +519,26 @@ export function dashboard(
         );
         return;
       }
+      // The installed release owns the mapping. A CLI running from a different
+      // checkout must not silently drop a stale owner, including on POST.
+      let path = req.url ?? "";
+      const qualified =
+        /^\/api\/v1\/(decisions|reverify)\/([a-z0-9-]{1,39})\/([a-z][a-z0-9-]{0,35})\/(issues|pull)\/([1-9]\d{0,8})$/.exec(
+          path,
+        );
+      if (qualified) {
+        const [, action, owner, project, kind, number] = qualified;
+        if (
+          !project ||
+          !projectNames.includes(project) ||
+          spec(project).repository !== owner + "/" + project
+        )
+          return reject();
+        path = "/api/v1/" + action + "/" + project + "/" + kind + "/" + number;
+      }
       const reverify =
         /^\/api\/v1\/reverify\/([a-z][a-z0-9-]{0,35}\/issues\/[1-9]\d{0,8})$/.exec(
-          req.url ?? "",
+          path,
         );
       const request =
         /^\/api\/v1\/requests\/([a-f0-9]{64}|[a-f0-9-]{36})$/.exec(
@@ -578,12 +595,12 @@ export function dashboard(
         return;
       }
       const decisions = "/api/v1/decisions/";
-      if (req.url?.startsWith(decisions)) {
+      if (path.startsWith(decisions)) {
         if (req.method !== "GET" || req.headers["x-control"] !== nonce)
           return reject();
         const result = decisionResponse(
           q,
-          req.url.slice(decisions.length),
+          path.slice(decisions.length),
           context(),
         );
         res.writeHead(result.status, { "Content-Type": "application/json" });

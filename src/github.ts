@@ -1,7 +1,8 @@
 import { spec } from "./registry.ts";
+import { identities, accountFor } from "./repository-identity.ts";
 import { configuredRoute } from "./native-queue.ts";
 import { queueProblem } from "./queue-policy.ts";
-import { publisherApp } from "./identity.ts";
+import { publisherApp, publisherPin } from "./identity.ts";
 import { run } from "./host.ts";
 import type { Project as Product } from "./policy.ts";
 
@@ -67,6 +68,7 @@ export function checkBranchRules(
   const lock = restriction === undefined ? undefined : sets.get(restriction);
   const refs = lock?.conditions.ref_name;
   const app = publisherApp();
+  if (app) publisherPin(project, app);
   const actors = lock?.bypass_actors ?? [];
   const actor = actors.find((a) => a.actor_type === "RepositoryRole");
   const publisher = actors.find((a) => a.actor_type === "Integration");
@@ -173,12 +175,28 @@ export function githubReport(only?: Project) {
           "api",
           "--method",
           "GET",
-          "repos/richard-berg/" + project + "/" + path,
+          "repos/" + spec(project).repository + "/" + path,
         ]),
       );
     const branch = (name: string) =>
       get<Rule[]>("rules/branches/" + encodeURIComponent(name));
     try {
+      const repo = JSON.parse(
+        run("gh", ["api", "repos/" + spec(project).repository]),
+      );
+      const account = accountFor(project, spec(project).repository);
+      if (
+        !account ||
+        repo.full_name !== spec(project).repository ||
+        repo.id !== identities[project]?.[0] ||
+        repo.owner?.id !== account.id
+      )
+        return {
+          project,
+          queue,
+          queueProblem: "Unexpected repository identity",
+          failures: ["Check repository ID, owner and registration"],
+        };
       const main = branch(spec(project).branch);
       const work = branch("conductor/health-check");
       const renovate = branch("renovate/all-minor-patch");
@@ -190,7 +208,9 @@ export function githubReport(only?: Project) {
           "api",
           "graphql",
           "-f",
-          'query=query($repo:String!, $ref:String!){repository(owner:"richard-berg",name:$repo){ref(qualifiedName:$ref){branchProtectionRule{pattern requiresApprovingReviews requiredApprovingReviewCount requiresCodeOwnerReviews}}}}',
+          "query=query($owner:String!,$repo:String!, $ref:String!){repository(owner:$owner,name:$repo){ref(qualifiedName:$ref){branchProtectionRule{pattern requiresApprovingReviews requiredApprovingReviewCount requiresCodeOwnerReviews}}}}",
+          "-f",
+          "owner=" + spec(project).repository.split("/")[0],
           "-f",
           "repo=" + project,
           "-f",

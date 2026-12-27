@@ -1,5 +1,6 @@
 import { lstatSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import { accountFor } from "./repository-identity.ts";
 import { legacyProfile } from "../adapters/legacy.ts";
 
 export type Project = string;
@@ -41,7 +42,7 @@ export type Entry = {
   guidance: Guide[];
   automaticDelivery: boolean;
 };
-export const owner = "richard-berg";
+export { owner } from "./repository-identity.ts";
 export function validKey(s: string) {
   return (
     typeof s === "string" &&
@@ -84,7 +85,7 @@ export function validateConfig(name: string, raw: unknown): Entry {
     (!self && !validKey(name)) ||
     !p ||
     Object.keys(p).some((k) => !fields.includes(k)) ||
-    p.repository !== owner + "/" + name ||
+    !accountFor(name, p.repository) ||
     !validBranch(p.branch) ||
     typeof p.folder !== "string" ||
     !/^[a-zA-Z0-9_][\w.-]*$/.test(p.folder) ||

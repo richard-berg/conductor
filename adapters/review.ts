@@ -1,5 +1,5 @@
 import type { Check, Pull } from "../src/publisher.ts";
-import type { Project } from "../src/registry.ts";
+import { spec, type Project } from "../src/registry.ts";
 // Tactus uploads the PR image under "image". The scheduled rescan has a
 // different category and never runs on PRs. Only accept that exact warning.
 export function rescanWarning(p: Pull, runs: Check[]) {
@@ -21,7 +21,9 @@ export function rescanWarning(p: Pull, runs: Check[]) {
     out.annotations_count === 0 &&
     out.text === null &&
     out.summary ===
-      "**Warning**: Code scanning cannot determine the alerts introduced by this pull request, because 1 configuration present on `refs/heads/main` was not found:\n\n### Actions workflow (`image-rescan.yml`)\n\n* :question:&nbsp;&nbsp;`image-rescan`\n\n\n[View all branch alerts](/richard-berg/tactus/security/code-scanning?query=pr%3A" +
+      "**Warning**: Code scanning cannot determine the alerts introduced by this pull request, because 1 configuration present on `refs/heads/main` was not found:\n\n### Actions workflow (`image-rescan.yml`)\n\n* :question:&nbsp;&nbsp;`image-rescan`\n\n\n[View all branch alerts](/" +
+        spec("tactus").repository +
+        "/security/code-scanning?query=pr%3A" +
         p.number +
         "+tool%3Agrype+is%3Aopen)."
   );

@@ -3,7 +3,7 @@ export { rescanWarning } from "../adapters/review.ts";
 import { assertFixture, checkPythonChanges } from "../adapters/historical.ts";
 export { assertFixture, checkPythonChanges } from "../adapters/historical.ts";
 import { author, operator, publisherEnvironment } from "./identity.ts";
-import { branch, pythonProject } from "./registry.ts";
+import { branch, pythonProject, spec } from "./registry.ts";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { snapshots } from "./candidates.ts";
@@ -185,7 +185,7 @@ export function description(t: Target) {
   };
 }
 export function assertPull(t: Target, p: Pull, expectedAuthor?: string) {
-  const repo = "richard-berg/" + t.project;
+  const repo = spec(t.project).repository;
   const { title, body } = description(t);
   if (
     !t.head ||
@@ -286,14 +286,23 @@ export function guards(project: ProtectedProject, beforeMerge = false) {
   if (beforeMerge && report.manual)
     throw Error("Classic protection requires approval");
 }
-export type Endpoint = <T>(path: string, method?: string, body?: unknown) => T;
+export type Endpoint = {
+  <T>(path: string, method?: string, body?: unknown): T;
+  // Only the live GitHub transport needs to acquire credentials.
+  prepareWrite?: () => void;
+};
 export function github(
   project: Task["project"],
   active: () => boolean,
   issuesOnly = false,
 ): Endpoint {
   let writes: NodeJS.ProcessEnv | undefined;
-  return <T>(path: string, method = "GET", body?: unknown): T => {
+  const prepareWrite = () => {
+    if (!active()) throw Error("Delivery paused");
+    writes ??= publisherEnvironment(project, issuesOnly);
+    if (!active()) throw Error("Delivery paused");
+  };
+  const send = <T>(path: string, method = "GET", body?: unknown): T => {
     if (!active()) throw Error("Delivery paused");
     if (
       issuesOnly &&
@@ -301,13 +310,12 @@ export function github(
       (path !== "issues" || method !== "POST")
     )
       throw Error("Expected issue creation");
-    if (method !== "GET" && !writes)
-      writes = publisherEnvironment(project, issuesOnly);
+    if (method !== "GET") prepareWrite();
     if (!active()) throw Error("Delivery paused");
     const url =
       path === "graphql" || path === "user"
         ? path
-        : "repos/richard-berg/" + project + "/" + path;
+        : "repos/" + spec(project).repository + "/" + path;
     try {
       return JSON.parse(
         execFileSync(
@@ -339,6 +347,7 @@ export function github(
       );
     }
   };
+  return Object.assign(send, { prepareWrite });
 }
 export function inspect(t: Target, api: Endpoint, previousBase?: string) {
   const p = api<Pull>("pulls/" + t.pr);
@@ -477,7 +486,7 @@ export function publish(
     variables: {
       input: {
         branch: {
-          repositoryNameWithOwner: "richard-berg/" + t.project,
+          repositoryNameWithOwner: spec(t.project).repository,
           branchName: t.branch,
         },
         expectedHeadOid: t.head ?? t.base,

@@ -29,7 +29,7 @@ export function watch(q: Queue) {
             "HEAD",
           ]);
       if (!/^[a-f0-9]{40}$/.test(base)) throw Error("Missing base");
-      const endpoint = "repos/richard-berg/" + project;
+      const endpoint = "repos/" + spec(project).repository;
       const tip = JSON.parse(
         run("gh", [
           "api",

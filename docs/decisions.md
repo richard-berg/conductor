@@ -9,6 +9,10 @@ incompatible service errors leave state untouched.
 
 The route is `GET /api/v1/decisions/ROOT`. Link selectors use
 `PROJECT/issues/NUMBER` or `PROJECT/pull/NUMBER` instead of the root.
+The CLI includes the URL owner before the project in link selectors so the
+running dashboard can reject stale or mismatched owners. Direct dashboard
+clients can still use project keys. The same check applies to reverify
+previews and submissions.
 Send the dashboard's `x-control` header. Host and origin checks apply.
 A 404 means no matching assignment. A 409 lists roots for selection.
 Issue lookup uses explicit task issue or brief links. It does not infer
