@@ -9,6 +9,8 @@ import { workDetails, workLabel } from "./work-label.ts";
 import { initiativeLink } from "./delivery.ts";
 import { pilotProject } from "./pilot-scope.ts";
 import { projectNames, spec } from "./registry.ts";
+import { boardImpact, dependencyProblem, issueRestricted } from "./issues.ts";
+import { guidance } from "./operator-queue.ts";
 import {
   targetKey,
   type Evidence as PushEvidence,
@@ -621,6 +623,22 @@ function assignment(
         ? "Reverify requires an eligible saved commit after verification failure. A patch record alone cannot confirm eligibility."
         : "No complete candidate recorded. Reverify cannot use a report, file list or partial edits.",
     );
+  if (v.directed) {
+    const directed = v.directed;
+    evidence.unshift(
+      `Directed receipt ${directed.receipt} · start, one draft and CI · no readiness, merge or release`,
+      `Stop for my review · ${directed.stopForReview ? "yes" : "no"} · clean replay · ${directed.permissions.cleanReplay ? "yes" : "no"}`,
+    );
+    if (directed.operatorReviewRequired)
+      evidence.push("Operator re-review required on the corrected revision.");
+    if (directed.checks) {
+      for (const check of directed.checks.checks)
+        evidence.push(
+          `PR checks · ${check.name} · ${check.state} on ${directed.checks.head} · ${new Date(directed.checks.observed).toISOString()}`,
+        );
+    } else
+      evidence.push("No required check results recorded for this revision.");
+  }
   for (const f of v.findings)
     evidence.push(`Independent review · ${f.role} · ${f.decision} · ${f.job}`);
   if (v.recovery)
@@ -892,6 +910,118 @@ function sourceStatus(
   };
 }
 
+// The board can identify a blocker long before any assignment or notice
+// exists. Keep these sources independent of permission and receipt history.
+const dependencyWait = {
+  category: "Investigate" as const,
+  stage: "Waiting for dependencies",
+  next: {
+    owner: "supervisor",
+    action: "Recheck intake after the prerequisites close.",
+  },
+};
+function boardSources(q: Queue, now: number) {
+  const graph = boardImpact(q, now);
+  const sources = new Map<
+    string,
+    {
+      category: Category;
+      next: { owner: string; action: string };
+      stage: string;
+    }
+  >();
+  for (const [id, item] of graph.entries) {
+    if (item.closed || !graph.actionable.has(id)) continue;
+    const problem = dependencyProblem(id, item, graph.descendants);
+    const decision = item.decision;
+    if (!problem && !graph.children.has(id)) continue;
+    if (graph.stale.has(id)) {
+      sources.set(id, {
+        category: "Investigate",
+        stage: "Stale dependency evidence",
+        next: {
+          owner: "supervisor",
+          action:
+            "Check intake before relying on the last observed dependencies.",
+        },
+      });
+    } else if (problem) {
+      sources.set(id, {
+        category: "Investigate",
+        stage: problem,
+        next: {
+          owner: "operator",
+          action:
+            "Inspect the prerequisite links and resolve missing or circular dependencies.",
+        },
+      });
+    } else if (
+      item.reference ||
+      item.outside ||
+      decision === "Outside the Ready queue"
+    ) {
+      sources.set(id, {
+        category: item.reference ? "Investigate" : "Needs my decision",
+        stage: item.reference
+          ? "Prerequisite missing from intake"
+          : "Prerequisite outside Ready",
+        next: {
+          owner: "operator",
+          action:
+            "Check scope, ownership and approval before changing readiness.",
+        },
+      });
+    } else if (item.dependencies.some((ref) => !ref.closed)) {
+      sources.set(id, dependencyWait);
+    } else if (decision.startsWith("Prerequisite • ")) {
+      sources.set(id, {
+        category: "Engineering blocked",
+        stage: decision,
+        next: {
+          owner: "engineering",
+          action:
+            "Resolve the validation prerequisite and let intake recheck the issue.",
+        },
+      });
+    } else if (q.paused(item.project)) {
+      sources.set(id, {
+        category: "Investigate",
+        stage: "Project paused",
+        next: {
+          owner: "operator",
+          action: "Review the recorded project pause.",
+        },
+      });
+    } else if (
+      !/^(?:already tracked|Waiting|queued|eligible|\S+ (?:queued|running|verifying|review|waiting|held|ready|complete)$)/.test(
+        decision,
+      )
+    ) {
+      const { category, action } = guidance(
+        "ineligible",
+        decision,
+        false,
+        [],
+        [],
+      );
+      sources.set(id, {
+        category:
+          category === "Engineering"
+            ? "Engineering blocked"
+            : category === "Decision"
+              ? "Needs my decision"
+              : "Investigate",
+        stage: decision,
+        next: {
+          owner: category === "Engineering" ? "engineering" : "operator",
+          action,
+        },
+      });
+    }
+  }
+  return { graph, sources };
+}
+
 // Use a separate read-only snapshot for file-backed queues. Yield between
 // decisions without keeping a transaction on the supervisor's connection.
 // In-memory fixtures have no second connection and complete synchronously.
@@ -904,12 +1034,27 @@ async function snapshot(queue: Queue, context: Context, now: number) {
   try {
     q.db.exec("BEGIN");
     const data = sources(q);
+    const { graph, sources: blockers } = boardSources(q, now);
+    const impactEnabled = q.impactScheduling;
+    const represented = new Set<string>();
+    function details(id: string) {
+      const downstream = graph.descendants.get(id);
+      if (!downstream) return [];
+      return [
+        "Distinct downstream issues including indirect dependencies · " +
+          [...downstream].sort().join(", "),
+        "Shared descendants count once per source. Counts across sources overlap. Immediate counts cover only fresh Ready items losing their last known dependency. Other gates still apply.",
+      ];
+    }
     const task = q.db.prepare("SELECT task FROM jobs WHERE id=?");
     const impact = q.db.prepare(
       "SELECT downstream FROM issue_impact WHERE project=? AND issue=?",
     );
     const rows = [];
     let expires = Infinity;
+    for (const scan of graph.observed.values())
+      for (const at of [scan.at, scan.next + 240001])
+        if (at > now) expires = Math.min(expires, at);
     let start = performance.now();
     for (const [id, g] of data.groups) {
       if (path && performance.now() - start >= 12) {
@@ -923,19 +1068,19 @@ async function snapshot(queue: Queue, context: Context, now: number) {
       // scope audit appears in a delivery's decision only after validation
       // of its control, attempt, base and patch. Fold in its notices too.
       for (const job of v?.jobs ?? []) {
-        const key = String(job.id);
+        const auditId = String(job.id);
         if (
           job.kind !== "audit" ||
-          !key.startsWith("scope-") ||
-          data.jobs.get(key)?.parent ||
-          data.assignments.has(key)
+          !auditId.startsWith("scope-") ||
+          data.jobs.get(auditId)?.parent ||
+          data.assignments.has(auditId)
         )
           continue;
-        const audit = data.groups.get(key);
+        const audit = data.groups.get(auditId);
         if (!audit) continue;
         g.history = g.history.concat(audit.history);
         g.unread += audit.unread;
-        data.groups.delete(key);
+        data.groups.delete(auditId);
       }
       // PR freshness, verified closure and recovery eligibility can change
       // with time alone. Unknown recovery evidence must be reread.
@@ -949,16 +1094,46 @@ async function snapshot(queue: Queue, context: Context, now: number) {
         for (const at of [due, until])
           if (at && at > now) expires = Math.min(expires, at);
       }
-      const row = v
-        ? assignment(
-            q,
-            v,
-            JSON.parse(String(task.get(v.target.attempt)!.task)),
-            g,
-            now,
-            data.links.get(id),
-          )
-        : sourceStatus(q, id, g, data, now);
+      const build: Task | undefined = v
+        ? JSON.parse(String(task.get(v.target.attempt)!.task))
+        : undefined;
+      const row =
+        v && build
+          ? assignment(q, v, build, g, now, data.links.get(id))
+          : sourceStatus(q, id, g, data, now);
+      const key = row.issue ? spec(g.project).repository + "#" + row.issue : "";
+      // Leaf dependents have no standalone blocker source. Their queued
+      // assignments still need the same fresh dependency explanation.
+      const item = graph.entries.get(key);
+      const blocker =
+        blockers.get(key) ??
+        (impactEnabled &&
+        v &&
+        !v.retired &&
+        item &&
+        !item.closed &&
+        !item.outside &&
+        !item.reference &&
+        !graph.stale.has(key) &&
+        item.dependencies.some((ref) => !ref.closed)
+          ? dependencyWait
+          : undefined);
+      const linked = graph.entries.has(key) || graph.children.has(key);
+      if (v && !v.retired) represented.add(key);
+      // A dependency wait must not replace a specific decision, veto,
+      // pause or reconciliation instruction on an existing assignment.
+      const waiting =
+        impactEnabled &&
+        blocker &&
+        !graph.stale.has(key) &&
+        issueRestricted(
+          item,
+          build?.work === "issue" ? graph.observed.get(g.project) : undefined,
+        ) &&
+        v &&
+        row.category === "Agents working" &&
+        v.active.length &&
+        v.active.every((job) => job.status === "queued");
       if (
         "targetHealth" in row &&
         row.targetHealth &&
@@ -976,6 +1151,12 @@ async function snapshot(queue: Queue, context: Context, now: number) {
         id,
         ...g,
         ...row,
+        ...(waiting ? { category: blocker.category, next: blocker.next } : {}),
+        evidence: [
+          ...row.evidence,
+          ...(blocker ? [blocker.stage] : []),
+          ...details(key),
+        ],
         denialTarget:
           !!v || (data.proposals.has(id) && /^finding-[a-f0-9]{30}$/.test(id)),
         since:
@@ -983,9 +1164,51 @@ async function snapshot(queue: Queue, context: Context, now: number) {
           date(data.jobs.get(id)?.updated) ??
           g.history.findLast((h) => h.at)?.at ??
           null,
-        impact: row.issue
-          ? (impact.get(g.project, row.issue)?.downstream ?? null)
-          : null,
+        immediate: linked ? (graph.immediate.get(key)?.size ?? 0) : null,
+        staleImpact: graph.stale.has(key),
+        impact: linked
+          ? (graph.descendants.get(key)?.size ?? 0)
+          : row.issue
+            ? (impact.get(g.project, row.issue)?.downstream ?? null)
+            : null,
+      });
+    }
+    for (const [key, source] of blockers) {
+      if (represented.has(key)) continue;
+      const item = graph.entries.get(key)!;
+      rows.push({
+        id: "dependency:" + key,
+        project: item.project,
+        issue: item.issue,
+        title: item.title || "Prerequisite #" + item.issue,
+        source: "Board dependency",
+        summary: "",
+        saved: null,
+        alert: null,
+        blockers: [] as string[],
+        denialTarget: false,
+        ...source,
+        schedule: "No assignment confirmed for this source",
+        evidence: [
+          ...item.dependencies
+            .filter((r) => !r.closed)
+            .map(
+              (r) =>
+                "Waiting for " +
+                (r.repository || "unknown repository") +
+                "#" +
+                r.issue,
+            ),
+          ...details(key),
+        ],
+        since: null,
+        history: [] as Evidence[],
+        unread: 0,
+        impact: graph.descendants.get(key)?.size ?? 0,
+        immediate: graph.immediate.get(key)?.size ?? 0,
+        staleImpact: graph.stale.has(key),
+        pr: null,
+        observation: "",
       });
     }
     return { rows, expires };

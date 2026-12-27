@@ -176,7 +176,12 @@ function card(r, expanded) {
       "small",
       [
         r.since ? "Recorded " + time(r.since) : "Age unknown",
-        r.impact === null ? "Impact unknown" : r.impact + " downstream",
+        r.impact == null
+          ? "Impact unknown"
+          : r.impact +
+            " downstream" +
+            (r.immediate == null ? "" : " · " + r.immediate + " immediate") +
+            (r.staleImpact ? " · stale observations" : ""),
         r.unread + " unread",
         r.id,
       ].join(" · "),

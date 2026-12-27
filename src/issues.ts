@@ -12,12 +12,33 @@ type Item = {
   closed?: boolean;
   outside?: string;
   priority?: string;
+  unlocks?: number;
+  waitingSince?: number;
   issue: number;
   title: string;
   dependencies: Board[number]["Dependencies"];
   decision: string;
 };
-type Scan = { items: Item[]; at: number; error?: string; fullBoard?: boolean };
+type Scan = {
+  items: Item[];
+  at: number;
+  error?: string;
+  fullBoard?: boolean;
+  unresolved?: number[];
+};
+// A saved candidate may pass live checks after recurring intake stops.
+// Expire board membership, but retain closure and dependency holds.
+export function issueRestricted(item: Item | undefined, freshBoard?: Scan) {
+  if (!item) return !!freshBoard?.fullBoard;
+  return !!(
+    (freshBoard &&
+      (item.outside || item.decision === "Outside the Ready queue")) ||
+    item.closed ||
+    item.decision === "incomplete dependencies" ||
+    item.decision.startsWith("blocked by ") ||
+    item.dependencies.some((d) => !d.closed)
+  );
+}
 export function observation(
   board: Board,
   decisions: { issue?: number; decision: string }[],
@@ -28,27 +49,52 @@ export function observation(
   if (error === "unable to confirm board")
     return {
       items: prior?.items ?? [],
+      ...(prior?.unresolved ? { unresolved: prior.unresolved } : {}),
       at: prior?.at ?? 0,
       fullBoard: true,
       error,
     };
   const byIssue = new Map(decisions.map((d) => [d.issue, d.decision]));
+  // Omitting an issue (or retaining only its historical title) supplies
+  // no evidence that a previously observed dependency was cleared.
+  const unresolved = new Set(prior?.unresolved);
+  for (const item of prior?.items ?? [])
+    if (issueRestricted(item)) unresolved.add(item.issue);
+  if (!error) for (const row of board) unresolved.delete(row.Issue);
+  // Preserve the wait of Ready work skipped by the intake limit or a busy
+  // project. A known blocker, failed scan or departure from Ready resets it.
+  const pending = new Map(
+    prior?.error ? [] : prior?.items.map((r) => [r.issue, r.waitingSince]),
+  );
   return {
     at: now,
     fullBoard: true,
+    ...(unresolved.size ? { unresolved: [...unresolved] } : {}),
     ...(error ? { error } : {}),
     items: board.map((r) => ({
       issue: r.Issue,
       priority: r.Priority,
+      unlocks: r.Unlocks,
       title: r.Title,
       dependencies: r.Dependencies,
+      ...(!error &&
+      !r.Outside &&
+      !r.BlockedBy &&
+      r.Dependencies.every((d) => d.closed) &&
+      (!byIssue.has(r.Issue) ||
+        byIssue.get(r.Issue) === "already tracked or project busy")
+        ? { waitingSince: pending.get(r.Issue) ?? now }
+        : {}),
       ...(r.Outside ? { outside: r.Outside } : {}),
       decision:
-        r.BlockedBy === "incomplete"
+        r.BlockedBy === "incomplete" ||
+        (r.BlockedBy && !r.Dependencies.some((d) => !d.closed))
           ? "incomplete dependencies"
           : r.Outside
             ? "Outside the Ready queue"
-            : (byIssue.get(r.Issue) ?? error ?? "Waiting for next intake"),
+            : r.BlockedBy
+              ? "blocked by " + r.BlockedBy
+              : (byIssue.get(r.Issue) ?? error ?? "Waiting for next intake"),
     })),
   };
 }
@@ -60,9 +106,18 @@ export function scans(q: Queue) {
     )
     .all()) {
     const { scan, next } = JSON.parse(String(row.value));
-    if (scan) scans.set(String(row.project), { ...scan, next });
+    if (scan && projectNames.includes(String(row.project)))
+      scans.set(String(row.project), { ...scan, next });
   }
   return scans;
+}
+export function freshScan(scan: Scan & { next: number }, now: number) {
+  return (
+    !scan.error && scan.at <= now && scan.next > 0 && now <= scan.next + 240000
+  );
+}
+export function freshScans(observed: ReturnType<typeof scans>, now: number) {
+  return new Map([...observed].filter(([, scan]) => freshScan(scan, now)));
 }
 const key = (repo: string, n: number) => repo + "#" + n;
 const projects = new Map(projectNames.map((p) => [spec(p).repository, p]));
@@ -80,7 +135,8 @@ export function dependencyGraph(observations: Map<string, Scan>) {
       const node = key(repo, row.issue);
       if (!scan.error) {
         known.add(node);
-        if (!row.outside) ready.add(node);
+        if (!row.outside && row.decision !== "Outside the Ready queue")
+          ready.add(node);
       }
       const open = [
         ...new Map(
@@ -90,7 +146,12 @@ export function dependencyGraph(observations: Map<string, Scan>) {
         ).values(),
       ];
       for (const ref of open) {
-        if (!ref.repository) continue;
+        if (
+          !ref.repository ||
+          !Number.isSafeInteger(ref.issue) ||
+          ref.issue <= 0
+        )
+          continue;
         const id = key(ref.repository, ref.issue);
         const child = key(repo, row.issue);
         if (!children.has(id)) children.set(id, new Set());
@@ -264,6 +325,94 @@ type Entry = Item & {
   project: string;
   reference?: boolean;
 };
+// References are evidence about prerequisites, never intake approvals. A
+// real observation from the owning repository takes precedence over a link.
+function boardEntries(observed: ReturnType<typeof scans>) {
+  const entries = new Map<string, Entry>();
+  for (const [project, scan] of observed)
+    for (const item of scan.items) {
+      entries.set(key(spec(project).repository, item.issue), {
+        project,
+        ...item,
+      });
+      for (const ref of item.dependencies) {
+        const p = projects.get(ref.repository);
+        const id = key(ref.repository, ref.issue);
+        if (
+          p &&
+          !entries.has(id) &&
+          Number.isSafeInteger(ref.issue) &&
+          ref.issue > 0
+        )
+          entries.set(id, {
+            project: p,
+            issue: ref.issue,
+            title: ref.title,
+            reference: true,
+            closed: ref.closed,
+            decision: "Outside the Ready queue",
+            dependencies: [],
+          });
+      }
+    }
+  return entries;
+}
+
+// Keep the last observed graph for investigation, including a failed
+// refresh. Only fresh edges may contribute to the immediate count.
+export function boardImpact(q: Queue, now: number) {
+  const observed = scans(q);
+  const entries = boardEntries(observed);
+  const graph = dependencyGraph(observed);
+  const fresh = freshScans(observed, now);
+  const current = fresh.size === observed.size ? graph : dependencyGraph(fresh);
+  const actionable = new Set<string>();
+  const stale = new Set<string>();
+  for (const [id, item] of entries) {
+    if (
+      !item.closed &&
+      !item.outside &&
+      !item.reference &&
+      item.decision !== "Outside the Ready queue"
+    )
+      actionable.add(id);
+    if (!fresh.has(item.project) && !item.reference) stale.add(id);
+  }
+  // Follow all upstream edges once, even through a cycle or backlog chain.
+  for (const set of [actionable, stale])
+    for (const id of set)
+      for (const edge of entries.get(id)?.dependencies ?? [])
+        if (!edge.closed) set.add(key(edge.repository, edge.issue));
+  return {
+    ...graph,
+    immediate: current.immediate,
+    observed,
+    entries,
+    actionable,
+    stale,
+  };
+}
+
+export function dependencyProblem(
+  id: string,
+  row: Entry,
+  descendants: ReturnType<typeof dependencyGraph>["descendants"],
+) {
+  if (row.decision === "incomplete dependencies")
+    return "Dependency list incomplete";
+  for (const ref of row.dependencies) {
+    if (ref.closed) continue;
+    const parent = key(ref.repository, ref.issue);
+    if (parent === id || descendants.get(id)?.has(parent))
+      return "Dependency cycle";
+    if (
+      !projects.has(ref.repository) ||
+      !Number.isSafeInteger(ref.issue) ||
+      ref.issue <= 0
+    )
+      return "Dependency outside registered projects or missing identity";
+  }
+}
 const activeStages: Record<string, string> = {
   draft: "Opening draft",
   review: "Independent review",
@@ -295,9 +444,16 @@ export function issueStatus(
   hasReport: (id: string) => boolean = () => false,
   allowRetry = true,
 ) {
-  const observed = scans(q);
-  const { children, descendants, last, immediate } = dependencyGraph(observed);
-  const entries = new Map<string, Entry>();
+  const {
+    observed,
+    children,
+    descendants,
+    last,
+    immediate,
+    entries,
+    actionable,
+    stale: staleImpact,
+  } = boardImpact(q, now);
   const retry = new Set(
     q.db
       .prepare(retryable)
@@ -313,27 +469,6 @@ export function issueStatus(
       )
       .map((r) => r.job),
   );
-  for (const [project, scan] of observed)
-    for (const item of scan.items) {
-      entries.set(key(spec(project).repository, item.issue), {
-        project,
-        ...item,
-      });
-      for (const ref of item.dependencies) {
-        const p = projects.get(ref.repository);
-        const id = key(ref.repository, ref.issue);
-        if (p && !entries.has(id))
-          entries.set(id, {
-            project: p,
-            issue: ref.issue,
-            title: ref.title,
-            reference: true,
-            closed: ref.closed,
-            decision: "Outside the Ready queue",
-            dependencies: [],
-          });
-      }
-    }
   const jobs = q.db
     .prepare(
       `SELECT j.id,j.project,j.status,j.started,j.ended,j.reason,json_extract(j.task,'$.base') base,
@@ -398,16 +533,6 @@ export function issueStatus(
       .all()
       .map((n) => [n.job, n.detail]),
   );
-  const actionable = new Set<string>();
-  for (const [id, item] of entries) {
-    if (!item.outside && !item.reference && !item.closed) actionable.add(id);
-  }
-  // A backlog item by itself is not a request for a decision. Include it
-  // when it is an upstream prerequisite of approved work.
-  for (const id of actionable) {
-    for (const edge of entries.get(id)?.dependencies ?? [])
-      if (!edge.closed) actionable.add(key(edge.repository, edge.issue));
-  }
   return [...entries]
     .map(([id, row]) => {
       const { project, issue, title, decision } = row;
@@ -451,9 +576,7 @@ export function issueStatus(
         /^See data\/runs\/.*/,
         "",
       );
-      const stale =
-        !!scan?.error ||
-        (!!scan && scan.next > 0 && now > scan.next + 4 * 60000);
+      const stale = !!scan && !freshScan(scan, now);
       const canRetry =
         allowRetry &&
         stage === "held" &&
@@ -475,20 +598,19 @@ export function issueStatus(
           "Intake rechecks the approved issue, pinned files and validation image before queuing implementation.";
         manual = true;
       } else if (blocked.length || decision === "incomplete dependencies") {
+        const problem = dependencyProblem(id, row, descendants);
         status = "blocked";
-        reason =
-          decision === "incomplete dependencies"
-            ? "Dependency list incomplete"
-            : blocked.length
-              ? "Waiting for dependencies"
-              : "Waiting for GitHub";
+        reason = problem ?? "Waiting for dependencies";
         action = row.outside
           ? "Complete prerequisites, then check readiness"
           : "Automatic when clear";
-        if (decision === "incomplete dependencies") {
+        if (problem) {
           manual = actionable.has(id);
           category = "Investigation";
-          action = "Check dependencies on GitHub";
+          action =
+            problem === "Dependency cycle"
+              ? "Resolve dependency cycle on GitHub"
+              : "Check dependencies on GitHub";
         }
       } else if (
         stage === "held" ||
@@ -642,6 +764,7 @@ export function issueStatus(
         dependencies: row.dependencies.map((r) => key(r.repository, r.issue)),
         unblocks: [...(children.get(id) ?? [])],
         impact: descendants.get(id)?.size ?? 0,
+        staleImpact: staleImpact.has(id),
         immediate: immediate.get(id)?.size ?? 0,
         at: scan?.at,
         next: scan?.next,

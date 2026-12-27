@@ -99,7 +99,7 @@ export function resumeBoard(
     )
       throw Error("Board reservation changed");
     if (q.boardWait(next)) throw Error("Conflicting board work in progress");
-    q.add(next);
+    q.add(next, undefined, {previous:id,reason:"resume",operator:manual});
     q.db
       .prepare(
         `INSERT INTO deliveries(root,project,job,stage,attempt,branch,updated)

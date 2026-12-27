@@ -1,4 +1,5 @@
-import { createHash } from "node:crypto";
+import { outcomes } from "./outcome-replay.ts";
+import { reference as ref } from "./outcomes.ts";
 import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -19,8 +20,7 @@ const projects = readdirSync(new URL("../projects/", import.meta.url))
   .filter((name) => /^[a-z][a-z0-9-]{0,35}\.json$/.test(name))
   .map((name) => name.slice(0, -5))
   .sort();
-const ref = (id: string) =>
-  createHash("sha256").update(id).digest("hex").slice(0, 16);
+
 const number = (n: unknown): n is number => timestamp(n) && n > 0;
 const sha = (s: unknown) => typeof s === "string" && /^[a-f0-9]{40}$/.test(s);
 const jobKey = /^[a-z0-9-]{1,80}$/;
@@ -461,6 +461,7 @@ function projectReport(db: DatabaseSync, project: string, w: Window) {
     .filter((r) => /^finding-[0-9a-f]{30}$/.test(String(r.id)));
   return {
     project,
+    outcomes: outcomes(db,project,w),
     coverage,
     totals: {
       issues: issues.length,

@@ -291,18 +291,19 @@ function projectIssues(nonce, repaint, reload) {
     );
     const impact = el("div");
     impact.append(
-      el("small", "Downstream"),
+      el("small", r.staleImpact ? "Downstream · stale" : "Downstream"),
       r.impact ? String(r.impact) + " affected" : "—",
     );
     if (r.impact) {
       impact.append(
         el(
           "small",
-          (r.immediate ?? 0) + " Ready items would lose their final dependency",
+          (r.immediate ?? 0) +
+            " Ready items would lose their final known dependency",
         ),
       );
       impact.title =
-        "Distinct downstream issues can overlap across rows. Ready items still need admission checks.";
+        "Each reachable issue counts once, including indirect dependencies. Rows can overlap. Only fresh observations count toward immediate impact. Ready items still need admission checks.";
     }
     if (r.last.length)
       impact.append(el("small", "Last blocker for " + r.last.length));
