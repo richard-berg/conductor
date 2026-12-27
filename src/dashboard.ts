@@ -496,6 +496,10 @@ export function dashboard(
         return;
       }
       if (req.method === "GET" && (state || req.url === "/activity.json")) {
+        // A tab from the previous process needs fresh controls. Plain
+        // read-only probes of /state still require no page token.
+        const token = req.headers["x-control"];
+        if (state && token !== undefined && token !== nonce) return reject();
         res.setHeader("Content-Type", "application/json");
         res.end(
           JSON.stringify(

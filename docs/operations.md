@@ -188,9 +188,12 @@ can stay paused during validation. The separate SQLite integrity check opens
 the configured database read-only. These checks still run under the operator's
 account, so only run reviewed code.
 
-A busy lock or stale SHA leaves the selected release unchanged. Wait for the old
-supervisor to drain. Verify the selected version against the dashboard
-at `http://127.0.0.1:43127/state`.
+A busy lock or stale SHA leaves the selected release unchanged. Verify the
+selected version against the dashboard at `http://127.0.0.1:43127/state`.
+Allow a supervisor tick and launcher startup for the switch. The first
+upgrade from an older supervisor still waits for its children to exit.
+Before rolling back to a version without `src/scheduler.ts`, pause and
+let all children finish. Older releases lack cross-release command locks.
 `./deploy.ps1 -StageOnly` validates without activation. Only the operator
 should run `./deploy.ps1 -Rollback VERSION` to select a prior checked release.
 Rollback preserves SQLite, artifacts, jobs and remote changes. The launcher
@@ -217,8 +220,17 @@ children and the live route diagnostic check admission before a writable
 SQLite open. The selected directory, inventoried manifest, clean source pin
 and configured state must agree. A refusal leaves the command unexecuted.
 Check the pointer and installation before retrying. When selection changes,
-the old supervisor closes its dashboard on its next tick and waits for
-existing children to exit. During that gap use the selected CLI for pause.
+the old scheduler stops dispatch, closes dashboard connections and releases
+its queue handle on its next tick. The launcher then checks and starts the
+selected release, including when paused. During the brief restart use the
+selected CLI for pause. Dashboard and inbox tabs reload on the next poll
+if the new server refuses their old token. This never retries a write.
+
+The previous scheduler keeps only its child watchdogs and command locks
+until those children exit. Running and verifying jobs still count against
+capacity. Each background command such as integration holds a separate
+SQLite write lock in `data/supervisor-<key>.sqlite` while it runs. These
+files can remain after exit. Do not delete them during operation.
 
 `status`, `report`, `review-history`, `inbox` without acknowledgement and
 `main-health` without polling can inspect a compatible local queue read-only.

@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { Socket } from "node:net";
+import { setTimeout as delay } from "node:timers/promises";
 import { createHash } from "node:crypto";
 import {
   cpSync,
@@ -225,5 +228,167 @@ test("paused supervisor starts only on the selected version and drains on replac
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, /paused/);
     refused(folder, ...args, change);
+  }
+});
+
+test("replacement serves the dashboard and dispatches while prior children finish", async (t) => {
+  const { active, data, file, install, pointer, dir, run } = fixture(t);
+  const replacement = install(next);
+  const { status, stderr } = run(
+    active,
+    "--input-type=module",
+    "-e",
+    `
+    import { Queue } from "./src/state.ts";
+    const q = new Queue(${JSON.stringify(file)});
+    for (const id of ["first", "second"]) {
+      q.db.prepare("INSERT INTO jobs(id,project,task,priority,status) VALUES(?,?,?,1,'queued')")
+        .run(id,"tactus", JSON.stringify({id, project:"tactus", kind:"audit", objective:"Check handoff", paths:[], base:"a".repeat(40)}));
+    }
+    q.db.close();
+  `,
+  );
+  assert.equal(status, 0, stderr);
+  const marker = (name: string) => join(dir, name);
+  const waitFor = async (ready: () => boolean, reason: string) => {
+    for (let i = 0; i < 200; i++) {
+      if (ready()) return;
+      await delay(50);
+    }
+    assert.fail(reason);
+  };
+  // Use one ephemeral loopback port across both releases. Keep the real
+  // dashboard, supervisor, child lifetimes and queue. Stub external work.
+  function start(cwd: string, port: number) {
+    const dashboard = join(cwd, "src/dashboard.ts");
+    writeFileSync(
+      dashboard,
+      readFileSync(dashboard, "utf8").replace("port = 43127", "port = 0") +
+        `
+        import { writeFileSync } from "node:fs";
+        import { Server } from "node:http";
+        Date.now = () => Date.UTC(2026,11,27);
+        const listen = Server.prototype.listen;
+        Server.prototype.listen = function () {
+          this.once("listening", () => writeFileSync("port", String(this.address().port)));
+          return listen.call(this, ${port}, "127.0.0.1");
+        };
+      `,
+    );
+    writeFileSync(
+      join(cwd, "src/main.ts"),
+      `
+      import { existsSync, writeFileSync } from "node:fs";
+      import { setTimeout as delay } from "node:timers/promises";
+      import { Queue } from "./state.ts";
+      const command = process.argv[2];
+      const prior = ${cwd === active};
+      const dir = ${JSON.stringify(dir + "/")};
+      if (command === "work") {
+        const q = new Queue(${JSON.stringify(file)});
+        const id = prior ? "first" : "second";
+        q.db.prepare("UPDATE jobs SET status='running',started=? WHERE id=? AND status='queued'")
+          .run(Date.UTC(2026,11,27),id);
+        q.db.close();
+      }
+      if (command === "work" || command === "integrate") {
+        writeFileSync(command, "started");
+        for (let i=0; i<900 && !existsSync(dir + "finish"); i++) await delay(50);
+        writeFileSync(command + "-done", "done");
+      }
+    `,
+    );
+    return spawn(process.execPath, ["src/supervisor.ts"], {
+      cwd,
+      windowsHide: true,
+      stdio: ["ignore", "ignore", "inherit"],
+      env: {
+        SystemRoot: process.env.SystemRoot,
+        HOME: dir,
+        USERPROFILE: dir,
+        TEMP: dir,
+        TMP: dir,
+        LOCALAPPDATA: dir,
+      },
+    });
+  }
+  const old = start(active, 0);
+  let current: ReturnType<typeof spawn> | undefined;
+  const socket = new Socket();
+  try {
+    await waitFor(
+      () =>
+        existsSync(join(active, "work")) &&
+        existsSync(join(active, "integrate")),
+      "initial children",
+    );
+    const port = Number(readFileSync(join(active, "port"), "utf8"));
+    const state = async () => {
+      const response = await fetch("http://127.0.0.1:" + port + "/state", {
+        signal: AbortSignal.timeout(3000),
+      });
+      assert.equal(response.status, 200);
+      return (await response.json()) as {
+        version: string;
+        service: string;
+        active: number;
+      };
+    };
+    const url = "http://127.0.0.1:" + port;
+    const page = await (await fetch(url)).text();
+    const token = page.match(/nonce="(\w+)"/)![1]!;
+    const headers = { "x-control": token };
+    assert.equal((await fetch(url + "/state", { headers })).status, 200);
+    assert.equal((await state()).version, first);
+    // A client that never completes its headers cannot block handoff.
+    socket.on("error", () => {});
+    socket.connect(port, "127.0.0.1");
+    await once(socket, "connect");
+    socket.write("GET /state HTTP/1.1\r\n");
+    writeFileSync(join(data, "STOP"), "paused");
+    writeFileSync(pointer, next);
+    // As in launch.pyw, start only after the original entry point returns.
+    await waitFor(
+      () => old.exitCode !== null,
+      "launcher blocked by prior release",
+    );
+    assert.equal(old.exitCode, 0);
+    current = start(replacement, port);
+    await waitFor(
+      () => existsSync(join(replacement, "port")),
+      "replacement dashboard",
+    );
+    const paused = await state();
+    assert.equal(paused.version, next);
+    assert.equal(paused.service, "paused");
+    assert.equal(paused.active, 1);
+    assert.equal((await fetch(url + "/state", { headers })).status, 403);
+    rmSync(join(data, "STOP"));
+    await waitFor(
+      () => existsSync(join(replacement, "work")),
+      "replacement dispatch",
+    );
+    const online = await state();
+    assert.equal(online.service, "online");
+    assert.equal(online.active, 2);
+    assert.ok(!existsSync(join(active, "work-done")));
+    assert.ok(!existsSync(join(replacement, "integrate")));
+    writeFileSync(marker("finish"), "");
+    await waitFor(
+      () =>
+        existsSync(join(active, "work-done")) &&
+        existsSync(join(active, "integrate-done")) &&
+        existsSync(join(replacement, "integrate")),
+      "singleton released",
+    );
+    assert.equal((await state()).version, next);
+  } finally {
+    socket.destroy();
+    writeFileSync(marker("finish"), "");
+    rmSync(pointer, { force: true });
+    for (const child of [old, current]) {
+      if (child && child.exitCode === null)
+        await waitFor(() => child.exitCode !== null, "supervisor shutdown");
+    }
   }
 });

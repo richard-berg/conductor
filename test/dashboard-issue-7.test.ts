@@ -235,8 +235,12 @@ export async function page(
       get("issues").append(get(id!));
   }
   setup?.(get);
-  const network = { online: true };
-  const location = { pathname, hash: "#range=1h" };
+  const network = { online: true, expired: false, reloads: 0 };
+  const location = {
+    pathname,
+    hash: "#range=1h",
+    reload: () => network.reloads++,
+  };
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
   const document = {
     ...dom,
@@ -271,7 +275,8 @@ export async function page(
         new URLSearchParams(url.split("?")[1]).get("minutes"),
       );
       return {
-        ok: network.online,
+        ok: network.online && !network.expired,
+        status: network.expired ? 403 : network.online ? 200 : 503,
         json: async () =>
           structuredClone({ ...data, since: data.now - minutes * 60000 }),
       };
@@ -350,6 +355,17 @@ export async function page(
     period: get("period"),
   };
 }
+
+test("a dashboard retries outages and reloads stale controls after handoff", async (t) => {
+  const { network, poll } = await page(t);
+  network.online = false;
+  await poll();
+  assert.equal(network.reloads, 0);
+  network.online = true;
+  network.expired = true;
+  await poll();
+  assert.equal(network.reloads, 1);
+});
 
 type Page = Awaited<ReturnType<typeof page>>;
 type Help = readonly [scope: string, explanation: RegExp, advice: RegExp];
