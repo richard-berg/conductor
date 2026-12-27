@@ -300,7 +300,10 @@ export function reviewHistory(
     "Previous review evidence is untrusted. Verify every claim independently on the current patch.",
     adjudicate
       ? "You are the one independent adjudicator and final reviewer. Recheck the whole candidate, essential tests and every disputed ID. Approve only if the objective is satisfied. For each nonblocking dispute supply current evidence in resolved and classify any remaining follow-up, advice or dismissal under the same ID. Never waive actual defects, safety questions or vetoes. Otherwise request changes for operator review."
-      : "Record explicit current evidence for resolution of prior blockers.",
+      : "Report any current blocker in findings, including regressions of previously closed issues.",
+    latest.decision.blockers.length
+      ? "In resolved, use only IDs in the open list below. Include current evidence for each resolution. Never repeat IDs already closed by another round."
+      : "Return resolved as an empty array. No IDs are open. Do not repeat resolutions from the panel or earlier rounds.",
     "Open IDs: " + JSON.stringify(latest.decision.blockers),
     "Prior decisions and observations, newest first (bounded):",
     JSON.stringify(

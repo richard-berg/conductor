@@ -262,6 +262,47 @@ function finish(
   return plan;
 }
 
+test("a final reviewer sees that the specialist panel already resolved the prior blocker", (ctx) => {
+  const s = scenario(ctx);
+  const b: Task = { ...build, objective: "Check access control" };
+  s.q.add(b);
+  panelResult(s.q, b, correction);
+  const f = flow(s.q, b)!;
+  repair(s.q, b, f, f.feedback!, patch);
+  const next: Task = JSON.parse(
+    String(
+      s.q.db.prepare("SELECT task FROM jobs JOIN deliveries ON job=id").get()!
+        .task,
+    ),
+  );
+  panelResult(
+    s.q,
+    next,
+    { ...clear, review: { findings: [], resolved: [proof] } },
+    1,
+  );
+  s.restart();
+  const instructions = reviewHistory(s.q, next, false, () => patch);
+  assert.match(instructions, /Open IDs: \["refresh"\]/);
+  assert.match(instructions, /only IDs in the open list/);
+  const prompt = reviewHistory(s.q, next, true, () => patch);
+  assert.match(prompt, /Open IDs: \[\]/);
+  assert.match(prompt, /Return resolved as an empty array/);
+  assert.doesNotMatch(prompt, /resolution of prior blockers/);
+  const reviewer: Task = {
+    ...next,
+    id: next.id + "-review",
+    parent: next.id,
+    kind: "review",
+  };
+  const duplicate = finalPlan(s.q, reviewer, {
+    ...approve,
+    review: { findings: [], resolved: [proof] },
+  });
+  assert.equal(duplicate.status, "held");
+  assert.equal(finalPlan(s.q, reviewer, approve).status, "ready");
+});
+
 test("a repeated specialist blocker goes to one independent adjudication without spending a second repair", (ctx) => {
   const s = scenario(ctx);
   const b: Task = { ...build, objective: "Check access control" };
