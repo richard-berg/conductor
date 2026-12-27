@@ -164,6 +164,7 @@ export function rulesProblem(api: Endpoint, project: string, queue: Route) {
     .filter((r) => r.type === "required_status_checks")
     .flatMap((r) => r.parameters?.required_status_checks ?? []);
   if (
+    !checks.length ||
     checks.some(
       (name) =>
         !required.some(
@@ -190,6 +191,7 @@ export function counted(api: Endpoint, checks: string[], run: Summary) {
       run_id: number;
       run_attempt: number;
       head_sha: string;
+      status?: string;
       conclusion: string;
     }[];
   }>(
@@ -203,6 +205,7 @@ export function counted(api: Endpoint, checks: string[], run: Summary) {
     "commits/" + run.head_sha + "/check-runs?per_page=100",
   );
   return (
+    checks.length > 0 &&
     attempt.total_count === attempt.jobs.length &&
     page.total_count === page.check_runs.length &&
     checks.every((name) => {
@@ -217,6 +220,7 @@ export function counted(api: Endpoint, checks: string[], run: Summary) {
         job.run_id === run.id &&
         job.run_attempt === run.run_attempt &&
         job.head_sha === run.head_sha &&
+        (job.status === undefined || job.status === "completed") &&
         job.conclusion === "success" &&
         hits.length === 1 &&
         hit &&

@@ -1093,7 +1093,11 @@ for (const [diagnostic, message] of Object.entries({
     s.restart();
     const second = w.poll(two, [two, one]);
     assert.equal(second.open[0]?.barrier, "prerequisites");
-    assert.equal(second.run?.signals?.test, first.run?.signals?.test);
+    // A different message at the same source location gets a distinct
+    // fingerprint. The earlier prerequisite still fences this incident.
+    assert.match(first.run?.signals?.test ?? "", /^[0-9a-f]{64}$/);
+    assert.match(second.run?.signals?.test ?? "", /^[0-9a-f]{64}$/);
+    assert.notEqual(second.run?.signals?.test, first.run?.signals?.test);
     assert.equal(requestRepair(s, second)?.root, undefined);
     assert.equal(s.q.status().length, 0);
     assert.equal(

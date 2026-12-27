@@ -54,6 +54,9 @@
       display: grid;
       gap: 4px;
     }
+    input[type="number"] {
+      width: 7em;
+    }
     .search {
       flex: 1;
       min-width: min(260px, 100%);
@@ -124,6 +127,7 @@
       <strong class="brand"><i></i>Conductor</strong>
       <a href="/inbox" aria-current="page">Inbox</a>
       <a href="/">Throughput &amp; queueing</a>
+      <a href="/product">Product decisions</a>
       <a href="/projects">Project status</a>
       <a href="/activity">Token activity</a>
     </nav>
@@ -134,12 +138,13 @@
       <div>
         <h1>Inbox</h1>
         <p id="period">
-          Private · Read only · Independent of Activity time ranges
+          Private · Marking notices read never changes work or permissions.
         </p>
       </div>
       <button id="refresh">Refresh</button>
     </div>
     <p id="error" role="alert"></p>
+    <p id="receipt" role="status"></p>
     <section id="list" aria-label="Inbox filters and results">
       <div class="bar">
         <label
@@ -147,6 +152,12 @@
             <option value="">All projects</option>
           </select></label
         >
+        <label
+          >PR<input id="pr" type="number" min="1" placeholder="Any"
+        /></label>
+        <label
+          >Issue<input id="issue" type="number" min="1" placeholder="Any"
+        /></label>
         <label class="search"
           >Search all records<input
             type="search"
@@ -168,6 +179,16 @@
             <option>Newest first</option>
           </select></label
         >
+      </div>
+      <div class="bar">
+        <label
+          >Notices<select id="read">
+            <option value="">Any read status</option>
+            <option value="unread">Unread only</option>
+          </select></label
+        >
+        <button id="clear">Clear filters</button>
+        <a id="daily" href="#%40daily" hidden>Daily summary</a>
       </div>
       <div id="categories" role="group" aria-label="Category"></div>
       <p id="summary" aria-live="polite"></p>

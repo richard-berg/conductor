@@ -8,6 +8,7 @@ export type Topic = {
   behavior: string;
   audience: string;
   assumptions: string;
+  requirement?: string;
 };
 export type Outcome = {
   version: 1;
@@ -30,6 +31,8 @@ export type Outcome = {
 export type Entry = {
   event: Outcome;
   topic: Topic;
+  binding?: string;
+  resolution?: { receipt: string; change: string; followUp?: number };
   rationale: string;
   source: string;
 };

@@ -1,5 +1,9 @@
 import { recordOutcome } from "./outcomes.ts";
-import { checkRecovered, type RetestPolicy } from "./retest.ts";
+import {
+  checkRecovered,
+  type RetestInputs,
+  type RetestPolicy,
+} from "./retest.ts";
 import { createHash } from "node:crypto";
 import {
   health,
@@ -1037,21 +1041,33 @@ function competing(
     }
   }
 }
-export function recoverTargets(q: Queue, active: () => boolean) {
+// Offline qualification supplies the entire retest environment. It cannot
+// select a live publisher, inherit rollout grants or commission a repair.
+export function recoverTargets(
+  q: Queue,
+  active: () => boolean,
+  offline?: (
+    project: string,
+  ) => (RetestInputs & { protect: boolean; retest: RetestPolicy }) | undefined,
+) {
   for (const project of projectNames) {
-    const policy = rollout[project];
+    const inputs = offline?.(project);
+    if (offline && !inputs) continue;
+    const policy: Authority | undefined = inputs
+      ? { protect: inputs.protect, retest: inputs.retest }
+      : rollout[project];
     if (!policy?.protect || !active()) continue;
     const h = current(q, project);
     if (!h) continue;
     if (policy.retest && h.status === "green")
-      checkRecovered(q, project, policy.retest, active);
-    const api = github(project, active);
+      checkRecovered(q, project, policy.retest, active, inputs);
+    const api = inputs ? inputs.api : github(project, active);
     try {
       coordinate(
         q,
         project,
         policy,
-        Date.now(),
+        inputs ? inputs.clock() : Date.now(),
         (g) => competing(api, g, h.open[0]!),
         (t) =>
           trustedTip(project) === t.base &&
