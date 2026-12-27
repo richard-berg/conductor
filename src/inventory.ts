@@ -10,7 +10,9 @@ import { replayBytes } from "./failed-replay.ts";
 import { recoveryRestrictions } from "./recovery-restrictions.ts";
 import { inspectPartial } from "./partial.ts";
 import { maintenanceBlock, discoveryAllowed } from "./scope.ts";
-import type { Task } from "./policy.ts";
+import { checkTask, type Task } from "./policy.ts";
+import { decisionScope } from "./decision-evidence.ts";
+import { decisionHistory } from "./decision-history.ts";
 
 type Delivery = {
   project: string;
@@ -34,6 +36,60 @@ type Entry = {
 };
 const terminal = ["merged", "closed", "superseded"];
 const busy = ["running", "verifying", "review", "queued", "waiting"];
+
+// A new worker report may raise a different question on unchanged requirements.
+// Require a resolution on this hold, and keep private journal text out of previews.
+function resolvedQuestions(
+  db: DatabaseSync,
+  root: string,
+  active: Entry,
+  d?: Delivery,
+) {
+  const t = active.task;
+  if (
+    active.status !== "held" ||
+    active.reason !== "Worker reported a blocker. See result.md" ||
+    t.kind !== "build" ||
+    t.work !== "issue" ||
+    !t.boardDigest ||
+    t.finding ||
+    root !== "board-" + t.project + "-" + t.issue ||
+    (d
+      ? d.stage !== "held" || d.pr || d.head || d.tree || d.digest
+      : t.id !== root)
+  )
+    return;
+  try {
+    checkTask(t);
+    const { current } = decisionHistory({ db }, t.project, root);
+    const questions = current.filter(
+      ({ event }) => event.reason === "product-question",
+    );
+    if (!questions.length) return;
+    const { scope } = decisionScope(t, root);
+    if (
+      questions.some(
+        ({ event }) => event.scope !== scope || event.outcome !== "resolved",
+      ) ||
+      !questions.some(
+        ({ event }) =>
+          event.attempt === t.id && event.recorded >= (active.ended ?? 0),
+      )
+    )
+      return;
+    return {
+      sequences: questions.map(({ event }) => event.sequence),
+      imageMissing: current.some(
+        ({ event }) =>
+          event.reason === "image-missing" && event.attempt === t.id,
+      ),
+    };
+  } catch {
+    // Invalid assignments and inconsistent journals cannot settle a hold.
+    return;
+  }
+}
+
 function artifact(
   db: DatabaseSync,
   t: Task,
@@ -387,6 +443,10 @@ export function inventory(
       restrictions,
       lastSkippedBatch: controls.get("recovery-skip:" + t.id),
       findings: findings.has(t.id),
+      resolvedQuestions:
+        pending === undefined && !restrictions.length && !findings.has(t.id)
+          ? resolvedQuestions(db, root, active, d)
+          : undefined,
       intent,
       authority,
       policy: known ? digest(JSON.stringify(spec(t.project))) : undefined,

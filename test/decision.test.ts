@@ -15,6 +15,8 @@ import { operator } from "../src/identity.ts";
 import { rememberBuild, recordExport } from "../src/inflight.ts";
 import { schedulePanel, stopPanel } from "../src/quality.ts";
 import { recoveryRestrictions } from "../src/recovery-restrictions.ts";
+import { inventory } from "../src/inventory.ts";
+import { preview, planKey } from "../src/recovery-preview.ts";
 import {
   previewReplacement,
   requestReplacement,
@@ -279,6 +281,118 @@ test("Tactus #71 settles one question, retains the image wait and never schedule
   assert.equal(operation(held, "edit").reasons.includes("veto"), true);
   assert.equal(JSON.stringify(held).includes("private veto"), false);
   assert.equal(held.scheduled, false);
+});
+
+function boardPreview(
+  { s, root }: ReturnType<typeof fixture>,
+  revision = task.boardDigest,
+  inputs = "no declared wait",
+) {
+  return preview(
+    inventory(s.q.db, s.root, task.project, s.now),
+    ([item]) =>
+      new Map([
+        [
+          root,
+          {
+            state: "no PR",
+            requirements: revision === item?.revision ? "same" : "revised",
+            revision,
+            inputs,
+          },
+        ],
+      ]),
+  ).rows[0]!;
+}
+
+test("recovery stops asking for recorded intent on the same board hold without authorizing work", (t) => {
+  const f = fixture(t);
+  const { s, open, log, answer, request } = f;
+  const read = () => boardPreview(f);
+  assert.equal(read().after, "decision");
+  open(dependency);
+  assert.equal(read().assessment.needsDecision, true);
+  log().answer(token, answer("library"));
+  s.restart();
+  s.q.db.exec("PRAGMA query_only=ON");
+  const row = read();
+  assert.equal(row.after, "investigate");
+  assert.deepEqual(row.resolvedQuestions?.sequences, [2]);
+  assert.equal(row.assessment.needsDecision, false);
+  assert.equal(row.assessment.scheduled, false);
+  assert.equal(row.assessment.implementation, "no new authority");
+  assert.equal(row.assessment.operation, "none");
+  assert.equal(planKey(row), false);
+  assert.ok(row.assessment.blockers.includes("worker"));
+  assert.doesNotMatch(
+    JSON.stringify(row),
+    /private reasoning|private fixture|Better Auth|API clients|Audited adapter/,
+  );
+  assert.equal(boardPreview(f, "e".repeat(64)).after, "decision");
+  assert.equal(
+    boardPreview(f, task.boardDigest, "offline image check required").owner,
+    "image maintainer",
+  );
+  s.q.db.exec("PRAGMA query_only=OFF");
+  log().answer(token, {
+    ...request("again"),
+    previous: "answer",
+    outcome: "reopened",
+  });
+  assert.equal(read().assessment.needsDecision, true);
+  assert.deepEqual(s.effects, []);
+});
+
+test("the journal preserves a separate installation wait and invalid evidence cannot settle intent", (t) => {
+  const f = fixture(t);
+  const { s, open, log, answer } = f;
+  s.q.db.exec("DELETE FROM deliveries");
+  open(dependency);
+  open({ ...dependency, key: "image" }, "image-missing");
+  log().answer(token, answer("library"));
+  const row = boardPreview(f);
+  assert.equal(row.after, "prerequisite");
+  assert.equal(row.owner, "image maintainer");
+  assert.equal(row.assessment.needsDecision, false);
+  assert.equal(planKey(row), false);
+  const edited = { ...task, boardDigest: "e".repeat(64) };
+  const update = s.q.db.prepare("UPDATE jobs SET task=?");
+  update.run(JSON.stringify(edited));
+  assert.equal(boardPreview(f, edited.boardDigest).after, "decision");
+  update.run(JSON.stringify(task));
+  s.q.db.exec(
+    "UPDATE decision_events_v1 SET record=json_set(record,'$.event.actor','supervisor') WHERE sequence=3",
+  );
+  assert.equal(boardPreview(f).after, "decision");
+});
+
+test("a replacement worker hold needs its own evidence and all current questions settled", (t) => {
+  const f = fixture(t);
+  const { s, root, open, log, answer } = f;
+  open(dependency);
+  log().answer(token, answer("library"));
+  const next = { ...task, id: "replace-" + "a".repeat(32) };
+  s.q.add(next);
+  s.q.db.prepare("UPDATE deliveries SET job=?").run(next.id);
+  s.q.db
+    .prepare("INSERT INTO controls VALUES(?,?)")
+    .run("superseded:" + root, next.id);
+  s.q.db.exec(
+    "UPDATE jobs SET status='held',reason='Worker reported a blocker. See result.md'",
+  );
+  const read = () => boardPreview(f);
+  assert.equal(read().after, "decision");
+  open({ ...dependency, key: "audience", audience: "External users" });
+  open({ ...dependency, key: "adapter", assumptions: "New adapter" });
+  log().answer(token, answer("audience", "second"));
+  assert.equal(read().after, "decision");
+  log().answer(token, answer("adapter", "third"));
+  assert.equal(read().after, "investigate");
+  s.q.db
+    .prepare("INSERT INTO controls VALUES(?,?)")
+    .run("freeze:" + root, "private pause");
+  assert.equal(read().after, "restricted");
+  assert.ok(read().assessment.blockers.includes("freeze"));
 });
 
 test("a design answer cannot erase specialist findings, pause, human merge or a review veto", (t) => {

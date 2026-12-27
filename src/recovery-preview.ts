@@ -528,6 +528,27 @@ export function proposal(item: Item, remote: Evidence = { state: "unknown" }) {
       "Check verification and review authority before recovery",
       "unpublished replay",
     );
+  // Only replace the generic intent prompt. A product answer is never a
+  // recovery receipt, and neither outcome here is eligible for planKey.
+  if (
+    item.resolvedQuestions &&
+    remote.state === "no PR" &&
+    remote.requirements === "same" &&
+    remote.revision === item.revision
+  )
+    return item.resolvedQuestions.imageMissing
+      ? plan(
+          "prerequisite",
+          "image maintainer",
+          "Check the missing validation image and pinned dependencies",
+          "prerequisites",
+        )
+      : plan(
+          "investigate",
+          "engineering",
+          "Product questions resolved for these requirements. Inspect the remaining worker blocker and recovery permissions",
+          "history",
+        );
   return plan(
     "decision",
     "operator",
