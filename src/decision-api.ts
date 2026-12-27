@@ -2,11 +2,11 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { root, data, stopFile } from "./host.ts";
 import { projects } from "./registry.ts";
-import { decision } from "./decision.ts";
+import { decision, type Context } from "./decision.ts";
 import { previousAttempt } from "./decision-evidence.ts";
 import type { Queue } from "./state.ts";
 
-function select(q: Queue, selector: string) {
+export function assignmentRoots(q: Queue, selector: string) {
   if (/^[-a-z0-9]{1,80}$/.test(selector)) return [selector];
   const match = /^([a-z][a-z0-9-]{0,35})\/(issues|pull)\/([1-9]\d{0,8})$/.exec(
     selector,
@@ -32,21 +32,29 @@ function select(q: Queue, selector: string) {
     .map((r) => String(r.root));
 }
 
-export function decisionResponse(q: Queue, selector: string) {
+export function decisionResponse(
+  q: Queue,
+  selector: string,
+  context?: Context,
+) {
   q.db.exec("BEGIN");
   try {
-    const roots = select(q, selector);
+    const roots = assignmentRoots(q, selector);
     if (roots.length > 1)
       return { status: 409, body: { version: 1, choices: roots } };
     const manifest = join(root, "release.json");
     const view = roots.length
-      ? decision(q, roots[0]!, {
-          paused: existsSync(stopFile),
-          delivery: existsSync(join(data, "delivery")),
-          release: existsSync(manifest)
-            ? JSON.parse(readFileSync(manifest, "utf8")).version
-            : "development",
-        })
+      ? decision(
+          q,
+          roots[0]!,
+          context ?? {
+            paused: existsSync(stopFile),
+            delivery: existsSync(join(data, "delivery")),
+            release: existsSync(manifest)
+              ? JSON.parse(readFileSync(manifest, "utf8")).version
+              : "development",
+          },
+        )
       : undefined;
     return view
       ? { status: 200, body: view }

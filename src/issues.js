@@ -9,7 +9,8 @@ function projectIssues(nonce, repaint, reload) {
   const expanded = new Set(),
     histories = new Set();
   const size = 10;
-  let page = 0,
+  let reverify = false,
+    page = 0,
     attention =
       new URLSearchParams(location.hash.slice(1)).get("attention") === "1",
     rows = [],
@@ -126,6 +127,11 @@ function projectIssues(nonce, repaint, reload) {
       r.outside ? " · " + r.outside + " · Outside intake" : "",
     );
     if (r.detail) box.append(el("p", r.detail, "guidance"));
+    if (reverify && r.status === "held" && !r.pr && !r.matchingPr) {
+      const inspect = el("a", "Inspect saved commit");
+      inspect.href = "/reverify#" + r.project + "/issues/" + r.issue;
+      line(inspect);
+    }
     if (r.evidence.length) {
       const list = el("ul", null, "evidence");
       for (const item of r.evidence) {
@@ -344,6 +350,7 @@ function projectIssues(nonce, repaint, reload) {
       " issues · Live intake and tracked work";
   }
   function filter(s) {
+    reverify = s.reverifyProtocol === 1;
     const next = s.projects.map((p) => p.name);
     if (next.join() !== names.join()) {
       names = next;

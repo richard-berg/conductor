@@ -36,6 +36,17 @@ export function projectControl(q: Queue, project: string, release: string) {
   return { protocol: 1 as const, project, action, release, id };
 }
 
+export function receiptTransaction<T>(q: Queue, record: () => T) {
+  // A busy supervisor must fail promptly without changing the queue timeout.
+  const busy = Number(q.db.prepare("PRAGMA busy_timeout").get()?.timeout);
+  q.db.exec("PRAGMA busy_timeout=150");
+  try {
+    return q.tx(record);
+  } finally {
+    q.db.exec("PRAGMA busy_timeout=" + busy);
+  }
+}
+
 export function applyProjectControl(
   q: Queue,
   project: string,
@@ -43,37 +54,28 @@ export function applyProjectControl(
   id: string,
   selected: () => string | undefined,
 ) {
-  // Keep acknowledgements responsive when a different process owns a long transaction.
-  const busy = Number(q.db.prepare("PRAGMA busy_timeout").get()?.timeout);
-  q.db.exec("PRAGMA busy_timeout=150");
-  try {
-    return q.tx(() => {
-      const previous = receipt(q, id);
-      if (previous)
-        return previous.action === action && previous.project === project
-          ? previous
-          : undefined;
-      const release = selected();
-      if (!release) return;
-      const preview = projectControl(q, project, release);
-      if (!preview || preview.action !== action || id !== preview.id) return;
-      if (action === "pause")
-        q.db.prepare("INSERT INTO paused_projects VALUES(?)").run(project);
-      else
-        q.db
-          .prepare("DELETE FROM paused_projects WHERE project=?")
-          .run(project);
-      const result: Receipt = { ...preview, completedAt: Date.now() };
-      q.db
-        .prepare("INSERT INTO controls VALUES(?,?)")
-        .run(key(id), JSON.stringify(result));
-      q.db
-        .prepare("INSERT OR REPLACE INTO controls VALUES(?,?)")
-        .run(latest(project), id);
-      q.event(project, "Project " + action + " · " + id);
-      return result;
-    });
-  } finally {
-    q.db.exec("PRAGMA busy_timeout=" + busy);
-  }
+  return receiptTransaction(q, () => {
+    const previous = receipt(q, id);
+    if (previous)
+      return previous.action === action && previous.project === project
+        ? previous
+        : undefined;
+    const release = selected();
+    if (!release) return;
+    const preview = projectControl(q, project, release);
+    if (!preview || preview.action !== action || id !== preview.id) return;
+    if (action === "pause")
+      q.db.prepare("INSERT INTO paused_projects VALUES(?)").run(project);
+    else
+      q.db.prepare("DELETE FROM paused_projects WHERE project=?").run(project);
+    const result: Receipt = { ...preview, completedAt: Date.now() };
+    q.db
+      .prepare("INSERT INTO controls VALUES(?,?)")
+      .run(key(id), JSON.stringify(result));
+    q.db
+      .prepare("INSERT OR REPLACE INTO controls VALUES(?,?)")
+      .run(latest(project), id);
+    q.event(project, "Project " + action + " · " + id);
+    return result;
+  });
 }

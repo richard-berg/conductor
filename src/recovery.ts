@@ -24,6 +24,11 @@ export async function reverifySaved(
   id: string,
   active: () => boolean,
   check = verifySaved,
+  request?: {
+    reserve(): void;
+    reserved(): void;
+    settle(passed: boolean): void;
+  },
 ) {
   if (
     q.db
@@ -53,7 +58,11 @@ export async function reverifySaved(
       registerBuildReview(q, t, patch, enabled);
       draft = flow(q, t)?.stage === "draft";
     },
-    untracked,
+    () => {
+      untracked();
+      request?.reserve();
+    },
+    request,
   );
   return draft;
 }
