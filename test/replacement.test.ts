@@ -201,7 +201,10 @@ test("release reconciliation uses only the previewed existing receipt, even acro
   const plan = recovery.previewReplacement(s.q, prior.id, live);
   const read = (rows: Item[]) =>
     new Map(
-      rows.map((r) => [r.root, { state: "no PR", requirements: "revised" }]),
+      rows.map((r) => [
+        r.root,
+        { state: "no PR", requirements: "revised", revision: next.boardDigest },
+      ]),
     );
   const report = () => preview(inventory(s.q.db, s.root, prior.project), read);
   assert.equal(report().rows[0]?.after, "decision");
@@ -320,4 +323,73 @@ test("a single dependency decision survives importer, lock and image waits befor
     s.q.db.prepare("SELECT attempt FROM deliveries").get()?.attempt,
     2,
   );
+});
+test("recovery shows a scoped operator decision, technical waits and veto together without reviving old authority", (ctx) => {
+  const s = fixture(ctx);
+  const plan = recovery.previewReplacement(s.q, prior.id, live);
+  const now = Date.now();
+  recovery.requestReplacement(
+    s.q,
+    prior.id,
+    plan.receipt,
+    now + 60000,
+    false,
+    live,
+    now,
+  );
+  s.restart();
+  const view = (revision: string, inputs: string, clock = now) =>
+    preview(
+      inventory(s.q.db, s.root, prior.project, clock),
+      (rows) =>
+        new Map(
+          rows.map((r) => [
+            r.root,
+            { state: "no PR", requirements: "revised", inputs, revision },
+          ]),
+        ),
+    ).rows[0]!;
+  const approved = view(next.boardDigest, "missing input");
+  assert.equal(approved.after, "prerequisite");
+  assert.equal(approved.assessment.request, "current");
+  assert.equal(approved.assessment.scheduled, false);
+  assert.equal(approved.owner, "engineering");
+  assert.equal(approved.assessment.needsDecision, false);
+  assert.equal(view("e".repeat(64), "no declared wait").after, "decision");
+  assert.equal(
+    view(next.boardDigest, "no declared wait", now + 60001).assessment.request,
+    "expired",
+  );
+  s.q.db.exec(
+    "INSERT INTO controls VALUES('veto:board-tactus-71','private reasoning')",
+  );
+  const denied = view(next.boardDigest, "missing input");
+  assert.equal(denied.after, "restricted");
+  assert.ok(denied.assessment.blockers.includes("missing input"));
+  assert.ok(denied.assessment.blockers.includes("veto"));
+  assert.doesNotMatch(JSON.stringify(denied), /private reasoning/);
+  assert.equal(
+    recovery.pendingReplacement(s.q, () => true, live, now + 1),
+    undefined,
+  );
+  assert.equal(
+    s.q.db.prepare("SELECT count(*) n FROM jobs WHERE status='queued'").get()
+      ?.n,
+    0,
+  );
+});
+test("an unresolved write on an earlier superseded attempt blocks the next receipt and the old resume path", (ctx) => {
+  const s = fixture(ctx);
+  s.q.add({ ...prior, id: "earlier" });
+  s.q.db.exec(
+    "UPDATE jobs SET status='held' WHERE id='earlier'; INSERT INTO controls VALUES('superseded:earlier','board-tactus-71-resume'),('ambiguous:earlier','private')",
+  );
+  assert.throws(
+    () => recovery.previewReplacement(s.q, prior.id, live),
+    /investigation/,
+  );
+  const item = inventory(s.q.db, s.root, prior.project).find(
+    (i) => i.job === prior.id,
+  )!;
+  assert.ok(item.restrictions.includes("ambiguous"));
 });

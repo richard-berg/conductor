@@ -216,3 +216,41 @@ test("no-PR draft evidence stays private and stale recovery notes expire", (ctx)
   s.q.db.exec("UPDATE jobs SET ended=200");
   assert.doesNotMatch(view().detail, /Last recovery preview/);
 });
+test("ordinary draft closure can retire a historical specialist hold while uncertain writes and rejections remain separate", (ctx) => {
+  const { s, read, report } = fixture(ctx);
+  s.q.db
+    .exec(`INSERT INTO controls VALUES('review-hold:second','held after failed tests'),('rejected:rejected','private reason');
+ INSERT INTO panel_results VALUES('specialist','second','security','changes','private')`);
+  const start = report();
+  const second = start.rows.find((r) => r.job === "second")!;
+  assert.equal(second.after, "closed");
+  assert.ok(second.assessment.blockers.includes("independent findings"));
+  const rejection = start.rows.find((r) => r.job === "rejected")!;
+  assert.equal(rejection.after, "restricted");
+  assert.ok(rejection.assessment.blockers.includes("rejected"));
+  assert.equal(rejection.assessment.needsDecision, false);
+  assert.equal(
+    start.rows.find((r) => r.job === "blocked")?.after,
+    "restricted",
+  );
+  migrate(s.q, s.root, release, project, start.token, 5, () => true, read);
+  assert.equal(
+    s.q.db
+      .prepare("SELECT decision FROM panel_results WHERE job='specialist'")
+      .get()?.decision,
+    "changes",
+  );
+  assert.equal(
+    s.q.db.prepare("SELECT stage FROM deliveries WHERE job='second'").get()
+      ?.stage,
+    "closed",
+  );
+  assert.equal(
+    s.q.db
+      .prepare(
+        "SELECT count(*) n FROM controls WHERE name='review-hold:second'",
+      )
+      .get()?.n,
+    1,
+  );
+});

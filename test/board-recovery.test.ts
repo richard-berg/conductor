@@ -170,3 +170,12 @@ test("automatic recovery backs off failed image checks, never retries review vet
   assert.equal(recoverBoardPreflight(q, active, live), undefined);
   q.db.close();
 });
+test("recovery cannot bypass an explicit rejection through legacy resume", () => {
+  const q = held();
+  q.db
+    .prepare("INSERT INTO controls VALUES(?,'private rationale')")
+    .run("rejected:" + board.id);
+  assert.throws(() => resumeBoard(q, board.id, main, active, live), /eligible/);
+  assert.equal(q.db.prepare("SELECT count(*) n FROM deliveries").get()?.n, 0);
+  q.db.close();
+});
