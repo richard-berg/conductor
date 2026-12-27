@@ -32,9 +32,11 @@ export type Entry = {
   at: number;
 };
 export function entry(q: Queue, project: string): Entry | undefined {
-  q.db.exec(
-    "CREATE TABLE IF NOT EXISTS merge_entries(project TEXT PRIMARY KEY,job TEXT UNIQUE NOT NULL, payload TEXT NOT NULL)",
-  );
+  if (q.readOnly && !q.hasTable("merge_entries")) return;
+  if (!q.readOnly)
+    q.db.exec(
+      "CREATE TABLE IF NOT EXISTS merge_entries(project TEXT PRIMARY KEY,job TEXT UNIQUE NOT NULL, payload TEXT NOT NULL)",
+    );
   const row = q.db
     .prepare("SELECT payload FROM merge_entries WHERE project=?")
     .get(project);

@@ -10,6 +10,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { validQueueFile } from "./queue-file.ts";
 
 // The launcher needs the real data path even while a release is being
 // validated. Never edit its manifest or import the staged host in this process.
@@ -112,9 +113,10 @@ export function checkRelease(folder: string, version: string, storage: string) {
     rmSync(root, { recursive: true, force: true, maxRetries: 3 });
   }
 
-  const db = new DatabaseSync(join(storage, "conductor.sqlite"), {
-    readOnly: true,
-  });
+  const file = join(storage, "conductor.sqlite");
+  if (!validQueueFile(file))
+    throw Error("The queue must be a regular file with a single link");
+  const db = new DatabaseSync(file, { readOnly: true });
   try {
     if (db.prepare("PRAGMA quick_check").get()?.quick_check !== "ok")
       throw Error("State integrity failed");

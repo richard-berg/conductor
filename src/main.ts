@@ -132,11 +132,23 @@ import { recheckHeld, openHeld } from "./backfill.ts";
 import { notify } from "./notify.ts";
 import { githubReport } from "./github.ts";
 import { decisionCli } from "./decision-cli.ts";
+import { admitWriter } from "./writer.ts";
 if (process.argv[2] === "decision")
   process.exit(await decisionCli(process.argv.slice(3)));
-mkdirSync(data, { recursive: true });
-const db = new Queue(join(data, "conductor.sqlite"));
 const [command = "status", arg] = process.argv.slice(2);
+const inspect =
+  ["status", "report", "review-history"].includes(command) ||
+  (command === "inbox" && arg !== "ack") ||
+  (command === "main-health" && arg !== "--poll");
+const file = join(data, "conductor.sqlite");
+if (!inspect && !existsSync(data)) {
+  admitWriter(file);
+  mkdirSync(data, { recursive: true });
+}
+const db =
+  inspect && !existsSync(file)
+    ? new Queue(":memory:")
+    : new Queue(file, false, { readOnly: inspect });
 function stopped() {
   return existsSync(stopFile) || Date.now() >= cutoff;
 }
@@ -1097,7 +1109,7 @@ try {
   await main();
 } catch (e) {
   const msg = e instanceof Error ? e.message.slice(0, 300) : "command failed";
-  db.event("error", msg);
+  if (!inspect) db.event("error", msg);
   if (
     ["cycle", "integrate", "strategize", "refresh", "discover"].includes(
       command,

@@ -55,10 +55,24 @@ function Invoke-ReleaseSelection {
       & $Node "$PSScriptRoot/release-check.ts" $version $Storage | Select-Object -Last 10
     } finally { Pop-Location }
     if ($StageOnly) {Write-Output $version; return}
+    # Bind this state directory to one installation across upgrades and
+    # rollback. Only selection may create this file, never a queue opener.
+    $owner = Join-Path $Storage 'supervisor-home.txt'
+    $installation = [IO.Path]::GetFullPath($Base)
+    $bound = Test-Path -LiteralPath $owner
+    if ($bound -and (((Get-Item -LiteralPath $owner).Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        [IO.File]::ReadAllText($owner).Trim() -cne $installation)) {
+      throw 'Unexpected supervisor installation for this state directory'
+    }
     $first = Initialize-ReleaseLauncher $version
     $tmp = Join-Path $Base "pointer-$([guid]::NewGuid().ToString('N')).tmp"
     Set-Content -LiteralPath $tmp -Value $version -Encoding utf8NoBOM
     if (!$Rollback) {Assert-PublishedMain $commit}
+    if (!$bound) {
+      $pending = Join-Path $Storage "supervisor-home-$([guid]::NewGuid().ToString('N')).tmp"
+      [IO.File]::WriteAllText($pending, $installation)
+      [IO.File]::Move($pending, $owner)
+    }
     [IO.File]::Move($tmp,$pointer,$true)
     Start-ReleaseLauncher $first
     Write-Output "Selected release $version"

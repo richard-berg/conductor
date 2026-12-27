@@ -26,11 +26,8 @@ import {
 } from "./policy.ts";
 import { contextFiles, accept } from "./response.ts";
 import { productGuidance } from "./instructions.ts";
-export const root = resolve(import.meta.dirname, "..");
-export const data = existsSync(resolve(root, "release.json"))
-  ? (JSON.parse(readFileSync(resolve(root, "release.json"), "utf8"))
-      .data as string)
-  : resolve(root, "data");
+import { root, data } from "./writer.ts";
+export { root, data };
 export const stopFile = resolve(data, "STOP");
 export const node = realpathSync(process.execPath);
 export const codex = resolve(
