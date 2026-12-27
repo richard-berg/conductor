@@ -10,17 +10,20 @@ import { assignmentRoots } from "./decision-api.ts";
 import {
   activeProducts,
   compareScope,
+  earlierEquivalent,
   findingScope,
   fingerprint,
   productHistory,
   productMatch,
+  questionOpening,
+  questionSubject,
   taskScope,
   type Scope,
   type ProductRecord,
 } from "./product-policy.ts";
 
 type Action = ProductRecord["action"];
-type Pin = { root: string; revision: string; previous?: string };
+type Pin = ProductRecord["pins"][number];
 type Offer = {
   action: Action;
   label: string;
@@ -44,13 +47,69 @@ function task(q: Queue, id: string): Task {
     String(q.db.prepare("SELECT task FROM jobs WHERE id=?").get(id)?.task),
   );
 }
-function governingRule(v: DecisionView, key: string) {
-  return v.history.find(
-    (e) =>
-      e.topic.key === key &&
-      e.event.reason === "product-question" &&
-      e.event.outcome === "opened",
-  )?.rationale;
+// Worker-local keys and event IDs identify records within one journal.
+// Cross-assignment matching requires independently verified host evidence.
+function peerQuestion(q: Queue, v: DecisionView, id: string) {
+  const entry = v.history.find((e) => e.event.id === id);
+  if (
+    !entry ||
+    !v.target.issue ||
+    entry.event.scope !== v.target.scope ||
+    entry.event.root !== v.target.root ||
+    entry.event.project !== v.target.project
+  )
+    return;
+  const opening = questionOpening(v.history, entry);
+  if (!opening) return;
+  const subject = questionSubject(opening.topic);
+  const sameSubject = v.questions.filter((question) => {
+    const current = v.history.find((e) => e.event.id === question.id);
+    if (!current || questionSubject(current.topic) !== subject) return false;
+    // A proven predecessor on another scope is historical for matching only.
+    // Its hold remains until this fresh question receives a pinned answer.
+    return !(
+      question.state === "scope changed" &&
+      earlierEquivalent(v.history, current, entry)
+    );
+  });
+  if (sameSubject.length !== 1) return;
+  const requirement = opening.topic.requirement;
+  if (requirement) {
+    const bindings = v.requirementBindings.filter(
+      (b) => b.key === fingerprint(requirement),
+    );
+    if (
+      !entry.binding ||
+      bindings.length !== 1 ||
+      bindings[0]!.binding !== entry.binding
+    )
+      return;
+  } else if (entry.binding) return;
+  return fingerprint([
+    v.target.project,
+    v.target.repository,
+    v.target.branch,
+    v.target.issue,
+    v.target.paths,
+    v.policy,
+    taskScope(q, task(q, v.target.attempt)),
+    subject,
+    opening.rationale,
+    entry.binding ?? null,
+    entry.binding ? null : v.target.requirements,
+  ]);
+}
+
+function retainedAnswers(v: DecisionView) {
+  return v.questions.filter((question) => {
+    if (question.state !== "resolved" || !question.requirementsChanged)
+      return false;
+    const entry = v.history.find((e) => e.event.id === question.id);
+    return (
+      !!entry?.binding &&
+      !v.requirementBindings.some((b) => b.binding === entry.binding)
+    );
+  });
 }
 function mutable(v: DecisionView) {
   return (
@@ -222,46 +281,51 @@ export function productPreview(
         continue;
       }
       const affected: Pin[] = [];
+      const identity = peerQuestion(q, v, question.id);
+      const retained = retainedAnswers(v);
       for (const other of participants) {
+        if (!mutable(other)) continue;
+        const local = other.target.root === root;
+        // An operator must inspect retained answers on their own assignment.
         if (
-          !mutable(other) ||
-          (other.target.root !== root &&
-            (!v.target.issue || other.target.issue !== v.target.issue))
+          !local &&
+          (!identity ||
+            other.target.issue !== v.target.issue ||
+            retainedAnswers(other).length)
         )
           continue;
-        for (const pending of other.questions.filter(
-          (r) => r.state === "pending",
-        )) {
-          const candidate = other.history.find(
-            (r) => r.event.id === pending.id,
-          )!;
-          if (
-            fingerprint(candidate.topic) !== fingerprint(entry.topic) ||
-            governingRule(v, question.key) !==
-              governingRule(other, pending.key) ||
-            (entry.binding
-              ? entry.binding !== candidate.binding
-              : other.target.requirements !== v.target.requirements)
-          )
-            continue;
-          affected.push({
-            root: other.target.root,
-            revision: other.revision,
-            previous: pending.id,
-          });
-        }
+        const matches = other.questions.filter(
+          (pending) =>
+            pending.state === "pending" &&
+            (local
+              ? pending.id === question.id
+              : peerQuestion(q, other, pending.id) === identity),
+        );
+        if (matches.length !== 1) continue;
+        affected.push({
+          root: other.target.root,
+          revision: other.revision,
+          previous: matches[0]!.id,
+          ...(local && retained.length
+            ? { retained: retained.map((r) => r.id) }
+            : {}),
+        });
       }
+      const confirmation = retained.length
+        ? " and confirm unchanged answers, audience and assumptions for " +
+          retained.map((r) => r.key).join(", ")
+        : "";
       if (!affected.some((p) => p.root === root)) continue;
       offer(
         "resolve",
-        "Answer " + question.key,
+        "Answer " + question.key + confirmation,
         affected,
         entry.resolution?.receipt ?? null,
         question.key,
       );
       offer(
         "defer",
-        "Defer " + question.key + " to another issue",
+        "Defer " + question.key + " to another issue" + confirmation,
         affected,
         entry.resolution?.receipt ?? null,
         question.key,

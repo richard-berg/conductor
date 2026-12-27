@@ -1,7 +1,7 @@
 import type { Queue } from "./state.ts";
 import type { Task } from "./policy.ts";
 import { decision, type Context } from "./decision.ts";
-import { decisionHistory, type Entry, type Topic } from "./decision-history.ts";
+import { decisionHistory, type Entry } from "./decision-history.ts";
 import { observeDecision } from "./decision-recorder.ts";
 import {
   activeProducts,
@@ -9,17 +9,13 @@ import {
   fingerprint,
   requirementBindings,
   decisionScope,
-  questionApplies,
+  questionReview,
+  questionObservation,
+  questionOpening,
+  questionSubject,
+  isRequirementAppend,
 } from "./product-policy.ts";
 
-function subject(topic: Omit<Topic, "key">) {
-  return fingerprint([
-    topic.behavior,
-    topic.audience,
-    topic.assumptions,
-    topic.requirement,
-  ]);
-}
 // Only the supervisor's opening evidence contains the governing rule.
 // Later operator rationales are private and cannot replace that evidence.
 function latestOpenings(history: readonly Entry[]) {
@@ -29,7 +25,7 @@ function latestOpenings(history: readonly Entry[]) {
       entry.event.reason === "product-question" &&
       entry.event.outcome === "opened"
     )
-      latest.set(subject(entry.topic), entry);
+      latest.set(questionSubject(entry.topic), entry);
   return latest;
 }
 
@@ -69,29 +65,64 @@ export function workerQuestion(
       assumptions,
       ...(requirement ? { requirement } : {}),
     };
-    const prior = latestOpenings(view.history).get(subject(fields));
+    const prior = latestOpenings(view.history).get(questionSubject(fields));
     if (prior && prior.rationale === rule) {
       const question = view.questions.find((q) => q.key === prior.topic.key);
-      if (question && question.state !== "scope changed") {
+      if (question) {
+        let repeat = question.state !== "scope changed";
+        if (!repeat && t.kind === "build" && requirement) {
+          const answer = view.history.find((e) => e.event.id === question.id);
+          const bindings = view.requirementBindings.filter(
+            (b) => b.key === fingerprint(requirement),
+          );
+          if (
+            answer?.event.outcome === "resolved" &&
+            answer.resolution &&
+            bindings.length === 1 &&
+            questionOpening(view.history, answer)?.event.id ===
+              prior.event.id &&
+            isRequirementAppend(t, answer)
+          ) {
+            // The host verifies a repeat against the current build and the
+            // original supervisor evidence. This alone cannot settle a hold.
+            q.db
+              .prepare(
+                "INSERT OR REPLACE INTO controls(name,value) VALUES(?,?)",
+              )
+              .run(
+                ...questionObservation(
+                  root,
+                  question.id,
+                  view.target.scope,
+                  bindings[0]!.binding,
+                  fields,
+                  rule,
+                ),
+              );
+            repeat = true;
+          }
+        }
         if (question.state === "resolved" && t.kind === "build")
-          q.db
-            .prepare("INSERT OR REPLACE INTO controls VALUES(?,?)")
-            .run(
-              "product-observed:" + t.id,
-              JSON.stringify({
-                question: question.id,
-                revision: view.target.scope,
-                ended: view.updated,
-              }),
-            );
-        q.event(
-          t.id,
-          "Existing product question " + question.id + " · " + question.state,
-        );
-        return;
+          q.db.prepare("INSERT OR REPLACE INTO controls VALUES(?,?)").run(
+            "product-observed:" + t.id,
+            JSON.stringify({
+              question: question.id,
+              revision: view.target.scope,
+              ended: view.updated,
+            }),
+          );
+        if (repeat) {
+          q.event(
+            t.id,
+            "Existing product question " + question.id + " · " + question.state,
+          );
+          return;
+        }
+        // A changed, unanswered question or a material edit needs a fresh
+        // supervisor opening. Preserve the earlier journal and its restrictions.
       }
     }
-    const distinct = view.questions.some((h) => h.key === key)
+    const distinct = view.history.some((h) => h.topic.key === key)
       ? key.slice(0, 43) +
         "-" +
         fingerprint([fields, rule, view.target.scope, prior?.event.id]).slice(
@@ -130,9 +161,18 @@ export function productContext(q: Queue, t: Task) {
   const build: Task = JSON.parse(String(row.task));
   const journal = decisionHistory(q, t.project, root);
   const latest = latestOpenings(journal.history);
-  const entries = journal.current.filter(
+  const review = questionReview(
+    decisionScope(build, root).scope,
+    requirementBindings(build),
+    {
+      db: q.db,
+      journal,
+    },
+  );
+  const entries = review.questions.filter(
     (e) =>
-      e.resolution && latest.get(subject(e.topic))?.topic.key === e.topic.key,
+      e.resolution &&
+      latest.get(questionSubject(e.topic))?.topic.key === e.topic.key,
   );
   const issue = build.issue ?? build.brief?.issue;
   const obligations = issue
@@ -141,16 +181,11 @@ export function productContext(q: Queue, t: Task) {
         .map((r) => r.change)
     : [];
   if (!entries.length && !obligations.length) return "";
-  const bindings = requirementBindings(build);
-  const answers = entries
-    .filter((e) =>
-      questionApplies(e, decisionScope(build, root).scope, bindings),
-    )
-    .map((e) => ({
-      topic: e.topic,
-      answer: e.resolution!.change,
-      followUp: e.resolution!.followUp,
-    }));
+  const answers = entries.filter(review.applies).map((e) => ({
+    topic: e.topic,
+    answer: e.resolution!.change,
+    followUp: e.resolution!.followUp,
+  }));
   if (!answers.length && !obligations.length) return "";
   return (
     "Private product context only. Never publish this material. No grant, waiver or scope expansion. Recheck assumptions, outstanding obligations and current requirements. Block on conflict. " +
