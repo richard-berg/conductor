@@ -1,3 +1,4 @@
+import { assignmentBlocked, inspectionRequired } from "./assignment-gates.ts";
 import {
   denied,
   guardedWrites,
@@ -223,6 +224,7 @@ function beginPublication(
 ) {
   api.prepareWrite?.();
   q.tx(() => {
+    if (assignmentBlocked(q, f.root)) throw Error("Assignment restricted");
     for (const op of operations) requireClear(q, f.project, f.root, op);
     stage(q, f, "publishing");
   });
@@ -660,7 +662,8 @@ export function repair(
       (f.attempt + 1),
     priority: 0,
   };
-  q.tx(() => {
+  const charge = () => {
+    if (assignmentBlocked(q, f.root)) throw Error("Assignment restricted");
     // A directed supervisor can bind the current correction to this exact
     // successor in the same transaction that charges the repair.
     reserve?.(next);
@@ -712,7 +715,9 @@ export function repair(
       candidate: f.digest,
     });
     q.event(next.id, "Bounded repair of " + f.job);
-  });
+  };
+  if (q.db.isTransaction) charge();
+  else q.tx(charge);
 }
 export function gate(t: Task, f: Flow, board = assertBoardCurrent) {
   checkTask(t);
@@ -1304,6 +1309,13 @@ export function finishSync(
       );
     if (!changed.changes) throw Error("Sync ownership changed");
     revision(q, t, { ...f, tree, head: sha });
+    if (control(q, "assignment-cancel:" + f.root))
+      return stage(
+        q,
+        f,
+        "held",
+        "Reconciled PR head verified after cancellation. Remaining work stopped",
+      );
     if (!request) return stage(q, f, "review", "Reconciled PR head verified");
     const r = JSON.parse(request);
     if (
@@ -1349,6 +1361,18 @@ export function finishSync(
   });
 }
 
+function holdUnconfirmedSync(q: Queue, f: Flow) {
+  q.tx(() => {
+    save(q, "ambiguous:" + f.job, "yes");
+    stage(
+      q,
+      f,
+      "held",
+      "Branch update unconfirmed. Inspect the PR head before further action",
+    );
+  });
+}
+
 const deliveryIO = {
   poll,
   trustedTip,
@@ -1383,26 +1407,17 @@ function processFlow(
   active: () => boolean,
   io: typeof deliveryIO,
 ) {
-  const {
-    trustedTip,
-    assertBoardCurrent,
-    sealedPatch,
-    prepare,
-    inspect,
-    github,
-    confirmSync,
-  } = io;
   const revised = revisedDraft(q, t, f);
   if (revised) {
     if (
       !["draft", "sync", "repair"].includes(f.stage) ||
-      trustedTip(t.project) !== revised.plan.base
+      io.trustedTip(t.project) !== revised.plan.base
     )
       throw Error("Revised draft base or action changed. Preview again.");
     if (f.stage === "repair") {
       const fresh = { ...revised.plan, id: t.id };
-      gate(fresh, f, assertBoardCurrent);
-      const patch = sealedPatch(t, revised.patch);
+      gate(fresh, f, io.assertBoardCurrent);
+      const patch = io.sealedPatch(t, revised.patch);
       checkRepair(q, f.project, f.root, t.paths, patch);
       if (
         io.tree(t, patch) !== f.tree ||
@@ -1411,12 +1426,15 @@ function processFlow(
         !eligible(q, fresh, f)
       )
         throw Error("Revised draft evidence changed before repair");
-      const pull = inspect(target(q, fresh, f), github(t.project, active));
+      const pull = io.inspect(
+        target(q, fresh, f),
+        io.github(t.project, active),
+      );
       if (!pull.draft || conflicting(pull))
         throw Error("Owned draft changed or conflicts with main");
-      const ready = prepare(q, fresh, true);
+      const ready = io.prepare(q, fresh, true);
       if (ready !== "eligible") throw Error(ready);
-      assertBoardCurrent(fresh, f);
+      io.assertBoardCurrent(fresh, f);
       repair(q, fresh, f, revised.feedback, patch, (next) => {
         const live = flow(q, t);
         if (
@@ -1448,7 +1466,7 @@ function processFlow(
           .prepare("INSERT INTO controls VALUES(?,?)")
           .run("superseded:" + revised.source, next.id);
         for (const job of new Set([
-          ...(revised.confirmed ?? []).map((entry) => entry.source),
+          ...(revised.confirmed ?? []).map((prior) => prior.source),
           t.id,
         ])) {
           if (job !== revised.source)
@@ -1477,19 +1495,20 @@ function processFlow(
   }
   if (!draftStepAllowed(q, f) && f.stage !== "repair")
     throw Error("No delivery permission for this revised candidate");
+
   if (f.stage === "redraft-review" || f.stage === "redraft-repair") {
     const dest = target(q, t, f),
-      api = github(t.project, active);
-    const tip = trustedTip(t.project);
+      api = io.github(t.project, active);
+    const tip = io.trustedTip(t.project);
     if (
       !f.pr ||
       dest.draft !== false ||
       !eligible(q, t, f) ||
-      candidate(t, sealedPatch(t, f.digest!)).tree !== f.tree
+      candidate(t, io.sealedPatch(t, f.digest!)).tree !== f.tree
     )
       throw Error("Invalid review request");
     guards(t.project);
-    inspect({ ...dest, base: tip }, api, t.base);
+    io.inspect({ ...dest, base: tip }, api, t.base);
     beginPublication(q, f, api);
     toggle({ ...dest, base: tip }, api, true, t.base);
     save(q, "draft:" + f.root, "yes");
@@ -1502,11 +1521,11 @@ function processFlow(
   }
   if (
     (f.stage === "draft" || f.stage === "publish" || f.stage === "ci") &&
-    trustedTip(t.project) !== t.base
+    io.trustedTip(t.project) !== t.base
   ) {
     if (f.pr && control(q, "draft:" + f.root) === "no") {
-      const api = github(t.project, active);
-      const dest = { ...target(q, t, f), base: trustedTip(t.project) };
+      const api = io.github(t.project, active);
+      const dest = { ...target(q, t, f), base: io.trustedTip(t.project) };
       beginPublication(q, f, api);
       toggle(dest, api, true, t.base);
       save(q, "draft:" + f.root, "yes");
@@ -1514,10 +1533,10 @@ function processFlow(
     } else stage(q, f, "refresh");
     return;
   }
-  if (f.stage === "repair" && trustedTip(t.project) !== t.base) {
+  if (f.stage === "repair" && io.trustedTip(t.project) !== t.base) {
     if (t.project === "conductor" && !control(q, "intent:" + t.id))
       throw Error("Missing original pilot intent. Reassess the assignment.");
-    sealedPatch(t, f.digest!);
+    io.sealedPatch(t, f.digest!);
     q.tx(() => {
       if (f.pr) {
         if (
@@ -1535,14 +1554,14 @@ function processFlow(
     });
     return;
   }
-  gate(t, f, assertBoardCurrent);
-  const patch = sealedPatch(t, f.digest!);
+  gate(t, f, io.assertBoardCurrent);
+  const patch = io.sealedPatch(t, f.digest!);
   checkRepair(q, f.project, f.root, t.paths, patch);
   if (f.stage === "repair") {
     if (f.pr) {
       const dest = target(q, t, f),
-        api = github(t.project, active);
-      inspect(dest, api);
+        api = io.github(t.project, active);
+      io.inspect(dest, api);
       if (control(q, "reported:" + t.id) !== f.head) {
         beginPublication(q, f, api);
         reportBlockers(q, t, f, dest, api, patch);
@@ -1583,7 +1602,7 @@ function processFlow(
     !(t.boardDigest || t.publish)
   )
     throw Error("Local-only job");
-  const api = github(t.project, active);
+  const api = io.github(t.project, active);
   const dest = target(q, t, f);
   io.authenticate(t.project, api);
   const project = t.project;
@@ -1605,11 +1624,13 @@ function processFlow(
   }
   if (f.stage === "sync") {
     const tree = io.tree(t, patch);
-    const sha = confirmSync(dest, tree, api);
+    const sha = io.confirmSync(dest, tree, api);
     if (sha) {
       finishSync(q, t, f, sha, tree);
-    } else if (Date.now() - f.updated > 600000)
-      stage(q, f, "held", "Branch update timed out");
+    } else if (Date.now() - f.updated > 600000) {
+      if (assignmentBlocked(q, f.root)) holdUnconfirmedSync(q, f);
+      else stage(q, f, "held", "Branch update timed out");
+    }
     return;
   }
   if (f.stage === "publish" || f.stage === "draft") {
@@ -1619,13 +1640,14 @@ function processFlow(
       save(q, "publication:" + f.root, JSON.stringify(dest.copy));
     }
     const change = io.change(t, patch, dest);
-    if (trustedTip(project) !== t.base) throw Error("Main advanced");
+    if (io.trustedTip(project) !== t.base) throw Error("Main advanced");
     if (f.stage === "publish" && f.pr && dest.draft) {
       if (
-        (requiresHuman(q, t, f.root) ||
+        inspectionRequired(q, f.root) ||
+        ((requiresHuman(q, t, f.root) ||
           control(q, "feedback:" + f.root) === f.head) &&
-        control(q, "approved:" + f.root) !==
-          [f.head, t.base, f.digest].join(":")
+          control(q, "approved:" + f.root) !==
+            [f.head, t.base, f.digest].join(":"))
       ) {
         q.tx(() => {
           stage(
@@ -1664,7 +1686,7 @@ function processFlow(
       f.tree === change.tree &&
       control(q, "rereview:" + priorJob(q, t.id)) === f.head
     ) {
-      inspect(dest, api);
+      io.inspect(dest, api);
       stage(q, f, "review");
       return;
     }
@@ -1675,7 +1697,7 @@ function processFlow(
       if (!active()) return;
       const previous = priorPin(q, f);
       if (revised) {
-        const pull = inspect(dest, api, previous);
+        const pull = io.inspect(dest, api, previous);
         if (!pull.draft || conflicting(pull) || !revisedDraft(q, t, f))
           throw Error("Revised draft changed before synchronization");
       }
@@ -1753,7 +1775,11 @@ function processFlow(
     repair(q, t, f, result.reason, patch);
     return;
   }
-  if (requiresHuman(q, t, f.root) || mergeFeedback(q, f.root, f.head)) {
+  if (
+    inspectionRequired(q, f.root) ||
+    requiresHuman(q, t, f.root) ||
+    mergeFeedback(q, f.root, f.head)
+  ) {
     q.tx(() => {
       stage(q, f, "held", "Green PR requires operator approval and merge");
       recordOutcome(q.db, f.job, {
@@ -1816,6 +1842,8 @@ export function recheckCI(
     t.kind !== "build"
   )
     throw Error("Ineligible CI recovery");
+  if (assignmentBlocked(q, f.root) || inspectionRequired(q, f.root))
+    throw Error("Assignment restricted");
   const patch = sealedPatch(t, f.digest);
   if (candidate(t, patch).tree !== f.tree) throw Error("Reviewed tree changed");
   const dest = target(q, t, f);
@@ -1827,6 +1855,8 @@ export function recheckCI(
       if (
         !active() ||
         q.paused(project) ||
+        assignmentBlocked(q, f.root) ||
+        inspectionRequired(q, f.root) ||
         !q.db
           .prepare(
             "UPDATE deliveries SET stage='ci',updated=? WHERE job=? AND head=? AND stage='held' AND updated=? AND digest=? AND pr=?",
@@ -1855,7 +1885,7 @@ export function nextPublished(q: Queue, project: string) {
       `SELECT d.root,d.job FROM deliveries d LEFT JOIN integrations i ON i.job=d.job LEFT JOIN jobs j ON j.id=d.job
     LEFT JOIN issue_impact x ON x.project=d.project AND x.issue=json_extract(j.task,'$.issue')
     WHERE d.project=? AND d.pr IS NOT NULL AND d.stage='ci'
-    AND NOT EXISTS(SELECT 1 FROM controls WHERE name='freeze:'||d.root)
+    AND NOT EXISTS(SELECT 1 FROM controls WHERE name IN ('freeze:'||d.root,'assignment-pause:'||d.root,'assignment-cancel:'||d.root,'assignment-pending:'||d.root))
     ORDER BY d.root LIKE 'main-fix-%' DESC, coalesce(x.downstream,0) DESC, i.job IS NULL, d.pr`,
     )
     .all(project)
@@ -2391,6 +2421,19 @@ export function advance(
   for (const row of rows) {
     if (!active() || Date.now() >= startBefore) return;
     const f = row as Flow;
+    // A submitted write still needs reconciliation. Never start a new
+    // effect for an obsolete result, even if selection changed during I/O.
+    const epoch = control(q, "assignment-latest:" + f.root);
+    const allowed = () =>
+      active() &&
+      !q.paused(f.project) &&
+      !assignmentBlocked(q, f.root) &&
+      epoch === control(q, "assignment-latest:" + f.root);
+    if (
+      assignmentBlocked(q, f.root) &&
+      !["publishing", "merging", "sync"].includes(f.stage)
+    )
+      continue;
     if (
       q.paused(f.project) ||
       f.stage === "refresh" ||
@@ -2428,7 +2471,8 @@ export function advance(
       continue;
     // A draft-only grant never enters managed discussion, readiness or integration.
     if (f.project === "conductor" && f.root.startsWith("draft-dashboard-")) {
-      dispatchDraft(q, JSON.parse(String(row.task)), active);
+      if (!assignmentBlocked(q, f.root))
+        dispatchDraft(q, JSON.parse(String(row.task)), allowed);
       continue;
     }
     // Even polling a draft can send notices or schedule a repair.
@@ -2452,12 +2496,7 @@ export function advance(
       save(q, key, String(Date.now()));
       try {
         measure(q.db, f.job, "poll", () =>
-          io.poll(
-            q,
-            JSON.parse(String(row.task)),
-            f,
-            () => active() && !q.paused(f.project),
-          ),
+          io.poll(q, JSON.parse(String(row.task)), f, allowed),
         );
       } catch (e) {
         const live = flow(q, JSON.parse(String(row.task)));
@@ -2492,6 +2531,14 @@ export function advance(
       }
       if (flow(q, JSON.parse(String(row.task)))?.stage !== f.stage) continue;
     }
+    // Sync only confirms an already submitted branch update. Keep the
+    // ordinary assignment fence on polling, new writes and worker reservations.
+    const canProcess =
+      f.stage === "sync"
+        ? () =>
+            active() && !q.paused(f.project) && !control(q, "freeze:" + f.root)
+        : allowed;
+    if (!["merging", "publishing"].includes(f.stage) && !canProcess()) continue;
     if (f.stage === "held" || control(q, "freeze:" + f.root)) continue;
     if (
       f.stage === "draft" &&
@@ -2537,7 +2584,7 @@ export function advance(
       !f.root.startsWith("main-fix-") &&
       q.db
         .prepare(
-          "SELECT root,stage FROM deliveries WHERE project=? AND job!=? AND (stage IN ('publishing','merging','sync') OR (stage='ci' AND NOT EXISTS(SELECT 1 FROM controls WHERE name='freeze:'||deliveries.root)))",
+          "SELECT root,stage FROM deliveries WHERE project=? AND job!=? AND (stage IN ('publishing','merging','sync') OR (stage='ci' AND NOT EXISTS(SELECT 1 FROM controls WHERE name IN ('freeze:'||deliveries.root,'assignment-pause:'||deliveries.root,'assignment-cancel:'||deliveries.root,'assignment-pending:'||deliveries.root))))",
         )
         .all(f.project, f.job)
         .some(
@@ -2615,13 +2662,7 @@ export function advance(
                 : "ready")
       )
         throw Error("Unexpected delivery state");
-      processFlow(
-        q,
-        JSON.parse(String(row.task)),
-        f,
-        () => active() && !q.paused(f.project),
-        io,
-      );
+      processFlow(q, JSON.parse(String(row.task)), f, canProcess, io);
     } catch (e) {
       const live = q.db
         .prepare("SELECT * FROM deliveries WHERE job=?")
@@ -2642,7 +2683,11 @@ export function advance(
       const writing = live.stage === "publishing" || live.stage === "merging";
       if (!writing && e instanceof ExternalDenial) continue;
       if (writing) save(q, "ambiguous:" + f.job, "yes");
-      if (!writing && (!active() || live.stage !== f.stage)) continue;
+      if (!writing && (!canProcess() || live.stage !== f.stage)) continue;
+      if (live.stage === "sync" && assignmentBlocked(q, live.root)) {
+        if (Date.now() - live.updated > 600000) holdUnconfirmedSync(q, live);
+        continue;
+      }
       const detail =
         e instanceof Error
           ? e.message.split("\n")[0]!.slice(0, 140)

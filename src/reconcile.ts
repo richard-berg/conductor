@@ -122,10 +122,11 @@ export function recordReplayExport(
   t: Task,
   bytes: string,
   pinned: string | undefined,
+  snapshot?: import("./candidates.ts").SnapshotExport,
 ) {
   if (pinned !== undefined && pinned !== bytes)
     throw Error("Replayed patch changed. Inspect the original export.");
-  recordExport(q, t, bytes);
+  recordExport(q, t, bytes, snapshot);
 }
 const replayIO = {
   trustedTip,
@@ -138,7 +139,10 @@ const replayIO = {
   async verify(
     t: Task,
     materialize: () => void,
-    record: (bytes: string) => void,
+    record: (
+      bytes: string,
+      snapshot?: import("./candidates.ts").SnapshotExport,
+    ) => void,
   ) {
     materialize();
     return verify(t, undefined, undefined, record);
@@ -150,15 +154,6 @@ export async function reconcile(
   active: () => boolean,
   io = replayIO,
 ) {
-  const {
-    trustedTip,
-    assertBoardCurrent,
-    inspect,
-    github,
-    sealedPatch,
-    prepare,
-    replayPatch,
-  } = io;
   if (!active()) return;
   q.holdMaintenance(Date.now());
   interruptedExport(q);
@@ -170,7 +165,7 @@ export async function reconcile(
     .run(Date.now(), Date.now() - 300000);
   const row = q.db
     .prepare(
-      `SELECT d.job,j.task FROM deliveries d JOIN jobs j ON j.id=d.job LEFT JOIN issue_impact x ON x.project=d.project AND x.issue=json_extract(j.task,'$.issue') WHERE stage='refresh' AND NOT EXISTS (SELECT 1 FROM controls WHERE name IN ('freeze:'||d.root,'ambiguous:'||d.job)) AND NOT EXISTS (SELECT 1 FROM refresh_budget b WHERE b.root=d.root AND b.due>?) AND d.project NOT IN (SELECT project FROM paused_projects) AND d.project NOT IN (SELECT project FROM jobs WHERE status IN ('running','verifying'))
+      `SELECT d.job,j.task FROM deliveries d JOIN jobs j ON j.id=d.job LEFT JOIN issue_impact x ON x.project=d.project AND x.issue=json_extract(j.task,'$.issue') WHERE stage='refresh' AND NOT EXISTS (SELECT 1 FROM controls WHERE name IN ('freeze:'||d.root,'assignment-pause:'||d.root,'assignment-cancel:'||d.root,'assignment-pending:'||d.root,'ambiguous:'||d.job)) AND NOT EXISTS (SELECT 1 FROM refresh_budget b WHERE b.root=d.root AND b.due>?) AND d.project NOT IN (SELECT project FROM paused_projects) AND d.project NOT IN (SELECT project FROM jobs WHERE status IN ('running','verifying'))
        ORDER BY CASE WHEN json_extract(j.task,'$.work') IN ('maintenance','initiative') THEN 1 ELSE 0 END, coalesce(x.downstream,0) DESC,updated LIMIT 1`,
     )
     .get(Date.now());
@@ -182,7 +177,7 @@ export async function reconcile(
     !q.db
       .prepare(
         `UPDATE deliveries SET stage='replaying',updated=? WHERE job=? AND stage='refresh' AND digest IS ? AND head IS ? AND updated=?
-         AND NOT EXISTS (SELECT 1 FROM controls WHERE name IN ('freeze:'||deliveries.root,'ambiguous:'||deliveries.job))
+         AND NOT EXISTS (SELECT 1 FROM controls WHERE name IN ('freeze:'||deliveries.root,'assignment-pause:'||deliveries.root,'assignment-cancel:'||deliveries.root,'assignment-pending:'||deliveries.root,'ambiguous:'||deliveries.job))
          AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.project=deliveries.project AND j.status IN ('running','verifying'))
          AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.stage='replaying')
          AND (SELECT count(*) FROM jobs WHERE status IN ('running','verifying')) < ${jobLimit}`,
@@ -194,7 +189,7 @@ export async function reconcile(
   if (replaying.stage !== "replaying") return;
   let targetBase = "";
   try {
-    const base = (targetBase = trustedTip(previous.project));
+    const base = (targetBase = io.trustedTip(previous.project));
     const revised = revisedDraft(q, previous, replaying);
     if (
       revised &&
@@ -275,19 +270,23 @@ export async function reconcile(
     )
       t.id += "-retry-" + attempt;
     const gate = () => {
-      if (t.boardDigest) assertBoardCurrent(t, f);
+      if (t.boardDigest) io.assertBoardCurrent(t, f);
       else assertCurrent(t);
     };
     gate();
     if (
       f.pr &&
       conflicting(
-        inspect(target(q, t, f), github(t.project, active), previous.base),
+        io.inspect(
+          target(q, t, f),
+          io.github(t.project, active),
+          previous.base,
+        ),
       )
     )
       return holdConflict(q, replaying);
-    const original = sealedPatch(previous, f.digest!);
-    const ready = prepare(q, t, true);
+    const original = io.sealedPatch(previous, f.digest!);
+    const ready = io.prepare(q, t, true);
     if (ready === "needs reviewed validation image") {
       q.db
         .prepare("UPDATE refresh_budget SET tries=tries-1 WHERE root=?")
@@ -309,7 +308,7 @@ export async function reconcile(
     if (!active() || q.paused(t.project)) throw Error("Reconciliation paused");
     if (q.db.prepare("SELECT id FROM jobs WHERE id=?").get(t.id))
       throw Error("Reconciliation already exists");
-    const { patch, files } = replayPatch(
+    const { patch, files } = io.replayPatch(
       previous,
       t,
       original,
@@ -415,12 +414,13 @@ export async function reconcile(
         async () => {
           id = t.id;
           current(q, t, io);
-          actual = await io.verify(t, materialize, (bytes) =>
+          actual = await io.verify(t, materialize, (bytes, snapshot) =>
             recordReplayExport(
               q,
               t,
               bytes,
               inflight || directed || revised ? original : undefined,
+              snapshot,
             ),
           );
           if ((inflight || directed) && actual !== original)

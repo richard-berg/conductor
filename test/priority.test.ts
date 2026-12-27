@@ -9,6 +9,8 @@ import { jobLimit } from "../src/risk.ts";
 import { intakeOrder, priority } from "../src/ranking.ts";
 import { snapshot } from "../src/dashboard.ts";
 import { objectiveReport } from "../src/objective-report.ts";
+import { recordOutcome } from "../src/outcomes.ts";
+import { backlog, nextReserve, queueTarget } from "../src/reserve.ts";
 import { dispatch } from "../src/dispatch.ts";
 import { inboxReader } from "../src/inbox.ts";
 import { spec } from "../src/registry.ts";
@@ -276,12 +278,19 @@ test("a paused high-impact project yields to an independent eligible job", () =>
   }
 });
 
-// Fixed one-worker simulation. The fixture supplies verification outcomes.
-// Never infer a delivered objective just from the end of a model turn.
-function compare(impact: boolean) {
-  const q = new Queue(":memory:", impact),
-    start = Date.UTC(2026, 11, 26);
+// Fixed one-worker simulation. Supply explicit candidate confirmations and
+// use the journal to measure completion, including the pre-existing review.
+function compare(
+  impact: boolean,
+  clock: { now: number },
+  restartPath?: string,
+) {
+  const start = Date.UTC(2026, 11, 26);
+  clock.now = start;
+  let q = new Queue(restartPath ?? ":memory:", impact);
   try {
+    q.add(job(7, { id: "change-7", paths: ["doc.md"], create: [] }));
+    q.db.exec("UPDATE jobs SET status='review' WHERE id='change-7'");
     populate(q, start);
     const delivered = new Set<number>(),
       arrived = new Map([1, 5, 6, 7, 8].map((n) => [n, 0]));
@@ -290,6 +299,11 @@ function compare(impact: boolean) {
     let idle = 0;
     for (let tick = 0; tick < horizon;) {
       const now = start + tick * 60000;
+      clock.now = now;
+      if (restartPath && tick === 2) {
+        q.db.close();
+        q = new Queue(restartPath, impact);
+      }
       const claim = q.route([profile(now)], now);
       if (!claim) {
         idle++;
@@ -301,17 +315,32 @@ function compare(impact: boolean) {
       waits.set(n, tick - arrived.get(n)!);
       tick += n === 8 ? 4 : 1;
       if (tick > horizon) break;
+      clock.now = start + tick * 60000 - 1;
       q.finish(
         task,
         lane,
-        "complete",
+        task.kind === "review" ? "ready" : "complete",
         "fixture",
         1,
         before,
         before,
-        start + tick * 60000,
+        clock.now,
       );
+      const root = task.parent ?? task.id;
+      const candidate = String(n).repeat(64);
+      recordOutcome(q.db, root, {
+        kind: "evidence",
+        code: "candidate",
+        candidate,
+      });
+      recordOutcome(q.db, root, {
+        kind: "objective",
+        code: "verified",
+        candidate,
+        link: "fixture-" + root,
+      });
       delivered.add(n);
+      clock.now++;
       if (n === 1 || n === 2 || n === 3) {
         const rows = [
           board(1),
@@ -347,9 +376,23 @@ function compare(impact: boolean) {
     const durations = [...arrived].map(
       ([n, at]) => waits.get(n) ?? horizon - at,
     );
+    const replay = objectiveReport(
+      q.db,
+      { from: start, until: start + horizon * 60000 },
+      project,
+    ).projects[0]!.outcomes!;
+    assert.equal(
+      replay.invalidStreams + replay.unknownStreams + replay.totals.unknown,
+      0,
+    );
+    assert.equal(replay.totals.completedObjectives, delivered.size);
+    assert.equal(
+      replay.totals.causeMs.queue,
+      durations.reduce((a, b) => a + b, 0) * 60000,
+    );
     return {
-      completed: delivered.size,
-      waitMinutes: durations.reduce((a, b) => a + b, 0),
+      completed: replay.totals.completedObjectives,
+      waitMinutes: replay.totals.causeMs.queue! / 60000,
       admitted: arrived.size,
       idleMinutes: idle,
       waitingEntireWindow: durations.filter((n) => n === horizon).length,
@@ -359,11 +402,20 @@ function compare(impact: boolean) {
   }
 }
 test("fixed verified objectives compare completions, wait, idle capacity and starvation", (t) => {
-  const before = compare(false),
-    after = compare(true);
+  const s = scenario(t);
+  const clock = { now: 0 };
+  t.mock.method(Date, "now", () => clock.now);
+  const before = compare(false, clock),
+    after = compare(true, clock);
   t.diagnostic(JSON.stringify({ before, after }));
-  assert.deepEqual(before, compare(false));
-  assert.deepEqual(after, compare(true));
+  assert.deepEqual(
+    before,
+    compare(false, clock, join(s.root, "diamond-before.sqlite")),
+  );
+  assert.deepEqual(
+    after,
+    compare(true, clock, join(s.root, "diamond-after.sqlite")),
+  );
   assert.deepEqual(before, {
     completed: 3,
     waitMinutes: 15,
@@ -1330,10 +1382,14 @@ test("a queued leaf assignment reports a fresh dependency wait only in the trial
   assert.equal((await assignment()).category, "Agents working");
 });
 
-// Each objective in this fixture requires exactly one confirmed PR merge.
-// A completed investigation (#1) and long build (#8) have no such evidence.
-async function mixedWindow(enabled: boolean, clock: { now: number }) {
-  const q = new Queue(":memory:");
+// Only #5, #6 and #7 receive candidate-matched completion evidence.
+// The investigation and unfinished build earn no completion credit.
+async function mixedWindow(
+  enabled: boolean,
+  clock: { now: number },
+  restartPath?: string,
+) {
+  let q = new Queue(restartPath ?? ":memory:");
   const start = Date.UTC(2026, 11, 26);
   clock.now = start;
   try {
@@ -1361,11 +1417,13 @@ async function mixedWindow(enabled: boolean, clock: { now: number }) {
     q.db.exec(
       "INSERT INTO deliveries(root,project,job,stage,branch,pr,updated) VALUES('work-7','tactus','work-7','review','topic',7,1)",
     );
-    for (const n of [5, 8, 6, 1])
+    for (const n of [5, 8, 6, 1]) {
+      clock.now = n === 6 ? start - 86400000 : start;
       q.add(job(n, { priority: n === 1 ? 4 : n === 6 ? 3 : 1 }));
-    q.db
-      .prepare("UPDATE history SET at=?-86400000 WHERE job='work-6'")
-      .run(start);
+    }
+    const report = () =>
+      objectiveReport(q.db, { from: start, until: start + 300000 }, project)
+        .projects[0]!;
     q.db.prepare("INSERT INTO paused_projects VALUES(?)").run(project);
     let reviewWait = 5;
     const order: number[] = [];
@@ -1373,6 +1431,13 @@ async function mixedWindow(enabled: boolean, clock: { now: number }) {
     for (let minute = 0; minute < 5;) {
       if (minute === 1) q.db.exec("DELETE FROM paused_projects");
       clock.now = start + minute * 60000;
+      if (restartPath && minute === 2) {
+        const prior = report().outcomes;
+        q.db.close();
+        q = new Queue(restartPath);
+        assert.equal(q.impactScheduling, enabled);
+        assert.deepEqual(report().outcomes, prior);
+      }
       const prior = minute;
       await dispatch(q, {
         stopped: () => false,
@@ -1402,22 +1467,47 @@ async function mixedWindow(enabled: boolean, clock: { now: number }) {
           if ([5, 6, 7].includes(n)) {
             const root = task.parent ?? task.id;
             const head = String(n).repeat(40),
-              tree = "c".repeat(40);
+              tree = "c".repeat(40),
+              candidate = String(n).repeat(64);
+            const prior = report().outcomes!.totals.completedObjectives;
             q.db
               .prepare("INSERT INTO revisions VALUES(?,?,?,?,?,?,?)")
               .run(root, root, head, task.base, tree, n, clock.now - 1);
             if (n === 7)
               q.db
                 .prepare(
-                  "UPDATE deliveries SET stage='merged',updated=?,head=?,tree=? WHERE root=?",
+                  "UPDATE deliveries SET stage='merged',updated=?,head=?,tree=?,digest=? WHERE root=?",
                 )
-                .run(clock.now, head, tree, root);
+                .run(clock.now, head, tree, candidate, root);
             else
               q.db
                 .prepare(
-                  "INSERT INTO deliveries(root,project,job,stage,branch,pr,updated,head,tree) VALUES(?,?,?,'merged',?,?,?,?,?)",
+                  "INSERT INTO deliveries(root,project,job,stage,branch,pr,updated,head,tree,digest) VALUES(?,?,?,'merged',?,?,?,?,?,?)",
                 )
-                .run(root, project, root, root, n, clock.now, head, tree);
+                .run(
+                  root,
+                  project,
+                  root,
+                  root,
+                  n,
+                  clock.now,
+                  head,
+                  tree,
+                  candidate,
+                );
+            assert.equal(report().outcomes!.totals.completedObjectives, prior);
+            const confirmation = {
+              kind: "objective",
+              code: "verified",
+              candidate,
+              link: "fixture-" + root,
+            } as const;
+            recordOutcome(q.db, root, confirmation);
+            assert.equal(
+              report().outcomes!.totals.completedObjectives,
+              prior + 1,
+            );
+            if (n === 7) recordOutcome(q.db, root, confirmation);
           }
           return "Fixture outcome";
         },
@@ -1427,10 +1517,27 @@ async function mixedWindow(enabled: boolean, clock: { now: number }) {
         minute++;
       }
     }
-    const report = () =>
-      objectiveReport(q.db, { from: start, until: start + 300000 }, project)
-        .projects[0]!;
-    const { totals, issues } = report();
+    const { totals, issues, outcomes } = report();
+    assert.ok(outcomes);
+    assert.equal(
+      outcomes.invalidStreams +
+        outcomes.unknownStreams +
+        outcomes.totals.unknown,
+      0,
+    );
+    assert.equal(outcomes.totals.duplicateCompletions, 1);
+    assert.equal(
+      outcomes.totals.causeMs.queue,
+      totals.queueMs + reviewWait * 60000,
+    );
+    const fullWindow = outcomes.records.filter(
+      (r) => r.causeMs.queue === 300000,
+    ).length;
+    assert.equal(
+      fullWindow,
+      issues.filter((i) => i.elapsed.queueMs === 300000).length +
+        Number(reviewWait === 5),
+    );
     assert.equal(totals.unknownQueue, 0);
     assert.equal(totals.unclassifiedMerges, 0);
     // A stage with no matching revision must not get completion credit.
@@ -1440,29 +1547,41 @@ async function mixedWindow(enabled: boolean, clock: { now: number }) {
       totals.firstRecordedMerges - 1,
     );
     assert.equal(report().totals.unclassifiedMerges, 1);
+    assert.equal(
+      report().outcomes!.totals.completedObjectives,
+      outcomes.totals.completedObjectives,
+    );
     return {
       order,
-      completed: totals.firstRecordedMerges,
-      waitMinutes: totals.queueMs / 60000 + reviewWait,
+      completed: outcomes.totals.completedObjectives,
+      firstRecordedMerges: totals.firstRecordedMerges,
+      waitMinutes: outcomes.totals.causeMs.queue! / 60000,
       idleMinutes: idle,
-      waitingEntireWindow:
-        issues.filter((i) => i.elapsed.queueMs === 300000).length +
-        Number(reviewWait === 5),
+      waitingEntireWindow: fullWindow,
     };
   } finally {
     q.db.close();
   }
 }
-test("compare merged objectives and open waits with a nearly complete PR, a pause and an aged assignment", async (t) => {
+test("compare verified objectives and open waits with a nearly complete PR, a pause and an aged assignment across restart", async (t) => {
+  const s = scenario(t);
   const clock = { now: 0 };
   t.mock.method(Date, "now", () => clock.now);
   const before = await mixedWindow(false, clock),
     after = await mixedWindow(true, clock);
-  assert.deepEqual(after, await mixedWindow(true, clock));
+  assert.deepEqual(
+    before,
+    await mixedWindow(false, clock, join(s.root, "mixed-before.sqlite")),
+  );
+  assert.deepEqual(
+    after,
+    await mixedWindow(true, clock, join(s.root, "mixed-after.sqlite")),
+  );
   t.diagnostic(JSON.stringify({ before, after }));
   assert.deepEqual(before, {
     order: [7, 5, 8],
     completed: 2,
+    firstRecordedMerges: 2,
     waitMinutes: 16,
     idleMinutes: 1,
     waitingEntireWindow: 2,
@@ -1470,8 +1589,188 @@ test("compare merged objectives and open waits with a nearly complete PR, a paus
   assert.deepEqual(after, {
     order: [5, 6, 1, 7],
     completed: 3,
+    firstRecordedMerges: 3,
     waitMinutes: 15,
     idleMinutes: 1,
     waitingEntireWindow: 1,
   });
+});
+
+test("impact counts a shared objective once across issues, paths and restart without combining assignments", async (t) => {
+  const s = scenario(t);
+  t.mock.method(Date, "now", () => s.now);
+  const rows = [
+    board(6, [], "P1"),
+    board(1, [], "P3"),
+    board(2, [1]),
+    board(3, [1]),
+    board(4, [2, 3]),
+  ];
+  s.q.setImpactScheduling(true);
+  recordIntake(s.q, project, [], s.now, rows);
+  const reading = profile(s.now);
+  s.q.connect(reading.lane, reading.m, s.now);
+  s.q.add(job(1));
+  s.q.add(job(6));
+  const order = () =>
+    intakeOrder(s.q, project, rows, s.now).map((r) => r.Issue);
+  const reason = () =>
+    s.q.preview(s.now).find((r) => r.task.id === "work-1")!.reason;
+  assert.deepEqual(order(), [1, 6]);
+  assert.match(reason(), /3 downstream.*2 immediate/);
+  for (const n of [2, 3]) s.q.add(job(n, { proposal: "shared-goal" }));
+  s.q.add(job(2, { id: "other-step", proposal: "shared-goal" }));
+  assert.deepEqual(order(), [6, 1]);
+  assert.match(reason(), /2 downstream.*1 immediate/);
+  s.restart();
+  assert.deepEqual(order(), [6, 1]);
+  assert.match(reason(), /2 downstream.*1 immediate/);
+  const context = { paused: false, delivery: true, release: "fixture" };
+  const view = await inboxReader(s.q)(context, s.now);
+  const source = view.find((r) => r.id === "work-1")!;
+  assert.equal(source.impact, 2);
+  assert.equal(source.immediate, 1);
+  assert.equal(view.filter((r) => r.issue === 2).length, 2);
+  assert.doesNotMatch(source.evidence.join(" "), /shared-goal/);
+  assert.equal(s.q.route([reading], s.now)?.task.issue, 6);
+  // A second objective on #2 makes that issue ambiguous. Keep its own node.
+  s.q.add(job(2, { id: "unrelated-assignment" }));
+  assert.match(reason(), /3 downstream.*2 immediate/);
+  assert.deepEqual(order(), [1, 6]);
+});
+
+test("a source cannot earn an unlock for another issue in its own objective", (t) => {
+  const { q, now } = scenario(t);
+  q.setImpactScheduling(true);
+  recordIntake(q, project, [], now, [board(1), board(2, [1]), board(3, [2])]);
+  for (const n of [1, 2]) q.add(job(n, { proposal: "shared-goal" }));
+  assert.match(
+    q.preview(now).find((r) => r.task.issue === 1)!.reason,
+    /1 downstream.*0 immediate/,
+  );
+});
+
+// Substitute the external intake probe and the private data directory only.
+// The real planner, registry, queue, admission checks and transaction run.
+async function isolatedReserve(root: string) {
+  const url = new URL("../src/reserve.ts?reserve-fixture", import.meta.url)
+    .href;
+  const hooks = registerHooks({
+    resolve(specifier, context, next) {
+      if (context.parentURL !== url) return next(specifier, context);
+      const source =
+        specifier === "./intake.ts"
+          ? `export const intakeFlag = new URL(${JSON.stringify(import.meta.url)});
+           export const trustedTip = () => ${JSON.stringify(job(1).base)};
+           export const prepare = (_q, task) => task.project === 'tactus' ? 'eligible' : 'blocked';
+           export const treeAt = () => { throw Error('Unexpected tree read'); };`
+          : specifier === "./host.ts"
+            ? `export const data = ${JSON.stringify(root)};`
+            : undefined;
+      if (!source) return next(specifier, context);
+      return {
+        url: "data:text/javascript," + encodeURIComponent(source),
+        shortCircuit: true,
+      };
+    },
+  });
+  try {
+    const mod: typeof import("../src/reserve.ts") = await import(url);
+    return mod.replenish;
+  } finally {
+    hooks.deregister();
+  }
+}
+
+test("blocked board builds yield both reserve thresholds and authorized planning across restart", async (t) => {
+  const s = scenario(t);
+  t.mock.method(Date, "now", () => s.now);
+  const cfg = projects[project]!;
+  projects[project] = { ...cfg, maintenance: "report" };
+  t.after(() => {
+    projects[project] = cfg;
+  });
+  for (const name of Object.keys(projects))
+    if (name !== project)
+      s.q.db
+        .prepare("INSERT OR IGNORE INTO paused_projects VALUES(?)")
+        .run(name);
+  const replenish = await isolatedReserve(s.root);
+  const plans = () =>
+    s.q.db
+      .prepare("SELECT id FROM jobs WHERE json_extract(task,'$.planning')=1")
+      .all();
+  const blockedRows = [board(1, [99], "P0"), board(2, [1]), board(3, [2])];
+  recordIntake(s.q, project, [], s.now, blockedRows);
+  for (const n of [1, 2, 3]) s.q.add(job(n));
+  assert.equal(queueTarget(s.q), 4);
+  assert.equal(backlog(s.q), 3);
+  assert.equal(nextReserve(s.q, project, s.now), undefined);
+  replenish(s.q, s.now);
+  assert.equal(plans().length, 0);
+  s.q.setImpactScheduling(true);
+  assert.equal(backlog(s.q, project, s.now), 0);
+  assert.equal(backlog(s.q, undefined, s.now), 0);
+  assert.equal(nextReserve(s.q, project, s.now), 0);
+  recordIntake(s.q, project, [], s.now, [board(1), ...blockedRows.slice(1)]);
+  assert.equal(backlog(s.q), 1);
+  assert.equal(nextReserve(s.q, project), undefined);
+  replenish(s.q, s.now);
+  assert.equal(plans().length, 0);
+  recordIntake(s.q, project, [], s.now, blockedRows);
+  recordIntake(s.q, project, [{ decision: "unable to confirm board" }], s.now);
+  s.advance(3600000);
+  s.restart();
+  assert.equal(backlog(s.q), 0);
+  assert.equal(nextReserve(s.q, project), 0);
+  projects[project] = { ...cfg, maintenance: "off" };
+  replenish(s.q, s.now);
+  assert.equal(plans().length, 0);
+  projects[project] = { ...cfg, maintenance: "report" };
+  s.q.db.prepare("INSERT INTO paused_projects VALUES(?)").run(project);
+  replenish(s.q, s.now);
+  assert.equal(plans().length, 0);
+  s.q.db.prepare("DELETE FROM paused_projects WHERE project=?").run(project);
+  replenish(s.q, s.now);
+  replenish(s.q, s.now);
+  assert.deepEqual(
+    plans().map((r) => r.id),
+    ["reserve-tactus-" + s.now.toString(36)],
+  );
+  assert.equal(nextReserve(s.q, project), undefined);
+  const reading = profile(s.now);
+  s.q.connect(reading.lane, reading.m, s.now);
+  assert.equal(s.q.route([reading], s.now)?.task.id, plans()[0]!.id);
+  assert.equal(s.q.status().filter((r) => r.status === "queued").length, 3);
+});
+
+test("reserve preserves active work and releases only dependency-blocked idle reviews", (t) => {
+  const { q, now } = scenario(t);
+  t.mock.method(Date, "now", () => now);
+  const cfg = projects[project]!;
+  projects[project] = { ...cfg, maintenance: "report" };
+  t.after(() => {
+    projects[project] = cfg;
+  });
+  q.setImpactScheduling(true);
+  const build = job(1, { paths: ["doc.md"], create: [] });
+  q.add(build);
+  const status = q.db.prepare("UPDATE jobs SET status=? WHERE id=?");
+  recordIntake(q, project, [], now, [board(1, [2]), board(2)]);
+  for (const phase of ["running", "verifying"]) {
+    status.run(phase, build.id);
+    assert.equal(nextReserve(q, project), undefined);
+  }
+  status.run("queued", build.id);
+  q.recordLocal(build, "Verified fixture");
+  assert.equal(nextReserve(q, project), 0);
+  for (const phase of ["running", "verifying", "waiting"]) {
+    status.run(phase, build.id + "-review");
+    assert.equal(nextReserve(q, project), undefined);
+  }
+  status.run("queued", build.id + "-review");
+  recordIntake(q, project, [], now, [board(1), board(2)]);
+  assert.equal(nextReserve(q, project), undefined);
+  recordIntake(q, project, [], now, [board(2)]);
+  assert.equal(nextReserve(q, project), undefined);
 });

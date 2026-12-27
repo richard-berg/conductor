@@ -1,4 +1,5 @@
 import type { Queue } from "./state.ts";
+import { inspectionRequired } from "./assignment-gates.ts";
 import { spec } from "./registry.ts";
 import { digest } from "./publisher.ts";
 import { checkTask, localOnly, type Task } from "./policy.ts";
@@ -198,6 +199,7 @@ export function evidence(q: Queue, root: string, now: number) {
   const has = (key: string) =>
     !!q.db.prepare("SELECT 1 FROM controls WHERE name=?").get(key);
   const restrictions = recoveryRestrictions(q.db, project, root, id);
+  if (inspectionRequired(q, root)) restrictions.push("inspection");
   if (d && !d.pr && (d.head || d.tree))
     restrictions.push("incomplete-delivery");
   if (!valid) restrictions.push("invalid-assignment");
