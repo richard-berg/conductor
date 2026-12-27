@@ -14,6 +14,10 @@ A private dashboard assignment has two ordinary corrections. Exhausting them wit
 
 `test/extra-repair.test.ts` exercises the existing operator-authorized exception for an unpublished approved board issue. The grant records the held job, patch, board decision and feedback read during authorization. The existing command does not bind the request to specialist reports displayed before submission. It permits one additional correction. The original grant cannot fund another writer. This scenario does not establish an equivalent permission for a directed assignment without a board entry.
 
+The extra-repair case in `test/directed-repair.test.ts` exercises a directed assignment without a board entry or PR. After two corrections an independent reviewer confirms that only the repair budget prevents another attempt. The dashboard submits the displayed choice and the CLI repeats it. Both receive the same receipt. The third correction saves a different patch and is interrupted during verification. After the unrelated #28 commit and restart, the production reconciler replays that patch in a fresh checkout. The regression fails on the new base and passes on the replay. The consumed grant remains bound to the prior findings. One replay and fresh reviews produce one local outcome, with no further model turn, approval, PR or discussion write.
+
+Run `node --test test/directed-repair.test.ts test/assignment-control.test.ts` for this rehearsal and refusal cases involving changed requirements, changed bytes, a veto or competing assignment. The test submits requests at the shared assignment interface and substitutes the issue and repository observations. It supplies no installed qualification record.
+
 ## Draft qualification
 
 `test/directed-lifecycle.test.ts` distinguishes private execution from a fresh dashboard draft admission. The live admission permits one correction. Successful check observation cannot replenish that allowance or authorize readiness, merge or release.
@@ -22,4 +26,4 @@ A private dashboard assignment has two ordinary corrections. Exhausting them wit
 
 ## Remaining cutover gates
 
-Before retiring the current publication exception, qualify a supported directed extra-repair decision under #6, including stale evidence, duplicate submission and clean refresh. Verify the exact candidate against trusted current checks and protected integration with separate operator authorization. Confirm a real checked PR and the deployed SHA separately. Keep release activation and rollback under the existing operator controls.
+Before retiring the current publication exception, qualify the selected installation against the [protected handoff gates](protected-cutover.md), including stale evidence, duplicate submission and clean refresh. Verify the exact candidate against trusted current checks and protected integration with separate operator authorization. Confirm a real checked PR and the deployed SHA separately. Keep release activation and rollback under the existing operator controls.
