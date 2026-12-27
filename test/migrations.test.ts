@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
+import processes from "node:child_process";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import test from "node:test";
 import { checkJournalAppend } from "../adapters/migrations.ts";
 import { bindOutput, checkIntent, rememberBuild } from "../src/inflight.ts";
 import { checkMigrationExport } from "../src/migrations.ts";
 import { checkTask, creates, localOnly, type Task } from "../src/policy.ts";
+import { candidate } from "../src/publisher.ts";
 import { refreshed } from "../src/reconcile.ts";
+import { replayPatch } from "../src/replay.ts";
 import { operatorBoundary, panel, risk } from "../src/risk.ts";
 import { bindFiles } from "../src/scope.ts";
 import { Queue } from "../src/state.ts";
@@ -160,6 +165,89 @@ test("recovered and replayed exports require the actual files and the current pi
     () => exported({ ...t, paths: sql, create: sql }, sql),
     /Missing/,
   );
+});
+
+test("an unmerged journal permits a scoped SQL replay but no partial candidate", (ctx) => {
+  const previous = bindFiles(
+    task,
+    edits([journal, ...sql, "README.md"]),
+    tree + blob("README.md"),
+  );
+  const next = refreshed(previous, "d".repeat(40));
+  const zero = "0".repeat(40);
+  const id = "1".repeat(40);
+  const metadata = `:100644 100644 ${id} ${"2".repeat(40)} M\t${journal}`;
+  const additions = sql
+    .map((p) => `:000000 100644 ${zero} ${id} A\t${p}`)
+    .join("\n");
+  let partial = additions;
+  let conflict = journal;
+  let pinned = tree;
+  let written = 0;
+  // Model Git's unmerged index. The AM diff omits the conflicted journal.
+  const temp = fs.mkdtempSync;
+  ctx.mock.method(fs, "mkdtempSync", (prefix: string) =>
+    prefix.endsWith("conductor-index-") ? "unused" : temp(prefix),
+  );
+  ctx.mock.method(processes, "spawnSync", (cmd: string, args: string[]) => {
+    assert.equal(cmd, "git");
+    assert.equal(args[0], "apply");
+    return { status: 1 };
+  });
+  ctx.mock.method(processes, "execFileSync", (cmd: string, args: string[]) => {
+    assert.equal(cmd, "git");
+    switch (args[0]) {
+      case "read-tree":
+      case "apply":
+        return Buffer.alloc(0);
+      case "diff-index":
+        return Buffer.from(
+          args.includes(previous.base) ? metadata + "\n" + additions : partial,
+        );
+      case "ls-tree":
+        return Buffer.from(args.includes(previous.base) ? tree : pinned);
+      case "cat-file":
+        if (args[2] === id) return Buffer.from("SELECT 1;");
+        return args[2]?.endsWith(":" + journal) ? base : proposal;
+      case "write-tree":
+        written++;
+        return Buffer.from("3".repeat(40));
+      case "diff":
+        if (args.includes("--diff-filter=U")) return conflict + "\0";
+        return args.includes("--diff-filter=AM") ? "SQL only" : "full";
+      default:
+        assert.fail("Unexpected Git command");
+    }
+  });
+  syncBuiltinESMExports();
+  try {
+    const replay = () => replayPatch(previous, next, "original", "unused");
+    assert.deepEqual(replay(), {
+      patch: "original",
+      files: [journal],
+      partial: "SQL only",
+    });
+    assert.equal(written, 1, "only the original candidate gets a tree");
+    assert.throws(() => candidate(next, "SQL only", "unused"), /Incomplete/);
+    conflict = "README.md";
+    assert.throws(replay, /Incomplete/);
+    conflict = journal;
+    partial = additions.slice(additions.indexOf("\n") + 1);
+    assert.throws(replay, /Incomplete/);
+    partial = additions;
+    pinned = blob(journal, "120000");
+    assert.throws(replay, /pinned regular file/);
+    pinned = tree + blob(sql[0]!);
+    assert.throws(replay, /immutable/);
+    pinned = tree;
+    partial = additions.replace("100644", "100755");
+    assert.throws(replay, /path or mode/);
+    partial = additions.replace(sql[0]!, "other.sql");
+    assert.throws(replay, /path or mode/);
+  } finally {
+    ctx.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
 });
 
 test("history and metadata cannot be replaced, reordered, truncated or silently parsed twice", () => {

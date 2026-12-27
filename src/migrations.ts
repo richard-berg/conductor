@@ -10,26 +10,28 @@ import { env } from "./host.ts";
 import type { Task } from "./policy.ts";
 import { bindFiles } from "./scope.ts";
 
-// Rebind the actual export, including replay and recovered patches. Neither
-// a stored create flag nor the mutable checkout establishes what landed.
-export function checkMigrationExport(
-  t: Task,
-  paths: string[],
-  read: (path: string) => Buffer,
-  cwd: string,
-  git = (args: string[]) =>
+function migrationGit(cwd: string) {
+  return (args: string[]) =>
     execFileSync("git", args, {
       cwd,
       env: env(),
       windowsHide: true,
       stdio: "pipe",
       maxBuffer: 16000000,
-    }),
+    });
+}
+
+// Rebind the actual export, including replay and recovered patches. Neither
+// a stored create flag nor the mutable checkout establishes what landed.
+function checkMigrationScope(
+  t: Task,
+  paths: string[],
+  git: (args: string[]) => Buffer,
 ) {
-  if (!t.work || t.project !== "tactus" || t.kind !== "build") return;
+  if (!t.work || t.project !== "tactus" || t.kind !== "build") return [];
   const files = paths.filter(migrationFile);
   const declared = t.paths.filter(migrationFile);
-  if (!files.length && !declared.length) return;
+  if (!files.length && !declared.length) return [];
   if (
     files.length !== declared.length ||
     files.some((p) => !declared.includes(p))
@@ -42,6 +44,31 @@ export function checkMigrationExport(
   );
   if (files.some((p) => bound.create!.includes(p) !== !!t.create?.includes(p)))
     throw Error("Tactus migration scope changed");
+  return files;
+}
+
+// Git omits an unmerged journal from the clean diff. Rebind its path too,
+// but defer checking its bytes until the worker returns the resolution.
+export function checkReplayMigrations(
+  t: Task,
+  paths: string[],
+  read: (path: string) => Buffer,
+  cwd: string,
+  conflicts: string[],
+) {
+  if (!conflicts.includes(journal))
+    return checkMigrationExport(t, paths, read, cwd);
+  checkMigrationScope(t, [...paths, journal], migrationGit(cwd));
+}
+
+export function checkMigrationExport(
+  t: Task,
+  paths: string[],
+  read: (path: string) => Buffer,
+  cwd: string,
+  git = migrationGit(cwd),
+) {
+  const files = checkMigrationScope(t, paths, git);
   const sql = files.filter(migrationSQL);
   if (!files.includes(journal) && !sql.length) return;
   if (!files.includes(journal))
