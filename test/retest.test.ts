@@ -1,4 +1,4 @@
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { scenario } from "./scenario.ts";
 import { retest, results } from "../src/retest.ts";
@@ -8,7 +8,7 @@ import { operator } from "../src/identity.ts";
 import { spec } from "../src/registry.ts";
 import type { Endpoint } from "../src/publisher.ts";
 
-test("retest inherited #636 and managed CI only, once after restart", (t) => {
+function fixture(t: TestContext) {
   const s = scenario(t),
     project = "honest-onions",
     target = targetFor(project)!;
@@ -22,7 +22,7 @@ test("retest inherited #636 and managed CI only, once after restart", (t) => {
     start_line: 68,
   };
   const signal = failureSignal((): any => [note], 1)!;
-  const record = (sha: string, id: number, red: boolean) =>
+  const record = (sha: string, id: number, failures: Record<string, string>) =>
     observe(
       s.q,
       target,
@@ -34,11 +34,10 @@ test("retest inherited #636 and managed CI only, once after restart", (t) => {
           attempt: 1,
           event: "push",
           workflow: target.workflow,
-          jobs: {
-            ...Object.fromEntries(target.jobs.map((n) => [n, "success"])),
-            test: red ? "failure" : "success",
-          },
-          signals: { test: signal },
+          jobs: Object.fromEntries(
+            target.jobs.map((n) => [n, n in failures ? "failure" : "success"]),
+          ),
+          signals: failures,
         },
       ],
       s.now,
@@ -162,10 +161,43 @@ test("retest inherited #636 and managed CI only, once after restart", (t) => {
   s.q.db
     .prepare("INSERT INTO events VALUES(?, 'j','Inspect CI checks test')")
     .run(s.now);
-  record(bad, 1, true);
+  return {
+    s,
+    project,
+    bad,
+    tip,
+    signal,
+    record,
+    head,
+    updated,
+    pulls,
+    runs,
+    fresh,
+    api,
+    poll,
+  };
+}
+
+test("retest inherited #636 and managed CI only, once after restart", (t) => {
+  const {
+    s,
+    project,
+    bad,
+    tip,
+    signal,
+    record,
+    head,
+    updated,
+    pulls,
+    runs,
+    fresh,
+    api,
+    poll,
+  } = fixture(t);
+  record(bad, 1, { test: signal });
   poll();
   assert.equal(s.effects.length, 0);
-  record(tip, 2, false);
+  record(tip, 2, {});
   retest(s.q, project, api, { operatorUpdates: false, managed: false }, s.now);
   assert.equal(s.effects.length, 0);
   assert.equal(
@@ -198,4 +230,101 @@ test("retest inherited #636 and managed CI only, once after restart", (t) => {
     2,
   );
   assert.equal(s.q.db.prepare("SELECT count(*) n FROM jobs").get()?.n, 2);
+});
+
+test("a second main failure on the tested base does not mask the inherited incident", (t) => {
+  const { s, project, bad, tip, signal, record, head, poll } = fixture(t);
+  record("a".repeat(40), 10, { test: signal });
+  record(bad, 11, { test: signal, fixtures: "e".repeat(64) });
+  record(tip, 12, {});
+  s.restart();
+  poll();
+  s.restart();
+  poll();
+
+  assert.deepEqual(
+    s.effects.map((e) => [e.kind, e.value]),
+    [["pulls/636/update-branch", { expected_head_sha: head }]],
+  );
+  const rows = results(s.q, project);
+  for (const [pr, status] of [
+    [636, "submitted"],
+    [637, "managed"],
+    [638, "verified"],
+  ] as const) {
+    const matches = rows.filter((r) => r.pr === pr);
+    assert.equal(matches.length, 1);
+    assert.equal(matches[0]?.incident, 10);
+    assert.equal(matches[0]?.status, status);
+  }
+  assert.ok(!rows.some((r) => r.pr === 640)); // Same job, different annotation.
+  assert.equal(
+    s.q.db.prepare("SELECT stage FROM deliveries").get()?.stage,
+    "ci",
+  );
+  assert.equal(s.q.db.prepare("SELECT count(*) n FROM jobs").get()?.n, 2);
+});
+
+test("overlapping incidents cannot borrow evidence from another base or release a frozen PR", (t) => {
+  const { s, project, bad, tip, signal, record, poll, pulls, runs } =
+    fixture(t);
+  const other = "c".repeat(40);
+  record(bad, 10, { test: signal, fixtures: "e".repeat(64) });
+  record(other, 11, { test: "d".repeat(64) });
+  record(tip, 12, {});
+  // A newer failure on #636 has the right annotation only for the older base.
+  const old = runs.find((r) => r.id === 1)!;
+  runs.push({
+    ...old,
+    id: 15,
+    pull_requests: [
+      { ...old.pull_requests[0]!, base: { sha: other, ref: "main" } },
+    ],
+  });
+  pulls.splice(2);
+  s.q.db.exec("INSERT INTO controls VALUES('freeze:a','yes')");
+  poll();
+  assert.deepEqual(s.effects, []);
+  assert.deepEqual(results(s.q, project), []);
+  assert.equal(
+    s.q.db.prepare("SELECT stage FROM deliveries").get()?.stage,
+    "held",
+  );
+  assert.equal(
+    s.q.db
+      .prepare(
+        "SELECT count(*) n FROM controls WHERE name IN ('freeze:a','ci-stop:j')",
+      )
+      .get()?.n,
+    2,
+  );
+  s.q.db.exec("DELETE FROM controls WHERE name='freeze:a'");
+  s.restart();
+  poll();
+  assert.deepEqual(s.effects, []);
+  assert.deepEqual(
+    results(s.q, project).map((r) => [r.pr, r.status]),
+    [[637, "managed"]],
+  );
+});
+
+test("same job on the same base needs an exact annotation and unambiguous PR association", (t) => {
+  const { s, project, bad, tip, signal, record, poll, pulls, runs } =
+    fixture(t);
+  record(bad, 10, { test: signal });
+  record(bad, 11, { test: "d".repeat(64) });
+  record(tip, 12, {});
+  pulls.splice(2);
+  const refs = runs.find((r) => r.id === 1)!.pull_requests;
+  refs.push({ ...refs[0]!, base: { ref: "main", sha: "a".repeat(40) } });
+  poll();
+  assert.deepEqual(s.effects, []);
+  assert.deepEqual(
+    results(s.q, project).map((r) => [r.pr, r.incident]),
+    [[637, 10]],
+  );
+  refs.pop();
+  poll();
+  assert.equal(s.effects.length, 1);
+  assert.equal(results(s.q, project).find((r) => r.pr === 636)?.incident, 10);
 });
