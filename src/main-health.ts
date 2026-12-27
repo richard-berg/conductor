@@ -37,6 +37,7 @@ export type Incident = {
 export type Health = {
   cursor?: number;
   observed?: Record<number, number>;
+  tipAttempt?: Pick<Run, "sha" | "id" | "attempt">;
   scanPage?: number;
   tip: string;
   good?: string;
@@ -151,13 +152,53 @@ function link(t: Target, r: Run, at: number): Evidence {
       r.attempt,
   };
 }
+function failedJobs(t: Target, run: Run) {
+  return t.jobs
+    .filter(
+      (job) => run.jobs[job] === "failure" || run.jobs[job] === "timed_out",
+    )
+    .map((job) => ({
+      job,
+      key: JSON.stringify([job, run.signals?.[job] ?? null]),
+    }));
+}
+function extendIncident(current: Incident, evidence: Evidence) {
+  // Keep links for queued operator fixes, including late historical runs.
+  const latest = newer(evidence, current.last);
+  const other = latest ? current.last : evidence;
+  if (latest) current.last = evidence;
+  if (other.link !== current.first.link && other.link !== current.last.link) {
+    const links = (current.intermediateLinks ??= []);
+    if (!links.includes(other.link)) links.push(other.link);
+  }
+  current.bases = [
+    ...new Set([...(current.bases ?? [current.first.sha]), evidence.sha]),
+  ].slice(-100);
+}
+function appendRecovered(q: Queue, t: Target, run: Run, at: number) {
+  // A signal can recur. Only amend the incident spanning this attempt.
+  for (const { key } of failedJobs(t, run)) {
+    const row = q.db
+      .prepare(
+        `SELECT rowid, incident FROM incident_history
+       WHERE target=? AND json_extract(incident,'$.key')=?
+       AND (json_extract(incident,'$.first.id'), json_extract(incident,'$.first.attempt')) <= (?,?)
+       AND (json_extract(recovery,'$.id'), json_extract(recovery,'$.attempt')) > (?,?)
+       ORDER BY rowid DESC LIMIT 1`,
+      )
+      .get(targetKey(t), key, run.id, run.attempt, run.id, run.attempt);
+    if (!row) continue;
+    const incident: Incident = JSON.parse(String(row.incident));
+    extendIncident(incident, link(t, run, at));
+    q.db
+      .prepare("UPDATE incident_history SET incident=? WHERE rowid=?")
+      .run(JSON.stringify(incident), row.rowid!);
+  }
+}
 function failures(t: Target, state: Health, run: Run) {
-  const failed = t.jobs.filter(
-    (job) => run.jobs[job] === "failure" || run.jobs[job] === "timed_out",
-  );
+  const failed = failedJobs(t, run);
   const evidence = link(t, run, state.at);
-  for (const job of failed) {
-    const key = JSON.stringify([job, run.signals?.[job] ?? null]);
+  for (const { job, key } of failed) {
     const current = state.open.find(
       (i) =>
         i.key === key ||
@@ -165,22 +206,8 @@ function failures(t: Target, state: Health, run: Run) {
           i.last.id === run.id &&
           i.last.attempt === run.attempt),
     );
-    if (current) {
-      // Keep links for queued operator fixes, including late historical runs.
-      const latest = newer(run, current.last);
-      const other = latest ? current.last : evidence;
-      if (latest) current.last = evidence;
-      if (
-        other.link !== current.first.link &&
-        other.link !== current.last.link
-      ) {
-        const links = (current.intermediateLinks ??= []);
-        if (!links.includes(other.link)) links.push(other.link);
-      }
-      current.bases = [
-        ...new Set([...(current.bases ?? [current.first.sha]), run.sha]),
-      ].slice(-100);
-    } else state.open.push({ key, job, first: evidence, last: evidence });
+    if (current) extendIncident(current, evidence);
+    else state.open.push({ key, job, first: evidence, last: evidence });
   }
   return failed.length > 0;
 }
@@ -189,6 +216,7 @@ export type Poll = {
   missed: Run[];
   cursor: number;
   observed: Record<number, number>;
+  tipAttempt?: Pick<Run, "sha" | "id" | "attempt">;
   scanPage?: number;
   reason?: string;
 };
@@ -216,13 +244,20 @@ export function observe(
     if (poll) {
       state.observed = poll.observed;
       state.cursor = poll.cursor;
+      if (
+        poll.tipAttempt &&
+        (state.tipAttempt?.sha !== poll.tipAttempt.sha ||
+          newer(poll.tipAttempt, state.tipAttempt))
+      )
+        state.tipAttempt = poll.tipAttempt;
       if (poll.scanPage) state.scanPage = poll.scanPage;
       else delete state.scanPage;
       // History supplies negative evidence only. Never replace the live tip
       // or its attempt watermark while replaying an older failure.
       for (const r of poll.missed) {
-        if (state.goodEvidence && newer(state.goodEvidence, r)) continue;
-        failures(t, state, r);
+        if (state.goodEvidence && newer(state.goodEvidence, r))
+          appendRecovered(q, t, r, now);
+        else failures(t, state, r);
       }
     }
     if (previous?.tip !== sha) delete state.run;
@@ -232,7 +267,11 @@ export function observe(
       )
       .sort((a, b) => b.id - a.id || b.attempt - a.attempt);
     const run = matching?.[0];
-    if (run && state.run && newer(state.run, run)) {
+    if (
+      run &&
+      ((state.run && newer(state.run, run)) ||
+        (state.tipAttempt?.sha === sha && newer(state.tipAttempt, run)))
+    ) {
       state.status = previous?.status === "cancelled" ? "cancelled" : "stale";
     } else if (run) {
       const old = state.run;

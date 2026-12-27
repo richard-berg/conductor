@@ -125,12 +125,14 @@ export function diagnosis(h: Health) {
   if (h.status === "unavailable")
     return "Check GitHub access and CI availability";
   if (h.status !== "red") return "Wait for current push checks";
+  if (h.scanPage !== undefined) return "Wait for earlier push attempts";
   if (h.open.length !== 1)
     return "Separate independent failures before commissioning a repair";
   const i = h.open[0]!;
   if (!h.good || h.good === h.tip)
     return "Check for flaky results and establish a known good baseline";
-  if (!h.run?.signals?.[i.job])
+  const signal = h.run?.signals?.[i.job];
+  if (!signal || i.key !== JSON.stringify([i.job, signal]))
     return "Inspect CI infrastructure, prerequisites and missing source annotations";
   if (i.first.id === i.last.id || i.first.sha === i.last.sha)
     return "Substantiate failure on a second independent push";
@@ -197,6 +199,7 @@ export function coordinate(
     g &&
     g.expires > now &&
     h.status === "red" &&
+    h.scanPage === undefined &&
     h.open.length === 1 &&
     h.good &&
     h.good !== h.tip &&
@@ -204,6 +207,7 @@ export function coordinate(
     i.first.sha !== i.last.sha &&
     i.last.sha === h.tip &&
     h.run?.signals?.[i.job] === g.signal &&
+    i.key === JSON.stringify([i.job, g.signal]) &&
     /^[a-f0-9]{64}$/.test(g.signal) &&
     g.paths.length &&
     autonomy(project) !== "directed" &&

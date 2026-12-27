@@ -210,6 +210,12 @@ export function pollMain(q: Queue, t: Source, get: Get, now: number) {
       throw Error("Incomplete failed attempt");
     return run;
   };
+  const readTipAttempt = (r: Summary) => {
+    // Keep trusted ordering even if jobs or the final ref read fail.
+    // Only completed history advances observed.
+    poll.tipAttempt = { sha: r.head_sha, id: r.id, attempt: r.run_attempt };
+    return readAttempt(r);
+  };
   const unique = new Map<number, Summary>();
   let latest: Summary | undefined;
   let result: Run | undefined;
@@ -239,7 +245,7 @@ export function pollMain(q: Queue, t: Source, get: Get, now: number) {
       latest = tipRun;
       result =
         latest && latest.run_attempt >= (observed[latest.id] ?? 0)
-          ? readAttempt(latest)
+          ? readTipAttempt(latest)
           : undefined;
     }
     return runs;
@@ -340,7 +346,7 @@ export function pollMain(q: Queue, t: Source, get: Get, now: number) {
             (latestNow.id === result.id &&
               latestNow.run_attempt > result.attempt))
         )
-          result = readAttempt(latestNow);
+          result = readTipAttempt(latestNow);
       }
     }
     const end = tip();

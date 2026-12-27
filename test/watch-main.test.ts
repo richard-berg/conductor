@@ -7,7 +7,7 @@ import {
   targetFor,
   type Summary,
 } from "../src/watch-main.ts";
-import { authority, blocked } from "../src/main-repair.ts";
+import { authority, blocked, coordinate, effort } from "../src/main-repair.ts";
 import { health, targetKey, type Health } from "../src/main-health.ts";
 
 const project = "honest-onions";
@@ -329,6 +329,131 @@ test("page two timing out preserves the checkpoint and holds a newly failing tip
   assert.equal(caught.status, "green");
   assert.equal(caught.open.length, 0);
   assert.equal(s.q.db.prepare("SELECT count(*) n FROM notices").get()?.n, 1);
+});
+
+test("a pending rerun seen during recovery survives a failed final tip read", (t) => {
+  const s = scenario(t);
+  const { poll, overrides } = watcher(s);
+  const red = push(2, "failure"),
+    green = push(3, "success"),
+    pending = push(3, "pending", 2);
+  poll(red, [red]);
+  let reads = 0;
+  overrides.set("commits/main", () => {
+    if (reads++) throw Error("timeout");
+    return { sha: green.head_sha };
+  });
+  const interrupted = poll(green, [green], [pending]);
+  assert.equal(interrupted.status, "unavailable");
+  assert.equal(interrupted.observed?.[3], 1);
+  overrides.clear();
+  s.restart();
+  assert.equal(poll(green, [green]).open.length, 1);
+  assert.equal(blocked(s.q, project, "other"), true);
+  const rerun = push(3, "success", 2);
+  assert.equal(poll(rerun, [rerun]).status, "green");
+  assert.equal(blocked(s.q, project, "other"), false);
+});
+
+test("a late failure adds its base and link to the recovered incident for retest", (t) => {
+  const s = scenario(t);
+  const { poll } = watcher(s);
+  const fix = push(5, "success"),
+    late = push(3, "failure");
+  const runs = [
+    fix,
+    push(4, "failure"),
+    push(3, "pending"),
+    push(2, "failure"),
+  ];
+  assert.equal(poll(fix, runs).status, "green");
+  s.restart();
+  assert.equal(poll(fix, [fix, late]).open.length, 0);
+  assert.equal(blocked(s.q, project, "other"), false);
+  const history = s.q.db
+    .prepare("SELECT incident, recovery FROM incident_history")
+    .all();
+  assert.equal(history.length, 1);
+  const incident = JSON.parse(String(history[0]?.incident));
+  assert.ok(incident.bases.includes(late.head_sha));
+  assert.deepEqual(incident.intermediateLinks, [
+    `https://github.com/${target.repo}/actions/runs/3/attempts/1`,
+  ]);
+  assert.equal(incident.first.id, 2);
+  assert.equal(incident.last.id, 4);
+  assert.equal(JSON.parse(String(history[0]?.recovery)).id, 5);
+  assert.equal(s.q.db.prepare("SELECT count(*) n FROM notices").get()?.n, 1);
+});
+
+function requestRepair(s: ReturnType<typeof scenario>, state: Health) {
+  const signal = state.run?.signals?.test;
+  assert.ok(signal);
+  coordinate(
+    s.q,
+    project,
+    {
+      protect: true,
+      repair: { signal, paths: ["fixture.ts"], expires: s.now + 1000 },
+    },
+    s.now,
+    () => undefined,
+    () => true,
+  );
+  return effort(s.q, project);
+}
+
+test("repair waits for catch-up to find a queued fix for the skipped failure", (t) => {
+  const s = scenario(t);
+  const { poll } = watcher(s);
+  const good = push(1, "success");
+  poll(good, [good]);
+  const runs = Array.from({ length: 6 }, (_, i) => push(7 - i, "failure"));
+  const tip = runs[0]!;
+  s.q.add({
+    id: "operator-fix",
+    project,
+    base: tip.head_sha,
+    kind: "build",
+    work: "goal",
+    priority: 0,
+    paths: ["other.ts"],
+    create: [],
+    objective: `Repair https://github.com/${target.repo}/actions/runs/6`,
+  });
+  const partial = poll(tip, runs);
+  assert.equal(partial.scanPage, 1);
+  assert.equal(blocked(s.q, project, "other"), true);
+  assert.equal(requestRepair(s, partial)?.root, undefined);
+  s.restart();
+  const caught = poll(tip, runs);
+  assert.equal(caught.scanPage, undefined);
+  assert.equal(
+    requestRepair(s, caught)?.reason,
+    "Inspect matching job operator-fix",
+  );
+  assert.equal(s.q.status().length, 1);
+});
+
+test("annotations recovered on only the second push cannot authorize repair", (t) => {
+  const s = scenario(t);
+  const { poll, overrides } = watcher(s);
+  const good = push(1, "success"),
+    first = push(2, "failure"),
+    second = push(3, "failure");
+  poll(good, [good]);
+  const job = target.jobs.indexOf("test") + 1;
+  overrides.set(`check-runs/${job}/annotations?per_page=100`, () => {
+    throw Error("timeout");
+  });
+  poll(first, [first]);
+  poll(second, [second]);
+  overrides.clear();
+  s.restart();
+  const reread = poll(second, [second]);
+  assert.equal(reread.open[0]?.key, JSON.stringify(["test", null]));
+  assert.equal(requestRepair(s, reread)?.root, undefined);
+  assert.equal(s.q.status().length, 0);
+  assert.equal(blocked(s.q, project, "other"), true);
 });
 
 test("failure and verified recovery discovered together produce one recovery notice", (t) => {
