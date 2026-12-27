@@ -24,6 +24,44 @@ type Delivery = {
   attempt: number;
 };
 
+// Read only captureBlocked's receipt. Checking that the draft still exists
+// requires inspectPartial and Git, outside this SQLite snapshot.
+function partialRestriction(raw: string, t: Task, d?: Delivery) {
+  if (/^[a-f0-9]{64}$/.test(raw))
+    return raw === d?.digest ? "partial-legacy" : "partial-unknown";
+  try {
+    const r = JSON.parse(raw);
+    if (
+      r.job !== t.id ||
+      r.project !== t.project ||
+      r.root !== (d?.root ?? t.id) ||
+      r.attempt !== (d?.attempt ?? 0) ||
+      r.base !== t.base ||
+      r.revision !== (t.boardDigest ?? t.brief?.hash) ||
+      r.assignment !== digest(JSON.stringify(t))
+    )
+      return "partial-unknown";
+    if (r.state === "empty") return "partial-empty";
+    if (
+      r.state === "failed" &&
+      ["scope", "export", "storage"].includes(r.reason)
+    )
+      return "partial-failed";
+    if (
+      r.state === "partial" &&
+      typeof r.digest === "string" &&
+      /^[a-f0-9]{64}$/.test(r.digest) &&
+      Array.isArray(r.paths) &&
+      r.paths.length &&
+      r.paths.every((path: unknown) => typeof path === "string" && path.length)
+    )
+      return "partial";
+  } catch {
+    // A damaged receipt cannot establish that edits were saved.
+  }
+  return "partial-unknown";
+}
+
 // Older unpublished repairs have no revision row. Match the exact host
 // reservation and both build records, never a title or a job-name prefix.
 export function previousAttempt(q: Queue, id: string) {
@@ -151,7 +189,9 @@ export function evidence(q: Queue, root: string, now: number) {
   if (q.paused(project)) restrictions.push("project-pause");
   if (q.maintenanceHold(t) || !discoveryAllowed(project, t.work))
     restrictions.push("policy");
-  if (has("partial:" + id)) restrictions.push("partial");
+  const partial = control(q, "partial:" + id);
+  if (partial !== undefined)
+    restrictions.push(partialRestriction(partial, t, d));
   if (
     q.db
       .prepare("SELECT 1 FROM integrations WHERE job=? AND mode='diagnostic'")
@@ -169,14 +209,29 @@ export function evidence(q: Queue, root: string, now: number) {
   )
     restrictions.push("veto");
 
+  // requestExtension binds a planning audit by control name, job and patch.
+  // The scope stage alone does not establish a reservation.
+  const scopeDigest =
+    d?.stage === "scope" && !d.pr && !d.head ? d.digest : null;
   const jobs = q.db
     .prepare(
       `SELECT id,status,ended,json_extract(task,'$.specialist') AS specialist,
     json_extract(task,'$.kind') AS kind, reason='Independent test failed. Inspect challenge.log' AS failedTest,
     reason='Worker reported a blocker. See result.md' AS reportedBlocker
-    FROM jobs WHERE project=? AND (id=? OR json_extract(task,'$.subject')=? OR json_extract(task,'$.parent')=?) ORDER BY id`,
+    FROM jobs WHERE project=? AND (
+      id=? OR json_extract(task,'$.subject')=? OR json_extract(task,'$.parent')=?
+      OR (id GLOB 'scope-*' AND json_extract(task,'$.kind')='audit'
+        AND json_type(task,'$.planning')='true' AND json_extract(task,'$.base')=?
+        AND id=json_extract(task,'$.id') AND project=json_extract(task,'$.project')
+        AND EXISTS (
+          SELECT 1 FROM controls WHERE name=jobs.id AND CASE WHEN json_valid(value) THEN
+            json_extract(value,'$.job')=? AND json_extract(value,'$.digest')=?
+            AND json_type(value,'$.file')='text' AND json_extract(value,'$.file')!='' END
+        )
+      ))
+    ORDER BY id`,
     )
-    .all(project, id, id, id);
+    .all(project, id, id, id, base, id, scopeDigest);
   // Legacy reviewer blocks predate review-hold. Preserve the restriction
   // without interpreting the body or treating a blocked writer as a veto.
   const reviewerBlocked = jobs.some(
@@ -280,7 +335,11 @@ export function evidence(q: Queue, root: string, now: number) {
     base,
     head: recorded ? target.deliveryHead : null,
     tree: recorded ? target.deliveryTree : null,
-    patch: d?.digest && /^[0-9a-f]{64}$/.test(d.digest) ? d.digest : exported,
+    patch: restrictions.includes("partial-legacy")
+      ? null
+      : d?.digest && /^[0-9a-f]{64}$/.test(d.digest)
+        ? d.digest
+        : exported,
     exported,
     recorded,
     bytes: "not inspected",

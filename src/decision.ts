@@ -170,10 +170,25 @@ function project(
           );
           break;
         case "partial":
+        case "partial-legacy":
+        case "partial-empty":
+        case "partial-failed":
+        case "partial-unknown":
           block(
             rule,
             "engineering",
-            "Inspect partial edits. A complete candidate is required.",
+            {
+              partial:
+                "Verify the recorded draft before reuse. A complete candidate is required.",
+              "partial-legacy":
+                "Verify the legacy draft reference. The import is incomplete.",
+              "partial-empty":
+                "The worker reported no edits. Inspect the blocker report.",
+              "partial-failed":
+                "Draft capture failed. Check the worker report and capture failure.",
+              "partial-unknown":
+                "Check the draft record. Saved edits are unconfirmed.",
+            }[rule],
             ["verify", "review", ...delivery],
           );
           break;
@@ -405,6 +420,7 @@ function assess(input: Evidence, blockers: Blocker[]) {
       stage !== "held" ||
       target.pr ||
       input.candidate.patch ||
+      input.restrictions.includes("partial-legacy") ||
       target.deliveryHead ||
       target.deliveryTree
     )
