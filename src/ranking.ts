@@ -66,13 +66,53 @@ function compare(a: Rank, b: Rank) {
   return 0;
 }
 
+type Scan = ReturnType<typeof observation>;
+function freshScan(scan: Scan & { next: number }, now: number) {
+  return (
+    !scan.error && scan.at <= now && scan.next > 0 && now <= scan.next + 240000
+  );
+}
 function freshScans(observed: ReturnType<typeof scans>, now: number) {
   const seen = new Map(observed);
   for (const [project, scan] of seen)
-    if (scan.error || !scan.next || now > scan.next + 240000 || scan.at > now)
-      seen.delete(project);
+    if (!freshScan(scan, now)) seen.delete(project);
   return seen;
 }
+
+// A saved candidate can pass live checks after recurring intake stops.
+// Expire Ready status, but retain explicit closure and dependency holds.
+function issueRestricted(
+  item: Scan["items"][number] | undefined,
+  freshBoard?: Scan,
+) {
+  if (!item) return !!freshBoard?.fullBoard;
+  return !!(
+    (freshBoard &&
+      (item.outside || item.decision === "Outside the Ready queue")) ||
+    item.closed ||
+    item.decision === "incomplete dependencies" ||
+    item.dependencies.some((d) => !d.closed)
+  );
+}
+
+export function intakeReservations(q: Queue, t: Task, current?: Scan) {
+  if (!q.impactScheduling || t.work !== "issue" || !t.issue) return;
+  // Intake saves the current pass after admission. A failed or partial
+  // observation must never fall back to an older view of this project.
+  const scan = current
+    ? { next: current.at, ...current }
+    : scans(q).get(t.project);
+  if (!scan?.fullBoard || !freshScan(scan, Date.now())) return;
+  // Every blocked link in a chain yields, even when its prerequisite
+  // isn't the issue being admitted. Omitted issues also lose their slot.
+  const eligible = new Set(
+    scan.items
+      .filter((item) => !issueRestricted(item, scan))
+      .map((item) => item.issue),
+  );
+  return eligible.has(t.issue) ? eligible : undefined;
+}
+
 function impact(
   graph: ReturnType<typeof dependencyGraph>,
   project: string,
@@ -177,20 +217,10 @@ export function rankQueue(q: Queue, tasks: Task[], now: number) {
       repeatedRepair: attempt > 1,
       age: Math.max(0, now - Number(row?.queued ?? now)),
     });
-    // A saved candidate can pass live checks after recurring intake stops.
-    // Expire Ready status, but retain explicit closure and dependency holds.
-    const outside =
-      build.work === "issue" &&
-      fresh &&
-      (item ? item.outside : fresh.fullBoard);
     const restriction =
       root.startsWith("main-fix-") && blocked(q, project, root, undefined, now)
         ? "Waiting for current incident authority"
-        : outside ||
-            (item &&
-              (item.closed ||
-                item.decision === "incomplete dependencies" ||
-                item.dependencies.some((d) => !d.closed)))
+        : issueRestricted(item, build.work === "issue" ? fresh : undefined)
           ? "Waiting for issue eligibility and dependencies"
           : null;
     const band =

@@ -172,7 +172,7 @@ export class Queue {
   }
   // Check inside the same write transaction that reserves the assignment.
   // Frozen work releases its place only once the worker has stopped.
-  boardWait(t: Task, dependents?: ReadonlySet<number>) {
+  boardWait(t: Task, reservedIssues?: ReadonlySet<number>) {
     const peers = this.db
       .prepare(
         `SELECT task,status FROM jobs j WHERE project=? AND (
@@ -188,8 +188,10 @@ export class Queue {
         if (
           row.status === "queued" &&
           peer.kind === "build" &&
+          peer.work === "issue" &&
           peer.issue !== undefined &&
-          dependents?.has(peer.issue)
+          reservedIssues &&
+          !reservedIssues.has(peer.issue)
         )
           return [];
         return [peer];

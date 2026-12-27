@@ -1,8 +1,8 @@
 import { checkExportPin, pinPilot, directedBuild } from "./pilot-scope.ts";
 import { checkIntent, rememberBuild } from "./inflight.ts";
 import { observeFinding, verifyFinding } from "./commission.ts";
-import { observation, scans, updateImpact } from "./issues.ts";
-import { intakeOrder } from "./ranking.ts";
+import { observation, updateImpact } from "./issues.ts";
+import { intakeOrder, intakeReservations } from "./ranking.ts";
 import { pgSetup, dependencyInputs } from "../adapters/legacy-images.ts";
 export { dependencyInputs } from "../adapters/legacy-images.ts";
 import { isolatedEngine, spec, pythonProject } from "./registry.ts";
@@ -272,27 +272,6 @@ export function trackedIssue(q: Queue, project: Project, n: number) {
     )
     .get(project, n, String(n));
 }
-function intakeDependents(
-  q: Queue,
-  t: Task,
-  current?: ReturnType<typeof observation>,
-) {
-  if (!q.impactScheduling || t.work !== "issue") return;
-  // The current pass is recorded only after admission. Never let an older
-  // scan override a dependency added or removed on this board read.
-  const scan = current ?? scans(q).get(t.project);
-  if (!scan || scan.error) return;
-  const repo = spec(t.project).repository;
-  return new Set(
-    scan.items
-      .filter((item) =>
-        item.dependencies.some(
-          (d) => !d.closed && d.repository === repo && d.issue === t.issue,
-        ),
-      )
-      .map((item) => item.issue),
-  );
-}
 export function enqueue(
   q: Queue,
   t: Task,
@@ -305,7 +284,7 @@ export function enqueue(
       q.paused(t.project) ||
       !discoveryAllowed(t.project, t.work) ||
       trackedIssue(q, t.project, t.issue) ||
-      q.boardWait(t, intakeDependents(q, t, current))
+      q.boardWait(t, intakeReservations(q, t, current))
     )
       return false;
     q.add(t);

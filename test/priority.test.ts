@@ -398,6 +398,7 @@ test("a newly blocked P0 loses its proposed slot without blocking independent wo
 
 test("a queued issue yields intake to its Ready prerequisite on a newer base", (t) => {
   const { q, now } = scenario(t);
+  t.mock.method(Date, "now", () => now);
   q.setImpactScheduling(true);
   const dependent = job(1, { priority: 1 });
   const prerequisite = job(2, { base: "c".repeat(40) });
@@ -405,9 +406,8 @@ test("a queued issue yields intake to its Ready prerequisite on a newer base", (
   assert.ok(enqueue(q, dependent));
 
   // Intake enqueues before saving this pass's observations.
-  const rows = [board(1, [2], "P0"), board(2), board(3)];
+  const rows = [board(1, [2], "P0"), board(2)];
   const current = observation(rows, [], now);
-  assert.equal(enqueue(q, job(3, { base: prerequisite.base }), current), false);
   assert.ok(enqueue(q, prerequisite, current));
   assert.equal(
     enqueue(q, { ...prerequisite, id: "duplicate" }, current),
@@ -424,22 +424,109 @@ test("a queued issue yields intake to its Ready prerequisite on a newer base", (
   assert.equal(q.route([reading], now), undefined);
 });
 
-test("only a queued build with an open dependency in this repository yields its reservation", (t) => {
+test("both queued dependents yield to the Ready prerequisite at the end of a chain", (t) => {
   const { q, now } = scenario(t);
+  t.mock.method(Date, "now", () => now);
+  q.setImpactScheduling(true);
+  const rows = [board(1, [2]), board(2, [3]), board(3)];
+  assert.ok(enqueue(q, job(1)));
+  assert.ok(enqueue(q, job(2)));
+  const next = job(3, { base: "c".repeat(40) });
+  assert.ok(enqueue(q, next, observation(rows, [], now)));
+  recordIntake(q, project, [], now, rows);
+  const reading = profile(now);
+  q.connect(reading.lane, reading.m, now);
+  assert.equal(q.route([reading], now)?.task.id, next.id);
+});
+
+test("obsolete and blocked queued assignments yield to unrelated Ready work without becoming dispatchable", (t) => {
+  const now = Date.UTC(2026, 11, 26);
+  t.mock.method(Date, "now", () => now);
+  const foreign = board(1, [99]);
+  foreign.Dependencies[0]!.repository = spec("honest-onions").repository;
+  for (const { name, rows, historical } of [
+    { name: "omitted after closure", rows: [] },
+    { name: "outside Ready", rows: [{ ...board(1), Outside: "Backlog" }] },
+    { name: "unrelated blocker", rows: [board(1, [99])] },
+    { name: "foreign blocker", rows: [foreign] },
+    { name: "incomplete", rows: [{ ...board(1), BlockedBy: "incomplete" }] },
+    ...["OPEN", "CLOSED"].map((state) => ({
+      name: "historical " + state,
+      rows: [],
+      historical: [{ number: 1, title: "Old assignment", state }],
+    })),
+  ]) {
+    const q = new Queue(":memory:", true);
+    try {
+      const old = job(1, { priority: 1 });
+      const next = job(2, { base: "c".repeat(40) });
+      recordIntake(q, project, [], now, [board(1)]);
+      assert.ok(enqueue(q, old));
+      const observed = [...rows, board(2)];
+      if (!historical)
+        assert.ok(enqueue(q, next, observation(observed, [], now)), name);
+      recordIntake(q, project, [], now, observed, historical);
+      if (historical) assert.ok(enqueue(q, next), name);
+      assert.equal(
+        enqueue(q, { ...old, id: "duplicate", base: next.base }),
+        false,
+        name,
+      );
+      const reading = profile(now);
+      q.connect(reading.lane, reading.m, now);
+      assert.equal(
+        q.preview(now).find((r) => r.task.id === old.id)?.proposed,
+        null,
+        name,
+      );
+      assert.equal(q.route([reading], now)?.task.id, next.id, name);
+    } finally {
+      q.db.close();
+    }
+  }
+});
+
+test("only fresh full observations can release queued issue reservations", (t) => {
+  const s = scenario(t);
+  const { q, now } = s;
+  t.mock.method(Date, "now", () => s.now);
   const prerequisite = job(2, { base: "c".repeat(40) });
   assert.ok(enqueue(q, job(1)));
   const rows = [board(1, [2]), board(2)];
   recordIntake(q, project, [], now, rows);
   assert.equal(enqueue(q, prerequisite), false);
   q.setImpactScheduling(true);
-  const edge = rows[0]!.Dependencies[0]!;
-  edge.repository = spec("honest-onions").repository;
-  assert.equal(enqueue(q, prerequisite, observation(rows, [], now)), false);
-  edge.repository = repo;
-  edge.closed = true;
-  assert.equal(enqueue(q, prerequisite, observation(rows, [], now)), false);
+  const current = observation(rows, [], now);
+  const cleared = board(1, [2]);
+  cleared.Dependencies[0]!.closed = true;
+  cleared.BlockedBy = "";
+  for (const scan of [
+    { ...current, fullBoard: false },
+    { ...current, error: "unable to confirm board" },
+    { ...current, at: now + 1 },
+    observation([cleared, board(2)], [], now),
+  ])
+    assert.equal(enqueue(q, prerequisite, scan), false);
+  s.advance(3600000);
+  assert.equal(enqueue(q, prerequisite, current), false);
+  assert.equal(enqueue(q, prerequisite), false);
+  recordIntake(q, project, [], s.now, rows);
+  q.db.exec(
+    "UPDATE controls SET value=json_set(value,'$.next',0) WHERE name='intake:tactus'",
+  );
+  assert.equal(enqueue(q, prerequisite), false);
+  assert.ok(enqueue(q, prerequisite, observation(rows, [], s.now)));
+});
+
+test("active work and queued reviewers keep reservations even when absent from the board", (t) => {
+  const { q, now } = scenario(t);
+  t.mock.method(Date, "now", () => now);
+  q.setImpactScheduling(true);
+  const prerequisite = job(2, { base: "c".repeat(40) });
+  assert.ok(enqueue(q, job(1)));
+  recordIntake(q, project, [], now, [board(2)]);
   const status = q.db.prepare("UPDATE jobs SET status=? WHERE id='work-1'");
-  for (const phase of ["running", "verifying", "review"]) {
+  for (const phase of ["running", "verifying", "review", "waiting"]) {
     status.run(phase);
     assert.equal(enqueue(q, prerequisite), false);
   }
@@ -448,6 +535,17 @@ test("only a queued build with an open dependency in this repository yields its 
   q.db.exec("UPDATE jobs SET status='running' WHERE id='work-3'");
   assert.equal(enqueue(q, prerequisite), false);
   q.db.exec("UPDATE jobs SET status='complete' WHERE id='work-3'");
+  q.add(
+    job(3, {
+      id: "work-3-review",
+      kind: "review",
+      parent: "work-3",
+      paths: ["doc.md"],
+      create: [],
+    }),
+  );
+  assert.equal(enqueue(q, prerequisite), false);
+  q.db.exec("UPDATE jobs SET status='complete' WHERE id='work-3-review'");
   assert.ok(enqueue(q, prerequisite));
 });
 
