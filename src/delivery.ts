@@ -1,5 +1,11 @@
 import { blocked, checkRepair } from "./main-repair.ts";
-import { entry, integrate, reconcileEntry, uncertain } from "./integration.ts";
+import {
+  entry,
+  integrate,
+  mergeFeedback,
+  reconcileEntry,
+  uncertain,
+} from "./integration.ts";
 import { snapshots } from "./candidates.ts";
 import { schedulePanel } from "./quality.ts";
 import { assess, extended, ceiling } from "./repair-budget.ts";
@@ -1136,15 +1142,7 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
     repair(q, t, f, result.reason, patch);
     return;
   }
-  if (
-    requiresHuman(q, t, f.root) ||
-    control(q, "feedback:" + f.root) === f.head ||
-    q.db
-      .prepare(
-        "SELECT 1 FROM discussion WHERE root=? AND kind='review' AND outcome='feedback'",
-      )
-      .get(f.root)
-  ) {
+  if (requiresHuman(q, t, f.root) || mergeFeedback(q, f.root, f.head)) {
     stage(q, f, "held", "Green PR requires operator approval and merge");
     return;
   }
@@ -1157,10 +1155,7 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
     api,
     f.job,
     f.digest!,
-    () =>
-      active() &&
-      !requiresHuman(q, t, f.root) &&
-      control(q, "feedback:" + f.root) !== f.head,
+    () => active() && !requiresHuman(q, t, f.root),
     Date.now(),
   );
 }
