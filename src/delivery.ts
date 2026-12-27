@@ -346,7 +346,12 @@ function priorPin(q: Queue, f: Flow) {
 export function current(
   q: Queue,
   t: Task,
-  io = { assertBoardCurrent, inspect, github },
+  io: {
+    assertBoardCurrent: typeof assertBoardCurrent;
+    inspect: typeof inspect;
+    github: typeof github;
+    assertCurrent?: typeof assertCurrent;
+  } = { assertBoardCurrent, inspect, github },
 ) {
   const f = flow(q, t);
   const build: Task = t.subject
@@ -368,7 +373,7 @@ export function current(
       throw Error("Revised implementation authority changed");
   }
   if (build.boardDigest) io.assertBoardCurrent(build, f);
-  else assertCurrent(build);
+  else (io.assertCurrent ?? assertCurrent)(build);
   if (f?.pr) {
     const pull = io.inspect(
       target(q, build, f),
@@ -3049,7 +3054,11 @@ export function advance(
     ) {
       try {
         feedbackBoundary(q, f.root);
-        io.discussion(q, target(q, JSON.parse(String(row.task)), f), io.github(f.project, active));
+        io.discussion(
+          q,
+          target(q, JSON.parse(String(row.task)), f),
+          io.github(f.project, active),
+        );
         // An unsuccessful read is never fresh evidence on the next pass.
         save(q, "feedback-poll:" + f.root, String(Date.now()));
       } catch {
