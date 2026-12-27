@@ -104,6 +104,7 @@ export const codes = {
   ],
   open: causes,
   close: causes,
+  intervention: ["once", "reverify", "approve-pr", "authorize-repair"],
   classification: ["avoidable", "necessary"],
   objective: ["verified", "target-green", "reopened", "rejected", "retired"],
   recovery: ["started", "reconciled", "failed", "external"],
@@ -186,8 +187,8 @@ export function installOutcomes(db: DatabaseSync, release?: string) {
     CREATE TEMP TRIGGER outcome_delivery AFTER INSERT ON deliveries BEGIN
       ${delivery};
     END;
-    CREATE TEMP TRIGGER outcome_transition AFTER UPDATE OF stage,job,head,pr ON deliveries
-    WHEN OLD.stage IS NOT NEW.stage OR OLD.job IS NOT NEW.job OR OLD.head IS NOT NEW.head OR OLD.pr IS NOT NEW.pr BEGIN
+    CREATE TEMP TRIGGER outcome_transition AFTER UPDATE OF stage,job,head,pr,digest ON deliveries
+    WHEN OLD.stage IS NOT NEW.stage OR OLD.job IS NOT NEW.job OR OLD.head IS NOT NEW.head OR OLD.pr IS NOT NEW.pr OR OLD.digest IS NOT NEW.digest BEGIN
       ${delivery};
     END;
     CREATE TEMP TRIGGER outcome_capacity_start AFTER INSERT ON outcome_capacity_v1 BEGIN
@@ -225,6 +226,45 @@ export function installOutcomes(db: DatabaseSync, release?: string) {
         AND project=NEW.project AND role='source') BEGIN
       ${insert("metric_ref('proposal:'||NEW.id)", "'proposed'", "'discarded'")};
     END;
+  `);
+}
+
+// Arm only the dedicated, short-lived local command connection. The first
+// matching operational mutation consumes the marker in its own transaction.
+// A refusal, rollback or unrelated job cannot earn an intervention.
+export function observeOperatorAction(
+  db: DatabaseSync,
+  job: string,
+  action: (typeof codes.intervention)[number],
+) {
+  if (!codes.intervention.includes(action) || !/^[-a-z0-9]{1,80}$/.test(job))
+    throw Error("Invalid operator telemetry target");
+  db.exec(
+    `CREATE TEMP TABLE outcome_operator(job TEXT PRIMARY KEY, action TEXT NOT NULL)`,
+  );
+  db.prepare("INSERT INTO outcome_operator VALUES(?,?)").run(
+    reference(job),
+    action,
+  );
+  const consume = (key: string) => `
+    ${insert(key, "'intervention'", "(SELECT action FROM outcome_operator)", "'operator'")};
+    DELETE FROM outcome_operator;`;
+  db.exec(`
+    CREATE TEMP TRIGGER outcome_operator_job AFTER UPDATE OF status ON jobs
+    WHEN EXISTS(SELECT 1 FROM outcome_operator WHERE job=metric_ref(NEW.id) AND
+      ((action='once' AND OLD.status='queued' AND NEW.status='running') OR
+       (action='reverify' AND OLD.status='held' AND NEW.status='verifying')))
+    BEGIN ${consume("metric_ref(NEW.id)")} END;
+    CREATE TEMP TRIGGER outcome_operator_delivery AFTER UPDATE OF stage ON deliveries
+    WHEN OLD.job=NEW.job AND OLD.stage IS NOT NEW.stage AND
+      EXISTS(SELECT 1 FROM outcome_operator WHERE job=metric_ref(NEW.job) AND
+        (action='approve-pr' OR (action='authorize-repair' AND NEW.stage='repair')))
+    BEGIN ${consume("metric_ref(NEW.job)")} END;
+    CREATE TEMP TRIGGER outcome_operator_approval AFTER INSERT ON controls
+    WHEN NEW.name GLOB 'approved:*' AND EXISTS(
+      SELECT 1 FROM deliveries d JOIN outcome_operator o ON o.job=metric_ref(d.job)
+      WHERE o.action='approve-pr' AND NEW.name='approved:'||d.root)
+    BEGIN ${consume("(SELECT job FROM outcome_operator)")} END;
   `);
 }
 

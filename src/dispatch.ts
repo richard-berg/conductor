@@ -77,9 +77,12 @@ export async function dispatch(db: Queue, options: Options) {
             .run("blocked:" + task.id);
         } else if (images.has(key)) {
           readyBuilds.delete(task.id);
-          db.db
-            .prepare("INSERT OR IGNORE INTO controls VALUES(?,?)")
-            .run("blocked:" + task.id, key);
+          db.tx(() => {
+            capacityWait(db.db, task.id, false);
+            db.db
+              .prepare("INSERT OR IGNORE INTO controls VALUES(?,?)")
+              .run("blocked:" + task.id, key);
+          });
         }
       }
       if (
@@ -95,9 +98,13 @@ export async function dispatch(db: Queue, options: Options) {
         if (!readings.length && open())
           db.tx(() => {
             for (const t of queued)
-              if ((t.kind !== "build" || readyBuilds.has(t.id)) &&
-                db.db.prepare("SELECT 1 FROM jobs WHERE id=? AND status='queued'").get(t.id))
-                capacityWait(db.db,t.id,true);
+              if (
+                (t.kind !== "build" || readyBuilds.has(t.id)) &&
+                db.db
+                  .prepare("SELECT 1 FROM jobs WHERE id=? AND status='queued'")
+                  .get(t.id)
+              )
+                capacityWait(db.db, t.id, true);
           });
         idle = !profiles.length
           ? "no available native profile"

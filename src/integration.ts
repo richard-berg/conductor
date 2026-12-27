@@ -1,4 +1,5 @@
 import { requireClear } from "./denials.ts";
+import { recordOutcome } from "./outcomes.ts";
 import { queueProblem, type QueueRule } from "./queue-policy.ts";
 import { route, type Route, nativeState, enqueue } from "./native-queue.ts";
 import { activity, operator, untracked } from "./discussion.ts";
@@ -147,6 +148,13 @@ export function reserveIntegration(q: Queue, e: Entry, allowed: () => boolean) {
     q.db
       .prepare("INSERT INTO merge_entries VALUES(?,?,?)")
       .run(e.project, e.job, JSON.stringify(e));
+    if (e.handoff)
+      recordOutcome(q.db, e.job, {
+        kind: "gate",
+        code: "merge",
+        candidate: e.digest,
+        link: e.handoff.receipt,
+      });
     q.event(
       e.job,
       (e.handoff ? "Awaiting operator squash of" : "Admitted " + e.mode) +

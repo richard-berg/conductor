@@ -1,6 +1,12 @@
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
-import { causes, codes, type Cause, type Phase } from "./outcomes.ts";
+import {
+  causes,
+  codes,
+  reference,
+  type Cause,
+  type Phase,
+} from "./outcomes.ts";
 import { timestamp, type Window } from "./objective-waits.ts";
 import { pipeline, union, type Attempt } from "./pipeline-report.ts";
 
@@ -95,6 +101,7 @@ function emptyCounts() {
     interventions: 0,
     escalations: 0,
     classified: 0,
+    classificationConflicts: 0,
     avoidable: 0,
     unclassified: 0,
     recoveries: 0,
@@ -107,7 +114,11 @@ function emptyCounts() {
     openWaits: 0,
   };
 }
-function summarize(events: Event[], w: Window) {
+function summarize(
+  events: Event[],
+  w: Window,
+  decisions = new Map<string, string>(),
+) {
   const inside = (at: number) => at >= w.from && at < w.until;
   const first = events[0]!;
   const attempts = new Map<string, Attempt>();
@@ -124,7 +135,18 @@ function summarize(events: Event[], w: Window) {
     ageMs: number | null;
     inWindowMs: number;
   }[] = [];
-  const decisions = new Map<string, string>();
+  const assessmentTargets = new Map<
+    string,
+    { key: string; assignment: string | null }
+  >();
+  function escalation(e: Event, key: string) {
+    const target = { key, assignment: e.assignment };
+    // The local evidence protocol addresses the journal event. Existing
+    // product answers address the original opaque question reference.
+    assessmentTargets.set(reference(e.id), target);
+    if (e.kind === "open" && e.link) assessmentTargets.set(e.link, target);
+    if (inside(e.occurred)) questions.add(key);
+  }
   const recoveries = new Map<
     string,
     { actor: string; interventions: number }
@@ -243,7 +265,15 @@ function summarize(events: Event[], w: Window) {
           )))
     )
       recoveryOrigins.set(assignment, interventions);
-    if (e.actor === "operator" && e.kind !== "classification") {
+    if (
+      e.actor === "operator" &&
+      e.kind !== "classification" &&
+      e.kind !== "objective" &&
+      !(
+        e.kind === "request" &&
+        ["duplicate", "rejected", "failed", "visible"].includes(e.code)
+      )
+    ) {
       if (e.assignment !== null)
         interventionCounts.set(assignment, interventions + 1);
       if (period) counts.interventions++;
@@ -311,7 +341,7 @@ function summarize(events: Event[], w: Window) {
           continue;
         }
         pending.set(key, { cause: e.code as Cause, e });
-        if (e.code === "human" && period) questions.add(e.link);
+        if (e.code === "human") escalation(e, e.link);
       } else if (!close(key, at)) counts.unknown++;
     } else if (e.kind === "gate") {
       const key = "human:" + e.id;
@@ -322,12 +352,22 @@ function summarize(events: Event[], w: Window) {
       } else {
         pending.set(key, { cause: "human", e });
         gates.set(assignment, key);
-        if (period) questions.add(e.id);
+        escalation(e, e.id);
       }
     } else if (e.kind === "classification") {
-      if (e.actor === "operator" && e.link && e.candidate)
-        decisions.set(e.link, e.code);
-      else counts.unknown++;
+      const target = e.link ? assessmentTargets.get(e.link) : undefined;
+      if (
+        e.actor === "operator" &&
+        e.candidate &&
+        target &&
+        target.assignment === e.assignment
+      ) {
+        // Both evidence paths can assess the same question. Agreement is
+        // idempotent. Disagreement leaves only this assessment unresolved.
+        const prior = decisions.get(target.key);
+        if (prior === undefined) decisions.set(target.key, e.code);
+        else if (prior !== e.code) decisions.set(target.key, "conflict");
+      } else counts.unknown++;
     } else if (e.kind === "request") {
       if (period && e.code === "duplicate") counts.duplicateSubmissions++;
       if (e.code === "cancelled" && e.link) {
@@ -513,7 +553,9 @@ function summarize(events: Event[], w: Window) {
           rejectProposal(period, e.actor === "operator" && !!e.link);
         else state = e.code;
       }
-      if (state !== "active") for (const key of pending.keys()) close(key, at);
+      // A historical attestation cannot resolve an operational blocker.
+      if (e.code === "retired")
+        for (const key of pending.keys()) close(key, at);
     }
   }
 
@@ -555,8 +597,12 @@ function summarize(events: Event[], w: Window) {
   for (const [key, p] of pending) wait(p.cause, key, p.e, null);
   counts.escalations = questions.size;
   for (const key of questions) {
-    if (decisions.has(key)) counts.classified++;
-    if (decisions.get(key) === "avoidable") counts.avoidable++;
+    const decision = decisions.get(key);
+    if (decision === "conflict") counts.classificationConflicts++;
+    else if (decision) {
+      counts.classified++;
+      if (decision === "avoidable") counts.avoidable++;
+    }
   }
   counts.unclassified = counts.escalations - counts.classified;
   counts.openWaits = waits.filter((x) => x.end === null).length;
@@ -727,7 +773,9 @@ export function objectiveSnapshot(
     )
   )
     throw Error("Incomplete objective history");
-  return summarize(events, { from: 0, until: at + 1 });
+  const decisions = new Map<string, string>();
+  const row = summarize(events, { from: 0, until: at + 1 }, decisions);
+  return { ...row, decisions };
 }
 
 export function outcomes(db: DatabaseSync, project: string, w: Window) {
