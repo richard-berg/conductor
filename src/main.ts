@@ -13,6 +13,13 @@ import { treeAt } from "./intake.ts";
 import { checkTask } from "./policy.ts";
 import { collectIncidental, processFindings } from "./tickets.ts";
 import { replenish } from "./reserve.ts";
+import {
+  previewReplacement,
+  replaceBoard,
+  requestReplacement,
+  pendingReplacement,
+  seedReplacement,
+} from "./replacement.ts";
 import { recoverBoardPreflight, resumeBoard } from "./board-recovery.ts";
 import { finishExtension } from "./extension.ts";
 import {
@@ -164,6 +171,7 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
       if (t.boardDigest) current(db, t);
       if (t.kind === "review") checkEvidence(db, t);
       const effort = modelEffort(db, t);
+      if (worker && !conflicts) seedReplacement(db, t, worker);
       if (worker && effort === "max" && !conflicts)
         seedExtraRepair(db, t, worker);
       evidence = evidenceFor();
@@ -377,6 +385,9 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
           !conflicts &&
           !launched &&
           command !== "once" &&
+          !db.db
+            .prepare("SELECT 1 FROM controls WHERE name=?")
+            .get("replacement:" + t.id) &&
           deferInfrastructure(db, t, message)
         )
           return;
@@ -523,6 +534,37 @@ async function main() {
   }
   if (command === "resume-unstarted" && arg) {
     resumeUnstarted(db, arg);
+    return;
+  }
+  if (command === "recover-board" && arg) {
+    const args = process.argv.slice(4);
+    const rebuild = args[0] === "--rebuild";
+    if (rebuild) args.shift();
+    const active = () =>
+      !stopped() && deliveryEnabled() && existsSync(intakeFlag);
+    if (!args.length)
+      console.log(previewReplacement(db, arg, undefined, rebuild));
+    else if (
+      args[0] === "--authorize" &&
+      args[1] &&
+      /^[a-f0-9]{64}$/.test(args[1]) &&
+      args.length === 2
+    )
+      console.log(replaceBoard(db, arg, args[1], active, undefined, rebuild));
+    else if (
+      args[0] === "--until" &&
+      args[1] &&
+      args[2] &&
+      args.length === 3 &&
+      /^[a-f0-9]{64}$/.test(args[2]) &&
+      active()
+    ) {
+      requestReplacement(db, arg, args[2], Date.parse(args[1]), rebuild);
+      console.log("Registered pending recovery");
+    } else
+      throw Error(
+        "Use recover-board JOB [--rebuild] [--authorize RECEIPT | --until ISO_TIME RECEIPT]",
+      );
     return;
   }
   if (
@@ -852,6 +894,7 @@ async function main() {
     if (command === "cycle") advance(db, active, start + 3 * 60000);
     const enabled = () =>
       !stopped() && existsSync(intakeFlag) && Date.now() - start < 5 * 60000;
+    pendingReplacement(db, () => enabled() && active());
     recoverBoardPreflight(db, () => enabled() && active());
     recoverTargets(db, () => enabled() && active());
     if (enabled()) intake(db, enabled);

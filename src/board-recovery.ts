@@ -27,7 +27,7 @@ const firstBuild = `SELECT j.id,j.task,j.reason FROM jobs j
  AND NOT EXISTS (SELECT 1 FROM revisions WHERE job=j.id OR root=j.id)
  AND NOT EXISTS (SELECT 1 FROM panel_results WHERE subject=j.id)
  AND NOT EXISTS (SELECT 1 FROM controls WHERE name IN ('freeze:'||j.id,'ambiguous:'||j.id,
-   'local:'||j.id,'superseded:'||j.id))
+   'local:'||j.id,'superseded:'||j.id,'replace-wait:'||j.id))
  AND NOT EXISTS (SELECT 1 FROM jobs n WHERE n.project=j.project AND n.rowid>j.rowid
    AND (coalesce(json_extract(n.task,'$.issue'),json_extract(n.task,'$.brief.issue'))=json_extract(j.task,'$.issue')
      OR (json_extract(n.task,'$.manual')=1 AND n.id LIKE j.project||'-'||json_extract(j.task,'$.issue')||'-%')))`;

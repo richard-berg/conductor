@@ -71,7 +71,7 @@ export function detail(project: Project, n: number): Issue {
     ]),
   ).data.repository.issue;
 }
-function openPulls(project: Project): Pull[] {
+export function openPulls(project: Project): Pull[] {
   // Conflicting PRs can remain open indefinitely. Read every page, or fail
   // closed on an incomplete GitHub response before scheduling duplicate work.
   const pages = run("gh", [
