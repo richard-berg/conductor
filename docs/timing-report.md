@@ -92,3 +92,85 @@ sum of specialist durations less their union per attempt. Inclusive clocks
 must not be added to their nested phases to estimate wall time. The synthetic
 pipeline fixtures in `test/outcomes.test.ts` exercise these calculations.
 They provide no production performance measurements.
+
+
+
+## Reading production clocks
+
+Checkout includes the detached worktree and its ownership checks. Preflight
+covers brief refresh and the initial current-base and recovery checks.
+Provisioning ends when the build guest calls its worker callback. Startup
+ends at the first model startup signal. A rejection before that signal is a
+startup failure. A successful turn without the signal contributes only an
+`unsplitModel` sample. Export and the post-turn meter probe have separate
+clocks. Worker occupancy includes these operations and any unmeasured gaps.
+Offline checks sit inside verification. Saved verification can skip the
+worker entirely. A timer failure cannot authorize a retry.
+
+`openPhases` counts unfinished intervals at the cutoff. They contribute to
+clipped coverage without supplying completed durations or failures. Expiry
+counts describe observed timeout dispositions, including stale heartbeat
+recovery. A clock running past a threshold alone supplies no expiry event.
+The heartbeat expiry origin is the reservation start, not the last pulse.
+
+CI measures residence in the CI stage outside observed integration
+serialization and dependency blocks. A reservation or another selected PR
+starts `serialization`, attributed to the integrator. An observed main
+recovery block or publication dependency starts `dependency`. A clear
+observation or delivery transition ends that segment. These clocks use
+scheduler observation times. They cannot establish when a remote check
+finished between polls. Older history without observations retains the
+inclusive CI stage duration. Publication waits can also precede CI.
+`poll` is nested work and can overlap any of these intervals.
+
+`reviewCriticalPath` measures verification release to final disposition
+when the required recorded specialist branches have completed. `toJoin`
+ends at the last specialist completion. `lastBranchWait` and
+`lastBranchRun` divide that branch's elapsed time. The remaining components
+are handoff and final review. Without specialists the join occurs at release.
+Missing or unfinished recorded dependencies suppress the path sample.
+A specialist admission or status change during final review invalidates
+that attempt's pending path, even if the specialist finishes again before
+final disposition. The observed handoff and final review durations remain
+available separately. A fresh final review can establish a new path.
+This is a review dependency path within an attempt. It cannot establish a
+cross-project issue dependency graph or prove objective completion.
+
+## Reproduce the measurements privately
+
+Run the normal outcome tests first. The dashboard, issue, stale-base,
+repair, failure and retry fixtures use synthetic time and test accounting,
+including parallel specialists and restart. Run the opt-in benchmark from
+the supervisor's isolated source checkout in PowerShell.
+
+```powershell
+$env:CONDUCTOR_TIMING_BENCH = '1'
+try {
+  node --test --test-name-pattern='local timing microbenchmark' test/outcomes.test.ts
+} finally {
+  Remove-Item Env:CONDUCTOR_TIMING_BENCH -ErrorAction SilentlyContinue
+}
+```
+
+The benchmark alternates the original three read-only Git coordinate
+queries with one combined query, checking equal results every time. The
+separate detached-branch check remains mandatory in production. No result
+is cached. A second comparison measures ten uninstrumented effects against
+ten real timer writes per sample in a private scenario database. Callback
+latency includes the synchronous work before the event loop can resume.
+Record the runtime, Git version, platform and storage conditions alongside
+private results. Repeat on an idle host. Treat differences within run-to-run
+variation as inconclusive. The benchmark excludes cloning, checkout creation,
+model execution, real CI and network access.
+
+Before any separately approved canary, retain a comparable baseline for a
+small dashboard assignment and a larger issue-backed assignment. Stratify
+by outcome and include stale bases, repairs, failures and retries. Compare
+checkout and total elapsed distributions, sample coverage, completed
+objectives, worker time, reopenings, regressions and operator callback
+latency. Inspect missing samples and changes in review or CI evidence.
+Revert the batching change through the normal reviewed release process if
+coordinate checks disagree, responsiveness or delivery regresses, or the
+benefit is not reproducible. Model execution, offline suites and serialized
+integration remain candidates for measurement. No canary or activation is
+part of this change.

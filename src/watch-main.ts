@@ -82,19 +82,55 @@ const failed = (result: string | null) =>
 
 export function failureSignal(get: Get, id: number) {
   const notes = get<
-    { annotation_level: string; path: string; start_line: number }[]
+    {
+      annotation_level: string;
+      path: string;
+      start_line: number;
+      message?: string;
+      title?: string | null;
+    }[]
   >("check-runs/" + id + "/annotations?per_page=100");
-  const sites = notes
-    .filter(
-      (n) =>
-        n.annotation_level === "failure" &&
-        /^[\w./-]+\.(ts|tsx|js|py)$/.test(n.path) &&
-        valid(n.start_line),
+  if (!Array.isArray(notes) || notes.length >= 100) return;
+  const diagnostics: string[] = [];
+  for (const n of notes) {
+    if (n.annotation_level === "warning" || n.annotation_level === "notice")
+      continue;
+    if (
+      n.annotation_level !== "failure" ||
+      typeof n.path !== "string" ||
+      !valid(n.start_line) ||
+      typeof n.message !== "string" ||
+      !n.message.trim() ||
+      (n.title != null && typeof n.title !== "string")
     )
-    .map((n) => n.path + ":" + n.start_line)
-    .sort();
-  if (sites.length && notes.length < 100)
-    return createHash("sha256").update(JSON.stringify(sites)).digest("hex");
+      return;
+    // Actions also emits a step exit summary alongside source diagnostics.
+    // Ignore only that routine envelope. It cannot identify a failure alone.
+    if (/^Process completed with exit code [1-9]\d*\.$/.test(n.message)) {
+      if (n.path !== ".github" || (n.title && n.title !== "Run")) return;
+      continue;
+    }
+    // Every other failure must be a meaningful repository source diagnostic.
+    if (
+      !/^[\w./-]+\.(ts|tsx|js|py)$/.test(n.path) ||
+      n.path.startsWith(".github/") ||
+      n.path.split("/").some((part) => !part || part === "." || part === "..")
+    )
+      return;
+    diagnostics.push(
+      JSON.stringify([
+        n.path,
+        n.start_line,
+        n.title ?? "",
+        n.message.replace(/\r\n/g, "\n"),
+      ]),
+    );
+  }
+  // Keep diagnostic text in memory only. Legacy location hashes cannot qualify.
+  if (diagnostics.length)
+    return createHash("sha256")
+      .update(JSON.stringify(["diagnostic-v2", diagnostics.sort()]))
+      .digest("hex");
 }
 export function evidence(t: Source, get: Get, r: Summary): Run {
   const jobs: Record<string, string> = Object.create(null),

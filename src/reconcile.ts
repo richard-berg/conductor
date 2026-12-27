@@ -35,6 +35,7 @@ import {
 import { assertCurrent, reports, work, verify, checkout } from "./projects.ts";
 import {
   carryRepair,
+  revisedDraft,
   holdConflict,
   flow,
   onOutcome,
@@ -121,10 +122,11 @@ export function recordReplayExport(
   t: Task,
   bytes: string,
   pinned: string | undefined,
+  snapshot?: import("./candidates.ts").SnapshotExport,
 ) {
   if (pinned !== undefined && pinned !== bytes)
     throw Error("Replayed patch changed. Inspect the original export.");
-  recordExport(q, t, bytes);
+  recordExport(q, t, bytes, snapshot);
 }
 // The private pilot can use an isolated repository and verifier. Keep the
 // reservation, replay algorithm, authority checks and completion transaction
@@ -147,12 +149,37 @@ export type PrivateReplayHost = {
   verify: (t: Task, exported: (bytes: string) => void) => Promise<string>;
 };
 
+const replayIO = {
+  trustedTip,
+  assertBoardCurrent,
+  inspect,
+  github,
+  sealedPatch,
+  prepare,
+  replayPatch,
+  async verify(
+    t: Task,
+    materialize: () => void,
+    record: (
+      bytes: string,
+      snapshot?: import("./candidates.ts").SnapshotExport,
+    ) => void,
+  ) {
+    materialize();
+    return verify(t, undefined, undefined, record);
+  },
+};
+
 export async function reconcile(
   q: Queue,
   active: () => boolean,
-  host?: PrivateReplayHost,
+  runtime: PrivateReplayHost | typeof replayIO = replayIO,
 ) {
   if (!active()) return;
+  const { host, io } =
+    "materialize" in runtime
+      ? { host: runtime, io: replayIO }
+      : { host: undefined, io: runtime };
   q.holdMaintenance(Date.now());
   interruptedExport(q, host?.load);
   // Only image preflight can enter this state, before replay creates a checkout.
@@ -163,7 +190,7 @@ export async function reconcile(
     .run(Date.now(), Date.now() - 300000);
   const row = q.db
     .prepare(
-      `SELECT d.job,j.task FROM deliveries d JOIN jobs j ON j.id=d.job LEFT JOIN issue_impact x ON x.project=d.project AND x.issue=json_extract(j.task,'$.issue') WHERE stage='refresh' AND NOT EXISTS (SELECT 1 FROM controls WHERE name IN ('freeze:'||d.root,'ambiguous:'||d.job)) AND NOT EXISTS (SELECT 1 FROM refresh_budget b WHERE b.root=d.root AND b.due>?) AND d.project NOT IN (SELECT project FROM paused_projects) AND d.project NOT IN (SELECT project FROM jobs WHERE status IN ('running','verifying'))
+      `SELECT d.job,j.task FROM deliveries d JOIN jobs j ON j.id=d.job LEFT JOIN issue_impact x ON x.project=d.project AND x.issue=json_extract(j.task,'$.issue') WHERE stage='refresh' AND NOT EXISTS (SELECT 1 FROM controls WHERE name IN ('freeze:'||d.root,'assignment-pause:'||d.root,'assignment-cancel:'||d.root,'assignment-pending:'||d.root,'ambiguous:'||d.job)) AND NOT EXISTS (SELECT 1 FROM refresh_budget b WHERE b.root=d.root AND b.due>?) AND d.project NOT IN (SELECT project FROM paused_projects) AND d.project NOT IN (SELECT project FROM jobs WHERE status IN ('running','verifying'))
        ORDER BY CASE WHEN json_extract(j.task,'$.work') IN ('maintenance','initiative') THEN 1 ELSE 0 END, coalesce(x.downstream,0) DESC,updated LIMIT 1`,
     )
     .get(Date.now());
@@ -181,13 +208,14 @@ export async function reconcile(
   )
     throw Error("Expected an unpublished private dashboard pilot");
   const reviewedBase = host?.reviewedBase ?? reviewedPilotBase;
-  const checkCurrent = host?.current ?? current;
+  const checkCurrent = (queue: Queue, task: Task) =>
+    host ? host.current(queue, task) : current(queue, task, io);
   let id = f.job;
   if (
     !q.db
       .prepare(
         `UPDATE deliveries SET stage='replaying',updated=? WHERE job=? AND stage='refresh' AND digest IS ? AND head IS ? AND updated=?
-         AND NOT EXISTS (SELECT 1 FROM controls WHERE name IN ('freeze:'||deliveries.root,'ambiguous:'||deliveries.job))
+         AND NOT EXISTS (SELECT 1 FROM controls WHERE name IN ('freeze:'||deliveries.root,'assignment-pause:'||deliveries.root,'assignment-cancel:'||deliveries.root,'assignment-pending:'||deliveries.root,'ambiguous:'||deliveries.job))
          AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.project=deliveries.project AND j.status IN ('running','verifying'))
          AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.stage='replaying')
          AND (SELECT count(*) FROM jobs WHERE status IN ('running','verifying')) < ${jobLimit}`,
@@ -199,9 +227,18 @@ export async function reconcile(
   if (replaying.stage !== "replaying") return;
   let targetBase = "";
   try {
-    const base = (targetBase = (host?.trustedTip ?? trustedTip)(
-      previous.project,
-    ));
+    const base = (targetBase = runtime.trustedTip(previous.project));
+    const revised = revisedDraft(q, previous, replaying);
+    if (
+      revised &&
+      (revised.plan.base !== base ||
+        revised.synced ||
+        previous.id !== revised.source ||
+        previous.base === base)
+    )
+      throw Error(
+        "Revised draft needs the exact authorized main. Preview again.",
+      );
     const grant = q.db
       .prepare("SELECT value FROM controls WHERE name=?")
       .get("restore:" + previous.id);
@@ -239,8 +276,19 @@ export async function reconcile(
       );
     } else if (previous.project === "conductor")
       throw Error("Missing original pilot intent. Reassess the assignment.");
+    if (revised && (recovery || correction))
+      throw Error("Competing recovery authority");
+    // Replay the sealed patch with its existing file bindings. Only the
+    // subsequent repair receives fresh, unbound implementation scope.
+    const replaySource = revised
+      ? {
+          ...previous,
+          objective: revised.plan.objective,
+          boardDigest: revised.plan.boardDigest!,
+        }
+      : previous;
     const t = refreshed(
-      recovery ? restored(previous, recovery) : previous,
+      recovery ? restored(previous, recovery) : replaySource,
       base,
       (inflight &&
         q.db
@@ -260,21 +308,28 @@ export async function reconcile(
     )
       t.id += "-retry-" + attempt;
     const gate = () => {
-      if (t.boardDigest) assertBoardCurrent(t, f);
-      else (host?.assertCurrent ?? assertCurrent)(t);
+      if (t.boardDigest) io.assertBoardCurrent(t, f);
+      else if (host) host.assertCurrent(t);
+      else assertCurrent(t);
     };
     gate();
     if (
       f.pr &&
       conflicting(
-        inspect(target(q, t, f), github(t.project, active), previous.base),
+        io.inspect(
+          target(q, t, f),
+          io.github(t.project, active),
+          previous.base,
+        ),
       )
     )
       return holdConflict(q, replaying);
-    const original = (host?.load ?? sealedPatch)(previous, f.digest!);
+    const original = host
+      ? host.load(previous, f.digest!)
+      : io.sealedPatch(previous, f.digest!);
     if (!original || digest(original) !== f.digest)
       throw Error("Sealed replay export changed");
-    const ready = host ? host.prepare(q, t) : prepare(q, t, true);
+    const ready = host ? host.prepare(q, t) : io.prepare(q, t, true);
     if (ready === "needs reviewed validation image") {
       q.db
         .prepare("UPDATE refresh_budget SET tries=tries-1 WHERE root=?")
@@ -296,13 +351,17 @@ export async function reconcile(
     if (!active() || q.paused(t.project)) throw Error("Reconciliation paused");
     if (q.db.prepare("SELECT id FROM jobs WHERE id=?").get(t.id))
       throw Error("Reconciliation already exists");
-    const { patch, files } = replayPatch(
+    const { patch, files } = io.replayPatch(
       previous,
       t,
       original,
       (host?.work ?? work)(previous.id),
     );
     const clean = !files.length;
+    if (revised && (!clean || patch !== original))
+      throw Error(
+        "Revised draft replay conflicts or changes the sealed patch. Inspect the original PR.",
+      );
     if ((inflight || directed) && (!clean || patch !== original))
       throw Error("Patch changed or conflicted. Inspect the original export.");
     if (!clean) {
@@ -335,6 +394,12 @@ export async function reconcile(
       });
     };
     const register = () => {
+      if (
+        revised &&
+        JSON.stringify(revisedDraft(q, previous, replaying)) !==
+          JSON.stringify(revised)
+      )
+        throw Error("Revised draft reservation changed");
       // Queued reviews belong to the old bytes. Never let them escape
       // the draft gate when the delivery moves to a different job.
       q.db
@@ -393,17 +458,23 @@ export async function reconcile(
         async () => {
           id = t.id;
           checkCurrent(q, t);
-          materialize();
-          const exported = (bytes: string) =>
+          const exported = (
+            bytes: string,
+            snapshot?: import("./candidates.ts").SnapshotExport,
+          ) =>
             recordReplayExport(
               q,
               t,
               bytes,
-              inflight || directed ? original : undefined,
+              inflight || directed || revised ? original : undefined,
+              snapshot,
             );
-          actual = host
-            ? await host.verify(t, exported)
-            : await verify(t, undefined, undefined, exported);
+          if (host) {
+            materialize();
+            actual = await host.verify(t, exported);
+          } else {
+            actual = await io.verify(t, materialize, exported);
+          }
           if ((inflight || directed) && actual !== original)
             throw Error("Replayed patch changed. Inspect the original export.");
           checkCurrent(q, t);
@@ -425,6 +496,13 @@ export async function reconcile(
             )
               throw Error("Missing or changed replay export");
           }
+          if (
+            revised &&
+            (actual !== original ||
+              JSON.stringify(revisedDraft(q, previous, replaying)) !==
+                JSON.stringify(revised))
+          )
+            throw Error("Revised draft evidence changed during verification");
           if (directed) return verifiedDraft(q, t, actual);
           if (f.pr) carryRepair(q, f, t, actual);
           onOutcome(q, t, "review", actual);

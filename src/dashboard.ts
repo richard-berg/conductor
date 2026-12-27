@@ -1,3 +1,5 @@
+import { assignmentApi } from "./assignment-api.ts";
+import { AssignmentRefused } from "./assignment-control.ts";
 import {
   assignmentIssues,
   issueStatus,
@@ -10,9 +12,12 @@ import {
 } from "./project-control.ts";
 import { selectedRelease } from "./upgrade.ts";
 import { readHandoffs } from "./operator-queue.ts";
+import { productActions } from "./product-actions.ts";
+import { productResponse } from "./product-http.ts";
 import { denialResponse } from "./denial-api.ts";
 import { decisionResponse } from "./decision-api.ts";
-import { inboxReader } from "./inbox.ts";
+import { inboxReader, observationInterval } from "./inbox.ts";
+import { acknowledgement, markRead } from "./inbox-cli.ts";
 import type { Context } from "./decision.ts";
 import {
   Refused,
@@ -277,7 +282,9 @@ export function snapshot(
       paused: q.paused(name),
       control: readOnly ? undefined : projectControl(q, name, version),
       board: spec(name).board,
-      refill: existsSync(intakeFlag) ? (nextReserve(q, name) ?? null) : null,
+      refill: existsSync(intakeFlag)
+        ? (nextReserve(q, name, now) ?? null)
+        : null,
     })),
     accounts: subscriptions(q, now),
     jobs: rows(
@@ -307,13 +314,22 @@ export function snapshot(
       ...row,
       change: row.change,
       blocker: row.blocker,
-      github:
-        row.stage === "held" && checked && Number(checked) < now - 600000
-          ? "stale"
-          : github,
+      github,
+      lastChecked: timestamp(checked),
+      overdue: !!(
+        row.stage === "held" &&
+        row.pr &&
+        row.head &&
+        checked &&
+        Number(checked) < now - observationInterval &&
+        !paused &&
+        !q.paused(String(row.project))
+      ),
       lastVerified: timestamp(verified),
     })),
-    alerts: rows("SELECT id,job,detail FROM pending_notices ORDER BY id DESC"),
+    alerts: rows(
+      "SELECT id,job,detail,datetime(time/1000,'unixepoch','localtime') AS recorded FROM pending_notices ORDER BY id DESC",
+    ),
     plans: rows(
       "SELECT id,project,state,substr(plan,1,300) AS proposal FROM proposals WHERE created BETWEEN ? AND ? ORDER BY created DESC",
       since,
@@ -429,6 +445,17 @@ export function dashboard(
   const activity = activityReader(q, join(data, "runs"));
   const readInbox = inboxReader(q);
   const nonce = randomBytes(24).toString("hex");
+  const products = productActions(q, nonce, () => {
+    const release = controlRelease();
+    if (!release || q.readOnly) throw Error("Unavailable supervisor");
+    return (
+      context() ?? {
+        release,
+        paused: existsSync(stopFile),
+        delivery: existsSync(join(data, "delivery")),
+      }
+    );
+  });
   const server = createServer(async (req, res) => {
     const address = "127.0.0.1:" + (port || req.socket.localPort);
     res.setHeader("Cache-Control", "no-store");
@@ -482,7 +509,9 @@ export function dashboard(
         req.method === "GET" &&
         (req.url === "/" ||
           req.url === "/projects" ||
+          req.url === "/assignments" ||
           req.url === "/inbox" ||
+          req.url === "/product" ||
           req.url === "/denials" ||
           req.url === "/activity" ||
           (requests && req.url === "/reverify"))
@@ -492,15 +521,19 @@ export function dashboard(
           readFileSync(
             join(
               root,
-              req.url === "/denials"
-                ? "src/denials.html"
-                : req.url === "/inbox"
-                  ? "src/inbox.html"
-                  : req.url === "/reverify"
-                    ? "src/reverify.html"
-                    : req.url === "/activity"
-                      ? "src/activity.html"
-                      : "src/dashboard.html",
+              req.url === "/product"
+                ? "src/product.html"
+                : req.url === "/assignments"
+                  ? "src/assignments.html"
+                  : req.url === "/denials"
+                    ? "src/denials.html"
+                    : req.url === "/inbox"
+                      ? "src/inbox.html"
+                      : req.url === "/reverify"
+                        ? "src/reverify.html"
+                        : req.url === "/activity"
+                          ? "src/activity.html"
+                          : "src/dashboard.html",
             ),
             "utf8",
           ).replaceAll("NONCE_VALUE", nonce),
@@ -514,10 +547,10 @@ export function dashboard(
       if (req.method === "GET" && report) {
         const id = report[1]!;
         if (!assignmentIssues(q).has(id)) return reject();
-        const path = reportPath(id);
-        if (!path) return reject();
+        const reportFile = reportPath(id);
+        if (!reportFile) return reject();
         res.setHeader("Content-Type", "text/plain; charset=utf-8");
-        res.end(readFileSync(path));
+        res.end(readFileSync(reportFile));
         return;
       }
       if (req.method === "GET" && (state || req.url === "/activity.json")) {
@@ -559,7 +592,7 @@ export function dashboard(
       // checkout must not silently drop a stale owner, including on POST.
       let path = req.url ?? "";
       const qualified =
-        /^\/api\/v1\/(decisions|reverify|denials)\/([a-z0-9-]{1,39})\/([a-z][a-z0-9-]{0,35})\/(issues|pull)\/([1-9]\d{0,8})$/.exec(
+        /^\/api\/v1\/(decisions|reverify|product|assignments|denials)\/([a-z0-9-]{1,39})\/([a-z][a-z0-9-]{0,35})\/(issues|pull)\/([1-9]\d{0,8})$/.exec(
           path,
         );
       if (qualified) {
@@ -571,6 +604,26 @@ export function dashboard(
         )
           return reject();
         path = "/api/v1/" + action + "/" + project + "/" + kind + "/" + number;
+      }
+      if (
+        path.startsWith("/api/v1/assignments/") ||
+        path.startsWith("/api/v1/assignment-receipts/")
+      ) {
+        await assignmentApi(q, path, req, res, nonce, control, () => {
+          const release = controlRelease();
+          if (!release)
+            throw new AssignmentRefused(
+              "Supervisor changed. Refresh the assignment.",
+            );
+          return (
+            context() ?? {
+              release,
+              paused: existsSync(stopFile),
+              delivery: existsSync(join(data, "delivery")),
+            }
+          );
+        });
+        return;
       }
       const denials = "/api/v1/denials/";
       if (path.startsWith(denials)) {
@@ -655,6 +708,28 @@ export function dashboard(
         res.end(JSON.stringify(result));
         return;
       }
+      const ack = /^\/api\/v1\/inbox\/(ack|ack-through)\/([1-9]\d{0,15})$/.exec(
+        path,
+      );
+      if (ack) {
+        if (
+          !control ||
+          req.headers["x-protocol"] !== "1" ||
+          req.headers["transfer-encoding"] ||
+          (req.headers["content-length"] ?? "0") !== "0" ||
+          !Number.isSafeInteger(Number(ack[2]))
+        )
+          return reject();
+        const result = markRead(
+          q,
+          acknowledgement(ack.slice(1)),
+          controlRelease,
+        );
+        if (!result) return reject(409);
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify(result));
+        return;
+      }
       if (path === "/api/v1/inbox") {
         if (req.method !== "GET" || req.headers["x-control"] !== nonce)
           return reject();
@@ -671,7 +746,25 @@ export function dashboard(
           now,
         );
         res.setHeader("Content-Type", "application/json");
-        res.end(JSON.stringify({ now, repositories, rows }));
+        const issues = assignmentIssues(q);
+        const reports = rows.flatMap((row) =>
+          row.history.flatMap((h) =>
+            h.job && issues.has(h.job) && reportPath(h.job) ? [h.job] : [],
+          ),
+        );
+        res.end(JSON.stringify({ now, repositories, rows, reports, release }));
+        return;
+      }
+      if (path === "/api/v1/product" || path.startsWith("/api/v1/product/")) {
+        const result = await productResponse(
+          req,
+          path,
+          nonce,
+          control,
+          products,
+        );
+        res.writeHead(result.status, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(result.body));
         return;
       }
       const decisions = "/api/v1/decisions/";

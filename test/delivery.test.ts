@@ -1030,7 +1030,7 @@ test("no historical promotion, no publication for ordinary local approvals or op
     q.db.close();
   }
 });
-test("pause blocks delivery and interrupted remote writes are held, never replayed", () => {
+test("pause blocks delivery and interrupted remote writes are held, never replayed", async () => {
   const q = new Queue(":memory:");
   q.add(t);
   onOutcome(q, t, "review", "patch", undefined, true);
@@ -1040,20 +1040,26 @@ test("pause blocks delivery and interrupted remote writes are held, never replay
   advance(q, () => true);
   assert.equal(flow(q, t)?.stage, "held");
   advance(q, () => true);
+  // Reconciliation is supervisor work. It must not page the operator.
   let count = 0;
-  notify(q, (n) => {
-    count += n;
-    return false;
-  });
-  notify(q, (n) => {
-    count += n;
-    return true;
-  });
-  notify(q, (n) => {
-    count += n;
-    return true;
-  });
-  assert.equal(count, 2);
+  await notify(
+    q,
+    { release: "fixture", paused: false, delivery: true },
+    {
+      send: () => {
+        count++;
+        return true;
+      },
+      policy: {
+        windows: "urgent",
+        showProject: true,
+        link: false,
+        reminderHours: 0,
+        summaryHour: null,
+      },
+    },
+  );
+  assert.equal(count, 0);
   q.db.close();
 });
 test("reconstruct only reviewed files without staging unreviewed worktree bytes", () => {
