@@ -1,3 +1,4 @@
+import { recordOutcome } from "./outcomes.ts";
 import { checkRecovered, type RetestPolicy } from "./retest.ts";
 import { createHash } from "node:crypto";
 import {
@@ -486,7 +487,14 @@ function verifiedClosure(q: Queue, project: string, e: Effort, now: number) {
         (!e.before && ![incident.first.sha, incident.last.sha].includes(e.tip)))
     )
       return;
-    return recovery;
+    return {
+      recovery,
+      status: h.status,
+      tip: h.tip,
+      at: h.at,
+      run: run.id,
+      attempt: run.attempt,
+    };
   }
 }
 
@@ -560,8 +568,9 @@ export function settleRecovery(
   if (q.paused(project)) return;
   const old = effort(q, project);
   if (!old) return;
-  const recovery = verifiedClosure(q, project, old, now);
-  if (!recovery) return;
+  const closure = verifiedClosure(q, project, old, now);
+  if (!closure) return;
+  const { recovery } = closure;
   let operatorPR: number | undefined;
   let unknownPR = false;
   if (!old.recovery || old.recovery.kind === "unresolved") {
@@ -605,7 +614,8 @@ export function settleRecovery(
     if (
       q.paused(project) ||
       JSON.stringify(effort(q, project)) !== JSON.stringify(old) ||
-      verifiedClosure(q, project, old, now)?.link !== recovery.link
+      JSON.stringify(verifiedClosure(q, project, old, now)) !==
+        JSON.stringify(closure)
     )
       return;
     retireCI(q, project, old, recovery, now);
@@ -674,6 +684,20 @@ export function settleRecovery(
       .prepare("UPDATE controls SET value=? WHERE name=?")
       .run(value, "main-effort:" + project);
     q.event("main-" + project, reason);
+    if (
+      old.root &&
+      !old.recovery &&
+      !old.reason.startsWith("Verified recovery") &&
+      closure.status === "green" &&
+      old.tip !== closure.tip
+    )
+      recordOutcome(q.db, old.root, {
+        kind: "objective",
+        code: "target-green",
+        link: old.incident,
+        candidate: closure.tip,
+        actor: "external",
+      });
   });
 }
 

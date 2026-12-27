@@ -51,8 +51,79 @@ no such subscription for supervised turns or other sessions.
 
 The tests replay synthetic JSONL through the host without live refusals.
 This slice acts at turn exit and cannot interrupt an in-flight tool or
-recover an event lost before persistence. Authenticated external reporting,
-operation and revision binding, reconciliation, incident resolution and
-fresh clearance still require the shared decision and operator request
-workflows in #4 and #40. No transcript import or alternative write path
-is involved.
+recover an event lost before persistence. No transcript import or alternative
+write path is involved.
+
+## When another session reports a denial
+
+Open the assignment or maintenance finding in **Inbox** and select
+**External denials and clearance**. The CLI equivalent is
+`node src/main.ts decision TARGET --denial`. TARGET can be a registered
+GitHub PR or issue URL, the assignment root or a finding ID. Multiple
+assignments require an explicit selection. The client only contacts the
+running loopback dashboard. It cannot look up other sessions or run work.
+
+1. Check the project, attempt, PR and revision. Only report an actual
+   external reviewer refusal for the displayed target. Select the action
+   and closest reason, then confirm. Use the unknown cause when the
+   reviewer provided no explanation. Never paste a command or transcript.
+2. The receipt records the local report time, surface, release, target
+   pins, operation and fixed reason. The private inbox gets one notice.
+   Windows receives only the ordinary count of pending notices. A denial
+   creates no GitHub post, product finding, retry or repair charge.
+3. Investigate in the originating system. Obtain fresh permission there or
+   ask its policy owner for a change. A comment, PR approval, successful
+   turn, new head or unavailable signal cannot clear the restriction.
+   Conductor cannot independently verify an interactive reviewer decision.
+   If clearance is unavailable, leave the operation blocked.
+4. Reconcile possible writes. Refresh the local preview and select the
+   explicit confirmation only after checking external clearance for the
+   displayed revision and confirming there is no pending or successful
+   write to repeat. The authenticated operator attests to that check.
+   Pending write reservations cannot be dismissed here. A changed head
+   requires a fresh decision on the new evidence. Retirement ends the
+   available actions and retains the original record.
+
+Clearance closes only that incident. An already scheduled operation can
+continue through its existing checks. This action never queues a job or
+grants a repair, publication or integration permission. Rejection, pause,
+feedback, review, CI, human merge and independent denial holds survive.
+A supervised command with an unknown reviewer stays on its original job
+hold. This page cannot override that hold.
+
+| Reported operation | Where the supervisor stops |
+| --- | --- |
+| Create the issue | Finding filing or initiative issue creation |
+| Publish or update the draft | Draft publication, historical and directed drafts and branch synchronization |
+| Mark a draft ready for CI | Readiness transition |
+| Merge or enter the integration queue | Both managed and native admission. A blocked PR yields the slot to another eligible PR. |
+
+A write already submitted can still complete. Reconciliation reads remain
+available. For a finding, the existing filing pass records the issue search
+separately. Similar titles or references show possible numbers. A missing
+result or failed search cannot prove a write failed. If a prior creation
+is still in `filing`, identify the original issue or leave filing stopped.
+Only a unique exact publisher, title and body match can reconcile that
+reservation automatically. With no pending submission, clearance requires
+a recent search with no match plus the explicit external check.
+
+## Private protocol
+
+The dashboard serves `GET /api/v1/denials/ROOT` and accepts the same link
+selectors as decision inspection. A bodyless POST to the exact root uses
+the existing origin and control token, protocol 1, client UUID, surface,
+preview time and selected offer. Clearance also requires the explicit
+checked-and-reconciled confirmation. The supervisor recomputes the offer
+in a short transaction against the current decision and selected release.
+Refresh a changed or expired preview after five minutes. No remote I/O
+runs inside the request. The incident, notice and receipt commit together.
+
+Both clients can look up a lost response with
+`node src/main.ts decision KEY --denial`, using the request UUID or receipt
+ID. Equivalent submissions return the same receipt after restart. If a
+response is lost, inspect that receipt before submitting anything new.
+Inspect the current restrictions separately from the historical receipt.
+
+Offline tests in `test/command-decline.test.ts` and `test/denials.test.ts`
+cover the exec stream, client confirmations, restart, stale evidence,
+mixed batches, uncertain writes and refusal to use another merge route.
