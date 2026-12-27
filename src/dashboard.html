@@ -888,7 +888,11 @@
           key === "pr" ? "No PR" : key === "issue" ? "No issue" : "–";
         return td;
       }
-      if (key === "project") td.append(github.link(repo, v));
+      if (key === "id" && "detail" in row && Number.isSafeInteger(v)) {
+        const link = el("a", "Notice " + v);
+        link.href = "/inbox#notice=" + v;
+        td.append(link);
+      } else if (key === "project") td.append(github.link(repo, v));
       else if (key === "pr")
         td.append(github.link(repo, "PR #" + v, "pull", v));
       else if (key === "issue")
@@ -921,6 +925,11 @@
             github.link(repo, job.base.slice(0, 8), "commit", job.base),
           );
         td.append(el("span", v, "muted"));
+        if (key === "change") {
+          const link = el("a", "Inbox");
+          link.href = "/inbox#" + encodeURIComponent(v);
+          td.append(" ", link);
+        }
       } else if (key === "lastVerified")
         td.textContent = new Date(v).toLocaleString();
       else td.append(github.text(repo, v));
@@ -973,6 +982,9 @@
                 stage: r.blocker ? "On hold · " + r.blocker : r.stage,
                 repairs: r.repairs,
                 github: r.github,
+                observed: r.lastChecked
+                  ? new Date(r.lastChecked).toLocaleString() + (r.overdue ? " · Check overdue" : "")
+                  : "No check recorded",
                 lastVerified: r.lastVerified,
               }
             : {

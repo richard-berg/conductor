@@ -1,3 +1,4 @@
+import { questionApplies } from "./product-policy.ts";
 import { denialState, effects, remedy } from "./denials.ts";
 import type { Queue } from "./state.ts";
 import { evidence, type Evidence } from "./decision-evidence.ts";
@@ -43,11 +44,12 @@ function project(
   context: Context,
 ) {
   const { target, stage, jobs, restrictions, externalMerge } = input;
-  const retired =
+  const ended =
     restrictions.includes("assignment-cancel") ||
     input.observedClosed ||
     ["closed", "merged", "superseded"].includes(stage) ||
     restrictions.includes("superseded");
+  const retired = ended || restrictions.includes("rejected");
   const active = jobs.filter((j) =>
     ["waiting", "queued", "running", "verifying"].includes(String(j.status)),
   );
@@ -73,21 +75,21 @@ function project(
     owner: Blocker["owner"],
     resolution: string,
     affects: readonly Operation[] = execution,
-    evidence = id,
+    evidenceId = id,
   ) {
-    blockers.push({ id, owner, affects, resolution, evidence });
+    blockers.push({ id, owner, affects, resolution, evidence: evidenceId });
   }
   const questions = journal.current
     .filter((r) => r.event.reason === "product-question")
-    .map(({ event, topic }) => ({
-      key: topic.key,
-      id: event.id,
-      state:
-        event.scope !== target.scope
-          ? "scope changed"
-          : event.outcome === "resolved"
-            ? "resolved"
-            : "pending",
+    .map((entry) => ({
+      key: entry.topic.key,
+      id: entry.event.id,
+      requirementsChanged: entry.event.scope !== target.scope,
+      state: !questionApplies(entry, target.scope, input.requirementBindings)
+        ? "scope changed"
+        : entry.event.outcome === "resolved"
+          ? "resolved"
+          : "pending",
     }));
   const uncertain =
     restrictions.some((r) =>
@@ -127,11 +129,22 @@ function project(
         ? `GitHub merged external head ${externalMerge.head} as ${externalMerge.sha} on ${new Date(Number(externalMerge.at)).toISOString()}. Conductor did not verify that head. The recorded candidate was superseded.`
         : restrictions.includes("assignment-cancel")
           ? "Cancelled. Inspect history and any effects already submitted."
-          : input.observedClosed
-            ? "The last verified PR observation was closed. Inspect history only."
-            : "Inspect history only. This attempt has ended.",
+          : restrictions.includes("rejected")
+            ? "Rejected by the operator. Inspect the product decision. Reconsideration requires fresh eligibility."
+            : input.observedClosed
+              ? "The last verified PR observation was closed. Inspect history only."
+              : "Inspect history only. This attempt has ended.",
     );
-  else {
+  // Rejection retires product decisions while independent restrictions remain visible.
+  if (!ended) {
+    if (input.product)
+      block(
+        "product:" + input.product.id,
+        "operator",
+        input.product.reason + ". Inspect the prior product decision.",
+        execution,
+        input.product.id,
+      );
     if (context.paused)
       block("paused", "operator", "Check the supervisor pause.");
     for (const rule of restrictions) {
@@ -391,6 +404,21 @@ function project(
           : "Readiness requires approval on an identified draft revision.",
         ["ready"],
       );
+    if (input.productFeedback.stopped)
+      block(
+        "feedback-stop",
+        "supervisor",
+        input.productFeedback.changes.find((r) => r.reason)?.reason ??
+          "Reconcile the published review before continuing.",
+        ["edit", ...delivery],
+      );
+    if (input.productFeedback.rereview)
+      block(
+        "operator-rereview",
+        "operator",
+        "Re-review the corrected PR revision.",
+        ["ready", "merge"],
+      );
     if (input.feedback)
       block("feedback", "operator", "Reconcile outstanding feedback.", [
         "merge",
@@ -460,6 +488,7 @@ function project(
     questionStatus,
     scheduled,
     retired,
+    ended,
     context,
     ...input,
     active,

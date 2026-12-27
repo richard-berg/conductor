@@ -189,10 +189,12 @@ the configured database read-only. These checks still run under the operator's
 account, so only run reviewed code.
 
 For isolated validation, use a separate clean, independently trusted tools
-worktree and `./deploy.ps1 -ApprovedCommit SHA -ImageId sha256:DIGEST`.
-The operator approves both the exact current main commit and immutable
-image. Keep the candidate commit available in the trusted repository's
-object database. The exporter compares verification inputs with raw Git
+worktree and `./deploy.ps1 -ApprovedCommit SHA -ImageId sha256:DIGEST -StageOnly`.
+Follow the [independent approval and drain procedure](release-continuity.md)
+before staging or selecting an isolated release. The operator approves the
+exact tools revision, current main commit, immutable image, workflow attempt
+and permitted action outside the candidate. Keep the candidate commit
+available in the trusted repository's object database. The exporter compares verification inputs with raw Git
 blobs at the tools commit. Checkout line endings do not affect this check.
 Changed inputs require separate review. The ordinary operator deployment
 path still executes checkout-controlled validation on the host. Routine
@@ -308,7 +310,7 @@ keep dispatch paused and investigate a compatible release. Restoring an old
 queue can lose newer work or duplicate remote effects and requires separate
 operator reconciliation.
 
-Run `node --test test/release-selection.test.ts test/release-check.test.ts`
+Run `node --test test/release-selection.test.ts test/release-check.test.ts test/release-isolation.test.ts test/release-policy.test.ts`
 with PowerShell 7.4+ for the disposable checks. The selection test uses
 local Git repositories, synthetic release files and a private queue. It
 exercises the deployment lock, both main checks, inventory and validation,
@@ -316,12 +318,10 @@ stage-only mode, interruption on either side of pointer replacement and
 operator rollback. It compares job and integration rows and counts simulated
 launcher handoffs. Linux workers without PowerShell skip the selection test.
 
-Remaining work for [#22](https://github.com/richard-berg/conductor/issues/22)
-includes qualification of the isolated path and Windows task handoff,
-real supervisor drain and restart, live running SHA confirmation,
-cross-version state compatibility testing and proof against duplicate
-remote integrations. The fixture covers process interruption. Power loss
-and main movement after the final remote read remain outside its scope.
+See [release continuity](release-continuity.md) for the disposable
+qualification boundaries and remaining operator checks for
+[#22](https://github.com/richard-berg/conductor/issues/22). No test grants
+cutover, integration or release authority.
 
 ### Onboarding a project
 
@@ -489,8 +489,9 @@ Open [Project status](http://127.0.0.1:43127/projects) or read
 24-hour report every five minutes. `node src/main.ts report` prints current
 JSON. Active or queued time samples one minute at a time while the supervisor
 is enabled. The reserve counts queued builds excluding paused projects and
-known image waits. A queued item can still wait for a lane or a conflicting
-change. After 15 minutes without execution, the inbox gets one alert per idle
+known image waits. With impact scheduling enabled, it also excludes held or
+frozen deliveries and builds restricted by the dispatcher's issue checks.
+A queued item can still wait for a lane or a conflicting change. After 15 minutes without execution, the inbox gets one alert per idle
 period. Detailed history remains available with `node src/main.ts inbox all`.
 
 **Building now** shows the assignment, role, profile, elapsed time and
@@ -746,10 +747,12 @@ continues to generate read-only audits.
   existing PRs and queued jobs in place. Re-enabling resumes pending stages.
   Use `node src/main.ts stop` to pause both delivery and new model turns.
   Neither command revokes an HTTP request already sent.
-- `node src/main.ts inbox` shows unread events. `inbox ack ID` acknowledges
-  through that number and `inbox all` includes recent acknowledged events.
-  The interactive Windows task also submits a silent Notification Center
-  summary. If notifications are disabled the inbox remains available.
+- Open the [private inbox](http://127.0.0.1:43127/inbox) for outstanding
+  work across all projects, including assignments without a PR or board
+  issue. See [inbox search and Windows alerts](inbox.md) for filters,
+  acknowledgement and private policy. **Changed** — `inbox ack ID` marks
+  only that notice read. Use `inbox ack-through ID` for every project
+  through that ID.
 
 An issue builder gets up to three automatic attempts. The initial build
 uses `medium` reasoning, the first correction `xhigh` and the second
@@ -942,13 +945,13 @@ Board P0 and explicit priority-zero build and audit requests get a 24-hour
 head start. A generated review or repair priority alone grants no urgency.
 After 24 hours of waiting, eligible product work goes ahead of later
 urgent arrivals. Urgent requests win an exact tie.
-Next come assignments affecting at least three distinct downstream issues,
+Next come assignments with at least three distinct downstream targets,
 reviews and first repairs, then other product work. Verification already
 reserved by a build continues in place. For equal substantial
 impact, more immediate unlocks win. Repeat repairs follow other routine
 product work until they age or qualify independently for higher priority.
 For routine work at equal priority, intake and dispatch both prefer
-more downstream issues. Remaining ties preserve capacity order.
+more distinct downstream targets. Remaining ties preserve capacity order.
 Proactive maintenance always uses spare capacity under the existing policy
 and weights. Queue age uses the first recorded enqueue of this job. Missing
 history adds no age. A successful scan stays fresh through four minutes
@@ -974,13 +977,27 @@ checks worker compatibility, overlap, pauses, quota and capacity again
 inside the claim transaction. After the new-work deadline, only reviews of
 builds finished by that cycle can compete during its remaining review window.
 
-The graph uses repository and issue number as the available proxy for
-an objective. Potential impact counts distinct reachable issues, including
-backlog items. A diamond counts its shared descendant once. Different roots can
-overlap, so never sum those numbers. Immediate impact counts Ready items
-losing their final known open dependency. It excludes incomplete lists,
-cycles through the parent and missing parents. Validation, approval,
-worker availability and other gates can still block those issues.
+The dependency graph retains repository and issue identities. Intake,
+proposed ranks, trial dispatch and inbox impact counts group issues when
+all their recorded build bindings identify the same objective stream within
+a project. Missing or ambiguous bindings leave each issue as a separate
+proxy. Titles and descriptions never establish identity. An issue in the
+source's own objective adds no impact. Assignment histories remain separate.
+
+Potential impact includes reachable backlog items. A diamond counts its
+shared descendant once. Different roots can overlap, so never sum their
+counts. Immediate impact counts distinct targets with at least one fresh
+Ready issue losing its final known open dependency. It excludes incomplete
+lists, cycles through the parent and missing parents. Other issues in that
+objective may still be blocked. Validation, approval and worker availability
+still apply. The inbox lists the underlying issues for inspection.
+
+In the trial, dependency-restricted queued builds leave room for authorized
+independent planning at both the project and global thresholds. A blocked
+review can yield when no reviewer is running, verifying or waiting. Omission
+alone preserves the review reservation. Running and verifying builds retain
+priority over planning. The supervisor rechecks reserve eligibility before
+queueing a planner. Maintenance consent and product scope remain unchanged.
 
 The private inbox shows **Board dependency** sources even before admission.
 Inspect the owner and next step for a missing prerequisite, cycle, readiness
@@ -990,29 +1007,42 @@ Stale observations remain visible for investigation. Only fresh edges count
 toward immediate impact and dispatch rank.
 
 Run `node --test test/priority.test.ts` for a disposable trial of both policies.
-The six-minute fixture supplies verified outcomes for each distinct
-objective, including work admitted as dependencies close. It reports
-cumulative minutes waiting for a first turn through the end of the window
-(including open waits), admissions, idle worker minutes and objectives
-waiting the entire window.
+Both synthetic comparisons use the [#13 journal replay](objective-report.md)
+for `completedObjectives` and cumulative queue time including open waits.
+The fixtures supply candidate-matched verification evidence and measure idle
+minutes with a simulated worker. Each policy also runs with a database
+restart after two minutes. The tables give the expected regression results.
 
-The five-minute replay runs the dispatcher with one simulated worker, a
-project pause, an aged assignment and a PR in review. Each fixture objective
-requires one verified merge. The [#13 report](objective-report.md) supplies
-first recorded merges and build queue waits. The fixture separately measures
-review wait and idle time. Removing a matching revision removes merge credit.
+The six-minute diamond admits additional work as prerequisites clear.
+More objectives enter the trial queue, so cumulative wait can increase.
+
+| Six-minute diamond | Baseline | Impact |
+| --- | ---: | ---: |
+| Verified objectives | 3 | 5 |
+| Admitted objectives | 5 | 8 |
+| Queue wait (minutes) | 15 | 18 |
+| Idle worker minutes | 0 | 0 |
+| Waiting the whole window | 2 | 1 |
+
+The five-minute dispatcher replay includes a project pause, an aged
+assignment and a PR in review. The investigation and unfinished build earn
+no completion credit. The fixture checks that a merge alone earns none and
+that repeating a confirmation adds no second objective. Removing a matching
+revision removes historical merge credit while preserving the independently
+recorded objective confirmation.
 
 | Five-minute replay | Baseline | Impact |
 | --- | ---: | ---: |
+| Verified objectives | 2 | 3 |
 | First recorded merges | 2 | 3 |
-| Total wait including open waits (minutes) | 16 | 15 |
+| Queue wait including review (minutes) | 16 | 15 |
 | Idle worker minutes | 1 | 1 |
 | Waiting the whole window | 2 | 1 |
 
-These are synthetic outcomes. Before broader activation, compare equal
-windows on the same authorized offline backup. Check first recorded merges,
-open waits, unknown intervals and issues waiting the full period. Establish
-actual objective completion separately when outcomes span issues or PRs.
+These fixtures do not establish live throughput or starvation rates. Before
+broader activation, compare equal windows on the same authorized offline
+backup. Check verified objectives, confirmation coverage, invalid or unknown
+streams, open waits and objectives waiting the full period.
 Use independent worker availability evidence to assess idle capacity and
 distinguish eligible work passed over from time spent blocked. Leave missing
 outcomes and unobserved capacity unknown.
@@ -1266,9 +1296,11 @@ engineering assessment. These checks supplement independent verification.
 ### Held issue recovery
 
 Use `node src/main.ts recover-board JOB` to preview a held worker's
-assignment against the current approved board. Inspect the old and new
-requirement digests, edits, blockers and repair count. A completed export
-requires verification, and an owned draft uses its PR repair command.
+assignment against the current approved board. Compare the old and new
+issue titles, bodies, labels and instructions under `scope`. Historical
+plain-text objectives appear in full. Inspect the base change separately,
+along with saved edits, blockers, delivery permission and repair count.
+Keep this untrusted preview private. A completed export requires verification.
 A changed issue alone cannot start a successor.
 
 After authorizing implementation of that scope, run
@@ -1285,6 +1317,43 @@ patch. A new trusted tip must still pass board, file, competition and image
 checks. A partial draft goes only to the isolated writer. It must export the
 entire change and pass normal verification and reviews. The historical
 attempt, budget, restrictions and evidence remain linked.
+
+Changed requirements default to private implementation, verification and
+review. To authorize eligible draft publication and CI as well, preview
+`node src/main.ts recover-board JOB --draft-ci` and repeat with
+`--authorize RECEIPT`. Put `--rebuild` before `--draft-ci` when needed.
+This separate receipt pins the revised requirements, successor and base.
+It cannot override a private assignment or authorize readiness or merge.
+A deferred request cannot grant draft publication. Earlier receipt formats
+require a fresh preview.
+
+For a held, owned board draft with changed requirements, run
+`node src/main.ts recover-board JOB --revise-draft`. Check the existing PR,
+head, tree, sealed patch, old and new scope, remaining ordinary repair
+budget and independent findings. Only when authorized to update that draft
+and run CI, use `node src/main.ts recover-board JOB --revise-draft --draft-ci RECEIPT`.
+The request reserves the existing delivery. It starts no parallel writer.
+On a stale base, Conductor first verifies the unchanged patch against the
+pinned main and confirms synchronization on the same PR. The subsequent
+repair uses fresh issue scope and retains prior findings. Synchronization
+spends no repair attempt. The writer spends one ordinary correction and
+requires fresh verification and independent review. Human readiness and
+merge gates remain. A conflict, changed evidence, new tip or uncertain
+write requires inspection. Leave the branch and original evidence intact.
+
+If main moves before reconciliation or repair starts and the original
+recorded draft is still held unchanged, repeat the `--revise-draft` preview
+on that job. Inspect the new tip and scope before authorizing its fresh
+receipt. The new reservation replaces the failed request atomically.
+The previous receipt cannot restart work. If main moves again after a
+confirmed synchronization, preview the current held replay job with
+`--revise-draft` and inspect the new base before authorizing a fresh receipt.
+Conductor checks the recorded revisions, replay ancestry, original findings
+and predecessor permission again. The original grant stays on its owner.
+Only the subsequent repair consumes an ordinary correction. Repeating a
+pending receipt identifies the current job. A held or retired request
+reports a failure. An unconfirmed write or a replay without a matching
+recorded revision still requires investigation.
 
 ### Recovery across releases
 

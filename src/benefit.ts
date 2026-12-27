@@ -4,9 +4,10 @@ import type { Queue } from "./state.ts";
 import { prose } from "./publication.ts";
 import { productFile } from "./scope.ts";
 import { maintenance } from "./registry.ts";
+import { findingMatch, findingScope, priorFinding } from "./product-policy.ts";
 
 export const benefitPrompt =
-  "For each non-initiative finding also supply benefit. Its behavior is a stable lowercase hyphenated identifier for the affected behavior. Supply users, workflow, audience (intended, unintended or uncertain), observed, contract (cite the governing rule and expected behavior), evidence (specific reproducer or concrete failure path), gain, loss (null if none), intent (required, regression or uncertain), risk, alternatives, recommendation, sensitive (boolean). Check actual access boundaries, instructions, intended diagnostics and prior decisions. Never recommend removing required behavior. Use synthetic examples. Title, observed, evidence, gain, contract and acceptance must each be a standalone public-safe sentence, at least three words, no links, account details, secrets, raw data or markup. Acceptance describes how to verify. Set sensitive true for any doubt. ";
+  "For each non-initiative finding also supply benefit. Its behavior is a stable lowercase hyphenated identifier for the intended change, including direction. Reuse identifiers and unchanged evidence across retitling. Identify the proposed method separately in implementation. Supply users, workflow, audience (intended, unintended or uncertain), observed, contract (cite the governing rule and expected behavior), evidence (specific reproducer or concrete failure path), gain, loss (null if none), intent (required, regression or uncertain), risk, alternatives, recommendation, sensitive (boolean). Check actual access boundaries, instructions, intended diagnostics and prior decisions. Never recommend removing required behavior. Use synthetic examples. Title, observed, evidence, gain, contract and acceptance must each be a standalone public-safe sentence, at least three words, no links, account details, secrets, raw data or markup. Acceptance describes how to verify. Set sensitive true for any doubt. ";
 
 // Scope the operator's Cantori decision to preserving a diagnostic, not
 // the entire mail feature or disclosures outside the authorized audience.
@@ -23,6 +24,7 @@ export type Finding = {
   line: number;
   benefit: {
     behavior: string;
+    implementation?: string;
     users: string;
     workflow: string;
     audience: "intended" | "unintended" | "uncertain";
@@ -125,17 +127,23 @@ export function recordFinding(
     typeof item.acceptance !== "string"
   )
     return;
-  const { state, reason } = assessBenefit(t.project, item);
+  const assessment = assessBenefit(t.project, item);
   const b = item.benefit;
+  const scoped = assessment.state !== "discarded";
+  const match = scoped ? findingMatch(q,t.project,item) : undefined;
+  const prior=scoped ? priorFinding(q,t.project,item) : undefined;
+  const state = match?.state === "review" ? "operator" : match?.state ?? assessment.state;
+  const reason = match ? match.reason + " · " + match.id : assessment.reason;
   const id =
     "finding-" +
     hash(
       t.project,
       b?.behavior ?? item.title,
       b?.audience ?? "",
-      state === "discarded" && !b?.evidence ? "incomplete" : "",
+      ...((prior || match) ? [JSON.stringify(findingScope(t.project,item)),match?.id??prior!.id] :
+        [!scoped && !b?.evidence ? "incomplete" : ""]),
     );
-  const plan = JSON.stringify({ item, origin, job: t.id, reason });
+  const plan = JSON.stringify({ item, origin, job: t.id, reason, match });
   if (
     !q.db
       .prepare("INSERT OR IGNORE INTO proposals VALUES(?,?,?,?,?,?)")
@@ -146,7 +154,7 @@ export function recordFinding(
   if (state === "operator")
     q.notice(
       id,
-      t.project +
+      match ? t.project + " · " + reason : t.project +
         " · " +
         item.title +
         " · " +

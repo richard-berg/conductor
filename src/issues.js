@@ -281,6 +281,10 @@ function projectIssues(nonce, repaint, reload) {
     );
     if (r.blocked.length)
       why.append(" ", ...r.blocked.map((id) => jump(id, r)));
+    const inboxLink = el("a", "Inbox and history");
+    inboxLink.href =
+      "/inbox#issue=" + encodeURIComponent(r.project) + "/" + r.issue;
+    title.append(inboxLink);
     action.append(
       el("small", r.category || "Next action", r.category.toLowerCase()),
       r.action,
