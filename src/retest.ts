@@ -7,6 +7,7 @@ import { operator } from "./identity.ts";
 import { github, type Endpoint, type Check } from "./publisher.ts";
 
 export type RetestPolicy = { operatorUpdates: boolean; managed: boolean };
+const uncertainRefresh = "Inspect uncertain refresh or missing checks";
 type Repo = { id: number; full_name: string };
 type Pull = {
   changed_files: number;
@@ -76,7 +77,23 @@ export function retest(
     .all(targetKey(t))
     .map((row) => JSON.parse(String(row.incident)) as Incident);
   if (!history.length) return;
+  const byBase = new Map<string, Incident[]>();
+  for (const i of history) {
+    for (const sha of new Set([i.first.sha, i.last.sha, ...(i.bases ?? [])])) {
+      const incidents = byBase.get(sha) ?? [];
+      incidents.push(i);
+      byBase.set(sha, incidents);
+    }
+  }
   init(q);
+  const priorStatus = q.db.prepare(
+    "SELECT status FROM retests WHERE project=? AND pr=? AND incident=? AND head=? AND tip=?",
+  );
+  // A rerun can match a different incident without resolving the prior PUT.
+  const unresolved = q.db.prepare(
+    `SELECT 1 FROM retests WHERE project=? AND pr=? AND head=?
+ AND (status='submitted' OR (tip=? AND status=?))`,
+  );
   const same = (repo: Repo) =>
     repo?.id === t.repositoryId && repo.full_name === t.repo;
   const pulls = api<Pull[]>(
@@ -109,41 +126,71 @@ export function retest(
       continue;
     const pr = p.number,
       head = p.head.sha;
-    const bound = (r: Workflow, sha: string, base: string) =>
-      r.head_sha === sha &&
-      r.pull_requests?.some(
+    const associated = runs.flatMap((run) => {
+      if (run.head_sha !== head) return [];
+      const refs = run.pull_requests?.filter(
         (x) =>
-          x.number === pr &&
-          x.head.sha === sha &&
-          x.base.ref === t.branch &&
-          x.base.sha === base,
+          x.number === pr && x.head.sha === head && x.base.ref === t.branch,
       );
+      if (!refs?.length) return [];
+      const base = refs[0]!.base.sha;
+      return [
+        { run, base, ambiguous: refs.some((ref) => ref.base.sha !== base) },
+      ];
+    });
+    // Conflicting base associations cannot identify what this run tested.
+    if (associated.some(({ ambiguous }) => ambiguous)) continue;
     const pending = q.db
       .prepare(
         "SELECT * FROM retests WHERE project=? AND pr=? AND tip=? AND status IN ('submitted','pending','managed') ORDER BY updated DESC LIMIT 1",
       )
       .get(project, pr, tip);
-    const incident = history.find((i) =>
-      pending
-        ? pending.incident === i.first.id
-        : runs.some(
-            (r) =>
-              r.conclusion === "failure" &&
-              [i.first.sha, i.last.sha, ...(i.bases ?? [])].some((sha) =>
-                bound(r, head, sha),
-              ),
-          ),
-    );
+    const fresh = associated.find(({ base }) => base === tip)?.run;
+    const refreshBlocked = () =>
+      unresolved.get(project, pr, head, tip, uncertainRefresh);
+    let incident: Incident | undefined;
+    if (pending) {
+      incident = history.find((i) => pending.incident === i.first.id);
+    } else {
+      // Tip checks reconcile separately below. Even a base outside incident
+      // history supersedes all earlier runs on the same PR head.
+      const latest = associated.find(({ base }) => base !== tip);
+      if (latest?.run.conclusion !== "failure") continue;
+      const candidates = byBase.get(latest.base);
+      if (!candidates) continue;
+      const held = (i: Incident) => {
+        const prior = priorStatus.get(project, pr, i.first.id, head, tip);
+        return prior && !String(prior.status).startsWith("Authorize");
+      };
+      if (candidates.every(held) || (!fresh && refreshBlocked())) continue;
+      const checks = spec(project).checks;
+      let run;
+      try {
+        run = evidence({ ...t, jobs: checks }, api, latest.run);
+      } catch {
+        q.event(
+          "retest-" + project,
+          "Cannot verify failed checks for PR #" + pr,
+        );
+        continue;
+      }
+      const matches = candidates.filter((i) => {
+        const signal = run.signals?.[i.job];
+        return (
+          signal &&
+          run.jobs[i.job] === "failure" &&
+          JSON.stringify([i.job, signal]) === i.key &&
+          checks.every((name) => name === i.job || run.jobs[name] === "success")
+        );
+      });
+      // A rerun can record the same failure twice. A hold on either
+      // incident still applies to this PR, head and recovered tip.
+      if (matches.some(held)) continue;
+      incident = matches[0];
+    }
     if (!incident) continue;
     const original = String(pending?.head ?? head);
     const key = [project, pr, incident.first.id, original, tip];
-    const prior = q.db
-      .prepare(
-        "SELECT status FROM retests WHERE project=? AND pr=? AND incident=? AND head=? AND tip=?",
-      )
-      .get(...key);
-    if (prior && !pending && !String(prior.status).startsWith("Authorize"))
-      continue;
     function save(status: string, notify = false) {
       const changed = q.db
         .prepare(
@@ -165,26 +212,6 @@ export function retest(
         );
       return !!changed.changes;
     }
-    if (!pending) {
-      const failed = runs.find(
-        (r) =>
-          incident.bases?.some((sha) => bound(r, head, sha)) ||
-          bound(r, head, incident.first.sha) ||
-          bound(r, head, incident.last.sha),
-      );
-      if (!failed || failed.conclusion !== "failure") continue;
-      const run = evidence({ ...t, jobs: spec(project).checks }, api, failed);
-      const signal = run.signals?.[incident.job];
-      if (
-        !signal ||
-        run.jobs[incident.job] !== "failure" ||
-        JSON.stringify([incident.job, signal]) !== incident.key ||
-        spec(project).checks.some(
-          (name) => name !== incident.job && run.jobs[name] !== "success",
-        )
-      )
-        continue;
-    }
     const d = q.db
       .prepare("SELECT * FROM deliveries WHERE project=? AND pr=?")
       .get(project, pr);
@@ -201,7 +228,6 @@ export function retest(
         continue;
       }
     }
-    const fresh = runs.find((r) => bound(r, head, tip));
     if (fresh) {
       if (fresh.status !== "completed") {
         save("pending");
@@ -221,18 +247,11 @@ export function retest(
     }
     if (pending) {
       if (now - Number(pending.updated) > 30 * 60000)
-        save("Inspect uncertain refresh or missing checks", true);
+        save(uncertainRefresh, true);
       continue;
     }
     if (writes >= 2) continue;
-    if (
-      q.db
-        .prepare(
-          "SELECT 1 FROM retests WHERE project=? AND pr=? AND head=? AND status='submitted'",
-        )
-        .get(project, pr, head)
-    )
-      continue;
+    if (refreshBlocked()) continue;
     const live = api<Pull>("pulls/" + pr);
     if (
       live.state !== "open" ||
@@ -339,6 +358,7 @@ export function retest(
         !q.paused(project) &&
         health(q, t)?.status === "green" &&
         health(q, t)?.tip === tip &&
+        !refreshBlocked() &&
         !q.db
           .prepare("SELECT 1 FROM deliveries WHERE project=? AND pr=?")
           .get(project, pr) &&
