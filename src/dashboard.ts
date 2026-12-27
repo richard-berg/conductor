@@ -163,6 +163,7 @@ export function snapshot(
   now = Date.now(),
   minutes = 1440,
   context?: Context,
+  readOnly = false,
 ) {
   const since = now - minutes * 60000;
   const rows = (sql: string, ...params: number[]) =>
@@ -187,9 +188,10 @@ export function snapshot(
       : "development");
   const paused = context?.paused ?? existsSync(stopFile);
   const delivery = context?.delivery ?? existsSync(join(data, "delivery"));
-  const service =
-    q.db.prepare("SELECT phase FROM pulses WHERE id='@supervisor'").get()
-      ?.phase ?? "online";
+  const service = readOnly
+    ? "draining"
+    : (q.db.prepare("SELECT phase FROM pulses WHERE id='@supervisor'").get()
+        ?.phase ?? "online");
   const activeWork =
     rows(`SELECT j.id AS job,j.project,j.status,j.lane AS account,p.phase,j.started,
    coalesce(json_extract(j.task,'$.specialist'),CASE WHEN json_extract(j.task,'$.planning') THEN 'planner' ELSE json_extract(j.task,'$.kind') END) AS role
@@ -224,6 +226,7 @@ export function snapshot(
     activeWork,
     upNext,
     service,
+    readOnly,
     issues: issueStatus(
       q,
       now,
@@ -235,6 +238,7 @@ export function snapshot(
       links,
       readHandoffs(data),
       (id) => !!reportPath(id),
+      !readOnly,
     ),
     version,
     paused,
@@ -263,7 +267,7 @@ export function snapshot(
       maintenance: maintenance(name),
       automaticDelivery: spec(name).automaticDelivery,
       paused: q.paused(name),
-      control: projectControl(q, name, version),
+      control: readOnly ? undefined : projectControl(q, name, version),
       board: spec(name).board,
       refill: existsSync(intakeFlag) ? (nextReserve(q, name) ?? null) : null,
     })),
@@ -427,8 +431,8 @@ export function dashboard(
         "'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'",
     );
     res.setHeader("X-Content-Type-Options", "nosniff");
-    const reject = () => {
-      res.writeHead(403);
+    const reject = (status = 403) => {
+      res.writeHead(status);
       res.end();
     };
     if (
@@ -437,6 +441,16 @@ export function dashboard(
     )
       return reject();
     try {
+      const readOnly = !selected();
+      const control =
+        req.method === "POST" &&
+        req.headers.origin === "http://" + address &&
+        req.headers["x-control"] === nonce;
+      const match = /^\/(pause|resume)\/([a-z][a-z0-9-]*)$/.exec(req.url ?? "");
+      // Preserve the project client's stale-preview response without opening
+      // a write transaction, even for a replay of an existing receipt.
+      if (readOnly && req.method !== "GET")
+        return reject(control && match ? 409 : 403);
       if (
         req.method === "GET" &&
         (req.url === "/github-links.js" ||
@@ -506,6 +520,7 @@ export function dashboard(
                     Date.now(),
                     Number(state[1] ?? 1440),
                     context(),
+                    readOnly,
                   ),
                   reverifyProtocol: requests ? 1 : undefined,
                 }
@@ -637,14 +652,12 @@ export function dashboard(
       );
       if (retry) {
         if (
-          req.method !== "POST" ||
-          req.headers.origin !== "http://" + address ||
-          req.headers["x-control"] !== nonce ||
+          !control ||
           existsSync(stopFile) ||
           !existsSync(join(data, "delivery"))
         )
           return reject();
-        if (!retryReconciliation(q, retry[1]!, Number(retry[2]))) {
+        if (!retryReconciliation(q, retry[1]!, Number(retry[2]), selected)) {
           res.writeHead(409);
           res.end();
           return;
@@ -675,14 +688,7 @@ export function dashboard(
         res.end(JSON.stringify(value));
         return;
       }
-      const match = /^\/(pause|resume)\/([a-z][a-z0-9-]*)$/.exec(req.url ?? "");
-      if (
-        req.method !== "POST" ||
-        req.headers.origin !== "http://" + address ||
-        req.headers["x-control"] !== nonce ||
-        !match ||
-        !Object.hasOwn(projects, match[2]!)
-      )
+      if (!control || !match || !Object.hasOwn(projects, match[2]!))
         return reject();
       const id = req.headers["x-request"];
       if (typeof id !== "string" || !/^[0-9a-f]{64}$/.test(id)) return reject();

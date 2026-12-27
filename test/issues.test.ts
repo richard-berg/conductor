@@ -322,6 +322,20 @@ test("dashboard retry is single use and cannot adopt published work, paused proj
   held(q);
   record(q);
   const retry = () => retryReconciliation(q, job.id, now);
+  assert.equal(
+    retryReconciliation(q, job.id, now, () => undefined),
+    false,
+  );
+  assert.equal(
+    snapshot(
+      q,
+      now,
+      60,
+      { release: "old", paused: false, delivery: true },
+      true,
+    ).issues.find((r) => r.issue === 36)?.retry,
+    null,
+  );
   assert.equal(retryReconciliation(q, job.id, now - 1), false);
   q.db.exec("UPDATE deliveries SET pr=42");
   assert.equal(retry(), false);

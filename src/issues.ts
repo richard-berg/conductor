@@ -194,7 +194,12 @@ const retryable = `SELECT d.root,d.job,d.updated,d.project FROM deliveries d JOI
  ('Reconciliation held. Conflict requires review of published branch or exhausted repairs',
  'Reconciliation held. Base changed. Reassess against latest main.',
  'Reconciliation held. Reconciliation budget exhausted or invalid base'))`;
-export function retryReconciliation(q: Queue, job: string, updated: number) {
+export function retryReconciliation(
+  q: Queue,
+  job: string,
+  updated: number,
+  selected?: () => string | undefined,
+) {
   return q.tx(() => {
     const row = q.db
       .prepare(retryable + " AND d.job=? AND d.updated=?")
@@ -203,7 +208,8 @@ export function retryReconciliation(q: Queue, job: string, updated: number) {
       !row ||
       q.paused(String(row.project)) ||
       recoveryRestrictions(q.db, String(row.project), String(row.root), job)
-        .length
+        .length ||
+      (selected && !selected())
     )
       return false;
     q.db
@@ -287,6 +293,7 @@ export function issueStatus(
   links = assignmentIssues(q),
   notes: Handoff[] = [],
   hasReport: (id: string) => boolean = () => false,
+  allowRetry = true,
 ) {
   const observed = scans(q);
   const { children, descendants, last, immediate } = dependencyGraph(observed);
@@ -446,6 +453,7 @@ export function issueStatus(
         !!scan?.error ||
         (!!scan && scan.next > 0 && now > scan.next + 4 * 60000);
       const canRetry =
+        allowRetry &&
         stage === "held" &&
         !paused &&
         delivery &&
