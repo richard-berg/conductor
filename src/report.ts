@@ -158,17 +158,8 @@ export function summary(
                   ? note.action
                   : r.approval && r.github === "draft"
                     ? "Review draft PR #" + r.pr
-                    : r.pr &&
-                        r.github &&
-                        (r.github !== "open" ||
-                          Number(r.checked) < now - 2 * minute)
-                      ? "Inspect PR #" +
-                        r.pr +
-                        " (" +
-                        (Number(r.checked) < now - 2 * minute
-                          ? "stale"
-                          : r.github) +
-                        ")"
+                    : r.pr && r.github && r.github !== "open"
+                      ? "Inspect PR #" + r.pr + " (" + r.github + ")"
                       : r.green
                         ? "Review and merge PR #" + r.pr
                         : r.stage === "image-wait"

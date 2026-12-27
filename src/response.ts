@@ -40,8 +40,10 @@ export function concreteFinding(
 }
 export class WorkerBlocker extends Error {
   readonly edits: unknown;
-  constructor(edits: unknown) {
+  readonly question: unknown;
+  constructor(edits: unknown, question?: unknown) {
     super("Worker reported a blocker. See result.md");
+    this.question = question;
     this.edits = edits;
   }
 }
@@ -54,7 +56,7 @@ export function accept(t: Task, cwd: string, dir: string, linux = false) {
   )
     throw Error("Incomplete worker result");
   writeFileSync(join(dir, "result.md"), report);
-  if (verdict === "blocked") throw new WorkerBlocker(edits);
+  if (verdict === "blocked") throw new WorkerBlocker(edits, answer.question);
   if (!Array.isArray(edits)) throw Error("Incomplete worker result");
   if (
     t.kind === "review"

@@ -115,12 +115,13 @@ export function compareAssignment(item: Choice, exact: readonly string[] = []) {
   if (!categories.length) categories.push("other");
 
   const unauthorized = offered.filter((action) => {
-    if (v.retired || categories.includes("diagnostic")) return true;
+    if (v.ended || categories.includes("diagnostic")) return true;
     if (action === "cancel") return false;
     if (action === "pause") return paused;
     if (uncertain) return true;
     // Resume releases only an assignment pause, never a legacy freeze.
     if (action === "resume") return !paused;
+    if (v.retired) return true;
     if (
       paused ||
       v.context.paused ||

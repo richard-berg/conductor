@@ -26,6 +26,7 @@ import {
 import type { Queue } from "./state.ts";
 import { offlineLoad, prerequisites, linkedWork } from "./prerequisites.ts";
 import { imageReady } from "./linux.ts";
+import { productHold } from "./product-policy.ts";
 
 export const intakeFlag = join(data, "board-builds");
 const owner = "richard-berg";
@@ -235,6 +236,22 @@ export function assertBoardCurrent(
   if (!issue) throw Error("Missing board issue");
   if (task.finding)
     return verifyFinding(task, observeFinding(project, issue), own);
+  const plan = currentBoardPlan(project, issue, own);
+  if (task.base !== plan.base)
+    throw Error("Base changed. Reassess against latest main.");
+  assertPlan(
+    own
+      ? { ...task, id: own.root, ...(task.parent ? { parent: own.root } : {}) }
+      : task,
+    plan,
+  );
+}
+
+export function currentBoardPlan(
+  project: Project,
+  issue: number,
+  own?: { root: string; pr: number | null; branch: string },
+) {
   const row = boardQueue(project, spec(project).board).find(
     (r) => r.Issue === issue,
   );
@@ -249,20 +266,16 @@ export function assertBoardCurrent(
       links.totalCount = 0;
   }
   const tip = trustedTip(project);
-  if (task.base !== tip)
-    throw Error("Base changed. Reassess against latest main.");
-  assertPlan(
-    own
-      ? { ...task, id: own.root, ...(task.parent ? { parent: own.root } : {}) }
-      : task,
-    planIssue(
-      project,
-      tip,
-      row,
-      i,
-      pulls.filter((p) => !own?.pr || p.number !== own.pr),
-    ),
+  const plan = planIssue(
+    project,
+    tip,
+    row,
+    i,
+    pulls.filter((p) => !own?.pr || p.number !== own.pr),
   );
+  if (typeof plan === "string")
+    throw Error("Board approval, main or requirements changed. " + plan);
+  return plan;
 }
 
 export function trackedIssue(q: Queue, project: Project, n: number) {
@@ -284,6 +297,7 @@ export function enqueue(
       q.paused(t.project) ||
       !discoveryAllowed(t.project, t.work) ||
       trackedIssue(q, t.project, t.issue) ||
+      productHold(q, t) ||
       q.boardWait(t, intakeReservations(q, t, current))
     )
       return false;
@@ -875,7 +889,8 @@ export function intake(q: Queue, active?: () => boolean) {
           }
           stage = "source and validation image for #" + issue;
           const waits = new Map<string, string>();
-          let decision = prepare(q, task, !!active, waits);
+          let decision =
+            productHold(q, task) ?? prepare(q, task, !!active, waits);
           stage = "queue for #" + issue;
           if (active && active() && decision === "eligible")
             decision = enqueue(q, task, current)

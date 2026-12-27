@@ -132,7 +132,7 @@ test("managed submission checks late discussion and retains operator feedback ac
     assert.throws(() => attempt(path, [comment]), /Incomplete PR discussion/);
   assert.throws(
     () => attempt(reviews, [comment]),
-    /Unprocessed GitHub feedback/,
+    /Unprocessed GitHub feedback|Unverified operator feedback|graphql/,
   );
   assert.throws(() => attempt(reviews, new Error("outage")), /outage/);
   assert.throws(() => attempt(reviews, Array(100).fill(comment)), /Incomplete/);

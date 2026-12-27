@@ -43,7 +43,7 @@ const dashboardHelp = (() => {
     ],
     [titles.pullRequests]: [
       "Window + open",
-      "Changes with a recorded GitHub pull request (PR), newest update first. Unfinished deliveries stay visible regardless of age. Head is the proposed commit. GitHub shows the last observed remote state, marked stale for held requests after two minutes without a check.",
+      "Changes with a recorded GitHub pull request (PR), newest update first. Unfinished deliveries stay visible regardless of age. Head is the proposed commit. GitHub shows the last observed remote state, with its observation time. For an unpaused held PR the next observation is due after five minutes. An overdue observation does not establish a conflict or a changed head.",
       "Compare local progress with GitHub before reviewing, repairing or merging a branch.",
     ],
     [titles.reviewHistory]: [
@@ -83,7 +83,7 @@ const dashboardHelp = (() => {
     ],
     [titles.inbox]: [
       "Live",
-      "All unread notices, newest first. Merge requests automatically leave the inbox when their delivery is recorded as merged or closed.",
+      "All unread notices, newest first. Open a notice to see its current item and history. Marking it read leaves work unchanged.",
       "Catch unresolved alerts even when they are older than the selected window.",
     ],
     "Subscription headroom": [

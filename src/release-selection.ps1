@@ -1,7 +1,7 @@
 #Requires -Version 7.4
 function Assert-PublishedMain([string]$Commit) {
   $ref = git ls-remote --exit-code https://github.com/richard-berg/conductor.git refs/heads/main
-  if ($Commit -cnotmatch '^[a-f0-9]{40}$' -or $ref -cne "$Commit`trefs/heads/main") {
+  if ($Commit -cnotmatch '\A[a-f0-9]{40}\z' -or $ref -isnot [string] -or $ref -cne "$Commit`trefs/heads/main") {
     throw 'Deploy only the current GitHub main commit. Fetch a fresh worktree and retry.'
   }
 }
@@ -11,10 +11,38 @@ function Get-ReleaseHead($Source) {
   git -C $Source rev-parse HEAD
 }
 
+function Assert-ReleaseTools($Source, $Expected) {
+  $currentTools = Get-ReleaseHead $Source
+  if ($currentTools -isnot [string] -or $currentTools -cne $Expected) {throw 'Release tools changed during validation'}
+}
+
 function Get-MainChecks($Node, $Commit) {
   $proof = & $Node "$PSScriptRoot/release-policy.ts" $Commit
   if ($proof -isnot [string] -or $proof -cnotmatch '^[1-9][0-9]*/[1-9][0-9]*$') {throw 'Missing workflow evidence'}
   return $proof
+}
+
+function Assert-ReleaseApproval($Node, $Base, $Tools, $Commit, $ImageId, $Checks, $Action) {
+  try {
+    $proof = & $Node "$PSScriptRoot/release-check.ts" --approval $Base $Tools $Commit $ImageId $Checks $Action
+    if ($proof -isnot [string] -or $proof -cne 'Approval verified') { throw 'Incomplete approval check' }
+  } catch { throw 'Missing or invalid independent release approval' }
+}
+
+function Assert-ReleaseDrained($Node, $Storage) {
+  try {
+    $proof = & $Node "$PSScriptRoot/release-check.ts" --drained $Storage
+    if ($proof -isnot [string] -or $proof -cne 'Drain verified') { throw 'Incomplete drain check' }
+  } catch { throw 'Keep dispatch paused and wait for running and verifying jobs to drain' }
+}
+
+function Assert-ManagedLauncher($Task, $Pythonw, $Launcher, $Node, $Base) {
+  $expected = '-I -S "{0}" "{1}"' -f $Launcher,$Node
+  if (@($Task).Count -ne 1 -or @($Task.Actions).Count -ne 1 -or
+      $Task.Actions[0].WorkingDirectory -ne $Base -or $Task.Actions[0].Execute -ne $Pythonw -or
+      $Task.Actions[0].Arguments -cne $expected -or $Task.State -notin @('Ready','Running')) {
+    throw 'Unexpected managed launcher action or state'
+  }
 }
 
 function Get-ReleaseDashboard {
@@ -113,10 +141,19 @@ function Invoke-ReleaseSelection {
       if (!$legacy) {
         if (!(Test-Path -LiteralPath $receipt)) {throw 'No prior selection recorded for rollback'}
         $prior = Get-Content -Raw -LiteralPath $receipt | ConvertFrom-Json
-        if ($prior.inventory -cne (Get-FileHash -LiteralPath "$folder/inventory.json").Hash -or
+        if ($prior -isnot [pscustomobject] -or $prior.inventory -isnot [string] -or
+            $prior.version -isnot [string] -or $prior.commit -isnot [string] -or
+            $prior.inventory -cne (Get-FileHash -LiteralPath "$folder/inventory.json").Hash -or
             $prior.version -cne $version -or $prior.commit -cne $commit) {throw 'Rollback inventory differs from selection'}
+        if ($manifest.selection -isnot [string] -or
+            ($null -ne $prior.image -and $prior.image -isnot [string])) {throw 'Invalid rollback isolation'}
         $ImageId = $prior.image
         if ($manifest.selection -cne $(if ($ImageId) {'isolated'} else {'operator'})) {throw 'Invalid rollback isolation'}
+        if ($ImageId -and ($ImageId -cnotmatch '\Asha256:[a-f0-9]{64}\z' -or
+            $prior.tools -isnot [string] -or $prior.tools -cnotmatch '\A[a-f0-9]{40}\z' -or $prior.tools -ceq $commit -or
+            $prior.checks -isnot [string] -or $prior.checks -cnotmatch '\A[1-9][0-9]*/[1-9][0-9]*\z')) {
+          throw 'Invalid isolated selection evidence'
+        }
       }
     } else {
       $head = Get-ReleaseHead $Source
@@ -124,7 +161,11 @@ function Invoke-ReleaseSelection {
       if ($ApprovedCommit -and $head -ceq $ApprovedCommit) { throw 'Use a separately trusted release checkout' }
       $commit = if ($ApprovedCommit) { $ApprovedCommit } else { $head }
       Assert-PublishedMain $commit
-      if ($ApprovedCommit) { $checks = Get-MainChecks $Node $commit }
+      if ($ApprovedCommit) {
+        $checks = Get-MainChecks $Node $commit
+        $action = if ($StageOnly) { 'stage' } else { 'activate' }
+        Assert-ReleaseApproval $Node $Base $head $commit $ImageId $checks $action
+      }
       $version = (Get-Date -Format 'yyyyMMdd-HHmmss')+'-'+[guid]::NewGuid().ToString('N').Substring(0,8)
       $folder = Join-Path $Base "releases/$version"
       New-Item -ItemType Directory -Path $folder | Out-Null
@@ -152,11 +193,29 @@ function Invoke-ReleaseSelection {
         [IO.File]::ReadAllText($owner).Trim() -cne $installation)) {
       throw 'Unexpected supervisor installation for this state directory'
     }
-    $first = Initialize-ReleaseLauncher $version
+    if ($ImageId) {
+      Assert-ReleaseDrained $Node $Storage
+    } else {
+      $first = Initialize-ReleaseLauncher $version $false
+    }
     $tmp = Join-Path $Base "pointer-$([guid]::NewGuid().ToString('N')).tmp"
     Set-Content -LiteralPath $tmp -Value $version -Encoding utf8NoBOM
-    if ($ApprovedCommit -and (Get-MainChecks $Node $commit) -cne $checks) {throw 'Workflow attempt changed during validation'}
+    if ($ApprovedCommit) {
+      Assert-ReleaseTools $Source $head
+      if ((Get-MainChecks $Node $commit) -cne $checks) {throw 'Workflow attempt changed during validation'}
+    }
+    # Finish all remote reads before the final local selection checks.
     if (!$Rollback) {Assert-PublishedMain $commit}
+    if ($ImageId) {
+      if ($ApprovedCommit) { Assert-ReleaseTools $Source $head }
+      $first = Initialize-ReleaseLauncher $version $true
+      Assert-ReleaseInventory $Node $folder
+      if ((Get-FileHash -LiteralPath "$folder/inventory.json").Hash -cne $digest) {throw 'Release changed during validation'}
+      if ($ApprovedCommit) {
+        Assert-ReleaseApproval $Node $Base $head $commit $ImageId $checks 'activate'
+      }
+      Assert-ReleaseDrained $Node $Storage
+    }
     if (!$bound) {
       $pending = Join-Path $Storage "supervisor-home-$([guid]::NewGuid().ToString('N')).tmp"
       [IO.File]::WriteAllText($pending, $installation)

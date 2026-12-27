@@ -268,6 +268,14 @@ test("release inputs compare exact raw blobs from the pinned tools revision", (t
     pins.push(name);
     return Buffer.from("value\n");
   };
+  assert.throws(
+    () => exportRelease(join(root, "self"), head, git, head),
+    /tools revision/,
+  );
+  assert.throws(
+    () => exportRelease(join(root, "missing"), head, git, undefined!),
+    /tools revision/,
+  );
   exportRelease(join(root, "same"), head, git, base);
   assert.deepEqual(pins, names);
   assert.equal(
