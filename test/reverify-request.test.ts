@@ -5,16 +5,8 @@ import { randomUUID } from "node:crypto";
 import { runInNewContext } from "node:vm";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
-import {
-  cpSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
-import { pathToFileURL } from "node:url";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { packaged, simulationDashboard } from "./simulation-dashboard.ts";
 import { snapshots } from "../src/candidates.ts";
 import { recordIntake } from "../src/intake.ts";
 import { decisionCli } from "../src/decision-cli.ts";
@@ -31,28 +23,7 @@ import { rememberBuild, recordExport } from "../src/inflight.ts";
 import { flow, save } from "../src/delivery.ts";
 import type { Task } from "../src/policy.ts";
 
-// Deployment runs this suite beside a release manifest. Keep the installed
-// dashboard's refusal intact and run simulations in a disposable source tree.
-const source = join(import.meta.dirname, "..");
-const packaged = existsSync(join(source, "release.json"));
-async function simulationDashboard(): Promise<typeof packagedDashboard> {
-  if (!packaged) return packagedDashboard;
-  const dir = mkdtempSync(join(tmpdir(), "reverify-source-"));
-  test.after(() =>
-    rmSync(dir, { recursive: true, force: true, maxRetries: 3 }),
-  );
-  for (const name of [
-    "src",
-    "adapters",
-    "projects",
-    "package.json",
-    "result.schema.json",
-  ])
-    cpSync(join(source, name), join(dir, name), { recursive: true });
-  return (await import(pathToFileURL(join(dir, "src", "dashboard.ts")).href))
-    .dashboard;
-}
-const dashboard = await simulationDashboard();
+const { dashboard } = await simulationDashboard();
 
 const build: Task = {
   id: "board-honest-onions-637",

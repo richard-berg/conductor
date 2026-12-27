@@ -18,10 +18,9 @@ import {
   submitAssignment,
   type Intent,
 } from "../src/assignment-control.ts";
-import { processAssignments } from "../src/assignment-execution.ts";
 import { trackSupervisorPause } from "../src/assignment-preflight.ts";
 import { assignmentBlocked } from "../src/assignment-gates.ts";
-import { dashboard } from "../src/dashboard.ts";
+import { simulationDashboard } from "./simulation-dashboard.ts";
 import { control, flow, save } from "../src/delivery.ts";
 import type { Task } from "../src/policy.ts";
 import { digest } from "../src/publisher.ts";
@@ -87,6 +86,7 @@ function act(q: Queue, action: Intent["action"]) {
   );
 }
 
+const { dashboard, processAssignments } = await simulationDashboard();
 async function open(q: Queue, current = context) {
   const unexpected = (): never => {
     throw Error("Unexpected live verification");
