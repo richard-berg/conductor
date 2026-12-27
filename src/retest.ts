@@ -127,7 +127,9 @@ export function retest(
         : runs.some(
             (r) =>
               r.conclusion === "failure" &&
-              (bound(r, head, i.first.sha) || bound(r, head, i.last.sha)),
+              [i.first.sha, i.last.sha, ...(i.bases ?? [])].some((sha) =>
+                bound(r, head, sha),
+              ),
           ),
     );
     if (!incident) continue;
@@ -164,6 +166,7 @@ export function retest(
     if (!pending) {
       const failed = runs.find(
         (r) =>
+          incident.bases?.some((sha) => bound(r, head, sha)) ||
           bound(r, head, incident.first.sha) ||
           bound(r, head, incident.last.sha),
       );

@@ -80,4 +80,10 @@ test("trusted push history catches up after an outage without clearing red on a 
     s.q.db.prepare("SELECT count(*) n FROM incident_history").get()?.n,
     1,
   );
+  const delayed = { ...run(5, "failure"), status: "in_progress" };
+  tip = run(6, "cancelled");
+  assert.equal(poll(tip, delayed).open.length, 0);
+  s.restart();
+  assert.equal(poll(tip, run(5, "failure")).open.length, 1);
+  assert.equal(poll(tip, run(5, "failure")).open.length, 1);
 });

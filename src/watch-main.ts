@@ -149,12 +149,32 @@ export function pollMain(q: Queue, t: Source, get: Get, now: number) {
     const missed = runs
       .filter(
         (r) =>
-          r.id > cursor && r.head_sha !== current && r.conclusion === "failure",
+          (r.id > cursor ||
+            (previous?.observed?.[r.id] ?? Infinity) < r.run_attempt) &&
+          r.head_sha !== current &&
+          r.status === "completed" &&
+          r.conclusion === "failure",
       )
       .reverse();
     const batch = missed.slice(0, 4).map((r) => evidence(t, get, r));
     const backlog = missed.length > batch.length;
     const live = latest && !backlog ? [evidence(t, get, latest)] : [];
+    // Keep unfinished and rerun attempts below the high-water mark visible.
+    // An unprocessed failure must remain eligible until its evidence is saved.
+    const observed: Record<number, number> = { ...previous?.observed };
+    for (const r of runs) {
+      if (
+        r.status !== "completed" ||
+        (missed.includes(r) && !batch.some((b) => b.id === r.id))
+      )
+        observed[r.id] = r.run_attempt - 1;
+      else observed[r.id] = Math.max(r.run_attempt, observed[r.id] ?? 0);
+    }
+    for (const id of Object.keys(observed)
+      .map(Number)
+      .sort((a, b) => b - a)
+      .slice(100))
+      delete observed[id];
     if (tip() !== current) throw Error("Changed tip");
     return q.tx(() => {
       const prior = health(q, t);
@@ -172,6 +192,7 @@ export function pollMain(q: Queue, t: Source, get: Get, now: number) {
               cursor,
               ...runs.filter((r) => r.status === "completed").map((r) => r.id),
             ),
+        observed,
       );
     });
   } catch {
