@@ -13,6 +13,15 @@ downstream impact then oldest known wait. A PR check becoming overdue after
 five minutes on a monitored held draft says nothing about branch movement,
 merge conflicts or test results. The last observation remains visible.
 
+For a standalone board dependency, **First observed waiting** uses the first
+recorded intake observation retained for that open wait. Later scans preserve
+its age. A writable supervisor scan removes the saved time when the source
+leaves the standalone queue. A subsequent wait starts a new interval.
+For a missing prerequisite, only boards directly declaring that open dependency
+can establish its age. Indirect dependents still count toward impact.
+Missing or future observation times cannot establish an age. Dashboard reads
+and read-only CLI queries do not update the saved times.
+
 Open an item for its evidence, reviews, available private reports and
 receipts. Its local link follows the assignment. A notice link such as
 `/inbox#notice=125` selects that exact event alongside the current status.
@@ -33,6 +42,27 @@ numbers also match. Opening an item can narrow its history to matches.
 Use **Show full history** to remove that restriction. **Daily summary**
 opens the latest private digest and earlier summaries.
 
+## Actions and restrictions
+
+Expand **CLI commands and action limits** on a card to inspect blocked
+operations and copy a query for its registered GitHub issue or PR. Earlier PRs
+remain searchable and link to their recorded revisions in history. A display
+reference alone cannot select an assignment for a control request.
+
+Open an active assignment to see the effects offered by the authenticated
+supervisor for that revision. Expand **Unavailable actions and prerequisites**
+for the conditions on other requests. If the preview changes, refresh before
+acting. Use **Assignment controls and receipts** to inspect the exact candidate,
+select an offered effect and check the outcome. A recorded request can still
+be waiting for a worker or another gate. Answering a product question leaves
+independent failures, external denials and unexplained worker holds in force.
+
+The assignment command opens the same interactive selection. Check the root
+and revision when an issue has multiple assignments. Press Enter to leave
+without submitting a request. Copying a command does not execute it. Only
+registered repository names and numeric issue or PR identifiers appear in
+these commands.
+
 ## CLI
 
 Run `node src/main.ts inbox --help` for the syntax. Read commands inspect
@@ -45,6 +75,8 @@ node src/main.ts inbox current --category decision --age 7
 node src/main.ts inbox --project tactus --issue 71
 node src/main.ts inbox all --pr 55 --page 2 --limit 50
 node src/main.ts inbox history --search "Independent review"
+node src/main.ts inbox current --search https://github.com/richard-berg/cantori-attendance/pull/46
+node src/main.ts assignment https://github.com/richard-berg/cantori-attendance/pull/46
 ```
 
 - With no mode, list unread notices. **all** includes read and retired

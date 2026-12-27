@@ -39,6 +39,7 @@ type Evidence = {
   alert?: string;
   delivery?: string;
   pr?: number;
+  head?: string;
   finding?: { kind: string; id: number };
 };
 type Job = {
@@ -186,6 +187,7 @@ function sources(q: Queue) {
     g.history.push({
       at: date(v.created),
       pr: Number(v.pr),
+      head: String(v.head),
       text: `Revision · ${job} · PR #${v.pr} · ${v.head}`,
     });
   }
@@ -583,7 +585,9 @@ function assignment(
       (h) =>
         `Question · ${h.topic.behavior} · ${h.topic.audience} · ${h.topic.assumptions}`,
     ),
-    ...v.obligations.map(o=>"Deferred requirement · "+o.change+" · from "+o.from),
+    ...v.obligations.map(
+      (o) => "Deferred requirement · " + o.change + " · from " + o.from,
+    ),
     ...v.blockers.map(
       (b) =>
         `${b.owner} · ${b.id} · ${b.resolution} Affects ${b.affects.join(", ")} · evidence ${b.evidence}`,
@@ -695,13 +699,30 @@ function assignment(
   return {
     alert,
     saved,
+    assignment: {
+      revision: v.revision,
+      issue: target.issue,
+      inspectOnly:
+        v.retired || !!g.reconciling || v.restrictions.includes("diagnostic"),
+      limits: v.operations
+        .filter((operation) => operation.status === "blocked")
+        .map(({ operation, reasons }) => ({
+          operation,
+          reasons: [
+            ...new Set(
+              reasons.map(
+                (id) => v.blockers.find((b) => b.id === id)?.resolution ?? id,
+              ),
+            ),
+          ],
+        })),
+    },
     summary: details.summary,
     blockers: v.blockers
       .filter(
         (b) =>
           b.id !== "in-flight" &&
           b.id !== "retired" &&
-          !["private", "delivery-off", "policy", "single"].includes(b.id) &&
           !b.id.startsWith("question:"),
       )
       .map((b) => b.owner + " · " + b.resolution),
@@ -922,8 +943,7 @@ const dependencyWait = {
     action: "Recheck intake after the prerequisites close.",
   },
 };
-function boardSources(q: Queue, now: number) {
-  const graph = boardImpact(q, now);
+function boardSources(q: Queue, graph: ReturnType<typeof boardImpact>) {
   const sources = new Map<
     string,
     {
@@ -1024,10 +1044,65 @@ function boardSources(q: Queue, now: number) {
   return { graph, sources };
 }
 
+const dependencyTimesKey = "inbox-dependency-times:v1";
+const versionSql =
+  "SELECT data_version,schema_version,total_changes() AS writes FROM pragma_data_version,pragma_schema_version";
+
+// Keep only the open standalone waits. A new scan of the same source does
+// not restart its clock. An observed absence ends that waiting interval.
+export function dependencyTimes(q: Queue, now: number) {
+  const raw = q.db
+    .prepare("SELECT value FROM controls WHERE name=?")
+    .get(dependencyTimesKey)?.value;
+  const previous = new Map<string, number>();
+  if (typeof raw === "string") {
+    try {
+      const values: unknown = JSON.parse(raw);
+      if (Array.isArray(values)) {
+        for (const entry of values) {
+          if (
+            !Array.isArray(entry) ||
+            entry.length !== 2 ||
+            typeof entry[0] !== "string"
+          )
+            continue;
+          const at = date(entry[1]);
+          if (at !== null && at <= now) previous.set(entry[0], at);
+        }
+      }
+    } catch {
+      // Malformed timing metadata cannot establish an earlier wait.
+    }
+  }
+  const current = new Map<string, number>();
+  return {
+    since(key: string, observed: unknown) {
+      const scan = date(observed);
+      const first =
+        previous.get(key) ?? (scan !== null && scan <= now ? scan : null);
+      if (first !== null) current.set(key, first);
+      return first;
+    },
+    update() {
+      const value = JSON.stringify(
+        [...current].sort(([a], [b]) => a.localeCompare(b)),
+      );
+      return value === raw || (raw === undefined && !current.size)
+        ? undefined
+        : { name: dependencyTimesKey, value };
+    },
+  };
+}
+
 // Use a separate read-only snapshot for file-backed queues. Yield between
 // decisions without keeping a transaction on the supervisor's connection.
 // In-memory fixtures have no second connection and complete synchronously.
-async function snapshot(queue: Queue, context: Context, now: number) {
+async function snapshot(
+  queue: Queue,
+  context: Context,
+  now: number,
+  readImpact = boardImpact,
+) {
   const path = queue.db.location();
   const db = path ? new DatabaseSync(path, { readOnly: true }) : queue.db;
   const q: Queue = Object.create(queue, { db: { value: db } });
@@ -1036,10 +1111,11 @@ async function snapshot(queue: Queue, context: Context, now: number) {
   try {
     q.db.exec("BEGIN");
     const data = sources(q);
-    const { graph, sources: blockers } = boardSources(q, now);
+    const { graph, sources: blockers } = boardSources(q, readImpact(q, now));
     const counts = objectiveImpact(q, graph);
     const impactEnabled = q.impactScheduling;
     const represented = new Set<string>();
+    const waits = dependencyTimes(q, now);
     function details(id: string) {
       const downstream = graph.descendants.get(id);
       if (!downstream) return [];
@@ -1181,6 +1257,28 @@ async function snapshot(queue: Queue, context: Context, now: number) {
       if (represented.has(key)) continue;
       const item = graph.entries.get(key)!;
       const impactCounts = counts(key);
+      // Only a board declaring an open direct dependency observed this
+      // missing prerequisite. Transitive descendants establish impact only.
+      const observed = item.reference
+        ? [...(graph.descendants.get(key) ?? [])]
+            .map((id) => graph.entries.get(id))
+            .flatMap((entry) => {
+              if (
+                !entry ||
+                entry.closed ||
+                entry.reference ||
+                !entry.dependencies.some(
+                  (ref) =>
+                    !ref.closed && `${ref.repository}#${ref.issue}` === key,
+                )
+              )
+                return [];
+              const at = date(graph.observed.get(entry.project)?.at);
+              return at && at <= now ? [at] : [];
+            })
+            .sort((a, b) => a - b)[0]
+        : graph.observed.get(item.project)?.at;
+      const since = waits.since(key, observed);
       rows.push({
         id: "dependency:" + key,
         project: item.project,
@@ -1206,7 +1304,7 @@ async function snapshot(queue: Queue, context: Context, now: number) {
             ),
           ...details(key),
         ],
-        since: null,
+        since,
         history: [] as Evidence[],
         unread: 0,
         impact: impactCounts.downstream,
@@ -1216,15 +1314,47 @@ async function snapshot(queue: Queue, context: Context, now: number) {
         observation: "",
       });
     }
-    return { rows, expires };
+    return { rows, expires, waitUpdate: waits.update() };
   } finally {
     if (path) db.close();
     else db.exec("ROLLBACK");
   }
 }
 
-export async function inbox(q: Queue, context: Context, now = Date.now()) {
-  return (await snapshot(q, context, now)).rows;
+export async function inbox(
+  q: Queue,
+  context: Context,
+  now = Date.now(),
+  readImpact = boardImpact,
+) {
+  // Only a writable supervisor scan can retain observations. Dashboard
+  // readers and read-only CLI queries never open a write transaction.
+  const writable =
+    !q.readOnly &&
+    !q.db.isTransaction &&
+    !q.db.prepare("PRAGMA query_only").get()?.query_only;
+  const version = writable ? q.db.prepare(versionSql) : undefined;
+  const before = version && JSON.stringify(version.get());
+  const { rows, waitUpdate } = await snapshot(q, context, now, readImpact);
+  if (
+    version &&
+    waitUpdate &&
+    !q.db.isTransaction &&
+    !q.readOnly &&
+    !q.db.prepare("PRAGMA query_only").get()?.query_only
+  ) {
+    q.tx(() => {
+      // Never replace observations with the result of a scan that raced
+      // another writer or a change on the supervisor connection.
+      if (JSON.stringify(version.get()) !== before) return;
+      q.db
+        .prepare(
+          "INSERT INTO controls(name,value) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value",
+        )
+        .run(waitUpdate.name, waitUpdate.value);
+    });
+  }
+  return rows;
 }
 
 // One private snapshot per dashboard. Compare data_version on the same
@@ -1233,9 +1363,7 @@ export async function inbox(q: Queue, context: Context, now = Date.now()) {
 // spaced reads, while normal minute polls still pay for a full history scan.
 // Capture before reading so a concurrent commit invalidates the next poll.
 export function inboxReader(q: Queue) {
-  const version = q.db.prepare(
-    "SELECT data_version,schema_version,total_changes() AS writes FROM pragma_data_version,pragma_schema_version",
-  );
+  const version = q.db.prepare(versionSql);
   let previous:
     | (Awaited<ReturnType<typeof snapshot>> & { key: string; at: number })
     | undefined;

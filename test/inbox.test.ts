@@ -4,8 +4,10 @@ import { once } from "node:events";
 import { DatabaseSync } from "node:sqlite";
 import { scenario } from "./scenario.ts";
 import { dashboard } from "../src/dashboard.ts";
-import { inbox, inboxReader } from "../src/inbox.ts";
+import { dependencyTimes, inbox, inboxReader } from "../src/inbox.ts";
 import { decision } from "../src/decision.ts";
+import { boardImpact } from "../src/issues.ts";
+import { inboxPage } from "../src/inbox-cli.ts";
 import { decisionRecorder } from "../src/decision-recorder.ts";
 import { interruptedExport } from "../src/inflight.ts";
 import { finishExtension } from "../src/extension.ts";
@@ -349,6 +351,8 @@ test("an initiative's recorded issue supplies the display link and impact only",
   assert.equal(row.issue, 123);
   assert.equal(row.impact, 9);
   assert.equal(decision(q, build.id, context, now)?.target.issue, null);
+  assert.ok("assignment" in row && row.assignment);
+  assert.equal(row.assignment.issue, null);
 });
 
 test("repeat polls reuse only unchanged evidence and expire when observation becomes overdue", async (t) => {
@@ -456,8 +460,22 @@ test("one question, independent failure and denial, then answer and verified clo
   assert.match(JSON.stringify(row.history), /External merge denial/);
   assert.equal(row.issue, null);
   assert.equal(row.pr, 46);
+  const prUrl = "https://github.com/richard-berg/cantori-attendance/pull/46";
+  assert.equal(
+    inboxPage(await read(), ["current", "--search", prUrl], s.now).total,
+    1,
+  );
   assert.match(JSON.stringify(row), /failed independent test/);
   assert.match(JSON.stringify(row), /external approver/);
+  assert.ok("assignment" in row && row.assignment);
+  assert.equal(
+    row.assignment.revision,
+    decision(q, build.id, context, s.now)!.revision,
+  );
+  const limits = JSON.stringify(row.assignment.limits);
+  assert.match(limits, /failed independent test/);
+  assert.match(limits, /denied/i);
+  assert.match(limits, /scoped product question/);
   assert.doesNotMatch(JSON.stringify(row), /overdue/i);
   log.answer(token, {
     ...request("answer"),
@@ -475,9 +493,44 @@ test("one question, independent failure and denial, then answer and verified clo
   s.q.db
     .prepare("UPDATE pull_status SET state='closed',checked=?,verified=?")
     .run(s.now, s.now);
-  assert.equal((await read())[0]!.category, "History");
-  assert.match(JSON.stringify(await read()), /Same symptom/);
-  s.q.db.exec("INSERT INTO controls VALUES('ambiguous:proposal','unknown')");
+  const closed = (await read())[0]!;
+  assert.equal(closed.category, "History");
+  assert.equal(closed.alert, null);
+  assert.ok("assignment" in closed && closed.assignment?.inspectOnly);
+  assert.match(JSON.stringify(closed.history), /Same symptom/);
+  assert.equal(
+    inboxPage(await read(), ["current", "--pr", "46"], s.now).total,
+    0,
+  );
+  s.advance(1000);
+  s.q.db
+    .prepare("UPDATE pull_status SET state='draft',checked=?,verified=?")
+    .run(s.now, s.now);
+  const reopened = (await read())[0]!;
+  assert.equal(reopened.category, "Investigate");
+  assert.equal(reopened.next.owner, "external approver");
+  assert.ok(!reopened.evidence.some((line) => line.startsWith("Question · ")));
+  assert.match(JSON.stringify(reopened.history), /resolved/);
+  assert.match(JSON.stringify(reopened.blockers), /failed independent test/);
+  s.q.db.exec("UPDATE deliveries SET stage='superseded'");
+  const retired = (await read())[0]!;
+  assert.equal(retired.category, "History");
+  assert.equal(retired.alert, null);
+  assert.ok(retired.history.some((h) => h.pr === 46 && h.head === head));
+  assert.match(JSON.stringify(retired.history), /resolved/);
+  assert.equal(
+    inboxPage(await read(), ["current", "--pr", "46"], s.now).total,
+    0,
+  );
+  assert.ok(
+    inboxPage(await read(), ["history", "--pr", "46"], s.now).total > 0,
+  );
+  assert.ok(
+    inboxPage(await read(), ["history", "--search", prUrl], s.now).total > 0,
+  );
+  s.q.db.exec(
+    "UPDATE deliveries SET stage='held'; UPDATE pull_status SET state='closed'; INSERT INTO controls VALUES('ambiguous:proposal','unknown')",
+  );
   assert.equal((await read())[0]!.category, "Investigate");
   assert.deepEqual(s.effects, []);
 });
@@ -597,6 +650,29 @@ test("authenticated inbox retains old private evidence across hundreds of failed
     rows: Awaited<ReturnType<typeof inbox>>;
   };
   assert.equal(rows.length, 127);
+  const assignment = rows.find((r) => r.id === build.id);
+  assert.ok(assignment && "assignment" in assignment && assignment.assignment);
+  const previewUrl = origin + "/api/v1/assignments/" + build.id;
+  assert.equal((await fetch(previewUrl, { headers })).status, 400);
+  const preview = await fetch(previewUrl, {
+    headers: { ...headers, "x-protocol": "1" },
+    redirect: "error",
+  });
+  assert.equal(preview.status, 200);
+  const view = await preview.json();
+  assert.equal(view.protocol, 1);
+  assert.equal(view.selector, build.id);
+  assert.equal(view.release, selected);
+  assert.equal(view.choices.length, 1);
+  assert.equal(view.choices[0].root, build.id);
+  assert.equal(
+    view.choices[0].decision.revision,
+    assignment.assignment.revision,
+  );
+  assert.deepEqual(
+    view.choices[0].options.map((o: { action: string }) => o.action),
+    ["pause", "cancel"],
+  );
   assert.equal(
     rows.reduce((sum, row) => sum + row.unread, 0),
     511,
@@ -629,4 +705,161 @@ test("persistent unavailable target evidence is visible even before any incident
   assert.equal(row?.category, "Investigate");
   assert.match(row?.observation ?? "", /unavailable/);
   assert.equal(s.q.db.prepare("SELECT count(*) n FROM notices").get()?.n, 0);
+});
+
+test("resolved product questions cannot classify a continuing worker hold", async (t) => {
+  const s = scenario(t);
+  const { q } = s;
+  q.add(build);
+  q.db.exec(
+    "UPDATE jobs SET status='held',reason='Worker reported a blocker. See result.md'",
+  );
+  const token = "a".repeat(48);
+  const log = decisionRecorder(
+    q,
+    token,
+    () => context,
+    () => s.now,
+  );
+  const request = (id: string) => ({
+    root: build.id,
+    id,
+    source: "Private source",
+    rationale: "Retain diagnostic",
+    revision: decision(q, build.id, context, s.now)!.revision,
+  });
+  log.observe({
+    ...request("question"),
+    reason: "product-question",
+    topic: {
+      key: "behavior",
+      behavior: "Keep diagnostic?",
+      audience: "Operators",
+      assumptions: "Internal only",
+    },
+  });
+  const projection = () => decision(s.q, build.id, context, s.now)!;
+  const pending = projection();
+  assert.equal(pending.needsDecision, true);
+  assert.ok(!pending.blockers.some((b) => b.id === "unclassified-worker-hold"));
+  log.answer(token, {
+    ...request("answer"),
+    outcome: "resolved",
+    previous: "question",
+  });
+  q.notice(build.id, "Old private note asking the question again");
+  s.restart();
+  const held = projection();
+  assert.equal(held.workerBlocked, true);
+  assert.equal(held.questionStatus, "resolved");
+  assert.equal(held.needsDecision, false);
+  assert.equal(held.next.owner, "supervisor");
+  assert.match(held.next.action, /worker report/);
+  assert.ok(
+    held.operations
+      .find((op) => op.operation === "edit")
+      ?.reasons.includes("unclassified-worker-hold"),
+  );
+  assert.ok(!held.blockers.some((b) => b.id.startsWith("question:")));
+  const row = (await inbox(s.q, context, s.now))[0]!;
+  assert.equal(row.alert, null);
+  assert.equal(row.next.owner, "supervisor");
+  assert.match(row.next.action, /worker report/);
+  assert.ok(!row.evidence.some((line) => line.startsWith("Question · ")));
+  assert.match(JSON.stringify(row.history), /Old private note/);
+  assert.match(JSON.stringify(row.history), /resolved/);
+  assert.deepEqual(s.effects, []);
+});
+
+test("standalone wait observations survive restart, expire on absence and respect read-only scans", async (t) => {
+  const s = scenario(t);
+  const key = "richard-berg/tactus#71";
+  const first = s.now - 3 * 86400000;
+  const initial = dependencyTimes(s.q, s.now);
+  assert.equal(initial.since(key, first), first);
+  assert.equal(initial.since("missing", undefined), null);
+  assert.equal(initial.since("future", s.now + 1), null);
+  const update = initial.update()!;
+  const direct = "richard-berg/cantori-attendance#72";
+  const indirect = "richard-berg/honest-onions#73";
+  let observed = first;
+  // Supply the cross-project graph at the boardImpact boundary. Keep the
+  // production source projection, snapshot and conditional SQLite write.
+  const scan = () => {
+    const graph = boardImpact(s.q, s.now);
+    const item = (project: string, issue: number, dependency?: string) => ({
+      project,
+      issue,
+      title: "Fixture",
+      closed: false,
+      outside: false,
+      reference: !dependency,
+      decision: "eligible",
+      dependencies: dependency
+        ? [
+            {
+              repository: dependency.split("#")[0]!,
+              issue: Number(dependency.split("#")[1]),
+              closed: false,
+            },
+          ]
+        : [],
+    });
+    return Object.assign(graph, {
+      entries: new Map([
+        [key, item("tactus", 71)],
+        [direct, item("cantori-attendance", 72, key)],
+        [indirect, item("honest-onions", 73, direct)],
+      ]),
+      actionable: new Set([key]),
+      children: new Map([
+        [key, new Set([direct])],
+        [direct, new Set([indirect])],
+      ]),
+      descendants: new Map([
+        [key, new Set([direct, indirect])],
+        [direct, new Set([indirect])],
+      ]),
+      observed: new Map([
+        ["cantori-attendance", { at: observed, next: s.now + 60000 }],
+        ["honest-onions", { at: first - 27 * 86400000, next: s.now + 60000 }],
+      ]),
+    });
+  };
+  const wait = async () =>
+    (await inbox(s.q, context, s.now, scan)).find(
+      (row) => row.id === "dependency:" + key,
+    );
+  observed = s.now + 1;
+  assert.equal((await wait())?.since, null);
+  observed = first;
+  const saved = await wait();
+  assert.equal(saved?.since, first);
+  assert.ok(saved?.evidence.some((line) => line.includes(indirect)));
+  assert.equal(
+    s.q.db.prepare("SELECT value FROM controls WHERE name=?").get(update.name)
+      ?.value,
+    update.value,
+  );
+  s.restart();
+  s.advance(60000);
+  observed = s.now;
+  assert.equal((await wait())?.since, first);
+  const renewed = dependencyTimes(s.q, s.now);
+  assert.equal(renewed.since(key, s.now), first);
+  assert.equal(renewed.update(), undefined);
+  const read = () =>
+    s.q.db.prepare("SELECT value FROM controls WHERE name=?").get(update.name)
+      ?.value;
+  await inboxReader(s.q)(context, s.now);
+  assert.equal(read(), update.value);
+  s.q.db.exec("PRAGMA query_only=ON");
+  await inbox(s.q, context, s.now);
+  assert.equal(read(), update.value);
+  s.q.db.exec("PRAGMA query_only=OFF");
+  await inbox(s.q, context, s.now);
+  assert.equal(read(), "[]");
+  assert.equal(dependencyTimes(s.q, s.now).since(key, s.now), s.now);
+  assert.equal((await wait())?.since, s.now);
+  assert.deepEqual(s.effects, []);
 });
