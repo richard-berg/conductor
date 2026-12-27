@@ -95,6 +95,7 @@ export function admitPilotInTransaction(q:Queue,t:Task,source:Source){
     throw Error("Invalid pilot assignment");
     const prior = status(q, n, source);
     if (prior) return prior;
+    if (source.startsWith("comment-")) throw Error("Retired pilot source outside admission scope");
     if (q.paused(project)) throw Error("Conductor pilot paused");
     if (
       q.db
@@ -121,6 +122,7 @@ export function requestPilot(q: Queue, n: number, source: Source) {
   if (!Number.isSafeInteger(n) || n < 1) throw Error("Expected issue number");
   const prior = status(q, n, source);
   if (prior) return prior;
+  if (source.startsWith("comment-")) throw Error("Retired pilot source outside admission scope");
   if (q.paused(project)) throw Error("Conductor pilot paused");
   const issue = detail(project, n);
   if (issue.number !== n) throw Error("Unexpected pilot issue");
@@ -164,7 +166,7 @@ export function commentIssue(c: Comment) {
 }
 
 // Ignore historical comments on installation. Overlap scans for delayed
-// GitHub results. The transactional issue key makes replay harmless.
+// GitHub results. The local audit marker never commissions work.
 function readComments(cursor: string): Comment[][] {
   const data = run("gh", [
     "api",
@@ -179,7 +181,6 @@ export function scanPilots(
   q: Queue,
   now = Date.now(),
   read = readComments,
-  request = requestPilot,
 ) {
   if (q.paused(project)) return;
   const key = "pilot:comments";
@@ -204,21 +205,11 @@ export function scanPilots(
         .get("pilot:error:" + c.id)
     )
       continue;
-    try {
-      request(q, n, `comment-${c.id}`);
-    } catch {
-      if (
-        q.db
-          .prepare("INSERT OR IGNORE INTO controls VALUES(?,?)")
-          .run("pilot:error:" + c.id, String(now)).changes
-      )
-        q.notice(
-          project,
-          "Dashboard pilot #" +
-            n +
-            " was not queued. Check issue eligibility and the reviewed image, then retry from the operator CLI.",
-        );
-    }
+    if (
+      q.db.prepare("INSERT OR IGNORE INTO controls VALUES(?,?)")
+        .run("retired-pilot:" + c.id, String(n)).changes
+    )
+      q.event(project, "Ignored retired pilot input " + c.id + " on issue #" + n + ". Inspect New work locally.");
   }
   q.db
     .prepare("UPDATE controls SET value=? WHERE name=? AND value=?")

@@ -1,3 +1,4 @@
+import { commandOnly, legacyInput, productText } from "./legacy-input.ts";
 import { assignmentBlocked, inspectionRequired } from "./assignment-gates.ts";
 import {
   blocked,
@@ -30,10 +31,8 @@ import { schedulePanel } from "./quality.ts";
 import { assess, extended, ceiling } from "./repair-budget.ts";
 import {
   refreshDiscussion,
-  command,
   operator,
   postReview,
-  writeStatus,
   publicFindings,
   record,
   resolveAddressed,
@@ -2280,25 +2279,24 @@ export function feedbackContext(q: Queue, t: Task) {
           (r) =>
             (r.actor === operator ? "Operator guidance" : "External evidence") +
             ": " +
-            String(r.body).slice(0, 800),
+            productText(String(r.body)).slice(0, 800),
         )
         .join("\n")
     : "";
   return [product, legacy].filter(Boolean).join("\n");
 }
-// Both queue implementations use the same action surface. Polling, retests,
-// internal errors and queue movement have no public representation.
+// Operational instructions stay on the local dashboard.
 const actions = {
   conflict:
-    "This PR conflicts with main. The maintainer can resolve the conflict separately and request /conductor review when it clears.",
+    "Inspect the conflict and keep the published branch intact. Use Assignment controls after the base is clear.",
   approve:
-    "Independent review passed. The operator can use /conductor approve to authorize readiness on this revision. CI and merge protections still apply.",
+    "Inspect the reviewed draft in Assignment controls before approving readiness. CI and merge protections still apply.",
   merge:
-    "CI passed. The operator must check the required approvals and merge this revision manually.",
+    "CI passed. Check the required approvals before merging this revision manually.",
   ejected:
-    "The merge queue removed this revision. The operator must inspect the required checks and any conflicts before deciding whether to request /conductor review.",
+    "The merge queue removed this revision. Inspect checks and conflicts before choosing a local retry.",
   imported:
-    "The original review is preserved. The operator must review this imported PR before manual merge. Use /conductor review to request fresh verification.",
+    "Inspect the original review of this imported PR before manual merge.",
   resolved: "The previous request for this revision is no longer pending.",
 };
 type Notice = {
@@ -2306,11 +2304,10 @@ type Notice = {
   action?: keyof typeof actions;
   receipts: string[];
 };
-function enqueueStatus(
+export function queueNotice(
   q: Queue,
   root: string,
-  change:
-    { action: keyof typeof actions } | { receipt: string; clear: boolean },
+  action: keyof typeof actions,
 ) {
   const head = q.db
     .prepare("SELECT head FROM deliveries WHERE root=?")
@@ -2318,20 +2315,8 @@ function enqueueStatus(
   if (typeof head !== "string" || !head) return;
   const key = "pr-action:" + root;
   const old: Notice | null = JSON.parse(control(q, key) ?? "null");
-  const next: Notice = old?.head === head ? old : { head, receipts: [] };
-  if ("action" in change) next.action = change.action;
-  else {
-    if (change.clear) delete next.action;
-    next.receipts.push(change.receipt);
-  }
-  save(q, key, JSON.stringify(next));
-}
-export function queueNotice(
-  q: Queue,
-  root: string,
-  action: keyof typeof actions,
-) {
-  enqueueStatus(q, root, { action });
+  const receipts = old?.head === head ? old.receipts : [];
+  save(q, key, JSON.stringify({ head, receipts, action }));
 }
 
 // Queue owners call this for a verified revision. A routine ejection followed
@@ -2369,7 +2354,7 @@ export function integrationNotice(
   queueNotice(q, root, event.kind);
 }
 
-export function sendNotice(q: Queue, dest: Target, api: Endpoint) {
+export function sendNotice(q: Queue, dest: Target, _api: Endpoint) {
   const key = "pr-action:" + dest.root,
     raw = control(q, key),
     reservation = "ambiguous-notice:" + dest.root;
@@ -2382,26 +2367,25 @@ export function sendNotice(q: Queue, dest: Target, api: Endpoint) {
       .get(dest.root, dest.head, dest.pr)
   )
     return;
-  api.prepareWrite?.();
-  const title = "**Conductor · " + next.head.slice(0, 12) + "**";
-  const body = [title, next.action && actions[next.action], ...next.receipts]
-    .filter(Boolean)
-    .join("\n\n")
-    .slice(0, 3900);
-  inspect(dest, api);
-  const reserved = q.tx(() => {
+  // Old outbox rows may contain command receipts. Never send those to
+  // GitHub or reinterpret them. Retain an ambiguous write for inspection.
+  q.tx(() => {
     if (
       !q.db
         .prepare("DELETE FROM controls WHERE name=? AND value=?")
         .run(key, raw).changes
     )
-      return false;
-    q.db.prepare("INSERT INTO controls VALUES(?,?)").run(reservation, raw);
-    return true;
+      return;
+    const marker = "local-status:" + dest.root;
+    const event = JSON.stringify([next.head, next.action]);
+    if (control(q, marker) === event) return;
+    save(q, marker, event);
+    const text =
+      next.action && Object.hasOwn(actions, next.action)
+        ? actions[next.action]
+        : "Inspect historical request receipts in Assignment controls.";
+    q.notice(dest.root, text);
   });
-  if (!reserved) return;
-  writeStatus(q, dest, api, body);
-  q.db.prepare("DELETE FROM controls WHERE name=?").run(reservation);
 }
 export function ingestFeedback(
   q: Queue,
@@ -2436,7 +2420,6 @@ export function ingestFeedback(
       !active()
     )
       throw Error("Delivery changed during polling");
-    let changed = false;
     for (const item of fresh) {
       const { c, kind } = item;
       // GitHub's code scanning reviewer is external evidence. It cannot
@@ -2459,148 +2442,17 @@ export function ingestFeedback(
       }
       if (c.user.type !== "User" || c.user.login.endsWith("[bot]"))
         throw Error("Untracked automation on PR");
-      const cmd = command(item);
-      const valid = Date.parse(c.created_at) > created && !changed;
-      let outcome = "feedback";
-      if (cmd) {
-        outcome = "rejected";
-        const key = "freeze:" + f.root;
-        if (valid && cmd === "hold") {
-          save(q, key, f.head!);
-          outcome = "paused";
-        } else if (valid && cmd === "resume" && control(q, key) === f.head) {
-          q.db.prepare("DELETE FROM controls WHERE name=?").run(key);
-          outcome = "resumed";
-        } else if (
-          valid &&
-          !dirty &&
-          !control(q, key) &&
-          !feedbackStopped(q, f.root)
-        ) {
-          const approval =
-            cmd === "approve" ? readinessPin(q, t, f) : undefined;
-          if (
-            cmd === "approve" &&
-            approval &&
-            !control(q, "partial:" + f.job) &&
-            tip === t.base &&
-            ["ci", "held", "publish", "review"].includes(f.stage)
-          ) {
-            save(q, "approved:" + f.root, approval);
-            outcome = "approval recorded";
-            if (
-              f.stage === "held" &&
-              dest.draft &&
-              !control(q, "ambiguous:" + t.id) &&
-              q.db
-                .prepare(
-                  "SELECT 1 FROM jobs j JOIN jobs r ON r.id=j.id||'-review' WHERE j.id=? AND j.status='ready' AND r.status='ready' AND EXISTS(SELECT 1 FROM events WHERE job=j.id AND time>=? AND detail LIKE 'Review passed. Waiting for operator approval%')",
-                )
-                .get(t.id, f.updated)
-            )
-              stage(q, f, "publish");
-          } else if (
-            f.stage === "held" &&
-            (dest.draft || cmd !== "retry" || tip !== t.base) &&
-            eligible(q, t, f) &&
-            !control(q, "ambiguous:" + f.job)
-          ) {
-            if (cmd === "review" || cmd === "retry") {
-              q.db
-                .prepare("DELETE FROM controls WHERE name IN (?,?,?)")
-                .run(
-                  "requested-repair:" + t.id,
-                  "grant:" + t.id,
-                  "repair-sync:" + t.id,
-                );
-              save(q, "rereview:" + t.id, f.head!);
-              stage(q, f, dest.draft ? "refresh" : "redraft-review");
-              outcome = "verification and review queued";
-            } else if (
-              f.pr &&
-              f.head &&
-              f.tree &&
-              f.digest &&
-              !control(q, "partial:" + f.job) &&
-              ((cmd === "repair" && f.attempt < 2) ||
-                (cmd === "repair +1" && f.attempt >= 2 && f.attempt < ceiling))
-            ) {
-              const evidence = q.db
-                .prepare(
-                  "SELECT role,report FROM panel_results WHERE subject=? AND decision='repair'",
-                )
-                .all(control(q, "historical:" + t.id) ?? t.id)
-                .map(
-                  (r) => r.role + " review: " + String(r.report).slice(0, 1600),
-                )
-                .join("\n");
-              if (cmd === "repair +1")
-                save(q, "grant:" + f.job, f.head + ":" + f.digest);
-              q.db
-                .prepare("UPDATE deliveries SET feedback=? WHERE job=?")
-                .run(
-                  f.feedback ||
-                    evidence ||
-                    "Address specific outstanding review feedback only. Block if unclear.",
-                  t.id,
-                );
-              q.db
-                .prepare("DELETE FROM controls WHERE name=?")
-                .run("repair-sync:" + t.id);
-              q.db
-                .prepare("DELETE FROM controls WHERE name=?")
-                .run("rereview:" + t.id);
-              save(q, "requested-repair:" + t.id, f.head!);
-              const stale = tip !== t.base;
-              stage(
-                q,
-                f,
-                dest.draft ? (stale ? "refresh" : "repair") : "redraft-repair",
-              );
-              outcome = stale
-                ? "verification and repair queued"
-                : "repair queued";
-            }
-          } else if (
-            cmd === "retry" &&
-            f.stage === "held" &&
-            !dest.draft &&
-            tip === t.base &&
-            !control(q, "ambiguous:" + f.job) &&
-            q.db
-              .prepare("SELECT 1 FROM jobs WHERE id=? AND status='ready'")
-              .get(t.id + "-review")
-          ) {
-            stage(q, f, "ci");
-            outcome = "CI recheck queued";
-          }
-        }
-        changed ||= outcome !== "rejected";
-        const receipt =
-          "Command /conductor " +
-          cmd +
-          " — " +
-          outcome +
-          "." +
-          (outcome !== "rejected"
-            ? ""
-            : dirty
-              ? " Resolve the conflict first."
-              : tip !== t.base
-                ? " Request /conductor review on current main."
-                : " Check the current hold in Project Status.");
-        enqueueStatus(q, f.root, {
-          receipt,
-          clear:
-            outcome !== "rejected" &&
-            outcome !== "paused" &&
-            outcome !== "resumed",
-        });
+      if (kind === "issue" && commandOnly(c.body)) {
+        record(q, dest, item, "retired command");
         q.event(
           t.id,
-          "GitHub @richard-berg " + cmd + " on " + f.head + " — " + outcome,
+          "Ignored retired GitHub input " +
+            c.id +
+            ". Inspect Assignment controls locally.",
         );
-      } else if (
+        continue;
+      }
+      if (
         (kind === "review" && c.state === "CHANGES_REQUESTED") ||
         c.body?.trim()
       ) {
@@ -2609,7 +2461,7 @@ export function ingestFeedback(
           .run("approved:" + f.root);
         save(q, "feedback:" + f.root, f.head!);
       }
-      record(q, dest, item, outcome);
+      record(q, dest, item, "feedback");
     }
   });
 }
@@ -2833,6 +2685,7 @@ export function routeCorrection(
       items.some(
         (v) =>
           v.edited ||
+          legacyInput(v.body) ||
           v.commit !== f.head ||
           (v.location && !t.paths.includes(v.location.path)),
       )

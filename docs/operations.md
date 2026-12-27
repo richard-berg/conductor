@@ -639,10 +639,8 @@ not transfer to the live queue.
   `node src/main.ts pilot 7` for issue 7.
 - For a scheduled operator assignment, invoke the same command with
   `--scheduled` and an explicit issue number.
-- On an issue, the configured operator can post the exact standalone
-  comment `/conductor pilot dashboard`. Discovery ignores history before
-  its first scan and edited commands. A rejected request leaves an inbox
-  notice. Resolve its cause and use the CLI to retry.
+- Use **New work** to preview a private pilot from its GitHub issue URL.
+  Historical pilot comments are local audit evidence only.
 
 Each route uses one durable assignment per issue. Repeating the command
 returns its latest status, including holds and repairs. Observe progress
@@ -790,28 +788,23 @@ A draft waiting for branch protections repeats its read-only preflight
 every five minutes. No specialist can start until the host verifies the
 published draft. Interrupted GitHub writes remain held for inspection.
 
-Use a standalone, unedited PR conversation comment from richard-berg (GitHub
-user 23229242) to steer a tracked PR. To import an existing reviewed owner PR, run
-`node src/main.ts migrate-pr PROJECT PR`. This verifies the stored patch,
-head, tree, operator identity and protection settings. The original PR
-stays in place with a manual merge gate. Existing comments are history.
-The App acknowledges new commands. SQLite records comment IDs,
-authors, revision and outcomes. Commands must post after the recorded head.
-Prose goes to the next review or repair as untrusted evidence.
+Open **Assignment controls** or run `node src/main.ts assignment URL`
+with the issue or PR URL from the selected installation. Inspect the
+assignment, reviewed revision, effects and remaining restrictions.
+The [transition table](command-transition.md) covers local correction,
+approval, recovery and release of an existing GitHub hold.
 
-- `/conductor hold` pauses dispatch and further progression. Use
-  `/conductor resume` to lift that pause.
-- `/conductor repair` requests a correction on a held PR within the
-  two-repair budget. After exhaustion, `/conductor repair +1` grants a
-  single additional attempt on this exact head and patch, up to four total.
-- `/conductor review` rechecks a held PR with fresh verification and
-  review. `/conductor retry` requests the same on a draft or resumes CI
-  inspection for a reviewed ready PR. Inspect uncertain writes manually.
-- `/conductor approve` records approval for this base, head and patch. The
-  independent review, CI checks and mandatory human merges still apply.
+Issue and PR slash commands cannot start work or change permissions.
+Conductor records retired inputs locally and keeps operational notices
+off GitHub. Check uncertain earlier writes before acting. Product review
+and code scanning still impose their own restrictions.
+
+To import a reviewed owner PR, run `node src/main.ts migrate-pr PROJECT PR`.
+This verifies the stored patch, head, tree, operator identity and protection
+settings. The original PR stays in place with a manual merge gate.
 
 A ready PR returns to draft before another repair or fresh review.
-If main moved, a single repair command requests fresh verification and
+If main moved, a local correction requests fresh verification and
 synchronization first. The repair waits for GitHub to confirm the expected
 head, both parents and the verified tree. A changed patch requires a new
 decision. Synchronization spends no repair attempt and grants no approval.
@@ -872,7 +865,7 @@ original and close it as superseded only when authorized.
 PR. The supervisor cancels queued reviews of the obsolete patch, preserves
 the published branch and repair budget and continues other CI. Leave the
 branch intact for operator investigation. If the original head becomes
-mergeable again, request `/conductor review` for fresh verification.
+mergeable again, inspect Assignment controls for an eligible retry.
 An operator chat inspecting a Conductor delivery does not own its branch.
 
 ### Following an issue
@@ -1388,7 +1381,7 @@ A repeat returns the prior pass only if its recorded inputs still match the curr
 
 Open [Assignment controls](http://127.0.0.1:43127/assignments) and inspect the issue, PR or assignment. Select an offered effect against the displayed revision. A recorded request can still be waiting for eligibility checks. Use the receipt to inspect its outcome. If the connection drops, look up the retry key before repeating the action. An unavailable supervisor cannot confirm whether a submitted request committed.
 
-See [assignment responsiveness qualification](assignment-latency.md) for the disposable paused-supervisor trial, latency budgets and separate browser measurements. Existing GitHub command handling remains in effect pending cutover.
+See [assignment responsiveness qualification](assignment-latency.md) for the disposable paused-supervisor trial, latency budgets and separate browser measurements. See the [command transition](command-transition.md) for local alternatives to retired inputs.
 
 ### Project pause and resume receipts
 

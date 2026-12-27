@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { pilotKey } from "../src/pilot-scope.ts";
 import test, { type TestContext } from "node:test";
 import { Queue } from "../src/state.ts";
 import { assignmentPreview } from "../src/assignment-control.ts";
@@ -390,7 +391,17 @@ test("pilot admission is distinct from assignment actions and proposed issue ret
     assignees: { totalCount: 0 },
     closedByPullRequestsReferences: { totalCount: 0 },
   };
-  admit(q, assignment(issue, base), "comment-40");
+  assert.throws(
+    () => admit(q, assignment(issue, base), "comment-40"),
+    /Retired/,
+  );
+  admit(q, assignment(issue, base), "operator");
+  // Simulate an admission persisted by the previous release.
+  q.db
+    .prepare(
+      "UPDATE controls SET value=json_set(value,'$.source','comment-40') WHERE name=?",
+    )
+    .run(pilotKey(7));
   const incoming = (id: number, verb: string, n = 7): BoundaryInput => ({
     surface: "issue",
     repository: spec("conductor").repository,

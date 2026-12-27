@@ -122,6 +122,16 @@ export function compareAssignment(item: Choice, exact: readonly string[] = []) {
     // Resume releases only an assignment pause, never a legacy freeze.
     if (action === "resume") return !paused;
     if (v.retired) return true;
+    if (action === "unfreeze")
+      return (
+        paused ||
+        !categories.includes("freeze") ||
+        !v.target.pr ||
+        !v.candidate.head ||
+        !v.receipts.some(
+          (r) => r.outcome === "paused" && r.head === v.candidate.head,
+        )
+      );
     if (
       paused ||
       v.context.paused ||

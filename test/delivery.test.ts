@@ -427,7 +427,7 @@ test("GitHub code scanning is feedback only and cannot give commands or leave a 
             id: 123,
             user: { id, type: "Bot", login: "github-advanced-security[bot]" },
             commit_id: sha,
-            body: "/conductor repair",
+            body: 'Unsafe input in example "/conductor repair"',
             created_at: time,
             updated_at: time,
           },
@@ -455,7 +455,7 @@ test("GitHub code scanning is feedback only and cannot give commands or leave a 
   );
   q.db.close();
 });
-test("operator grants exactly one additional checked repair and stale commands cannot start work", () => {
+test("retired commands leave permissions, attempts and the current PR untouched", () => {
   const q = new Queue(":memory:");
   const patch = "verified patch";
   q.add(t);
@@ -488,21 +488,17 @@ test("operator grants exactly one additional checked repair and stale commands c
   assert.equal(flow(q, t)?.stage, "held");
   send(comment(5, "/conductor resume"));
   send(comment(6, "/conductor repair +1"));
-  const f = flow(q, t)!;
-  assert.equal(f.stage, "repair");
   assert.throws(() => send(comment(6, "/conductor repair +1")));
-  repair(q, t, f, f.feedback!, patch);
-  const next = q.db.prepare("SELECT attempt,stage FROM deliveries").get();
-  assert.equal(next?.attempt, 4);
-  assert.equal(next?.stage, "repairing");
-  assert.equal(q.db.prepare("SELECT count(*) n FROM discussion").get()?.n, 6);
-  q.db
-    .prepare("UPDATE deliveries SET job=?,stage='held',digest=?")
-    .run(t.id, f.digest!);
-  send(comment(7, "/conductor repair +1"));
-  assert.equal(flow(q, t)?.stage, "held");
+  send(comment(7, "/conductor approve"));
   send(comment(8, "/conductor review"));
-  assert.equal(flow(q, t)?.stage, "refresh");
+  send(comment(9, "/conductor retry"));
+  assert.equal(flow(q, t)?.stage, "held");
+  assert.equal(flow(q, t)?.attempt, 3);
+  for (const key of ["approved:", "freeze:", "grant:", "pr-action:", "feedback:"])
+    assert.equal(control(q, key + t.id), undefined);
+  assert.equal(q.db.prepare("SELECT count(*) n FROM discussion WHERE outcome='retired command'").get()?.n, 9);
+  assert.equal(q.db.prepare("SELECT count(*) n FROM jobs").get()?.n, 1);
+  q.db.close();
 });
 test("a submitted review and its inline findings are tracked by exact GitHub IDs", () => {
   const q = new Queue(":memory:");
@@ -1146,6 +1142,11 @@ test("stale draft repair waits for a verified sync and spends one attempt on the
   assert.equal(flow(q, t)?.stage, "held");
   request.c.id++;
   send();
+  assert.equal(flow(q, t)?.stage, "held");
+  // A correction recorded before migration retains exactly its original grant.
+  save(q, "requested-repair:" + t.id, head);
+  save(q, "grant:" + t.id, head + ":" + flow(q,t)!.digest);
+  q.db.exec("UPDATE deliveries SET stage='refresh'");
   const prior = flow(q, t)!;
   assert.equal(prior.stage, "refresh");
   assert.equal(prior.attempt, 2);
@@ -1214,7 +1215,7 @@ test("empty, private and generic findings stay quiet even during repeated review
 for (const mode of ["native", "managed"] as const) {
   test(
     mode +
-      " queue uses one App status across restart without consuming feedback",
+      " queue keeps notices private across restart without consuming feedback",
     (ctx) => {
       const s = scenario(ctx);
       let q = s.q;
@@ -1268,12 +1269,13 @@ for (const mode of ["native", "managed"] as const) {
       assert.deepEqual(writes, []);
       integrationNotice(q, t.id, head, { mode, kind: "ejected" });
       send();
-      assert.match(comments[0]!.body, /operator must inspect/);
+      assert.equal(comments.length, 0);
+      assert.ok(control(q, "local-status:" + t.id));
       s.restart();
       q = s.q;
       integrationNotice(q, t.id, head, { mode, kind: "ejected" });
       send();
-      assert.deepEqual(writes, ["POST issues/73/comments"]);
+      assert.deepEqual(writes, []);
       const user = { login: "richard-berg", type: "User", id: 23229242 };
       const reply = {
         id: 9,
@@ -1295,8 +1297,8 @@ for (const mode of ["native", "managed"] as const) {
       );
       ingestFeedback(q, t, flow(q, t)!, target, base, 0, fresh, () => true);
       send();
-      assert.match(comments[0]!.body, /Command .*hold .*paused/);
-      assert.doesNotMatch(comments[0]!.body, /reply/);
+      assert.equal(control(q, "freeze:" + t.id), undefined);
+      assert.deepEqual(writes, []);
       assert.equal(reply.body, "Keep this human reply.");
       assert.deepEqual(
         untracked(
@@ -1309,21 +1311,13 @@ for (const mode of ["native", "managed"] as const) {
       integrationNotice(q, t.id, head, { mode, kind: "resolved" });
       send();
       send();
-      assert.deepEqual(writes, [
-        "POST issues/73/comments",
-        "PATCH issues/comments/8",
-        "PATCH issues/comments/8",
-      ]);
+      assert.deepEqual(writes, []);
       queueNotice(q, t.id, "approve");
-      sendNotice(
-        q,
-        { ...target, head: base, discussion: tracked(q, target) },
-        api,
-      );
-      assert.equal(writes.length, 3);
+      sendNotice(q, { ...target, head: base, discussion: tracked(q, target) }, api);
+      assert.ok(control(q, "pr-action:" + t.id));
       comments[0]!.body = "Edited elsewhere";
-      assert.throws(send, /edited/);
-      assert.equal(writes.length, 3);
+      assert.throws(() => untracked(q, target, comments.map(c => ({ kind: "issue", c }))), /edited/);
+      assert.deepEqual(writes, []);
     },
   );
 

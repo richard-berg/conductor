@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { scenario } from "./scenario.ts";
 import { decision } from "../src/decision.ts";
 import { decisionResponse } from "../src/decision-api.ts";
-import { control, flow, ingestFeedback, save } from "../src/delivery.ts";
+import { control, flow, ingestFeedback, readinessPin, save } from "../src/delivery.ts";
 import { checkReplay } from "../src/failed-replay.ts";
 import { digest } from "../src/publisher.ts";
 import { operator } from "../src/identity.ts";
@@ -306,6 +306,8 @@ for (const [kind, actor, blocksMerge] of [
         ],
         () => true,
       );
+      assert.equal(decision(q, build.id, context)!.approval, false);
+      save(q, "approved:" + build.id, readinessPin(q, build, f)!);
       assert.equal(decision(q, build.id, context)!.approval, true);
       assert.ok(!reasons("ready").includes("approval"));
       assert.ok(reasons("merge").includes("feedback"));

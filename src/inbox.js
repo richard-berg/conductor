@@ -302,6 +302,8 @@ async function showOffers(r, box) {
         "Pause requires an unfinished assignment outside diagnostic mode without an assignment pause.",
       resume:
         "Resume requires an assignment pause and a reconciled external state.",
+      unfreeze:
+        "Release GitHub hold requires a recorded operator pause for this PR head and no uncertain write. Independent holds remain.",
       cancel:
         "Cancel requires an unfinished assignment outside diagnostic mode.",
       changes:

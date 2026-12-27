@@ -54,7 +54,7 @@ const comment = {
   updated_at: new Date(at).toISOString(),
 };
 
-test("only the unedited operator command on a Conductor issue can assign the pilot", () => {
+test("legacy pilot audit identifies only unedited operator commands on Conductor issues", () => {
   assert.equal(commentIssue(comment), 7);
   for (const changed of [
     { user: null },
@@ -80,10 +80,9 @@ test("only the unedited operator command on a Conductor issue can assign the pil
     assert.equal(discoveryAllowed("conductor", source), false);
 });
 
-test("first scan ignores history and only a fresh matching command reaches intake once", (t) => {
+test("pilot comments are audited once without commissioning work", (t) => {
   const q = new Queue(":memory:");
   t.after(() => q.db.close());
-  let calls = 0;
   const read = () => [
     [
       { ...comment, created_at: "2026-12-25", updated_at: "2026-12-25" },
@@ -91,15 +90,12 @@ test("first scan ignores history and only a fresh matching command reaches intak
       comment,
     ],
   ];
-  const queue = () => {
-    calls++;
-    return admit(q, task, "comment-42");
-  };
-  scanPilots(q, at - 1000, read, queue);
-  assert.equal(calls, 0);
-  scanPilots(q, at + 1000, read, queue);
-  scanPilots(q, at + 2000, read, queue);
-  assert.equal(calls, 1);
+  scanPilots(q, at - 1000, read);
+  assert.equal(q.db.prepare("SELECT count(*) n FROM jobs").get()?.n, 0);
+  scanPilots(q, at + 1000, read);
+  scanPilots(q, at + 2000, read);
+  assert.equal(q.db.prepare("SELECT count(*) n FROM jobs").get()?.n, 0);
+  assert.equal(q.db.prepare("SELECT count(*) n FROM controls WHERE name LIKE 'retired-pilot:%'").get()?.n, 1);
 });
 
 test("operator, timer and comment converge on one durable job and shared status", (t) => {

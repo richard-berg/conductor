@@ -19,6 +19,7 @@ import {
 } from "../src/product-feedback.ts";
 import {
   flow,
+  ingestFeedback,
   routeCorrection,
   repair,
   revision,
@@ -898,4 +899,77 @@ test("superseding an edited routed request retires its unstarted repair without 
   assert.equal(flow(s.q, task)?.attempt, 0);
   assert.equal(control(s.q, "requested-repair:" + root), undefined);
   assert.equal(s.q.db.prepare("SELECT count(*) n FROM jobs").get()?.n, 1);
+});
+
+test("a retired conversation command is audited once across a restart", (t) => {
+  const s = fixture(t);
+  s.issue(1);
+  s.issues[0]!.body = "> **/conductor repair +1**";
+  const fresh = s.read();
+  assert.equal(fresh.length, 1);
+  ingestFeedback(
+    s.q,
+    task,
+    flow(s.q, task)!,
+    s.d,
+    base,
+    origin,
+    fresh,
+    () => true,
+  );
+  s.restart();
+  assert.deepEqual(s.read(), []);
+  assert.equal(s.view().blocked, false);
+  assert.equal(
+    s.q.db
+      .prepare(
+        "SELECT count(*) n FROM discussion WHERE outcome='retired command'",
+      )
+      .get()?.n,
+    1,
+  );
+  assert.equal(s.q.db.prepare("SELECT count(*) n FROM jobs").get()?.n, 1);
+  assert.equal(flow(s.q, task)?.attempt, 0);
+  assert.equal(control(s.q, "grant:" + root), undefined);
+  assert.equal(control(s.q, "requested-repair:" + root), undefined);
+  assert.doesNotMatch(feedbackContext(s.q, task), /conductor repair/);
+});
+
+test("wrapped retired input never clears feedback or starts a repair", (t) => {
+  const s = fixture(t);
+  s.issue(1);
+  s.issues[0]!.body = "The worker / conductor handshake drops retry events.";
+  s.read();
+  for (const [i, text] of [
+    "_/conductor approve_",
+    "~~/conductor approve~~",
+    "> /conductor approve.",
+  ].entries()) {
+    s.review(3 + i, "APPROVED");
+    s.reviews.at(-1)!.body = text;
+    s.read();
+    assert.equal(s.view().comments.length, 1);
+  }
+  s.review(7, "CHANGES_REQUESTED");
+  s.reviews.at(-1)!.body = "/conductor repair +1";
+  s.read();
+  assert.equal(s.view().changes[0]?.phase, "inspect");
+  assert.equal(s.view().stopped, true);
+  s.restart();
+  s.read();
+  assert.doesNotMatch(feedbackContext(s.q, task), /\/conductor repair/);
+  assert.match(feedbackContext(s.q, task), /handshake drops retry/);
+  assert.equal(mergeFeedback(s.q, root, head), true);
+  assert.equal(flow(s.q, task)?.attempt, 0);
+});
+
+test("a real finding alongside retired input retains the feedback gate", (t) => {
+  const s = fixture(t);
+  s.issue(1);
+  s.issues[0]!.body = "Check the header. /conductor hold";
+  s.read();
+  assert.equal(s.view().comments.length, 1);
+  assert.match(feedbackContext(s.q, task), /Check the header/);
+  assert.doesNotMatch(feedbackContext(s.q, task), /\/conductor hold/);
+  assert.equal(mergeFeedback(s.q, root, head), true);
 });

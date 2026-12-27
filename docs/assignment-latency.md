@@ -47,4 +47,6 @@ The fixture checks one application and one scripted worker for the deduplicated 
 
 ## Results
 
-Pending execution. Retain the test diagnostics and foreground browser measurements with the exact source revision and environment. Report failures and missing evidence before making a cutover decision.
+On December 27, 2026 the Windows qualification of #166 (f8bb693c3fa6b78ae5476800091df005714ae24d) used Node 24.21.0 and headless Edge 159.0.4402.78. The simulated stall lasted 127.29 seconds. Browser instrumentation collected all 100 acknowledgements at p95 58.1 ms, p99 350 ms and maximum 704.5 ms. A stale cancellation showed a refusal. The same run measured p95 of 237.1 ms for 204 dashboard HTTP samples, 12.3 ms for 200 CLI samples, 234.9 ms for 205 receipt transactions and 16.1 ms for 100 state reads.
+
+The measured p95 values met the local targets. The browser measurement covers the page's visibility and animation frame checks. It cannot establish physical display latency, behavior on the installed service or GitHub ingress timing.
