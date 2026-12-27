@@ -224,11 +224,13 @@ export function coordinate(
     const e: Effort =
       prior?.incident === incident ? prior : { incident, reason };
     if (!e.root && task) {
-      // A new push replaces i.last. Keep every job linked to the incident
-      // until it finishes, while checking path overlap against the current grant.
+      // Match every failed run, including those replayed before the first coordination.
+      // Keep linked jobs until they finish, but check paths against the current grant.
       const matches = q.db
         .prepare(
-          `SELECT id, (instr(task,?) OR instr(task,?) OR
+          `SELECT id, (EXISTS(
+             SELECT 1 FROM json_each(?) WHERE instr(jobs.task,value)
+           ) OR
              id IN (SELECT value FROM json_each(?))) AS linked
            FROM jobs WHERE project=? AND status NOT IN ('complete','closed')
            AND json_extract(task,'$.kind')='build'
@@ -238,8 +240,11 @@ export function coordinate(
            ))`,
         )
         .all(
-          i.first.link,
-          i.last.link,
+          JSON.stringify([
+            i.first.link,
+            i.last.link,
+            ...(i.intermediateLinks ?? []),
+          ]),
           JSON.stringify(e.linkedJobs ?? []),
           project,
           JSON.stringify(task.paths),

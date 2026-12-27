@@ -168,6 +168,36 @@ for (const [match, fields] of Object.entries({
     },
   );
 }
+test("a queued fix for an intermediate failure keeps precedence during one-poll catch-up", (t) => {
+  const s = scenario(t);
+  observe(s.q, target, good, [run(good, 1, "success")], s.now);
+  s.q.add({
+    ...ordinary,
+    id: "operator-fix",
+    objective: `Repair https://github.com/${target.repo}/actions/runs/3/attempts/1`,
+  });
+  s.advance(1);
+  // pollMain replays missed failures and observes the tip in one transaction.
+  s.q.tx(() => {
+    for (const r of [run(bad, 2), run(next, 3), run("f".repeat(40), 4)])
+      observe(s.q, target, r.sha, [r], s.now);
+  });
+  s.restart();
+  coordinate(
+    s.q,
+    project,
+    permission,
+    s.now,
+    () => undefined,
+    () => true,
+  );
+  assert.equal(
+    effort(s.q, project)?.reason,
+    "Inspect matching job operator-fix",
+  );
+  assert.equal(recoveryRoot(s.q, project), undefined);
+  assert.equal(s.q.status().length, 1);
+});
 test("a later failing push preserves operator fix matches until the jobs finish", (t) => {
   const s = scenario(t);
   const send = confirmFailure(s);
