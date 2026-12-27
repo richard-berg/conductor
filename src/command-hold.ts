@@ -27,6 +27,13 @@ export function holdDeclinedCommand(
       const subject = t.subject ?? t.parent;
       if (subject) {
         stopPanel(q, subject, reason);
+        // A peer can queue a refresh while this specialist is still running.
+        // Withdraw it before releasing the job reservation to reconciliation.
+        q.db
+          .prepare(
+            "UPDATE deliveries SET stage='held',updated=? WHERE job=? AND stage='refresh'",
+          )
+          .run(Date.now(), subject);
         q.db
           .prepare("INSERT OR IGNORE INTO controls VALUES(?,?)")
           .run("review-hold:" + subject, reason);
@@ -42,4 +49,6 @@ export function holdDeclinedCommand(
       q.notice(t.id, reason);
     },
   );
+  // The job is held. Dispatch can probe the lane again for independent work.
+  return t.id + " held";
 }

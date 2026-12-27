@@ -14,7 +14,10 @@ import {
 } from "../src/host.ts";
 import { holdDeclinedCommand } from "../src/command-hold.ts";
 import { control, flow, save } from "../src/delivery.ts";
+import { dispatch } from "../src/dispatch.ts";
+import { staleBuild } from "../src/inflight.ts";
 import type { Task } from "../src/policy.ts";
+import { reconcile } from "../src/reconcile.ts";
 import { scenario } from "./scenario.ts";
 
 const task: Task = {
@@ -155,6 +158,128 @@ test("a decline with no answer cannot become a retryable interruption", async (c
     (e) => e instanceof CommandDeclined && !(e instanceof InterruptedTurn),
   );
   assert(!existsSync(join(s.root, "failure.txt")));
+});
+
+test("a specialist decline stops a published draft refresh queued by a stale peer", async (ctx) => {
+  const s = scenario(ctx);
+  const { q, now } = s;
+  const { parent, ...review } = task;
+  const build: Task = {
+    ...review,
+    id: parent!,
+    project: "tactus",
+    kind: "build",
+  };
+  q.add(build);
+  q.recordLocal(build, "verified");
+  const head = "c".repeat(40);
+  q.db
+    .prepare(
+      "INSERT INTO deliveries(root,project,job,stage,branch,pr,head,digest,updated) VALUES(?,?,?,'review','synthetic',1,?,?,?)",
+    )
+    .run(build.id, build.project, build.id, head, "d".repeat(64), now);
+  save(q, "draft:" + build.id, "yes");
+  const start = (role: "architecture" | "security", lane: string): Task => {
+    const specialist: Task = {
+      id: role,
+      kind: "audit",
+      specialist: role,
+      subject: build.id,
+      project: build.project,
+      base: build.base,
+      paths: build.paths,
+      work: "issue",
+      create: [],
+      objective: "Inspect the change",
+      priority: 0,
+    };
+    q.add(specialist);
+    q.db
+      .prepare("UPDATE jobs SET status='running',lane=? WHERE id=?")
+      .run(lane, role);
+    return specialist;
+  };
+  const first = start("architecture", "premium-1");
+  const second = start("security", "premium-2");
+  const before = { at: now, owner: "synthetic", windows: [] };
+  q.finish(
+    first,
+    "premium-1",
+    "held",
+    "Base changed.",
+    1,
+    before,
+    undefined,
+    now,
+    () => assert(staleBuild(q, first, "")),
+  );
+  assert.equal(flow(q, build)?.stage, "refresh");
+  holdDeclinedCommand(q, second, "premium-2", before, new CommandDeclined(1));
+  s.restart();
+  // Allow selection, but never authorize external work if a refresh leaks through.
+  let checks = 0;
+  await reconcile(s.q, () => ++checks === 1);
+  assert.equal(checks, 1);
+  assert.equal(flow(s.q, build)?.stage, "held");
+  assert.equal(flow(s.q, build)?.head, head);
+  assert.equal(staleBuild(s.q, first, ""), false);
+  assert.equal(
+    s.q.db.prepare("SELECT 1 FROM jobs WHERE status='queued'").get(),
+    undefined,
+  );
+});
+
+test("one healthy lane can run independent work after a command decline", async (ctx) => {
+  const { q, now } = scenario(ctx);
+  const meter = {
+    owner: "premium-1",
+    at: now,
+    windows: [
+      {
+        windowDurationMins: 10080,
+        usedPercent: 5,
+        resetsAt: now / 1000 + 157 * 3600,
+      },
+    ],
+  };
+  q.connect("premium-1", meter, now);
+  const audit: Task = {
+    id: "first",
+    kind: "audit",
+    project: "tactus",
+    base: task.base,
+    priority: 0,
+    objective: "Inspect the change",
+    paths: [],
+  };
+  q.add(audit);
+  q.add({ ...audit, id: "second", project: "honest-onions", priority: 1 });
+  let reads = 0;
+  const result = await dispatch(q, {
+    stopped: () => false,
+    imageReady: () => true,
+    clock: () => now,
+    deadline: now + 60000,
+    limit: 2,
+    read: async () => {
+      reads++;
+      return meter;
+    },
+    execute: async (job, lane, before) => {
+      if (job.id === audit.id)
+        return holdDeclinedCommand(
+          q,
+          job,
+          lane,
+          before,
+          new CommandDeclined(1),
+        );
+      q.finish(job, lane, "complete", "ok", 1, before, meter, now);
+      return job.id + " complete";
+    },
+  });
+  assert.equal(result, "first held, second complete");
+  assert.equal(reads, 2);
 });
 
 test("a build decline holds only its repair and preserves an uncertain write", (ctx) => {

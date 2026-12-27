@@ -340,10 +340,8 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
     );
     return t.id + " " + outcome;
   } catch (e) {
-    if (e instanceof CommandDeclined) {
-      holdDeclinedCommand(db, t, lane, before, e);
-      throw Error(t.id + " held: " + e.message);
-    }
+    if (e instanceof CommandDeclined)
+      return holdDeclinedCommand(db, t, lane, before, e);
     if (e instanceof InterruptedTurn && command !== "once") {
       try {
         await warm?.dispose();
