@@ -7,7 +7,10 @@ import { UncertainGuest } from "../src/linux.ts";
 import type { Task } from "../src/policy.ts";
 import { digest } from "../src/publisher.ts";
 import { previewReplacement, replaceBoard } from "../src/replacement.ts";
-import { reverifyReplacement } from "../src/reverify-replacement.ts";
+import {
+  reverifyReplacement,
+  reverifyTarget,
+} from "../src/reverify-replacement.ts";
 import { panel } from "../src/risk.ts";
 import { scenario } from "./scenario.ts";
 
@@ -90,7 +93,17 @@ new file mode 100644
       .join(""),
   };
   q.release(t, "premium-1");
-  recordExport(q, t, saved.patch);
+  const snapshot = { ...saved, base: t.base, created: true };
+  if (mode === "legacy")
+    save(
+      q,
+      "export:" + id,
+      JSON.stringify({
+        task: digest(JSON.stringify(t)),
+        patch: digest(saved.patch),
+      }),
+    );
+  else recordExport(q, t, saved.patch, snapshot);
   q.finish(
     t,
     "premium-1",
@@ -121,8 +134,9 @@ new file mode 100644
       calls.push("image");
       return images;
     },
-    inspect() {
+    inspect(task: Task) {
       calls.push("inspect");
+      assert.equal(task.base, snapshot.base);
       return saved;
     },
     async verify(task: Task, patch: string, approved: typeof images) {
@@ -142,13 +156,15 @@ new file mode 100644
       return patch;
     },
   };
-  const run = () => reverifyReplacement(s.q, id, () => active, live);
+  const run = (inspectedCommit?: string) =>
+    reverifyReplacement(s.q, id, () => active, inspectedCommit, live);
   return {
     s,
     t,
     id,
     held,
     saved,
+    snapshot,
     live,
     calls,
     run,
@@ -157,6 +173,112 @@ new file mode 100644
     },
   };
 }
+
+test("only a replacement accepts one full inspected commit on the reverify CLI", () => {
+  const id = "replace-" + "1".repeat(32);
+  const flag = "--inspected-commit";
+  const sha = "2".repeat(40);
+  assert.equal(reverifyTarget([root]).replacement, false);
+  assert.equal(reverifyTarget([id]).inspectedCommit, undefined);
+  assert.deepEqual(reverifyTarget([id, flag, sha]), {
+    id,
+    replacement: true,
+    inspectedCommit: sha,
+  });
+  for (const args of [
+    [],
+    [root, flag, sha],
+    [id, flag],
+    [id, flag, sha.slice(1)],
+    [id, flag, "g".repeat(40)],
+    [id, "--other", sha],
+    [id, flag, sha, flag, sha],
+  ])
+    assert.throws(() => reverifyTarget(args), /Use reverify/);
+});
+
+test("recording a replacement requires a fresh snapshot of the bound base and bytes and cannot overwrite it", (ctx) => {
+  const { s, t, id, snapshot } = fixture(ctx, "legacy");
+  const { q } = s;
+  const key = "export:" + id;
+  const before = control(q, key);
+  for (const invalid of [
+    undefined,
+    { ...snapshot, created: false },
+    { ...snapshot, base: prior.base },
+    { ...snapshot, patch: "other" },
+    { ...snapshot, commit: "" },
+    { ...snapshot, tree: "invalid" },
+  ])
+    assert.throws(
+      () => recordExport(q, t, snapshot.patch, invalid),
+      /replacement snapshot/,
+    );
+  assert.throws(() => recordExport(q, t, snapshot.patch, snapshot), /UNIQUE/);
+  assert.equal(control(q, key), before);
+});
+
+test("substituting the same tree and patch before the very first reverify leaves the original export on inspection hold", async (ctx) => {
+  for (const override of [false, true]) {
+    const { s, t, id, held, saved, run, calls } = fixture(ctx);
+    const key = "export:" + id;
+    const sealed = control(s.q, key)!;
+    assert.deepEqual(JSON.parse(sealed), {
+      task: digest(JSON.stringify(t)),
+      patch: digest(saved.patch),
+      commit: saved.commit,
+      tree: saved.tree,
+    });
+    saved.commit = "1".repeat(40);
+    await assert.rejects(
+      run(override ? saved.commit : undefined),
+      /identity changed/,
+    );
+    s.restart();
+    assert.equal(control(s.q, key), sealed);
+    assert.equal(control(s.q, "interrupted:" + id), "inspect");
+    await assert.rejects(run(), /Inspect the interrupted verification/);
+    assert.deepEqual(calls, ["inspect"]);
+    assert.deepEqual(flow(s.q, t), held);
+    assert.deepEqual(s.q.preview(Date.now()), []);
+  }
+});
+
+test("legacy exports stay unpinned until the inspected commit, base and patch all match", async (ctx) => {
+  const { s, t, id, held, saved, live, run, calls } = fixture(ctx, "legacy");
+  const key = "export:" + id;
+  const before = control(s.q, key);
+  await assert.rejects(run(), /--inspected-commit/);
+  assert.deepEqual(calls, []);
+  assert.equal(s.q.status().find((r) => r.id === id)?.reason, failure);
+  await assert.rejects(run("1".repeat(40)), /Inspected commit/);
+  const inspect = live.inspect;
+  live.inspect = () => {
+    throw Error("Snapshot base mismatch");
+  };
+  await assert.rejects(run(saved.commit), /base mismatch/);
+  live.inspect = () => ({ ...saved, patch: "different" });
+  await assert.rejects(run(saved.commit), /sealed export/);
+  assert.equal(control(s.q, key), before);
+  assert.deepEqual(flow(s.q, t), held);
+  assert.deepEqual(calls, ["inspect"]);
+  assert.deepEqual(s.q.preview(Date.now()), []);
+  live.inspect = inspect;
+  assert.equal(await run(saved.commit), true);
+  assert.equal(flow(s.q, t)?.stage, "draft");
+});
+
+test("a partial identity cannot be treated as an unpinned legacy export", async (ctx) => {
+  for (const field of ["commit", "tree"]) {
+    const { s, id, run, saved, calls } = fixture(ctx);
+    s.q.db
+      .prepare("UPDATE controls SET value=json_remove(value,?) WHERE name=?")
+      .run("$." + field, "export:" + id);
+    await assert.rejects(run(saved.commit), /identity changed/);
+    assert.deepEqual(calls, ["inspect"]);
+    assert.equal(control(s.q, "interrupted:" + id), "inspect");
+  }
+});
 
 test("a sealed 20-file replacement rejoins draft and specialist gates exactly once on the original branch and budget", async (ctx) => {
   const { s, t, id, held, saved, run, calls, live } = fixture(ctx);
@@ -333,20 +455,26 @@ test("changed inputs, restrictions and failed registration never leak a partial 
   }
 });
 
-test("a failed suite pins the replacement before a retry can substitute the same bytes", async (ctx) => {
-  for (const field of ["commit", "tree"]) {
-    const { s, id, t, held, live, saved, run, calls } = fixture(ctx);
+test("a legacy pin survives a failed suite and cannot be overridden on retry", async (ctx) => {
+  for (const field of ["commit", "tree", "unchanged"]) {
+    const { s, id, t, held, live, saved, run, calls } = fixture(ctx, "legacy");
     const original = live.verify;
     live.verify = async (...args) => {
       await original(...args);
       throw Error(failure);
     };
-    await assert.rejects(run(), /Offline proposal/);
+    await assert.rejects(run(saved.commit), /Offline proposal/);
     s.restart();
     const sealed = control(s.q, "export:" + id);
     live.verify = original;
+    if (field === "unchanged") {
+      await assert.rejects(run("1".repeat(40)), /Inspected commit/);
+      assert.equal(await run(), true);
+      assert.equal(control(s.q, "export:" + id), sealed);
+      continue;
+    }
     live.inspect = () => ({ ...saved, [field]: "1".repeat(40) });
-    await assert.rejects(run(), /identity changed/);
+    await assert.rejects(run("1".repeat(40)), /identity changed/);
     assert.equal(control(s.q, "export:" + id), sealed);
     assert.equal(control(s.q, "interrupted:" + id), "inspect");
     assert.equal(calls.filter((x) => x === "verify").length, 1);
@@ -358,10 +486,10 @@ test("a failed suite pins the replacement before a retry can substitute the same
 test("bad saved bytes or another suite failure leave the export available only for explicit retry", async (ctx) => {
   const { s, t, held, live, saved, run, calls } = fixture(ctx, "initial");
   assert.equal(held.attempt, 0);
-  const legacy = control(s.q, "export:" + t.id);
+  const sealed = control(s.q, "export:" + t.id);
   live.inspect = () => ({ ...saved, patch: "different" });
   await assert.rejects(run(), /sealed export/);
-  assert.equal(control(s.q, "export:" + t.id), legacy);
+  assert.equal(control(s.q, "export:" + t.id), sealed);
   assert.deepEqual(calls, []);
   live.inspect = () => saved;
   const original = live.verify;

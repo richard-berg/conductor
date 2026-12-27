@@ -983,6 +983,16 @@ eligible draft. It grants no publication or merge approval. If the evidence
 changed, inspect the hold before proceeding. A changed patch requires a new
 task.
 
+New board replacement exports record the snapshot commit and tree before
+verification starts. For an older replacement export missing both, first
+independently confirm the original commit. Run
+`node src/main.ts reverify BUILD_ID --inspected-commit FULL_SHA` with its
+full 40-character SHA. Conductor checks the saved commit, parent and patch
+against that SHA and the original export, then records the commit and tree
+once. Even if verification fails, subsequent retries use the recorded
+identity. The flag cannot override it. Leave the assignment held if you
+cannot establish the original commit.
+
 ### Verification and capacity
 
 For legacy Python task files use `"regression": true` for bug fixes.

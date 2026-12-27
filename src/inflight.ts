@@ -1,4 +1,5 @@
 import type { Queue } from "./state.ts";
+import type { SnapshotExport } from "./candidates.ts";
 import { checkTask, type Task } from "./policy.ts";
 import { pilotKey, directedBuild } from "./pilot-scope.ts";
 import { digest, sealedPatch } from "./publisher.ts";
@@ -100,13 +101,30 @@ export function checkIntent(q: Queue, t: Task) {
       "Dispatch scope or permission changed. Reassess before replay.",
     );
 }
-export function recordExport(q: Queue, t: Task, patch: string) {
+export function recordExport(
+  q: Queue,
+  t: Task,
+  patch: string,
+  snapshot?: SnapshotExport,
+) {
   checkIntent(q, t);
-  save(
-    q,
-    "export:" + t.id,
-    JSON.stringify({ task: digest(JSON.stringify(t)), patch: digest(patch) }),
-  );
+  const key = "export:" + t.id;
+  const evidence = { task: digest(JSON.stringify(t)), patch: digest(patch) };
+  if (!control(q, "replacement:" + t.id))
+    return save(q, key, JSON.stringify(evidence));
+  if (
+    !snapshot?.created ||
+    snapshot.base !== t.base ||
+    snapshot.patch !== patch ||
+    ![snapshot.commit, snapshot.tree].every((v) => /^[a-f0-9]{40}$/.test(v))
+  )
+    throw Error(
+      "Expected a new replacement snapshot matching the base and export",
+    );
+  const { commit, tree } = snapshot;
+  q.db
+    .prepare("INSERT INTO controls VALUES(?,?)")
+    .run(key, JSON.stringify({ ...evidence, commit, tree }));
 }
 // Called from the existing finish transaction. Only a specific stale-base
 // failure can select this path. Failed checks and vetoes stay held.

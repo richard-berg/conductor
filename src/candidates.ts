@@ -63,7 +63,7 @@ export function snapshots(
       throw Error("Snapshot tree mismatch");
     return diff(commit);
   }
-  function save(bytes: string) {
+  function saveExport(bytes: string) {
     if (!bytes) throw Error("Empty snapshot");
     const dir = mkdtempSync(join(tmpdir(), "conductor-snapshot-"));
     try {
@@ -81,14 +81,19 @@ export function snapshots(
           ? "Preserve incomplete work"
           : "Record candidate for verification",
       ]).trim();
-      if (diff(commit) !== bytes)
-        throw Error("Git snapshot differs from export");
+      const patch = diff(commit);
+      if (patch !== bytes) throw Error("Git snapshot differs from export");
       try {
         git(["update-ref", ref, commit, "0".repeat(40)]);
       } catch (error) {
-        if (read() !== bytes) throw error;
+        const existing = inspect();
+        if (existing.patch !== bytes) throw error;
+        return { ...existing, base: t.base, created: false };
       }
-      return git(["rev-parse", "--verify", ref]).trim();
+      // A ref read can confirm creation, but cannot supply the original identity.
+      if (resolveCommit() !== commit)
+        throw Error("Snapshot changed during export");
+      return { commit, tree, patch, base: t.base, created: true };
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -99,5 +104,10 @@ export function snapshots(
     const tree = git(["rev-parse", commit + "^{tree}"]).trim();
     return { commit, tree, patch: diff(commit) };
   }
-  return { save, read, ref, inspect };
+  const save = (bytes: string) => saveExport(bytes).commit;
+  return { save, saveExport, read, ref, inspect };
 }
+
+export type SnapshotExport = ReturnType<
+  ReturnType<typeof snapshots>["saveExport"]
+>;

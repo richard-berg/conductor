@@ -158,15 +158,31 @@ function replacement(q: Queue, id: string, release: string) {
   };
 }
 
+export function reverifyTarget([id, ...options]: string[]) {
+  const replacement = !!id && /^replace-[a-f0-9]{32}$/.test(id);
+  if (
+    !id ||
+    (options.length &&
+      (!replacement ||
+        options.length !== 2 ||
+        options[0] !== "--inspected-commit" ||
+        !/^[a-f0-9]{40}$/.test(options[1]!)))
+  )
+    throw Error("Use reverify BUILD_ID [--inspected-commit FULL_SHA]");
+  return { id, replacement, inspectedCommit: options[1] };
+}
+
 export async function reverifyReplacement(
   q: Queue,
   id: string,
   active: () => boolean,
+  inspectedCommit?: string,
   live = checks,
 ) {
   const exportKey = "export:" + id;
   let reserved: ReturnType<typeof replacement>;
   let sealed: string;
+  let legacy: boolean;
   let patch = "",
     needsInspection = false,
     draft = false;
@@ -194,9 +210,9 @@ export async function reverifyReplacement(
         }
       };
       const exported = JSON.parse(sealed);
-      const legacy =
-        exported.commit === undefined && exported.tree === undefined;
       if (!legacy) assertIdentity(exported);
+      if (inspectedCommit !== undefined && inspectedCommit !== commit)
+        throw Error("Inspected commit does not match the saved replacement");
       if (
         !saved.patch ||
         saved.patch.length > 80000 ||
@@ -204,8 +220,8 @@ export async function reverifyReplacement(
         ![commit, tree].every((v) => /^[a-f0-9]{40}$/.test(v))
       )
         throw Error("Saved replacement differs from sealed export");
-      // inspect checked the parent. Bind the matching export once under the
-      // reservation, before any verifier can fail and leave it open to retry.
+      // inspect checked the parent against the task bound by the export.
+      // Pin the operator-inspected legacy commit before any suite can fail.
       if (legacy)
         q.tx(() => {
           unchanged();
@@ -260,6 +276,12 @@ export async function reverifyReplacement(
           .run("interrupted:" + id, "inspect");
         reserved = observe();
         sealed = control(q, exportKey)!;
+        const exported = JSON.parse(sealed);
+        legacy = exported.commit === undefined && exported.tree === undefined;
+        if (legacy && !inspectedCommit)
+          throw Error(
+            "Inspect the original replacement and supply --inspected-commit FULL_SHA",
+          );
       },
       settle(passed) {
         if (passed) unchanged();
