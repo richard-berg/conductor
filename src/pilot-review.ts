@@ -49,7 +49,18 @@ function checkPanel(q: Queue, t: Task, hash: string, stage: string) {
   const replay = q.db
     .prepare("SELECT previous FROM integrations WHERE job=? AND mode='replay'")
     .get(t.id);
-  checkPilot(q, t, replay ? String(replay.previous) : f.root);
+  // A repair after replay starts on the replayed base, which may
+  // differ from the root. Earlier direct repairs only have the root.
+  const repair = control(q, "pilot-repair-parent:" + t.id);
+  if (replay && repair !== undefined)
+    throw Error("Ambiguous pilot predecessor");
+  const previous = replay ? String(replay.previous) : (repair ?? f.root);
+  if (
+    previous !== f.root &&
+    recoveryRestrictions(q.db, pilotProject, f.root, previous).length
+  )
+    throw Error("Restricted predecessor");
+  checkPilot(q, t, previous);
   checkIntent(q, t);
   const saved = JSON.parse(control(q, "export:" + t.id) ?? "null");
   const grant = JSON.parse(control(q, pilotKey(t.brief.issue)) ?? "null");

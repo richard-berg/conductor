@@ -9,7 +9,11 @@ import {
   rememberBuild,
   recordExport,
 } from "../src/inflight.ts";
-import { registerBuildReview, flow } from "../src/delivery.ts";
+import {
+  registerBuildReview,
+  flow,
+  repair as queueRepair,
+} from "../src/delivery.ts";
 import { stopPanel } from "../src/quality.ts";
 import { requestPilotReview, reviewedPilotBase } from "../src/pilot-review.ts";
 import { compatibleBase, type Issue } from "../src/intake.ts";
@@ -166,6 +170,64 @@ test("a repaired pilot replay uses its actual predecessor and keeps its repair c
   );
   assert.equal(flow(q, replay)?.stage, "refresh");
   assert.equal(flow(q, replay)?.attempt, 1);
+});
+
+test("a repair after replay retains the replayed predecessor, not the older root", (ctx) => {
+  const q = new Queue(":memory:");
+  ctx.after(() => q.db.close());
+  admit(q, build, "operator");
+  q.db.exec("UPDATE jobs SET status='review'");
+  registerBuildReview(q, build, "original", true);
+  stopPanel(q, build.id);
+  const replay = refreshed(build, base);
+  pinPilot(q, build, replay);
+  q.add(replay, build.id);
+  q.db
+    .prepare("INSERT INTO integrations VALUES(?,?,?,?)")
+    .run(replay.id, build.id, digest("original"), "replay");
+  q.db.prepare("UPDATE deliveries SET job=?,stage='repair'").run(replay.id);
+  q.db.prepare("UPDATE jobs SET status='held' WHERE id=?").run(replay.id);
+  queueRepair(q, replay, flow(q, replay)!, "Correct the table", "original");
+  const next = JSON.parse(
+    String(
+      q.db
+        .prepare("SELECT task FROM jobs WHERE id=(SELECT job FROM deliveries)")
+        .get()?.task,
+    ),
+  );
+  q.db.prepare("UPDATE jobs SET status='running' WHERE id=?").run(next.id);
+  rememberBuild(q, next);
+  recordExport(q, next, "corrected");
+  q.db.prepare("UPDATE jobs SET status='review' WHERE id=?").run(next.id);
+  registerBuildReview(q, next, "corrected", true);
+  stopPanel(q, next.id);
+  q.db
+    .prepare(
+      "UPDATE jobs SET reason=? WHERE json_extract(task,'$.subject')=? AND json_extract(task,'$.specialist')='security'",
+    )
+    .run(
+      "Command failed: git fetch --no-write-fetch-head --depth=1 https://github.com/richard-berg/conductor.git refs/heads/main",
+      next.id,
+    );
+  const request = () =>
+    requestPilotReview(
+      q,
+      next.id,
+      digest("corrected"),
+      "c".repeat(40),
+      () => true,
+      () => {},
+    );
+  const key = "pilot-repair-parent:" + next.id;
+  assert.equal(
+    q.db.prepare("SELECT value FROM controls WHERE name=?").get(key)?.value,
+    replay.id,
+  );
+  q.db.prepare("UPDATE controls SET value=? WHERE name=?").run(build.id, key);
+  assert.throws(request, /assignment changed/);
+  q.db.prepare("UPDATE controls SET value=? WHERE name=?").run(replay.id, key);
+  assert.equal(request().attempt, 1);
+  assert.equal(flow(q, next)?.stage, "refresh");
 });
 
 test("the exact review pin accepts only unrelated supervisor TypeScript churn", () => {
