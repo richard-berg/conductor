@@ -1,3 +1,4 @@
+import { pilotReport } from "../src/pilot-report.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { summary } from "../src/report.ts";
@@ -543,6 +544,24 @@ test("directed #31 rehearsal preserves human control across a disputed fix and r
   assert.equal(status.attempt, 1);
   assert.equal(status.stage, "local");
   assert.equal(status.digest, digest(nextPatch));
+  const evidence = pilotReport(s.q.db, 31)!;
+  assert.equal(evidence.currentApproval, true);
+  assert.equal(evidence.adjudications, 1);
+  assert.equal(evidence.followUps, 1);
+  assert.equal(evidence.repairs, 1);
+  assert.equal(evidence.linkedPR, null);
+  assert.equal(typeof evidence.finalReviewMs, "number");
+  assert.doesNotMatch(
+    JSON.stringify(evidence),
+    /profile-order|Independent inspection/,
+  );
+  s.q.db.exec("SAVEPOINT changed");
+  s.q.db
+    .prepare("UPDATE deliveries SET digest=? WHERE root=?")
+    .run(digest(patch), b.id);
+  assert.equal(pilotReport(s.q.db, 31)?.currentApproval, false);
+  assert.equal(pilotReport(s.q.db, 31)?.finalReviewMs, null);
+  s.q.db.exec("ROLLBACK TO changed; RELEASE changed");
   assert.equal(flow(s.q, next)!.pr, null);
   assert.equal(
     s.q.db

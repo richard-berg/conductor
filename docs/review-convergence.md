@@ -75,3 +75,25 @@ The directed #31 pilot requires separate authorization and a verified
 release. Compare its repair count, time to first verified patch, time to
 review decision, operator interventions and follow-ups with #7. Keep
 automatic publication off for this pilot.
+
+## Measure a directed trial
+
+Run `node src/pilot-report.ts --data DIRECTORY 7 31 34 35` with the directory
+containing conductor.sqlite. This opens one read-only snapshot, including
+when called from an isolated source checkout. No worker or GitHub access
+is needed. The report excludes briefs, reviewer text and operator notes.
+
+Measure elapsed milliseconds from the first queued event on the original
+build. The first verified result is the first build transition into review.
+The final review clock requires a terminal independent review or adjudication
+on the current delivery, with matching build, base, patch, head and repair
+count. The approval field refers only to that review. It grants no rights.
+A missing time or count means there is insufficient recorded evidence.
+A missing admission can also mean the issue has never run.
+
+Writer jobs count distinct builds reaching model execution. Reverification
+on a fresh base can reach review without another writer. Repairs come from
+the delivery counter. Count adjudications and private follow-ups separately.
+Compare the stage and linked PR with GitHub and the recovery preview.
+Record human intervention, rendered checks, merge and deployment separately.
+A local approval alone cannot establish delivery or unattended operation.
