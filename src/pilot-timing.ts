@@ -3,25 +3,36 @@ import type { DatabaseSync } from "node:sqlite";
 // Use adjacent milestones on the same build. A failed attempt, missing
 // transition or saved replay must never lengthen a previous model turn.
 export function pilotTiming(db: DatabaseSync, root: string, issue: number) {
-  const rows = db
+  return summarizePilotTiming(pilotTimingRows(db, root, issue));
+}
+
+// Keep builds with no history visible to cohort reports. Their placeholder
+// rows are not milestones and must not count as incomplete transitions.
+export function pilotTimingRows(db: DatabaseSync, root: string, issue: number) {
+  return db
     .prepare(
       `
     WITH events AS (
-      SELECT j.id, h.at, min(h.phase) phase, count(DISTINCT h.phase) phases
-      FROM jobs j JOIN history h ON h.job=j.id JOIN jobs first ON first.id=?
+      SELECT j.id, h.at, min(h.phase) phase, count(DISTINCT h.phase) phases,
+             count(h.job) markers
+      FROM jobs j LEFT JOIN history h ON h.job=j.id JOIN jobs first ON first.id=?
       WHERE j.project='conductor' AND first.project=j.project
         AND json_extract(j.task,'$.kind')='build'
         AND json_extract(j.task,'$.brief.issue')=?
         AND json_extract(j.task,'$.brief.hash')=json_extract(first.task,'$.brief.hash')
       GROUP BY j.id,h.at
     )
-    SELECT phase, at, phases, lead(phase) OVER w successor,
+    SELECT id, markers, phase, at, phases, lead(phase) OVER w successor,
            lead(at) OVER w finish, lead(phases) OVER w nextCount
     FROM events WINDOW w AS (PARTITION BY id ORDER BY at)
     ORDER BY at
   `,
     )
     .all(root, issue);
+}
+
+// Merge in timestamp order only after computing successors within each job.
+export function summarizePilotTiming(rows: ReturnType<typeof pilotTimingRows>) {
   const samples = {
     queueToClaim: [] as number[],
     claimToModel: [] as number[],
@@ -34,7 +45,16 @@ export function pilotTiming(db: DatabaseSync, root: string, issue: number) {
     covered = 0,
     work = 0,
     incomplete = 0;
-  for (const { phase, at, phases, finish, successor, nextCount } of rows) {
+  for (const {
+    markers,
+    phase,
+    at,
+    phases,
+    finish,
+    successor,
+    nextCount,
+  } of rows) {
+    if (!markers) continue;
     const sample =
       phase === "queued" && successor === "running"
         ? samples.queueToClaim
