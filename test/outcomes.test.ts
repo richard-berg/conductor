@@ -9,12 +9,24 @@ import {
   capacityWait,
   measure,
   measureAsync,
+  measureModel,
+  observeContention,
+  observeExpiry,
+  timer,
   recordOutcome,
   type Fact,
 } from "../src/outcomes.ts";
 import { objectiveReport } from "../src/objective-report.ts";
 import { decisionRecorder } from "../src/decision-recorder.ts";
 import { decision } from "../src/decision.ts";
+import {
+  assertCheckoutIdentity,
+  checkoutCoordinates,
+} from "../src/projects.ts";
+import { dispatch } from "../src/dispatch.ts";
+import { execFileSync } from "node:child_process";
+import { resolve } from "node:path";
+import { performance } from "node:perf_hooks";
 
 const project = "tactus",
   secret = "unsent-private-brief",
@@ -510,6 +522,14 @@ for (const scenarioName of [
       assert.equal(bucket.parallelReviewMs, 12 * unit);
       assert.equal(d.final!.totalMs, 10 * unit);
       assert.equal(d.reviewHandoff!.totalMs, 5 * unit);
+      const path = bucket.reviewCriticalPath;
+      assert.equal(path.samples, 1);
+      assert.equal(path.totalMs, 37 * unit);
+      assert.equal(path.toJoin.totalMs, 22 * unit);
+      assert.equal(path.lastBranchWait.totalMs, 2 * unit);
+      assert.equal(path.lastBranchRun.totalMs, 20 * unit);
+      assert.equal(path.handoff.totalMs, 5 * unit);
+      assert.equal(path.final.totalMs, 10 * unit);
       assert.equal(d.ci!.totalMs, 20 * unit);
       assert.equal(d.poll!.samples, 2);
       assert.equal(d.poll!.totalMs, 4 * unit);
@@ -776,3 +796,454 @@ test("proposal state transitions count rejection once at the observed implementa
   s.restart();
   assert.deepEqual(report(s.q.db), result);
 });
+
+test("startup and model failures retain the original error and exactly one boundary", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 101 });
+  const q = new Queue(":memory:");
+  t.after(() => q.db.close());
+  q.add(build);
+  status(q, build.id, "running");
+  const at = (n: number) => t.mock.timers.setTime(n);
+  const error = Error(secret);
+  let late: (() => void) | undefined;
+  await assert.rejects(
+    measureModel(q.db, build.id, async (start) => {
+      late = start;
+      at(105);
+      throw error;
+    }),
+    (e) => e === error,
+  );
+  late?.();
+  await assert.rejects(
+    measureModel(q.db, build.id, async (start) => {
+      at(108);
+      start();
+      at(109);
+      start();
+      at(120);
+      throw error;
+    }),
+    (e) => e === error,
+  );
+  assert.equal(
+    await measureModel(q.db, build.id, async () => {
+      at(125);
+      return 7;
+    }),
+    7,
+  );
+  const end = timer(q.db, build.id, "provisioning");
+  at(128);
+  end(false);
+  end(true);
+  status(q, build.id, "held");
+  const result = report(q.db);
+  const d = result.pipeline[0]!.durations;
+  assert.equal(d.startup!.samples, 2);
+  assert.equal(d.startup!.totalMs, 7);
+  assert.equal(d.startup!.failures, 1);
+  assert.equal(d.model!.samples, 1);
+  assert.equal(d.model!.totalMs, 12);
+  assert.equal(d.model!.failures, 1);
+  assert.equal(d.unsplitModel!.totalMs, 5);
+  assert.equal(d.provisioning!.failures, 1);
+  assert.equal(d.workerTurn!.failures, 1);
+  assert.doesNotMatch(JSON.stringify(result), /unsent|private-job/);
+  const unavailable = new DatabaseSync(":memory:");
+  unavailable.close();
+  let calls = 0;
+  assert.equal(
+    measure(unavailable, build.id, "checkout", () => ++calls),
+    1,
+  );
+  await assert.rejects(
+    measureAsync(unavailable, build.id, "offline", async () => {
+      calls++;
+      throw error;
+    }),
+    (e) => e === error,
+  );
+  assert.equal(calls, 2);
+});
+
+test("CI splits at observed serialization and dependency changes across restart", (t) => {
+  const s = scenario(t);
+  t.mock.timers.enable({ apis: ["Date"], now: 101 });
+  const at = (n: number) => t.mock.timers.setTime(n);
+  s.q.add(build);
+  status(s.q, build.id, "running");
+  status(s.q, build.id, "ready");
+  at(110);
+  delivery(s.q, build, "ci");
+  const f = {
+    job: build.id,
+    root: build.id,
+    stage: "ci",
+    updated: 110,
+    head: "c".repeat(40),
+    digest: patch,
+    pr: 7,
+  };
+  at(115);
+  observeContention(s.q.db, { ...f, updated: 109 }, "serialization");
+  observeContention(s.q.db, { ...f, head: "d".repeat(40) }, "serialization");
+  at(120);
+  observeContention(s.q.db, f, "serialization");
+  s.restart();
+  at(130);
+  observeContention(s.q.db, f, "serialization");
+  const open = report(s.q.db, project, { from: 125, until: 135 });
+  assert.equal(open.totals.causeMs.ci, 0);
+  assert.equal(open.totals.causeMs.integration, 10);
+  assert.equal(open.pipeline[0]!.durations.serialization!.samples, 0);
+  assert.equal(open.pipeline[0]!.openPhases.serialization, 1);
+  assert.equal(open.pipeline[0]!.coveredMs, 10);
+  at(140);
+  observeContention(s.q.db, f, "dependency");
+  at(150);
+  observeContention(s.q.db, f, "clear");
+  at(155);
+  observeContention(s.q.db, f, "clear");
+  at(160);
+  s.q.db.exec("UPDATE deliveries SET stage='merging'");
+  at(165);
+  observeContention(s.q.db, f, "serialization");
+  at(170);
+  s.q.db.exec("UPDATE deliveries SET stage='merged'");
+  const result = report(s.q.db);
+  const d = result.pipeline[0]!.durations;
+  assert.equal(d.ci!.samples, 2);
+  assert.equal(d.ci!.totalMs, 20);
+  assert.equal(d.serialization!.totalMs, 20);
+  assert.equal(d.dependency!.totalMs, 10);
+  assert.equal(d.integration!.totalMs, 10);
+  assert.equal(result.totals.causeMs.integration, 30);
+  assert.equal(result.totals.causeMs.ci, 20);
+  assert.equal(result.totals.causeMs.dependency, 10);
+  assert.equal(result.totals.blockedMs, 60);
+  assert.equal(
+    result.records[0]!.history.filter((e) => e.kind === "contention").length,
+    3,
+  );
+  assert.equal(result.totals.completedObjectives, 0);
+  s.restart();
+  assert.deepEqual(report(s.q.db), result);
+  assert.deepEqual(report(s.q.db, project, { from: 125, until: 135 }), open);
+});
+
+test("expiry follows a real stale reservation, never a fresh heartbeat or mere age", (t) => {
+  const q = new Queue(":memory:");
+  t.after(() => q.db.close());
+  t.mock.timers.enable({ apis: ["Date"], now: 101 });
+  q.add(build);
+  q.db
+    .prepare("UPDATE jobs SET status='running',started=? WHERE id=?")
+    .run(101, build.id);
+  const now = 101 + 91 * 60000;
+  t.mock.timers.setTime(now);
+  q.db
+    .prepare("INSERT INTO pulses VALUES(?,?,?,?)")
+    .run(build.id, now, "model", 1);
+  q.recover(now);
+  const read = () => report(q.db, project, { from: 100, until: now + 100000 });
+  assert.equal(read().pipeline[0]!.expiries.heartbeat, 0);
+  t.mock.timers.setTime(now + 90001);
+  q.recover(now + 90001);
+  q.recover(now + 90001);
+  const held = read().pipeline[0]!;
+  assert.equal(held.outcome, "held");
+  assert.equal(held.expiries.heartbeat, 1);
+  assert.equal(held.durations.workerTurn!.failures, 1);
+  observeExpiry(q.db, build.id, "ci", now + 100000);
+  assert.equal(read().pipeline[0]!.expiries.ci, 0);
+});
+
+test("unfinished specialist evidence cannot create a critical path", (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 101 });
+  const q = new Queue(":memory:");
+  t.after(() => q.db.close());
+  q.add(build);
+  status(q, build.id, "running");
+  status(q, build.id, "verifying");
+  status(q, build.id, "review");
+  const { issue, boardDigest, ...scope } = build;
+  q.add({
+    ...scope,
+    kind: "audit",
+    id: "security",
+    subject: build.id,
+    specialist: "security",
+  });
+  const final = {
+    ...build,
+    kind: "review" as const,
+    id: build.id + "-review",
+    parent: build.id,
+  };
+  q.add(final);
+  status(q, "security", "running");
+  // Replay deliberately incomplete history without asking the router to claim it.
+  status(q, final.id, "running");
+  status(q, final.id, "held");
+  const bucket = report(q.db).pipeline[0]!;
+  assert.equal(bucket.reviewCriticalPath.samples, 0);
+  assert.equal(bucket.durations.reviewHandoff!.samples, 0);
+  assert.equal(bucket.durations.final!.failures, 1);
+});
+
+for (const change of ["requeue", "rerun", "admission"] as const)
+  test(
+    "specialist " +
+      change +
+      " invalidates an in-flight final review path across restart",
+    (t) => {
+      const s = scenario(t);
+      t.mock.timers.enable({ apis: ["Date"], now: 101 });
+      const at = (n: number) => t.mock.timers.setTime(n);
+      const set = (id: string, state: string) => status(s.q, id, state);
+      s.q.add(build);
+      set(build.id, "running");
+      set(build.id, "verifying");
+      at(110);
+      set(build.id, "review");
+      const { issue, boardDigest, ...scope } = build;
+      const addBranch = (specialist: "security" | "architecture") =>
+        s.q.add({
+          ...scope,
+          kind: "audit",
+          id: specialist,
+          subject: build.id,
+          specialist,
+        });
+      addBranch("security");
+      const final = build.id + "-review";
+      s.q.add({ ...build, kind: "review", id: final, parent: build.id });
+      at(115);
+      set("security", "running");
+      at(120);
+      set("security", "complete");
+      at(125);
+      set(final, "running");
+      at(130);
+      if (change === "admission") addBranch("architecture");
+      else set("security", "queued");
+      if (change === "rerun") {
+        set("security", "running");
+        at(135);
+        set("security", "complete");
+      }
+      s.restart();
+      at(140);
+      set(final, "held");
+      const bucket = () => report(s.q.db).pipeline[0]!;
+      const invalidated = bucket();
+      assert.equal(invalidated.reviewCriticalPath.samples, 0);
+      assert.equal(invalidated.reviewCriticalPath.totalMs, null);
+      assert.equal(invalidated.durations.final!.failures, 1);
+      assert.equal(invalidated.durations.final!.totalMs, 15);
+      assert.equal(invalidated.durations.reviewHandoff!.totalMs, 5);
+      if (change !== "rerun") {
+        const branch = change === "admission" ? "architecture" : "security";
+        at(145);
+        set(branch, "running");
+        at(150);
+        set(branch, "complete");
+      }
+      at(155);
+      set(final, "queued");
+      at(160);
+      set(final, "running");
+      at(170);
+      set(final, "ready");
+      const fresh = bucket().reviewCriticalPath;
+      assert.equal(fresh.samples, 1);
+      assert.equal(fresh.failures, 0);
+      assert.equal(fresh.totalMs, 60);
+      assert.equal(fresh.handoff.totalMs, change === "rerun" ? 25 : 10);
+      s.restart();
+      assert.deepEqual(bucket().reviewCriticalPath, fresh);
+    },
+  );
+
+test("checkout batches read-only coordinates and rejects changed or ambiguous inputs on every invocation", () => {
+  const cwd = resolve("work", "fixture");
+  const dir = resolve("repos", "fixture.git");
+  let head = build.base,
+    common = dir,
+    top = cwd,
+    branch = "",
+    suffix = "";
+  const calls: string[][] = [];
+  const read = (where: string, ...args: string[]) => {
+    assert.equal(where, cwd);
+    calls.push(args);
+    if (args[0] === "branch") return branch;
+    return [common, top, head].join("\r\n") + suffix;
+  };
+  const check = () => assertCheckoutIdentity(cwd, dir, build.base, read);
+  check();
+  assert.deepEqual(calls, [
+    [
+      "rev-parse",
+      "--path-format=absolute",
+      "--git-common-dir",
+      "--show-toplevel",
+      "HEAD",
+    ],
+    ["branch", "--show-current"],
+  ]);
+  head = "e".repeat(40);
+  assert.throws(check, /Unexpected checkout/);
+  head = build.base;
+  branch = "topic";
+  assert.throws(check, /Unexpected checkout/);
+  branch = "";
+  common = resolve("elsewhere");
+  assert.throws(check, /Unexpected checkout/);
+  common = dir;
+  top = resolve("other-worktree");
+  assert.throws(check, /Unexpected checkout/);
+  top = cwd;
+  suffix = "\nextra";
+  assert.throws(check, /Unexpected checkout/);
+  suffix = "";
+  check();
+  assert.equal(calls.filter(([op]) => op === "rev-parse").length, 7);
+  assert.throws(
+    () =>
+      checkoutCoordinates(cwd, () => {
+        throw Error("read failed");
+      }),
+    /read failed/,
+  );
+});
+
+test("a stop during image preflight prevents probing and claiming work", async (t) => {
+  const q = new Queue(":memory:");
+  t.after(() => q.db.close());
+  q.add(build);
+  let stopped = false;
+  const result = await dispatch(q, {
+    stopped: () => stopped,
+    imageReady: () => {
+      stopped = true;
+      return true;
+    },
+    read: async () => {
+      throw Error("unexpected probe");
+    },
+    execute: async () => {
+      throw Error("unexpected launch");
+    },
+    clock: () => 101,
+    deadline: 200,
+    limit: 1,
+  });
+  assert.equal(result, "paused");
+  assert.equal(
+    q.db.prepare("SELECT status FROM jobs WHERE id=?").get(build.id)?.status,
+    "queued",
+  );
+});
+
+// Explicit opt-in. Read only the supervisor's checkout metadata. Exercise
+// real process startup and SQLite writes without starting an assignment.
+test(
+  "local timing microbenchmark",
+  { skip: process.env.CONDUCTOR_TIMING_BENCH !== "1" },
+  async (t) => {
+    const cwd = resolve(import.meta.dirname, "..");
+    const read = (where: string, ...args: string[]) =>
+      execFileSync("git", args, {
+        cwd: where,
+        encoding: "utf8",
+        windowsHide: true,
+        timeout: 15000,
+        stdio: ["ignore", "pipe", "pipe"],
+      }).trim();
+    const baseline = () => ({
+      head: read(cwd, "rev-parse", "HEAD"),
+      common: read(
+        cwd,
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-common-dir",
+      ),
+      top: read(cwd, "rev-parse", "--show-toplevel"),
+    });
+    const batched = () => checkoutCoordinates(cwd, read);
+    const expected = baseline();
+    assert.deepEqual(batched(), expected);
+    const summarize = (values: number[]) => {
+      values.sort((a, b) => a - b);
+      return {
+        samples: values.length,
+        p50Ms: values[Math.ceil(values.length / 2) - 1],
+        p95Ms: values[Math.ceil(values.length * 0.95) - 1],
+        totalMs: values.reduce((n, v) => n + v, 0),
+      };
+    };
+    const compare = async (
+      name: string,
+      before: () => void,
+      after: () => void,
+    ) => {
+      const samples = { before: [] as number[], after: [] as number[] };
+      const latency = { before: [] as number[], after: [] as number[] };
+      for (let i = 0; i < 20; i++) {
+        const order =
+          i % 2
+            ? (["after", "before"] as const)
+            : (["before", "after"] as const);
+        for (const key of order) {
+          const started = performance.now();
+          const responsive = new Promise<number>((done) =>
+            setImmediate(() => done(performance.now() - started)),
+          );
+          (key === "before" ? before : after)();
+          samples[key].push(performance.now() - started);
+          latency[key].push(await responsive);
+        }
+      }
+      t.diagnostic(
+        JSON.stringify({
+          name,
+          before: summarize(samples.before),
+          after: summarize(samples.after),
+          callbackBefore: summarize(latency.before),
+          callbackAfter: summarize(latency.after),
+        }),
+      );
+    };
+    await compare(
+      "checkout coordinates",
+      () => assert.deepEqual(baseline(), expected),
+      () => assert.deepEqual(batched(), expected),
+    );
+    const s = scenario(t);
+    s.q.add(build);
+    const operations = 10;
+    let calls = 0;
+    const effect = () => ++calls;
+    const plain = () => {
+      for (let i = 0; i < operations; i++) effect();
+    };
+    const measured = () => {
+      for (let i = 0; i < operations; i++)
+        measure(s.q.db, build.id, "checkout", effect);
+    };
+    plain();
+    measured();
+    await compare("ten effects versus ten journaled effects", plain, measured);
+    assert.equal(calls, 42 * operations);
+    assert.equal(
+      s.q.db
+        .prepare(
+          "SELECT count(*) n FROM outcome_events_v1 WHERE kind='passed' AND code='checkout'",
+        )
+        .get()?.n,
+      21 * operations,
+    );
+  },
+);

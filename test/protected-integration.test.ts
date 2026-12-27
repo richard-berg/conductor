@@ -684,6 +684,14 @@ test("moved base, conflicts, competing PRs, late feedback and superseded evidenc
   ];
   assert.throws(advance, /competing/);
   host.openPulls = pulls;
+  const beforeConflict = {
+    mergeable: r.p.mergeable,
+    mergeable_state: r.p.mergeable_state,
+  };
+  r.p.mergeable = false;
+  r.p.mergeable_state = "dirty";
+  assert.throws(advance, /mergeability/);
+  Object.assign(r.p, beforeConflict);
   let reads = 0;
   r.beforeRead = (path) => {
     if (path === "pulls/33" && ++reads === 2) {
@@ -700,9 +708,8 @@ test("moved base, conflicts, competing PRs, late feedback and superseded evidenc
   r.comments = [];
   r.p.comments = 0;
   r.beforeRead = () => {};
-  r.p.mergeable = false;
-  r.p.mergeable_state = "dirty";
-  assert.throws(advance, /mergeability/);
+  // Removing a GitHub comment cannot clear an outstanding operator restriction.
+  assert.throws(advance, /restricted or disputed/);
   assert.equal(flow(s.q, t)?.stage, "held");
   assert.equal(flow(s.q, t)?.head, head);
   assert.equal(entry(s.q, project), undefined);

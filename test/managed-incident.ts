@@ -166,7 +166,7 @@ export function managedCandidate(
     return data[path] as T;
   };
   const send = () =>
-    integrate(s.q, d, api, "managed-job", "digest", () => true, s.now);
+    integrate(s.q, d, api, "managed-job", "digest", () => true, s.now, undefined, () => true);
   s.q.db
     .prepare(
       "INSERT INTO deliveries(root,job,project,branch,pr,head,tree,digest,stage,updated) VALUES('work','managed-job',?,'managed-topic',624,?,'tree','digest','ci',?)",

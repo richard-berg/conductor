@@ -11,7 +11,7 @@ import {
 } from "./issues.ts";
 import { blocked, recoveryRoot } from "./main-repair.ts";
 import { boardPriority } from "./projects.ts";
-import { spec } from "./registry.ts";
+import { projectNames, spec } from "./registry.ts";
 
 const day = 86400000;
 export type Signals = {
@@ -104,15 +104,59 @@ export function intakeReservations(q: Queue, t: Task, current?: Scan) {
   return { eligible, blockedReviews };
 }
 
-function impact(
-  graph: ReturnType<typeof dependencyGraph>,
-  project: string,
-  issue?: number,
+// Keep the issue graph intact for dependency checks, cycles and explanations.
+// Collapse identities only when counting impact. Conflicting assignments on
+// one issue cannot establish which objective that issue represents.
+export function objectiveImpact(
+  q: Queue,
+  graph: Pick<ReturnType<typeof dependencyGraph>, "descendants" | "immediate">,
 ) {
-  const key = spec(project).repository + "#" + issue;
-  return {
-    downstream: graph.descendants.get(key)?.size ?? 0,
-    immediate: graph.immediate.get(key)?.size ?? 0,
+  const identities = new Map<string, string>();
+  if (graph.descendants.size && q.hasTable("outcome_bindings_v1")) {
+    const repositories = new Map<string, string>(
+      projectNames.map((project) => [project, spec(project).repository]),
+    );
+    for (const row of q.db
+      .prepare(
+        `SELECT project,issue,min(stream) stream
+      FROM outcome_bindings_v1 WHERE role='build' AND issue IS NOT NULL
+      GROUP BY project,issue HAVING count(DISTINCT stream)=1
+        AND count(stream)=count(*) AND count(attempt)=count(*)
+        AND min(job=attempt AND length(job)=16 AND job NOT GLOB '*[^0-9a-f]*')=1`,
+      )
+      .iterate()) {
+      const repository = repositories.get(String(row.project));
+      if (
+        !repository ||
+        typeof row.issue !== "number" ||
+        !Number.isSafeInteger(row.issue) ||
+        row.issue <= 0 ||
+        typeof row.stream !== "string" ||
+        !/^[a-f0-9]{16}$/.test(row.stream)
+      )
+        continue;
+      identities.set(
+        repository + "#" + row.issue,
+        row.project + ":" + row.stream,
+      );
+    }
+  }
+  const identity = (key: string) => identities.get(key) ?? key;
+  return (key: string) => {
+    const source = identity(key);
+    function count(nodes?: ReadonlySet<string>) {
+      if (!nodes || !identities.size) return nodes?.size ?? 0;
+      const targets = new Set<string>();
+      for (const node of nodes) {
+        const target = identity(node);
+        if (target !== source) targets.add(target);
+      }
+      return targets.size;
+    }
+    return {
+      downstream: count(graph.descendants.get(key)),
+      immediate: count(graph.immediate.get(key)),
+    };
   };
 }
 
@@ -133,11 +177,11 @@ export function intakeOrder(
   const seen = freshScans(observed, now);
   const current = observation(board, [], now, observed.get(project));
   seen.set(project, { ...current, next: now });
-  const graph = dependencyGraph(seen);
+  const impact = objectiveImpact(q, dependencyGraph(seen));
   const since = new Map(current.items.map((r) => [r.issue, r.waitingSince]));
   return rows
     .map((row) => {
-      const counts = impact(graph, project, row.Issue);
+      const counts = impact(spec(project).repository + "#" + row.Issue);
       const band = boardPriority(row);
       return {
         row,
@@ -181,6 +225,24 @@ export function rankingScans(q: Queue, now: number) {
   return { observed, seen, expiredPriority };
 }
 
+// Reserve planning and dispatch must agree about durable dependency evidence
+// and the shorter lifetime of Ready membership. Neither read grants approval.
+export function issueEligibility(
+  context: ReturnType<typeof rankingScans>,
+  project: string,
+  build: Task,
+) {
+  const issue = build.issue ?? build.brief?.issue;
+  const fresh = context.seen.get(project);
+  const scan = context.observed.get(project);
+  const item = scan?.items.find((r) => r.issue === issue);
+  const unresolved = !!(issue && scan?.unresolved?.includes(issue));
+  const restricted =
+    unresolved ||
+    issueRestricted(item, build.work === "issue" ? fresh : undefined);
+  return { issue, fresh, item, unresolved, restricted };
+}
+
 export function rankQueue(
   q: Queue,
   tasks: Task[],
@@ -188,8 +250,8 @@ export function rankQueue(
   context = rankingScans(q, now),
 ) {
   if (!tasks.length) return [];
-  const { observed, seen, expiredPriority } = context;
-  const graph = dependencyGraph(seen);
+  const { seen, expiredPriority } = context;
+  const impact = objectiveImpact(q, dependencyGraph(seen));
   // A preview can run during a release handoff. Reading recovery evidence
   // must not initialize health tables or acquire a writer reservation.
   const reader: Queue = Object.create(q, { readOnly: { value: true } });
@@ -211,12 +273,13 @@ export function rankQueue(
     const id = task.subject ?? task.parent ?? String(scopeJob ?? task.id);
     const row = info.get(task.id, id, task.project);
     const build: Task = row ? JSON.parse(String(row.task)) : task;
-    const project = task.project,
-      issue = build.issue ?? build.brief?.issue;
-    const counts = impact(graph, project, issue);
-    const fresh = seen.get(project);
-    const scan = observed.get(project);
-    const item = scan?.items.find((r) => r.issue === issue);
+    const project = task.project;
+    const { issue, fresh, item, restricted } = issueEligibility(
+      context,
+      project,
+      build,
+    );
+    const counts = impact(spec(project).repository + "#" + issue);
     const root = String(row?.root ?? id),
       attempt = Number(row?.attempt ?? 0);
     // The priority zero on a generated review, replay or repair is a
@@ -259,8 +322,7 @@ export function rankQueue(
         ? "Waiting for current scope review authority"
         : recovery && blocked(reader, project, root, undefined, now)
           ? "Waiting for current incident authority"
-          : (issue && scan?.unresolved?.includes(issue)) ||
-              issueRestricted(item, build.work === "issue" ? fresh : undefined)
+          : restricted
             ? "Waiting for issue eligibility and dependencies"
             : null;
     // The job's persisted priority describes the board at admission. A

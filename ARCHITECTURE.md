@@ -46,7 +46,7 @@ flowchart TD
     CI -->|repairable failure| Repair
     Repair -->|fresh build| Queue
     Repair -->|exhausted| Held
-    Held --> Inbox["Local inbox and silent Windows notification"]
+    Held --> Inbox["Local inbox and configurable Windows decision alerts"]
 ```
 
 ## Who decides what

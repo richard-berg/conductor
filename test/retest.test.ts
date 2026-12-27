@@ -1,15 +1,24 @@
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { scenario } from "./scenario.ts";
-import { finishSync, flow } from "../src/delivery.ts";
+import { finishSync, flow, requiresHuman } from "../src/delivery.ts";
+import { recoverTargets } from "../src/main-repair.ts";
 import type { Task } from "../src/policy.ts";
 import { retest, results } from "../src/retest.ts";
-import { targetFor, failureSignal } from "../src/watch-main.ts";
+import { targetFor, failureSignal, pollMain } from "../src/watch-main.ts";
 import { observe } from "../src/main-health.ts";
 import { operator } from "../src/identity.ts";
 import { spec } from "../src/registry.ts";
 import { digest, type Endpoint } from "../src/publisher.ts";
-import type { Route } from "../src/native-queue.ts";
+import { route, type Route } from "../src/native-queue.ts";
+
+const runExit = {
+  annotation_level: "failure",
+  path: ".github",
+  start_line: 1,
+  title: "Run",
+  message: "Process completed with exit code 1.",
+};
 
 function fixture(t: TestContext) {
   const s = scenario(t),
@@ -23,6 +32,8 @@ function fixture(t: TestContext) {
     annotation_level: "failure",
     path: "apps/api/test/draft-concurrent.test.ts",
     start_line: 68,
+    title: "Draft fixture",
+    message: "Expected one concurrent draft, received two",
   };
   const signal = failureSignal((): any => [note], 1)!;
   const record = (sha: string, id: number, failures: Record<string, string>) =>
@@ -140,6 +151,7 @@ function fixture(t: TestContext) {
         head_sha: r.head_sha,
         run_id: id,
         run_attempt: r.run_attempt,
+        status: "completed",
         conclusion: id < 20 && name === r.failedJob ? "failure" : "success",
       }));
       return { jobs, total_count: jobs.length } as T;
@@ -225,6 +237,7 @@ function fixture(t: TestContext) {
     project,
     bad,
     tip,
+    note,
     signal,
     record,
     head,
@@ -592,6 +605,75 @@ function native(f: ReturnType<typeof fixture>) {
     } as T;
   };
   return { queued, removed, calls, route, api };
+}
+
+function scheduled(f: ReturnType<typeof fixture>, mode: "native" | "managed") {
+  const { s, project, bad, tip, note } = f;
+  const target = targetFor(project)!;
+  const n = native(f);
+  const queue = mode === "native" ? n.route : route(project);
+  assert.equal(queue.mode, mode);
+  const poll = (api: Endpoint = mode === "native" ? n.api : f.api) =>
+    recoverTargets(
+      s.q,
+      () => true,
+      (name) =>
+        name === project
+          ? {
+              protect: true,
+              retest: { managed: true, operatorUpdates: true },
+              api,
+              queue,
+              clock: () => s.now,
+            }
+          : undefined,
+    );
+  const push = (red: boolean) => {
+    const sha = red ? bad : tip;
+    const id = red ? 101 : 102;
+    const repo = { id: target.repositoryId, full_name: target.repo };
+    const run = {
+      id,
+      repository: repo,
+      head_repository: repo,
+      head_sha: sha,
+      head_branch: target.branch,
+      event: "push",
+      workflow_id: target.workflow,
+      run_attempt: 1,
+      status: "completed",
+      conclusion: red ? "failure" : "success",
+    };
+    const jobs = target.jobs.map((name, index) => ({
+      id: id * 100 + index,
+      name,
+      run_id: id,
+      run_attempt: 1,
+      head_sha: sha,
+      status: "completed",
+      conclusion: red && name === "test" ? "failure" : "success",
+    }));
+    const state = pollMain(
+      s.q,
+      target,
+      <T>(path: string): T => {
+        if (path === "commits/main") return { sha } as T;
+        if (path.includes("/runs?event=push&"))
+          return { workflow_runs: [run] } as T;
+        if (path === `actions/runs/${id}/attempts/1/jobs?per_page=100`)
+          return { jobs, total_count: jobs.length } as T;
+        if (
+          path ===
+          `check-runs/${jobs.find((j) => j.name === "test")!.id}/annotations?per_page=100`
+        )
+          return [runExit, note] as T;
+        throw Error(path);
+      },
+      s.now,
+    );
+    assert.equal(state.status, red ? "red" : "green");
+  };
+  return { poll, push, n };
 }
 
 for (const mode of ["native", "managed"]) {
@@ -974,23 +1056,24 @@ for (const attempt of [0, 2])
       attempt +
       " and still needs review",
     (t) => {
-      const {
-        s,
-        project,
-        pulls,
-        record,
-        signal,
-        bad,
-        tip,
-        poll,
-        runs,
-        fresh,
-        api,
-      } = fixture(t);
+      const f = fixture(t);
+      const { s, project, pulls, tip, runs, fresh, api } = f;
+      const { push, poll } = scheduled(f, "managed");
       pulls.splice(2);
       pulls[0]!.user.id = 5;
-      record(bad, 1, { test: signal });
-      record(tip, 2, {});
+      if (attempt === 2)
+        s.q.db.exec(
+          "INSERT INTO controls VALUES('human:a','required'),('draft:a','no'),('approved:a','old')",
+        );
+      push(true);
+      poll();
+      assert.equal(
+        s.q.db.prepare("SELECT stage FROM deliveries").get()?.stage,
+        "held",
+      );
+      s.restart();
+      s.advance(3600000);
+      push(false);
       s.q.db.prepare("UPDATE deliveries SET attempt=?").run(attempt);
       const builds = () =>
         s.q.db
@@ -1063,6 +1146,23 @@ for (const attempt of [0, 2])
       poll(remote);
       assert.equal(results(s.q, project)[0]?.status, "verified");
       assert.equal(flow(s.q, next)?.stage, "review");
+      if (attempt === 2) {
+        assert.equal(requiresHuman(s.q, next, "a"), true);
+        assert.equal(
+          s.q.db
+            .prepare("SELECT value FROM controls WHERE name='human:a'")
+            .get()?.value,
+          "required",
+        );
+        assert.equal(
+          s.q.db
+            .prepare(
+              "SELECT 1 FROM controls WHERE name IN ('approved:a','ci-stop:j')",
+            )
+            .get(),
+          undefined,
+        );
+      }
       assert.equal(flow(s.q, next)?.attempt, attempt);
       assert.deepEqual(builds(), initialBuilds);
       assert.equal(results(s.q, project).length, 1);
@@ -1433,3 +1533,472 @@ for (const change of ["draft", "queue", "conflict", "ownership"]) {
     },
   );
 }
+
+test("diagnostic identity distinguishes same-site errors and never persists their text", (t) => {
+  const { s, project, pulls, bad, tip, note, signal, record, poll } =
+    fixture(t);
+  const fingerprint = (items: unknown[]) => failureSignal((): any => items, 1);
+  const other = { ...note, message: "Unrelated private diagnostic 8271" };
+  assert.match(signal, /^[a-f0-9]{64}$/);
+  assert.notEqual(fingerprint([other]), signal);
+  assert.notEqual(
+    fingerprint([{ ...note, title: "Different failure" }]),
+    signal,
+  );
+  assert.equal(fingerprint([note, other]), fingerprint([other, note]));
+  assert.notEqual(fingerprint([note, other]), signal);
+  assert.equal(fingerprint([{ ...note, message: undefined }]), undefined);
+  assert.equal(fingerprint([note, { ...other, message: "  " }]), undefined);
+  assert.equal(fingerprint([note, { ...other, path: ".github" }]), undefined);
+  for (const title of ["Run", "", null, undefined]) {
+    const runner = { ...runExit, title };
+    assert.equal(fingerprint([runner]), undefined);
+    assert.equal(fingerprint([runner, note]), signal);
+    assert.equal(fingerprint([note, runner]), signal);
+    assert.equal(
+      fingerprint([runner, note, other]),
+      fingerprint([note, other]),
+    );
+    assert.notEqual(fingerprint([runner, other]), signal);
+  }
+  assert.equal(
+    fingerprint([
+      note,
+      {
+        ...runExit,
+        message: "Process completed with exit code 1. More failures",
+      },
+    ]),
+    undefined,
+  );
+  assert.equal(
+    fingerprint([note, { ...runExit, title: "Independent failure" }]),
+    undefined,
+  );
+  assert.equal(fingerprint([{ ...note, message: runExit.message }]), undefined);
+  assert.equal(fingerprint([note, { ...runExit, path: "other" }]), undefined);
+  assert.equal(fingerprint([note, { ...runExit, start_line: 0 }]), undefined);
+  assert.equal(
+    fingerprint([note, { ...other, path: "../outside.ts" }]),
+    undefined,
+  );
+  assert.equal(
+    fingerprint([note, { ...other, annotation_level: "warning" }]),
+    signal,
+  );
+  assert.equal(fingerprint([note, ...Array(99).fill(runExit)]), undefined);
+  assert.equal(fingerprint(Array(100).fill(note)), undefined);
+  pulls.splice(2);
+  record(bad, 1, { test: signal });
+  record(tip, 2, {});
+  note.message = other.message;
+  poll();
+  assert.deepEqual(results(s.q, project), []);
+  assert.deepEqual(s.effects, []);
+  assert.equal(
+    s.q.db.prepare("SELECT stage FROM deliveries").get()?.stage,
+    "held",
+  );
+  for (const table of [
+    "target_health",
+    "incident_history",
+    "retests",
+    "notices",
+    "events",
+    "controls",
+  ]) {
+    const saved = JSON.stringify(
+      s.q.db.prepare("SELECT * FROM " + table).all(),
+    );
+    assert.doesNotMatch(
+      saved,
+      /Unrelated private diagnostic|Expected one concurrent draft|Draft fixture/,
+    );
+  }
+});
+
+test("a human merge hold cannot override a manual build or independent recovery restriction", (t) => {
+  const { s, project, pulls, bad, tip, signal, record, poll } = fixture(t);
+  pulls.splice(2);
+  pulls[0]!.user.id = 5;
+  record(bad, 1, { test: signal });
+  record(tip, 2, {});
+  s.q.db
+    .exec(`INSERT INTO controls VALUES('human:a','required'),('draft:a','no');
+    UPDATE jobs SET task=json_set(task,'$.manual',1) WHERE id='j'`);
+  poll();
+  assert.deepEqual(results(s.q, project), []);
+  s.q.db.exec(`UPDATE jobs SET task=json_remove(task,'$.manual') WHERE id='j';
+    INSERT INTO controls VALUES('freeze:a','yes')`);
+  poll();
+  assert.deepEqual(results(s.q, project), []);
+  assert.equal(
+    s.q.db.prepare("SELECT stage FROM deliveries").get()?.stage,
+    "held",
+  );
+  assert.equal(
+    s.q.db
+      .prepare(
+        "SELECT count(*) n FROM controls WHERE name IN ('human:a','ci-stop:j')",
+      )
+      .get()?.n,
+    2,
+  );
+  assert.deepEqual(s.effects, []);
+});
+
+for (const mode of ["native", "managed"] as const) {
+  test(
+    mode +
+      " scheduled recovery reconciles an updated head, triages once and accepts only a counted superseding rerun",
+    (t) => {
+      const f = fixture(t);
+      const { s, project, pulls, runs, fresh, head, updated, tip } = f;
+      const { poll, push, n } = scheduled(f, mode);
+      const api = mode === "native" ? n.api : f.api;
+      push(true);
+      poll();
+      assert.equal(s.effects.length, 0);
+      s.restart();
+      s.advance(3600000);
+      push(false);
+      s.restart();
+      poll();
+      poll();
+      const row = () => results(s.q, project).find((r) => r.pr === 636)!;
+      assert.equal(row().status, "submitted");
+      assert.equal(
+        results(s.q, project).find((r) => r.pr === 637)?.status,
+        "managed",
+      );
+      assert.equal(
+        results(s.q, project).find((r) => r.pr === 638)?.status,
+        "verified",
+      );
+      assert.equal(
+        results(s.q, project).find((r) => r.pr === 639)?.status,
+        "Resolve conflict separately",
+      );
+      assert.ok(
+        !results(s.q, project).some((r) => r.pr === 640 || r.pr === 641),
+      );
+      assert.deepEqual(
+        s.effects.map((e) => [e.kind, e.value]),
+        [["pulls/636/update-branch", { expected_head_sha: head }]],
+      );
+      pulls[0]!.head.sha = updated;
+      const run = { ...fresh(0, updated), conclusion: "failure" };
+      runs.unshift(run);
+      const notices = () =>
+        Number(s.q.db.prepare("SELECT count(*) n FROM notices").get()?.n);
+      const before = notices();
+      let raced = false;
+      poll(<T>(path: string, method?: string, body?: unknown): T => {
+        if (path.includes("&head_sha=" + updated)) {
+          raced = true;
+          return {
+            workflow_runs: [{ ...run, run_attempt: 2, conclusion: "success" }],
+          } as T;
+        }
+        return api(path, method, body);
+      });
+      assert.ok(raced);
+      assert.equal(row().status, "submitted");
+      assert.equal(notices(), before);
+      poll();
+      s.restart();
+      poll();
+      assert.match(String(row().status), /Inspect fresh PR checks/);
+      assert.equal(notices(), before + 1);
+      const failed = row();
+      run.conclusion = "success";
+      poll();
+      assert.deepEqual(row(), failed);
+      run.run_attempt++;
+      run.status = "in_progress";
+      poll();
+      assert.deepEqual(row(), failed);
+      run.status = "completed";
+      poll(<T>(path: string, method?: string, body?: unknown): T => {
+        if (path === `commits/${updated}/check-runs?per_page=100`) {
+          const page = api<{ check_runs: { app: { id: number } }[] }>(path);
+          page.check_runs[0]!.app.id = 99;
+          return page as T;
+        }
+        return api(path, method, body);
+      });
+      assert.deepEqual(row(), failed);
+      s.restart();
+      poll();
+      poll();
+      assert.equal(row().status, "verified");
+      assert.equal(row().head, head);
+      assert.equal(row().tip, tip);
+      const proof = JSON.parse(String(row().proof));
+      assert.equal(proof.candidate, updated);
+      assert.equal(proof.run, run.id);
+      assert.equal(proof.attempt, 2);
+      assert.equal(results(s.q, project).filter((r) => r.pr === 636).length, 1);
+      assert.equal(notices(), before + 1);
+      assert.equal(s.effects.length, 1);
+      assert.equal(s.q.db.prepare("SELECT count(*) n FROM jobs").get()?.n, 2);
+      assert.equal(
+        s.q.db.prepare("SELECT stage FROM deliveries").get()?.stage,
+        "ci",
+      );
+    },
+  );
+}
+
+for (const mode of ["native", "managed"] as const)
+  test(
+    mode +
+      " superseding green resumes only the original authorized managed CI hold",
+    (t) => {
+      const f = fixture(t);
+      const { s, project, pulls, record, signal, bad, tip, runs, fresh } = f;
+      const n = native(f);
+      const api = mode === "native" ? n.api : f.api;
+      const queue = mode === "native" ? n.route : route(project);
+      const poll = () => f.poll(api, queue);
+      pulls.splice(2);
+      s.q.db
+        .exec(`INSERT INTO controls VALUES('human:a','required'),('draft:a','no'),('approved:a','old');
+    UPDATE deliveries SET attempt=2`);
+      record(bad, 1, { test: signal });
+      record(tip, 2, {});
+      for (const [i, p] of pulls.entries())
+        runs.unshift({ ...fresh(i, p.head.sha), conclusion: "failure" });
+      poll();
+      assert.equal(
+        results(s.q, project).filter((r) =>
+          String(r.status).startsWith("Inspect fresh PR checks"),
+        ).length,
+        2,
+      );
+      for (const [i, p] of pulls.entries())
+        runs.unshift({ ...fresh(i, p.head.sha), id: 50 + i });
+      s.restart();
+      retest(
+        s.q,
+        project,
+        api,
+        { managed: false, operatorUpdates: true },
+        s.now,
+        queue,
+      );
+      assert.equal(
+        s.q.db.prepare("SELECT stage FROM deliveries").get()?.stage,
+        "held",
+      );
+      assert.equal(
+        s.q.db
+          .prepare("SELECT value FROM controls WHERE name='approved:a'")
+          .get()?.value,
+        "old",
+      );
+      assert.match(
+        String(results(s.q, project).find((r) => r.pr === 637)?.status),
+        /Inspect fresh PR checks/,
+      );
+      poll();
+      s.restart();
+      poll();
+      assert.equal(
+        results(s.q, project).filter((r) => r.status === "verified").length,
+        2,
+      );
+      const delivery = s.q.db
+        .prepare("SELECT stage,head,attempt FROM deliveries")
+        .get()!;
+      assert.equal(delivery.stage, "ci");
+      assert.equal(delivery.head, pulls[1]!.head.sha);
+      assert.equal(delivery.attempt, 2);
+      assert.equal(
+        s.q.db
+          .prepare(
+            "SELECT count(*) n FROM controls WHERE name IN ('approved:a','ci-stop:j')",
+          )
+          .get()?.n,
+        0,
+      );
+      assert.equal(
+        s.q.db.prepare("SELECT value FROM controls WHERE name='human:a'").get()
+          ?.value,
+        "required",
+      );
+      assert.equal(
+        s.q.db.prepare("SELECT value FROM controls WHERE name='draft:a'").get()
+          ?.value,
+        "no",
+      );
+      assert.equal(
+        s.q.db
+          .prepare(
+            "SELECT count(*) n FROM events WHERE detail LIKE 'Inherited CI failure.%'",
+          )
+          .get()?.n,
+        1,
+      );
+      assert.equal(s.q.db.prepare("SELECT count(*) n FROM jobs").get()?.n, 2);
+      const managed = results(s.q, project).find((r) => r.pr === 637)!;
+      assert.equal(JSON.parse(String(managed.proof)).resumed, true);
+      assert.equal(
+        s.q.db.prepare("SELECT count(*) n FROM notices").get()?.n,
+        2,
+      );
+      assert.deepEqual(s.effects, []);
+    },
+  );
+
+for (const change of [
+  "hold",
+  "same-time hold",
+  "replacement stop",
+  "head",
+  "draft",
+  "tree",
+  "review",
+  "freeze",
+  "repair",
+  "source",
+  "inactive",
+  "job pending",
+]) {
+  test(
+    "superseding green preserves post-failure decision or failed gate: " +
+      change,
+    (t) => {
+      const {
+        s,
+        project,
+        pulls,
+        record,
+        signal,
+        bad,
+        tip,
+        poll,
+        runs,
+        fresh,
+        api,
+      } = fixture(t);
+      pulls.splice(2);
+      pulls[0]!.user.id = 5;
+      const p = pulls[1]!;
+      s.q.db.exec("INSERT INTO controls VALUES('approved:a','old')");
+      record(bad, 1, { test: signal });
+      record(tip, 2, {});
+      const run = { ...fresh(1, p.head.sha), conclusion: "failure" };
+      runs.unshift(run);
+      poll();
+      const failed = results(s.q, project)[0]!;
+      assert.match(String(failed.status), /Inspect fresh PR checks/);
+      run.run_attempt++;
+      run.conclusion = "success";
+      s.restart();
+      if (change === "hold")
+        s.q.db.exec("UPDATE deliveries SET updated=updated+1");
+      if (change === "same-time hold")
+        s.q.db
+          .prepare(
+            "INSERT INTO events VALUES(?,'j','Operator review required. Inspect the independent review')",
+          )
+          .run(s.now);
+      if (change === "replacement stop")
+        s.q.db.exec(
+          "UPDATE controls SET value=json_set(value,'$.reason','Other decision') WHERE name='ci-stop:j'",
+        );
+      if (change === "head")
+        s.q.db.prepare("UPDATE deliveries SET head=?").run("8".repeat(40));
+      if (change === "draft") {
+        p.draft = true;
+        s.q.db.exec(
+          "INSERT INTO controls VALUES('draft:a','yes'),('human:a','required')",
+        );
+      }
+      if (change === "tree")
+        s.q.db.exec("UPDATE deliveries SET tree='replacement'");
+      if (change === "review")
+        s.q.db.exec("UPDATE jobs SET status='held' WHERE id='j-review'");
+      if (change === "freeze")
+        s.q.db.exec("INSERT INTO controls VALUES('freeze:a','yes')");
+      if (change === "repair")
+        s.q.db.exec("INSERT INTO controls VALUES('requested-repair:j','yes')");
+      if (change === "source") runs.find((r) => r.id === 2)!.run_attempt++;
+      const controls = () =>
+        s.q.db.prepare("SELECT name,value FROM controls ORDER BY name").all();
+      const before = controls();
+      let active = true;
+      const endpoint: Endpoint = <T>(
+        path: string,
+        method?: string,
+        body?: unknown,
+      ): T => {
+        if (change === "inactive" && path.startsWith("compare/"))
+          active = false;
+        if (
+          change === "job pending" &&
+          path.includes("runs/21/attempts/2/jobs?")
+        ) {
+          const page = api<{ jobs: { status: string }[] }>(path);
+          page.jobs[0]!.status = "in_progress";
+          return page as T;
+        }
+        return api(path, method, body);
+      };
+      retest(
+        s.q,
+        project,
+        endpoint,
+        { managed: true, operatorUpdates: true },
+        s.now,
+        route(project),
+        () => s.now,
+        () => active,
+      );
+      assert.deepEqual(results(s.q, project)[0], failed);
+      assert.equal(
+        s.q.db.prepare("SELECT stage FROM deliveries").get()?.stage,
+        "held",
+      );
+      assert.deepEqual(controls(), before);
+      assert.equal(s.q.db.prepare("SELECT count(*) n FROM jobs").get()?.n, 2);
+      assert.equal(s.effects.length, 0);
+    },
+  );
+}
+
+test("routine runner annotations on PRs preserve only matching source evidence", (t) => {
+  const { s, project, pulls, bad, tip, signal, record, poll, api, note } =
+    fixture(t);
+  pulls.splice(2);
+  record(bad, 1, { test: signal });
+  record(tip, 2, {});
+  const scan = (notes: unknown[]) =>
+    poll(<T>(path: string, method?: string, body?: unknown): T =>
+      path.includes("/annotations?") ? (notes as T) : api(path, method, body),
+    );
+  for (const notes of [
+    [runExit],
+    [runExit, { ...note, message: "Different private failure" }],
+    [note, runExit, { ...runExit, message: "Independent failure" }],
+  ]) {
+    scan(notes);
+    assert.equal(results(s.q, project).length, 0);
+    assert.equal(s.effects.length, 0);
+    assert.equal(
+      s.q.db.prepare("SELECT stage FROM deliveries").get()?.stage,
+      "held",
+    );
+  }
+  scan([note, runExit]);
+  assert.equal(s.effects.length, 1);
+  assert.equal(
+    s.q.db.prepare("SELECT stage FROM deliveries").get()?.stage,
+    "ci",
+  );
+  assert.doesNotMatch(
+    JSON.stringify(results(s.q, project)),
+    /Different private failure|Expected one concurrent draft|Process completed/,
+  );
+});
