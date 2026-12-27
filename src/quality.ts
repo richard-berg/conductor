@@ -1,3 +1,5 @@
+import { checkHarness, harnessRecord, type Run } from "./harness.ts";
+import { snapshots } from "./candidates.ts";
 import { assess } from "./repair-budget.ts";
 import { challengePath, workspaceChallenge } from "../adapters/workspaces.ts";
 export { challengePath } from "../adapters/workspaces.ts";
@@ -38,7 +40,7 @@ export function schedulePanel(q: Queue, t: Task) {
           challengePath(t) +
           ". Use " +
           (challengePath(t).endsWith(".py")
-            ? "unittest with synthetic data."
+            ? "unittest with synthetic data. Only when checking an SDK field value whose spelling is determined by the pinned serializer, place the exact comment # SDK value lookup: use pinned serializer casing immediately above the direct self.assertEqual lookup. This permits one host-checked casing correction. Never opt in when spelling, field presence, or the serialization contract itself is under test or uncertain."
             : spec(t.project).legacy
               ? "Vitest and existing project conventions."
               : "node:test with assert() and relative imports.")
@@ -120,6 +122,16 @@ export function finishPanel(q: Queue, t: Task, passed: boolean) {
       readFileSync(join(reports(t.id), "answer.json"), "utf8"),
     );
     const fix = concreteFinding(t, answer);
+    const audit =
+      t.specialist === "challenge" ? harnessRecord(q, t.id) : undefined;
+    if (
+      audit &&
+      (audit.result !== "corrected" ||
+        audit.pin.subject !== t.subject ||
+        audit.pin.base !== t.base ||
+        audit.source !== testCode(report))
+    )
+      throw Error("Challenge remains unresolved");
     if (answer.report !== report || (!fix && answer.verdict !== "complete"))
       throw Error("Specialist verdict changed");
     q.db
@@ -129,7 +141,13 @@ export function finishPanel(q: Queue, t: Task, passed: boolean) {
         t.subject!,
         t.specialist,
         fix ? "repair" : "complete",
-        report.slice(0, 8000),
+        (
+          (audit
+            ? "Supervisor verified harness correction against the pinned base and candidate. Private diff follows.\n" +
+              audit.diff +
+              "\nOriginal challenge follows.\n"
+            : "") + report
+        ).slice(0, 8000),
       );
     if (fix)
       q.db
@@ -138,7 +156,21 @@ export function finishPanel(q: Queue, t: Task, passed: boolean) {
     resolvePanel(q, t.subject!);
     return;
   }
-  stopPanel(q, t.subject!);
+  const audit =
+    t.specialist === "challenge" ? harnessRecord(q, t.id) : undefined;
+  const reason =
+    audit && audit.result !== "corrected"
+      ? "Engineering review required. " + audit.reason
+      : undefined;
+  stopPanel(q, t.subject!, reason);
+  if (
+    reason &&
+    !q.db
+      .prepare("SELECT 1 FROM notices WHERE job=? AND detail=?")
+      .get(t.subject!, reason)
+  )
+    q.notice(t.subject!, reason);
+  return reason;
 }
 // Called inside the same transaction as the last specialist result. A veto,
 // missing evidence or interruption cannot be overridden by another reviewer.
@@ -190,12 +222,16 @@ export function resolvePanel(q: Queue, id: string) {
     q.notice(id, "Specialist changes required. No authorized repair remains.");
   }
 }
-export function stopPanel(q: Queue, id: string) {
+export function stopPanel(
+  q: Queue,
+  id: string,
+  reason = "Specialist review needs attention",
+) {
   q.db
     .prepare(
-      "UPDATE jobs SET status='held',reason='Specialist review needs attention',ended=? WHERE ((id=? AND status='review') OR (status='queued' AND (id=? OR json_extract(task,'$.subject')=?)))",
+      "UPDATE jobs SET status='held',reason=?,ended=? WHERE ((id=? AND status='review') OR (status='queued' AND (id=? OR json_extract(task,'$.subject')=?)))",
     )
-    .run(Date.now(), id, id + "-review", id);
+    .run(reason, Date.now(), id, id + "-review", id);
   q.db
     .prepare(
       "UPDATE deliveries SET stage='held',updated=? WHERE job=? AND stage='review'",
@@ -223,52 +259,92 @@ export async function challenge(q: Queue, t: Task) {
     file = challengePath(b);
   const paths = assertScope(b);
   const code = testCode(readFileSync(join(reports(t.id), "result.md"), "utf8"));
-  await inWorker(
-    b,
-    async (id) => {
-      // Untrusted code only enters the disposable guest over stdin.
-      const docker = (args: string[], input?: string) =>
-        execFileSync("docker", ["exec", "-i", "-w", "/source", id, ...args], {
-          input,
-          env: env(),
-          cwd: root,
-          windowsHide: true,
-          encoding: "utf8",
-          timeout: 150000,
-          stdio: "pipe",
-          maxBuffer: 1000000,
-        });
-      docker(["sh", "-ec", 'set -C; cat > "$1"', "challenge", file], code);
-      let log = "";
-      const python = file.endsWith(".py");
-      try {
-        if (!python && !spec(b.project).legacy)
-          log = docker([
-            "timeout",
-            "120",
-            "node",
-            "--test",
-            "--test-reporter=tap",
-            file,
-          ]);
-        else if (!python) log = docker(workspaceChallenge(b, file));
-        if (python) log = docker(pythonChallenge(spec(b.project), file));
-      } catch (e) {
-        const r = e as { stdout?: string; stderr?: string };
-        log = (r.stdout ?? "") + (r.stderr ?? "");
-        throw Error("Independent test failed. Inspect challenge.log");
-      } finally {
-        writeFileSync(join(reports(t.id), "challenge.log"), log.slice(-32000));
-      }
-      if (
-        !(python
-          ? pythonChallengePassed(spec(b.project), log)
-          : !spec(b.project).legacy
-            ? /^# pass [1-9]\d*$/m.test(log)
-            : /Tests\s+[1-9]\d* passed/.test(log))
-      )
-        throw Error("Independent test did not prove execution");
-    },
-    paths,
-  );
+  const python = file.endsWith(".py");
+  const execute = (side: "base" | "candidate", source: string): Promise<Run> =>
+    inWorker(
+      b,
+      async (id) => {
+        // Untrusted code only enters the disposable guest over stdin.
+        const docker = (args: string[], input?: string) =>
+          execFileSync("docker", ["exec", "-i", "-w", "/source", id, ...args], {
+            input,
+            env: env(),
+            cwd: root,
+            windowsHide: true,
+            encoding: "utf8",
+            timeout: 150000,
+            stdio: "pipe",
+            maxBuffer: 1000000,
+          });
+        docker(["sh", "-ec", 'set -C; cat > "$1"', "challenge", file], source);
+        let log = "";
+
+        try {
+          if (!python && !spec(b.project).legacy)
+            log = docker([
+              "timeout",
+              "120",
+              "node",
+              "--test",
+              "--test-reporter=tap",
+              file,
+            ]);
+          else if (!python) log = docker(workspaceChallenge(b, file));
+          if (python) log = docker(pythonChallenge(spec(b.project), file));
+        } catch (e) {
+          const r = e as { stdout?: string; stderr?: string; status?: number };
+          return {
+            status: r.status ?? null,
+            log: ((r.stdout ?? "") + (r.stderr ?? "")).slice(-32000),
+          };
+        }
+        return { status: 0, log: log.slice(-32000) };
+      },
+      side === "base" ? [] : paths,
+    );
+  const binding = () => {
+    const live = subject(q, t);
+    reviewContext({
+      ...live,
+      kind: "review",
+      parent: live.id,
+      id: live.id + "-review",
+    });
+    const patch = digest(snapshots(live).read());
+    const flow = q.db
+      .prepare("SELECT digest,stage FROM deliveries WHERE job=?")
+      .get(live.id);
+    if (flow && (flow.stage !== "review" || flow.digest !== patch))
+      throw Error("Challenge candidate changed");
+    return { job: t.id, subject: live.id, base: live.base, patch };
+  };
+  const supported = python && spec(b.project).verification === "unittest";
+  const pin = supported ? binding() : undefined;
+  const saved = harnessRecord(q, t.id);
+  const original = saved?.original ?? (await execute("candidate", code));
+  writeFileSync(join(reports(t.id), "challenge.log"), original.log);
+  const { log, status } = original;
+  if (status !== 0) {
+    if (pin) {
+      const result = await checkHarness(
+        q,
+        pin,
+        code,
+        original,
+        execute,
+        binding,
+      );
+      if (result === "corrected") return;
+      throw Error(harnessRecord(q, t.id)!.reason);
+    }
+    throw Error("Independent test failed. Inspect challenge.log");
+  }
+  if (
+    !(python
+      ? pythonChallengePassed(spec(b.project), log)
+      : !spec(b.project).legacy
+        ? /^# pass [1-9]\d*$/m.test(log)
+        : /Tests\s+[1-9]\d* passed/.test(log))
+  )
+    throw Error("Independent test did not prove execution");
 }
