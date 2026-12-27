@@ -1,4 +1,5 @@
 import { blocked, checkRepair } from "./main-repair.ts";
+import { recoveryRestrictions } from "./recovery-restrictions.ts";
 import {
   entry,
   integrate,
@@ -42,7 +43,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { data } from "./host.ts";
 import { author, publisherApp, publisherPin } from "./identity.ts";
-import { detail, assertBoardCurrent, trustedTip } from "./intake.ts";
+import { detail, assertBoardCurrent, trustedTip, prepare } from "./intake.ts";
 import { reports, assertCurrent, reviewContext } from "./projects.ts";
 import { dispatchDraft } from "./live-draft.ts";
 import { directedBuild } from "./pilot-scope.ts";
@@ -278,7 +279,11 @@ function priorPin(q: Queue, f: Flow) {
     .get(f.job);
   return row ? String(row.pin) : undefined;
 }
-export function current(q: Queue, t: Task) {
+export function current(
+  q: Queue,
+  t: Task,
+  io = { assertBoardCurrent, inspect, github },
+) {
   const f = flow(q, t);
   const build: Task = t.subject
     ? JSON.parse(
@@ -287,14 +292,32 @@ export function current(q: Queue, t: Task) {
         ),
       )
     : t;
-  if (build.boardDigest) assertBoardCurrent(build, f);
+  if (f && control(q, "revised-delivery:" + f.root) !== undefined) {
+    const grant = JSON.parse(control(q, "revised-delivery:" + f.root)!);
+    if (
+      grant.job === build.id &&
+      (grant.revision !== build.boardDigest ||
+        grant.objective !== digest(build.objective) ||
+        (grant.delivery === "draft-ci" && !revisedDeliveryAllowed(q, f)) ||
+        recoveryRestrictions(q.db, f.project, f.root, f.job).length)
+    )
+      throw Error("Revised implementation authority changed");
+  }
+  if (build.boardDigest) io.assertBoardCurrent(build, f);
   else assertCurrent(build);
-  if (f?.pr)
-    inspect(
+  if (f?.pr) {
+    const pull = io.inspect(
       target(q, build, f),
-      github(t.project, () => true),
+      io.github(t.project, () => true),
       priorPin(q, f),
     );
+    if (
+      (control(q, "revise-draft:" + f.root) ||
+        control(q, "revised-delivery:" + f.root)) &&
+      conflicting(pull)
+    )
+      throw Error("Merge conflict with main. Inspect the owned draft.");
+  }
 }
 // Count only substantive attempts. Infrastructure retries keep the same
 // delivery counter, and conflict resolution has its own budget.
@@ -447,6 +470,7 @@ export function onOutcome(
       if (
         spec(t.project).automaticDelivery &&
         (t.boardDigest || t.publish) &&
+        revisedDeliveryAllowed(q, f) &&
         !q.db
           .prepare("SELECT 1 FROM controls WHERE name=?")
           .get("local:" + f.root)
@@ -526,6 +550,7 @@ export function approveProposal(q: Queue, id: string, hash: string) {
   if (
     !f ||
     f.stage !== "local" ||
+    !revisedDeliveryAllowed(q, f) ||
     f.digest !== hash ||
     !t.work ||
     !localOnly(t) ||
@@ -634,7 +659,7 @@ export function repair(
     q.event(next.id, "Bounded repair of " + f.job);
   });
 }
-export function gate(t: Task, f: Flow) {
+export function gate(t: Task, f: Flow, board = assertBoardCurrent) {
   checkTask(t);
   if (
     t.kind !== "build" ||
@@ -645,7 +670,7 @@ export function gate(t: Task, f: Flow) {
     !f.digest
   )
     throw Error("Delivery identity changed");
-  if (t.boardDigest) assertBoardCurrent(t, f);
+  if (t.boardDigest) board(t, f);
   else assertCurrent(t);
 }
 export function control(q: Queue, name: string) {
@@ -655,16 +680,342 @@ export function control(q: Queue, name: string) {
 export function save(q: Queue, name: string, value: string) {
   q.db.prepare("INSERT OR REPLACE INTO controls VALUES(?,?)").run(name, value);
 }
+// An implementation receipt conveys no implicit remote permission. The
+// explicit draft grant identifies one successor, its contract and its base.
+export function bindRevisedDelivery(
+  q: Queue,
+  root: string,
+  source: string,
+  next: Task,
+  receipt: string,
+  draftCI: boolean,
+) {
+  if (draftCI && control(q, "local:" + root) !== undefined)
+    throw Error("Private assignment cannot acquire delivery authority");
+  save(
+    q,
+    "revised-delivery:" + root,
+    JSON.stringify({
+      source,
+      job: next.id,
+      receipt,
+      project: next.project,
+      issue: next.issue,
+      revision: next.boardDigest,
+      objective: digest(next.objective),
+      base: next.base,
+      delivery: draftCI ? "draft-ci" : "local",
+    }),
+  );
+  if (draftCI) save(q, "human:" + root, "required");
+  q.db.prepare("DELETE FROM controls WHERE name=?").run("approved:" + root);
+}
+
+export function revisedDeliveryAllowed(q: Queue, f: Flow) {
+  const raw = control(q, "revised-delivery:" + f.root);
+  if (raw === undefined) return true;
+  const grant = JSON.parse(raw);
+  const row = q.db.prepare("SELECT task FROM jobs WHERE id=?").get(f.job);
+  if (
+    !row ||
+    !grant ||
+    grant.delivery !== "draft-ci" ||
+    grant.job !== f.job ||
+    !/^[a-f0-9]{64}$/.test(grant.receipt) ||
+    control(q, "replacement-receipt:" + grant.receipt) !== f.job ||
+    control(q, "superseded:" + grant.source) !== f.job ||
+    control(q, "local:" + f.root) !== undefined ||
+    control(q, "human:" + f.root) === undefined ||
+    recoveryRestrictions(q.db, f.project, f.root, f.job).length
+  )
+    return false;
+  const t: Task = JSON.parse(String(row.task));
+  return (
+    t.id === f.job &&
+    t.kind === "build" &&
+    t.work === "issue" &&
+    t.project === f.project &&
+    t.project === grant.project &&
+    t.issue === grant.issue &&
+    t.base === grant.base &&
+    t.boardDigest === grant.revision &&
+    digest(t.objective) === grant.objective
+  );
+}
+
+export type RevisedDraft = {
+  source: string;
+  root: string;
+  branch: string;
+  pr: number;
+  head: string;
+  tree: string;
+  patch: string;
+  attempt: number;
+  previousBase: string;
+  plan: Task;
+  receipt: string;
+  evidence: string;
+  feedback: string;
+  priorGrant?: string | null;
+  confirmed?: {
+    source: string;
+    head: string;
+    tree: string;
+    previousBase: string;
+    receipt: string;
+    evidence: string;
+    replay: string;
+    task: string;
+  }[];
+  synced?: { job: string; head: string; tree: string };
+};
+
+// Keep specialist reports and structured findings attached to the original
+// revision, including when the clean replay has a different job ID.
+export function draftEvidence(q: Queue, id: string) {
+  const subject = control(q, "historical:" + id) ?? id;
+  const rows = q.db
+    .prepare(
+      "SELECT job,role,decision,report FROM panel_results WHERE subject=? ORDER BY role,job",
+    )
+    .all(subject);
+  const findings = [
+    ...new Set([
+      id + "-review",
+      subject + "-review",
+      ...rows.map((r) => String(r.job)),
+    ]),
+  ]
+    .map((job) => [job, control(q, "findings:" + job)] as const)
+    .filter(([, value]) => value !== undefined);
+  return {
+    hash: digest(JSON.stringify([subject, rows, findings])),
+    reports: rows
+      .filter((r) => r.decision === "repair")
+      .map((r) => String(r.role) + " review: " + String(r.report)),
+    findings,
+  };
+}
+
+// Each renewed request starts at the current recorded revision. Keep the
+// original grant on its actual owner and validate every confirmed handoff.
+function confirmedSources(q: Queue, r: RevisedDraft, f: Flow) {
+  const history = r.confirmed ?? [];
+  if (!Array.isArray(history) || history.length > 12) return false;
+  const seen = new Set([r.source]);
+  for (const [index, prior] of history.entries()) {
+    const next = history[index + 1] ?? r;
+    const row = q.db
+      .prepare(
+        `SELECT j.task FROM integrations i JOIN jobs j ON j.id=i.job
+       WHERE i.job=? AND i.previous=? AND i.mode='replay' AND i.digest=? AND j.project=?`,
+      )
+      .get(next.source, prior.source, r.patch, f.project);
+    if (
+      seen.has(prior.source) ||
+      prior.replay !== next.source ||
+      prior.previousBase === next.previousBase ||
+      !row ||
+      digest(String(row.task)) !== prior.task ||
+      control(q, "revised-request:" + prior.receipt) !== prior.source ||
+      control(q, "retired-revision:" + prior.receipt) === undefined ||
+      control(q, "replacement-receipt:" + prior.receipt) !== undefined ||
+      draftEvidence(q, prior.source).hash !== prior.evidence ||
+      recoveryRestrictions(q.db, f.project, f.root, prior.source).length ||
+      [
+        "requested-repair",
+        "repair-sync",
+        "grant",
+        "extra-repair",
+        "rereview",
+        "local",
+        "partial",
+        "ci-stop",
+        "ambiguous-notice",
+        "replace-wait",
+      ].some((key) => control(q, key + ":" + prior.source) !== undefined) ||
+      !q.db
+        .prepare(
+          "SELECT 1 FROM revisions WHERE root=? AND job=? AND head=? AND tree=? AND pr=? AND base=?",
+        )
+        .get(
+          r.root,
+          prior.source,
+          prior.head,
+          prior.tree,
+          r.pr,
+          prior.previousBase,
+        )
+    )
+      return false;
+    seen.add(prior.source);
+  }
+  return !history.length || r.priorGrant !== undefined;
+}
+
+export function revisedDraft(q: Queue, t: Task, f: Flow) {
+  const raw = control(q, "revise-draft:" + f.root);
+  if (raw === undefined) return;
+  const r: RevisedDraft = JSON.parse(raw);
+  const replay = f.job !== r.source;
+  const expected = r.synced ?? { job: r.source, head: r.head, tree: r.tree };
+  const prior = control(q, "revised-delivery:" + f.root);
+  const syncing = ["review", "draft", "sync"].includes(f.stage);
+  const carried = syncing
+    ? JSON.parse(control(q, "repair-sync:" + f.job) ?? "null")
+    : undefined;
+  if (
+    !r.plan ||
+    !/^[a-f0-9]{64}$/.test(r.receipt) ||
+    (r.priorGrant !== undefined &&
+      r.priorGrant !== (prior === undefined ? null : digest(prior))) ||
+    !confirmedSources(q, r, f) ||
+    !revisedDeliveryAllowed(q, {
+      ...f,
+      job: r.confirmed?.[0]?.source ?? r.source,
+    }) ||
+    control(q, "retired-revision:" + r.receipt) !== undefined ||
+    [r.root, r.source, f.job].some((job) =>
+      ["grant", "extra-repair"].some(
+        (key) => control(q, key + ":" + job) !== undefined,
+      ),
+    ) ||
+    control(q, "requested-repair:" + r.source) !== r.head ||
+    !q.db
+      .prepare(
+        "SELECT 1 FROM revisions WHERE root=? AND job=? AND head=? AND tree=? AND pr=? AND base=?",
+      )
+      .get(r.root, r.source, r.head, r.tree, r.pr, r.previousBase) ||
+    (syncing &&
+      (!replay ||
+        r.synced ||
+        !carried ||
+        carried.extra ||
+        carried.root !== r.root ||
+        carried.pr !== r.pr ||
+        carried.head !== r.head ||
+        carried.tree !== r.tree ||
+        carried.digest !== r.patch ||
+        carried.attempt !== r.attempt ||
+        carried.feedback !== r.feedback)) ||
+    r.root !== f.root ||
+    r.branch !== f.branch ||
+    r.pr !== f.pr ||
+    r.attempt !== f.attempt ||
+    r.attempt >= 2 ||
+    r.patch !== f.digest ||
+    f.head !== expected.head ||
+    f.tree !== expected.tree ||
+    (r.synced &&
+      (!replay ||
+        f.job !== expected.job ||
+        r.previousBase === t.base ||
+        r.head === f.head ||
+        f.feedback !== r.feedback ||
+        control(q, "repair-sync:" + f.job) !== undefined ||
+        control(q, "requested-repair:" + f.job) !== f.head ||
+        !q.db
+          .prepare(
+            "SELECT 1 FROM revisions WHERE root=? AND job=? AND head=? AND tree=? AND pr=? AND base=?",
+          )
+          .get(r.root, f.job, expected.head, expected.tree, r.pr, t.base))) ||
+    t.id !== f.job ||
+    t.project !== f.project ||
+    r.plan.project !== t.project ||
+    r.plan.issue !== t.issue ||
+    r.plan.id !== f.root ||
+    r.plan.kind !== "build" ||
+    r.plan.work !== "issue" ||
+    r.plan.paths.length ||
+    !r.plan.boardDigest ||
+    !r.feedback ||
+    control(q, "draft:" + f.root) !== "yes" ||
+    control(q, "human:" + f.root) === undefined ||
+    control(q, "local:" + f.root) !== undefined ||
+    control(q, "revised-request:" + r.receipt) !== r.source ||
+    control(q, "replacement-receipt:" + r.receipt) !== undefined ||
+    draftEvidence(q, r.source).hash !== r.evidence ||
+    recoveryRestrictions(q.db, f.project, f.root, f.job).length ||
+    recoveryRestrictions(q.db, f.project, f.root, r.source).length ||
+    q.paused(f.project) ||
+    q.maintenanceHold(t) ||
+    (replay &&
+      (!q.db
+        .prepare(
+          "SELECT 1 FROM integrations WHERE job=? AND previous=? AND mode='replay' AND digest=?",
+        )
+        .get(f.job, r.source, r.patch) ||
+        t.base !== r.plan.base ||
+        t.boardDigest !== r.plan.boardDigest ||
+        t.objective !== r.plan.objective)) ||
+    (!replay && t.base !== r.previousBase) ||
+    (f.stage === "repair" &&
+      (t.base !== r.plan.base ||
+        (replay && !r.synced) ||
+        control(q, "requested-repair:" + f.job) !== f.head))
+  )
+    throw Error(
+      "Revised draft authority changed. Inspect the original receipt and revision.",
+    );
+  checkTask(r.plan);
+  return r;
+}
+
+// The original grant stays bound to its job. A separate, unconsumed
+// reservation permits only the verified replay and its requested repair.
+function draftStepAllowed(q: Queue, f: Flow) {
+  if (
+    !["review", "draft", "sync", "repair"].includes(f.stage) ||
+    control(q, "revise-draft:" + f.root) === undefined
+  )
+    return revisedDeliveryAllowed(q, f);
+  try {
+    const row = q.db.prepare("SELECT task FROM jobs WHERE id=?").get(f.job);
+    if (!row) return false;
+    const task: Task = JSON.parse(String(row.task));
+    checkTask(task);
+    return !!revisedDraft(q, task, f);
+  } catch {
+    return false;
+  }
+}
+
 function answer(id: string) {
   const path = join(reports(id), "answer.json");
   return existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : {};
 }
 export function eligible(q: Queue, t: Task, f: Flow) {
+  return deliveryPolicy(q, t, f) && draftStepAllowed(q, f);
+}
+
+// Only inspection and carrying an existing repair reservation may use a
+// confirmed replay as their source. It acquires no delivery grant.
+export function eligibleDraftSource(q: Queue, t: Task, f: Flow) {
+  if (
+    !["held", "refresh"].includes(f.stage) ||
+    control(q, "revise-draft:" + f.root) === undefined
+  )
+    return eligible(q, t, f);
+  const row = q.db.prepare("SELECT task FROM jobs WHERE id=?").get(f.job);
+  if (!row) return false;
+  const owner: Task = JSON.parse(String(row.task));
+  checkTask(owner);
+  const request = revisedDraft(q, owner, f);
+  return (
+    !!request &&
+    (request.synced?.job ?? request.source) === f.job &&
+    (f.stage === "held" || !request.synced) &&
+    deliveryPolicy(q, t, f)
+  );
+}
+
+function deliveryPolicy(q: Queue, t: Task, f: Flow) {
   return (
     spec(t.project).automaticDelivery &&
     (t.boardDigest || t.publish) &&
     !localOnly(t) &&
-    !control(q, "local:" + f.root) &&
+    control(q, "local:" + f.root) === undefined &&
     risk(t) !== "R4" &&
     !maintenanceBlock(t, f.root) &&
     discoveryAllowed(t.project, t.work)
@@ -835,7 +1186,7 @@ export function carryRepair(
       : undefined;
   if (!request) return;
   if (
-    !eligible(q, next, before) ||
+    !eligibleDraftSource(q, next, before) ||
     !before.pr ||
     !before.head ||
     !before.tree ||
@@ -870,6 +1221,9 @@ export function finishSync(
 ) {
   q.tx(() => {
     const request = control(q, "repair-sync:" + t.id);
+    const revised = revisedDraft(q, t, f);
+    if (revised && (!request || revised.synced || revised.plan.base !== t.base))
+      throw Error("Unexpected revised draft synchronization");
     const changed = q.db
       .prepare(
         `UPDATE deliveries SET tree=?,head=? WHERE job=? AND stage='sync'
@@ -911,6 +1265,19 @@ export function finishSync(
       WHERE (id=? AND status='review') OR (status='queued' AND (json_extract(task,'$.parent')=? OR json_extract(task,'$.subject')=?))`,
       )
       .run(Date.now(), t.id, t.id, t.id);
+    if (revised) {
+      if (
+        r.extra ||
+        r.feedback !== revised.feedback ||
+        r.digest !== revised.patch
+      )
+        throw Error("Revised repair evidence changed during sync");
+      save(
+        q,
+        "revise-draft:" + f.root,
+        JSON.stringify({ ...revised, synced: { job: t.id, head: sha, tree } }),
+      );
+    }
     if (r.extra) save(q, "grant:" + t.id, sha + ":" + f.digest);
     save(q, "requested-repair:" + t.id, sha);
     q.db
@@ -920,7 +1287,134 @@ export function finishSync(
   });
 }
 
-function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
+const deliveryIO = {
+  poll,
+  trustedTip,
+  assertBoardCurrent,
+  sealedPatch,
+  prepare,
+  inspect,
+  github,
+  confirmSync,
+  tree: (t: Task, patch: string) => candidate(t, patch).tree,
+  authenticate(project: Task["project"], api: Endpoint) {
+    const app = publisherApp();
+    if (!app || api<{ id: number }>("user").id !== operator)
+      throw Error("GitHub identity mismatch");
+    publisherPin(project, app);
+  },
+  change(t: Task, patch: string, dest: Target) {
+    publication(dest.copy);
+    const change = validatePatch(t, patch);
+    guards(t.project);
+    return change;
+  },
+  sync(dest: Target, api: Endpoint, previous: string | undefined) {
+    syncBranch(dest, api, previous);
+  },
+};
+
+function processFlow(
+  q: Queue,
+  t: Task,
+  f: Flow,
+  active: () => boolean,
+  io: typeof deliveryIO,
+) {
+  const {
+    trustedTip,
+    assertBoardCurrent,
+    sealedPatch,
+    prepare,
+    inspect,
+    github,
+    confirmSync,
+  } = io;
+  const revised = revisedDraft(q, t, f);
+  if (revised) {
+    if (
+      !["draft", "sync", "repair"].includes(f.stage) ||
+      trustedTip(t.project) !== revised.plan.base
+    )
+      throw Error("Revised draft base or action changed. Preview again.");
+    if (f.stage === "repair") {
+      const fresh = { ...revised.plan, id: t.id };
+      gate(fresh, f, assertBoardCurrent);
+      const patch = sealedPatch(t, revised.patch);
+      checkRepair(q, f.project, f.root, t.paths, patch);
+      if (
+        io.tree(t, patch) !== f.tree ||
+        f.feedback !== revised.feedback ||
+        control(q, "requested-repair:" + f.job) !== f.head ||
+        !eligible(q, fresh, f)
+      )
+        throw Error("Revised draft evidence changed before repair");
+      const pull = inspect(target(q, fresh, f), github(t.project, active));
+      if (!pull.draft || conflicting(pull))
+        throw Error("Owned draft changed or conflicts with main");
+      const ready = prepare(q, fresh, true);
+      if (ready !== "eligible") throw Error(ready);
+      assertBoardCurrent(fresh, f);
+      repair(q, fresh, f, revised.feedback, patch, (next) => {
+        const live = flow(q, t);
+        if (
+          !active() ||
+          !live ||
+          live.stage !== "repair" ||
+          live.updated !== f.updated ||
+          JSON.stringify(revisedDraft(q, t, live)) !==
+            JSON.stringify(revised) ||
+          q.db
+            .prepare(
+              "SELECT 1 FROM jobs WHERE project=? AND id!=? AND status IN ('queued','waiting','running','verifying','review') AND coalesce(json_extract(task,'$.issue'),json_extract(task,'$.brief.issue'))=?",
+            )
+            .get(t.project, t.id, t.issue!)
+        )
+          throw Error("Revised repair reservation changed");
+        bindRevisedDelivery(
+          q,
+          f.root,
+          revised.source,
+          next,
+          revised.receipt,
+          true,
+        );
+        q.db
+          .prepare("INSERT INTO controls VALUES(?,?)")
+          .run("replacement-receipt:" + revised.receipt, next.id);
+        q.db
+          .prepare("INSERT INTO controls VALUES(?,?)")
+          .run("superseded:" + revised.source, next.id);
+        for (const job of new Set([
+          ...(revised.confirmed ?? []).map((entry) => entry.source),
+          t.id,
+        ])) {
+          if (job !== revised.source)
+            q.db
+              .prepare("INSERT INTO controls VALUES(?,?)")
+              .run("superseded:" + job, next.id);
+        }
+        for (const [job, head] of new Map([
+          [revised.source, revised.head],
+          [t.id, f.head!],
+        ])) {
+          if (
+            q.db
+              .prepare("DELETE FROM controls WHERE name=? AND value=?")
+              .run("requested-repair:" + job, head).changes !== 1
+          )
+            throw Error("Revised repair request changed");
+        }
+        q.db
+          .prepare("DELETE FROM controls WHERE name=?")
+          .run("revise-draft:" + f.root);
+        q.event(revised.source, "Revised draft repair reserved as " + next.id);
+      });
+      return;
+    }
+  }
+  if (!draftStepAllowed(q, f) && f.stage !== "repair")
+    throw Error("No delivery permission for this revised candidate");
   if (f.stage === "redraft-review" || f.stage === "redraft-repair") {
     const dest = target(q, t, f),
       api = github(t.project, active);
@@ -979,7 +1473,7 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
     });
     return;
   }
-  gate(t, f);
+  gate(t, f, assertBoardCurrent);
   const patch = sealedPatch(t, f.digest!);
   checkRepair(q, f.project, f.root, t.paths, patch);
   if (f.stage === "repair") {
@@ -1029,10 +1523,7 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
     throw Error("Local-only job");
   const api = github(t.project, active);
   const dest = target(q, t, f);
-  const app = publisherApp();
-  if (!app || api<{ id: number }>("user").id !== operator)
-    throw Error("GitHub identity mismatch");
-  publisherPin(t.project, app);
+  io.authenticate(t.project, api);
   const project = t.project;
   if (t.work === "initiative") {
     if (t.idea?.goal !== spec(t.project).productGoal)
@@ -1051,10 +1542,10 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
     } else if (f.pr) throw Error("No issue for existing initiative PR");
   }
   if (f.stage === "sync") {
-    const change = candidate(t, patch);
-    const sha = confirmSync(dest, change.tree, api);
+    const tree = io.tree(t, patch);
+    const sha = confirmSync(dest, tree, api);
     if (sha) {
-      finishSync(q, t, f, sha, change.tree);
+      finishSync(q, t, f, sha, tree);
     } else if (Date.now() - f.updated > 600000)
       stage(q, f, "held", "Branch update timed out");
     return;
@@ -1065,9 +1556,7 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
       dest.copy = publication(JSON.parse(fresh ?? "null"));
       save(q, "publication:" + f.root, JSON.stringify(dest.copy));
     }
-    publication(dest.copy);
-    const change = validatePatch(t, patch);
-    guards(project);
+    const change = io.change(t, patch, dest);
     if (trustedTip(project) !== t.base) throw Error("Main advanced");
     if (f.stage === "publish" && f.pr && dest.draft) {
       if (
@@ -1113,8 +1602,13 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
       q.db.prepare("SELECT 1 FROM integrations WHERE job=?").get(t.id)
     ) {
       if (!active()) return;
+      if (revised) {
+        const pull = inspect(dest, api, priorPin(q, f));
+        if (!pull.draft || conflicting(pull) || !revisedDraft(q, t, f))
+          throw Error("Revised draft changed before synchronization");
+      }
       beginPublication(q, f, api);
-      syncBranch(dest, api, priorPin(q, f));
+      io.sync(dest, api, priorPin(q, f));
       stage(q, { ...f, stage: "publishing" }, "sync");
       return;
     }
@@ -1791,6 +2285,7 @@ export function advance(
   active: () => boolean,
   startBefore = Infinity,
   freshOnly = false,
+  io = deliveryIO,
 ) {
   if (!active() || Date.now() >= startBefore) return;
   q.holdMaintenance(Date.now());
@@ -1810,6 +2305,20 @@ export function advance(
       f.stage === "image-wait"
     )
       continue;
+    // A failed revised request stays held for inspection. In particular, a
+    // stale approval or discussion command cannot turn it into a publication.
+    if (f.stage === "held" && control(q, "revise-draft:" + f.root)) continue;
+    if (
+      f.pr &&
+      (control(q, "revised-delivery:" + f.root) !== undefined ||
+        control(q, "revise-draft:" + f.root) !== undefined) &&
+      !draftStepAllowed(q, f) &&
+      !["publishing", "merging", "replaying"].includes(f.stage)
+    ) {
+      if (!["held", "review", "repairing"].includes(f.stage))
+        stage(q, f, "held", "Revised delivery requires a matching receipt");
+      continue;
+    }
     // A draft-only grant never enters managed discussion, readiness or integration.
     if (f.project === "conductor" && f.root.startsWith("draft-dashboard-")) {
       dispatchDraft(q, JSON.parse(String(row.task)), active);
@@ -1835,7 +2344,7 @@ export function advance(
         continue;
       save(q, key, String(Date.now()));
       try {
-        poll(
+        io.poll(
           q,
           JSON.parse(String(row.task)),
           f,
@@ -1996,6 +2505,7 @@ export function advance(
         JSON.parse(String(row.task)),
         f,
         () => active() && !q.paused(f.project),
+        io,
       );
     } catch (e) {
       const live = q.db

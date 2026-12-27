@@ -61,8 +61,21 @@ function fixture(ctx: test.TestContext, mode = "normal") {
     current: () => {},
     partial: () => ({ state: "empty" as const }),
   };
-  const { receipt } = previewReplacement(q, source, board);
-  const id = replaceBoard(q, source, receipt, () => true, board);
+  // Changed requirements default to private implementation. Exercise draft
+  // recovery only with an explicitly authorized, base-bound draft receipt.
+  const draftCI = !["local", "private", "legacy-private"].includes(mode);
+  const plan = previewReplacement(q, source, board, false, draftCI);
+  assert.equal(plan.delivery, draftCI ? "draft-ci" : "local");
+  const id = replaceBoard(
+    q,
+    source,
+    plan.receipt,
+    () => true,
+    board,
+    false,
+    undefined,
+    draftCI,
+  );
   q.db
     .prepare("UPDATE jobs SET status='running',lane='premium-1' WHERE id=?")
     .run(id);
@@ -94,7 +107,7 @@ new file mode 100644
   };
   q.release(t, "premium-1");
   const snapshot = { ...saved, base: t.base, created: true };
-  if (mode === "legacy")
+  if (mode === "legacy" || mode === "legacy-private")
     save(
       q,
       "export:" + id,
@@ -329,9 +342,15 @@ test("a sealed 20-file replacement rejoins draft and specialist gates exactly on
 });
 
 test("local and protected replacements still require review and gain no publication approval", async (ctx) => {
-  for (const mode of ["local", "protected"]) {
-    const { s, t, run } = fixture(ctx, mode);
-    assert.equal(await run(), false);
+  for (const mode of ["local", "private", "legacy-private", "protected"]) {
+    const { s, t, saved, run } = fixture(ctx, mode);
+    if (mode === "legacy-private")
+      await assert.rejects(run(), /--inspected-commit/);
+    assert.equal(
+      await run(mode === "legacy-private" ? saved.commit : undefined),
+      false,
+    );
+    if (mode !== "protected") assert.ok(control(s.q, "local:" + root));
     assert.equal(flow(s.q, t)?.stage, "review");
     const jobs = s.q.preview(Date.now());
     for (const role of panel(t))

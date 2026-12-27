@@ -234,6 +234,22 @@ export function assertBoardCurrent(
   if (!issue) throw Error("Missing board issue");
   if (task.finding)
     return verifyFinding(task, observeFinding(project, issue), own);
+  const plan = currentBoardPlan(project, issue, own);
+  if (task.base !== plan.base)
+    throw Error("Base changed. Reassess against latest main.");
+  assertPlan(
+    own
+      ? { ...task, id: own.root, ...(task.parent ? { parent: own.root } : {}) }
+      : task,
+    plan,
+  );
+}
+
+export function currentBoardPlan(
+  project: Project,
+  issue: number,
+  own?: { root: string; pr: number | null; branch: string },
+) {
   const row = boardQueue(project, spec(project).board).find(
     (r) => r.Issue === issue,
   );
@@ -248,20 +264,16 @@ export function assertBoardCurrent(
       links.totalCount = 0;
   }
   const tip = trustedTip(project);
-  if (task.base !== tip)
-    throw Error("Base changed. Reassess against latest main.");
-  assertPlan(
-    own
-      ? { ...task, id: own.root, ...(task.parent ? { parent: own.root } : {}) }
-      : task,
-    planIssue(
-      project,
-      tip,
-      row,
-      i,
-      pulls.filter((p) => !own?.pr || p.number !== own.pr),
-    ),
+  const plan = planIssue(
+    project,
+    tip,
+    row,
+    i,
+    pulls.filter((p) => !own?.pr || p.number !== own.pr),
   );
+  if (typeof plan === "string")
+    throw Error("Board approval, main or requirements changed. " + plan);
+  return plan;
 }
 
 export function trackedIssue(q: Queue, project: Project, n: number) {

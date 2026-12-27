@@ -1165,9 +1165,11 @@ engineering assessment. These checks supplement independent verification.
 ### Held issue recovery
 
 Use `node src/main.ts recover-board JOB` to preview a held worker's
-assignment against the current approved board. Inspect the old and new
-requirement digests, edits, blockers and repair count. A completed export
-requires verification, and an owned draft uses its PR repair command.
+assignment against the current approved board. Compare the old and new
+issue titles, bodies, labels and instructions under `scope`. Historical
+plain-text objectives appear in full. Inspect the base change separately,
+along with saved edits, blockers, delivery permission and repair count.
+Keep this untrusted preview private. A completed export requires verification.
 A changed issue alone cannot start a successor.
 
 After authorizing implementation of that scope, run
@@ -1184,6 +1186,43 @@ patch. A new trusted tip must still pass board, file, competition and image
 checks. A partial draft goes only to the isolated writer. It must export the
 entire change and pass normal verification and reviews. The historical
 attempt, budget, restrictions and evidence remain linked.
+
+Changed requirements default to private implementation, verification and
+review. To authorize eligible draft publication and CI as well, preview
+`node src/main.ts recover-board JOB --draft-ci` and repeat with
+`--authorize RECEIPT`. Put `--rebuild` before `--draft-ci` when needed.
+This separate receipt pins the revised requirements, successor and base.
+It cannot override a private assignment or authorize readiness or merge.
+A deferred request cannot grant draft publication. Earlier receipt formats
+require a fresh preview.
+
+For a held, owned board draft with changed requirements, run
+`node src/main.ts recover-board JOB --revise-draft`. Check the existing PR,
+head, tree, sealed patch, old and new scope, remaining ordinary repair
+budget and independent findings. Only when authorized to update that draft
+and run CI, use `node src/main.ts recover-board JOB --revise-draft --draft-ci RECEIPT`.
+The request reserves the existing delivery. It starts no parallel writer.
+On a stale base, Conductor first verifies the unchanged patch against the
+pinned main and confirms synchronization on the same PR. The subsequent
+repair uses fresh issue scope and retains prior findings. Synchronization
+spends no repair attempt. The writer spends one ordinary correction and
+requires fresh verification and independent review. Human readiness and
+merge gates remain. A conflict, changed evidence, new tip or uncertain
+write requires inspection. Leave the branch and original evidence intact.
+
+If main moves before reconciliation or repair starts and the original
+recorded draft is still held unchanged, repeat the `--revise-draft` preview
+on that job. Inspect the new tip and scope before authorizing its fresh
+receipt. The new reservation replaces the failed request atomically.
+The previous receipt cannot restart work. If main moves again after a
+confirmed synchronization, preview the current held replay job with
+`--revise-draft` and inspect the new base before authorizing a fresh receipt.
+Conductor checks the recorded revisions, replay ancestry, original findings
+and predecessor permission again. The original grant stays on its owner.
+Only the subsequent repair consumes an ordinary correction. Repeating a
+pending receipt identifies the current job. A held or retired request
+reports a failure. An unconfirmed write or a replay without a matching
+recorded revision still requires investigation.
 
 ### Recovery across releases
 
