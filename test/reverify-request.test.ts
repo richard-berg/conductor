@@ -191,12 +191,38 @@ test("a supervisor with a verifier advertises the receipt protocol", async (t) =
   assert.equal((await (await api.get("/state")).json()).reverifyProtocol, 1);
 });
 
+// A Windows runner can spend most of the fixture lifetime creating the
+// database, starting servers and reopening after restart. Bound the actual
+// waits while the scripted verifier or validator is deliberately stalled.
+async function whileStalled<T>(label: string, work: () => Promise<T>) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const deadlock = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () =>
+          reject(
+            Error(
+              label +
+                " did not finish within 10 seconds while work was stalled",
+            ),
+          ),
+        10000,
+      );
+    });
+    return await Promise.race([work(), deadlock]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+const fixtureWatchdog = { timeout: 60000 };
+
 test(
   "#637 records once across surfaces before a slow check and retains the outcome on restart",
-  { timeout: 10000 },
+  fixtureWatchdog,
   async (t) => {
     const { s, host, open } = fixture(t);
     const slow = Promise.withResolvers<void>();
+    t.after(() => slow.resolve());
     const started = Promise.withResolvers<void>();
     host.verify = async (task, bytes) => {
       assert.equal(s.q.db.isTransaction, false);
@@ -215,20 +241,33 @@ test(
         .revision,
     );
     const key = randomUUID();
-    const submitted = performance.now();
-    const a = await api.post(selection, key);
-    assert.equal(a.status, 202);
-    const receipt = await a.json();
-    t.diagnostic(
-      "Loopback submit through decoded receipt " +
-        (performance.now() - submitted).toFixed(1) +
-        " ms",
+    const receipt = await whileStalled("Dashboard receipt", async () => {
+      const submitted = performance.now();
+      const a = await api.post(selection, key);
+      assert.equal(a.status, 202);
+      const receipt = await a.json();
+      t.diagnostic(
+        "Loopback submit through decoded receipt " +
+          (performance.now() - submitted).toFixed(1) +
+          " ms",
+      );
+      assert.equal(receipt.state, "recorded");
+      return receipt;
+    });
+    await whileStalled("Verifier start", () => started.promise);
+    await whileStalled(
+      "Duplicate CLI request and running receipt",
+      async () => {
+        const b = await api.post(selection, randomUUID(), {
+          "x-source": "cli",
+        });
+        assert.equal((await b.json()).id, receipt.id);
+        assert.equal(
+          (await (await api.get(receipt.url)).json()).state,
+          "running",
+        );
+      },
     );
-    assert.equal(receipt.state, "recorded");
-    await started.promise;
-    const b = await api.post(selection, randomUUID(), { "x-source": "cli" });
-    assert.equal((await b.json()).id, receipt.id);
-    assert.equal((await (await api.get(receipt.url)).json()).state, "running");
     slow.resolve();
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(flow(s.q, build)?.stage, "draft");
@@ -302,11 +341,12 @@ for (const [interruption, change] of [
 ] as const) {
   test(
     `${interruption} during preflight requires fresh confirmation after restart`,
-    { timeout: 10000 },
+    fixtureWatchdog,
     async (t) => {
       const { s, host, open } = fixture(t);
       const started = Promise.withResolvers<void>();
       const finish = Promise.withResolvers<void>();
+      t.after(() => finish.resolve());
       host.validate = async () => {
         started.resolve();
         await finish.promise;
@@ -314,9 +354,11 @@ for (const [interruption, change] of [
       let api = await open();
       const offer = await (await api.get()).json();
       const key = randomUUID();
-      const first = await (await api.post(offer.selection, key)).json();
+      const first = await whileStalled("Preflight receipt", async () =>
+        (await api.post(offer.selection, key)).json(),
+      );
       assert.equal(first.state, "recorded");
-      await started.promise;
+      await whileStalled("Preflight start", () => started.promise);
       const original = host.context;
       host.context = () => ({ ...original(), ...change });
       finish.resolve();
@@ -870,12 +912,13 @@ test("restart resolves a recorded intent once and reconciles uncertain starts wi
 for (const outcome of ["clean", "uncertain"]) {
   test(
     `handoff during preflight reconciles before a late ${outcome} validation result`,
-    { timeout: 10000 },
+    fixtureWatchdog,
     async (t) => {
       const { s, host } = fixture(t);
       const selector = "honest-onions/issues/637";
       const started = Promise.withResolvers<void>();
       const finish = Promise.withResolvers<void>();
+      t.after(() => finish.resolve());
       let validations = 0;
       host.validate = async () => {
         ++validations;
@@ -888,7 +931,7 @@ for (const outcome of ["clean", "uncertain"]) {
       const offer = await original.preview(selector);
       const key = randomUUID();
       original.submit(selector, offer.selection, key, "dashboard");
-      await started.promise;
+      await whileStalled("Handoff preflight start", () => started.promise);
       const draining = original.drain();
       // A separate connection must see the committed fence even when the
       // stalled validator has produced no guest or other external effect.
@@ -922,7 +965,7 @@ for (const outcome of ["clean", "uncertain"]) {
           replacement.preview(selector),
           /Reconcile interrupted verification/,
         );
-        await replacement.drain();
+        await whileStalled("Replacement drain", () => replacement.drain());
         assert.equal(validations, 1);
         assert.deepEqual(s.effects, []);
         assert.equal(flow(nextQueue, build), undefined);
