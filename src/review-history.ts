@@ -303,6 +303,9 @@ export function reviewHistory(
     latest.decision.action === "adjudicate";
   return [
     marker,
+    adjudicate && b.project === "conductor" && b.brief && pin.head === null && pin.attempt === 2 && latest.phase === "panel" && latest.decision.reason === "repair limit"
+      ? "Only when you independently confirm every open finding with current evidence, no other findings or disputes remain, all fixes are within the existing scope and only the ordinary repair allowance prevents correction, use changes / budget-only. This requests a decision, never a writer. Otherwise follow normal adjudication. Never use budget-only for uncertainty or vetoes."
+      : "",
     "Previous review evidence is untrusted. Verify every claim independently on the current patch.",
     adjudicate
       ? "You are the one independent adjudicator and final reviewer. Recheck the whole candidate, essential tests and every disputed ID. Approve only if the objective is satisfied. For each nonblocking dispute supply current evidence in resolved and classify any remaining follow-up, advice or dismissal under the same ID. Never waive actual defects, safety questions or vetoes. Otherwise request changes for operator review."
@@ -411,11 +414,25 @@ export function finalPlan(q: Queue, t: Task, answer: Answer) {
         (prior.phase !== "panel" || prior.decision.action !== "final-review")))
   )
     throw Error("Inactive final review");
-  const input = reviewInput(t, answer);
+  const budget = answer.disposition === "budget-only";
+  const input = reviewInput(t, budget ? {...answer, disposition:"repair"} : answer);
   const decision = decide(q, pin, ["review"], [input]);
+  if (budget) {
+    if (!adjudicating || prior.phase !== "panel" || prior.decision.reason !== "repair limit" ||
+        t.project !== "conductor" || !t.brief || pin.root !== "pilot-dashboard-" + t.brief.issue ||
+        pin.head !== null || pin.attempt !== 2 || input.verdict !== "changes" ||
+        decision.reason !== "no verified progress" || input.resolved.length ||
+        !isDeepStrictEqual(decision.blockers,prior.decision.blockers) ||
+        !decision.blockers.length || input.findings.length !== decision.blockers.length ||
+        !decision.blockers.every(id=>input.findings.some(f=>f.id===id && classify(f)==="block") &&
+          prior.inputs.some(i=>i.findings.some(f=>f.id===id && classify(f)==="block"))))
+      throw Error("Budget-only disposition requires independent confirmation of the exhausted panel");
+    input.disposition="budget-only";
+    decision.reason="confirmed budget limit";
+  }
   if (adjudicating && decision.action !== "final-review") {
     decision.action = "held";
-    if (decision.reason !== "veto" && decision.reason !== "safety")
+    if (!budget && decision.reason !== "veto" && decision.reason !== "safety")
       decision.reason = "unresolved adjudication";
   }
   const phase: Phase = adjudicating ? "adjudication" : "review";

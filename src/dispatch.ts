@@ -1,3 +1,4 @@
+import { taskBlocked } from "./assignment-gates.ts";
 import { capacityWait } from "./outcomes.ts";
 import type { Lane, Meter, Task } from "./policy.ts";
 import { available } from "./router.ts";
@@ -42,7 +43,7 @@ export async function dispatch(db: Queue, options: Options) {
         .prepare("SELECT task FROM jobs WHERE status='queued'")
         .all()
         .map((row) => JSON.parse(String(row.task)) as Task)
-        .filter((t) => !db.paused(t.project))
+        .filter((t) => !db.paused(t.project) && !taskBlocked(db, t))
         .filter(
           (t) =>
             clock() < deadline || (t.kind === "review" && followups.has(t.id)),
@@ -95,9 +96,13 @@ export async function dispatch(db: Queue, options: Options) {
         if (!readings.length && open())
           db.tx(() => {
             for (const t of queued)
-              if ((t.kind !== "build" || readyBuilds.has(t.id)) &&
-                db.db.prepare("SELECT 1 FROM jobs WHERE id=? AND status='queued'").get(t.id))
-                capacityWait(db.db,t.id,true);
+              if (
+                (t.kind !== "build" || readyBuilds.has(t.id)) &&
+                db.db
+                  .prepare("SELECT 1 FROM jobs WHERE id=? AND status='queued'")
+                  .get(t.id)
+              )
+                capacityWait(db.db, t.id, true);
           });
         idle = !profiles.length
           ? "no available native profile"
