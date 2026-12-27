@@ -59,6 +59,7 @@ type Group = {
   history: Evidence[];
   unread: number;
   receipt?: string;
+  reverifyReceipt?: { id: string; state: string };
   reconciling?: string;
 };
 const date = (ms: unknown) =>
@@ -404,6 +405,7 @@ function sources(q: Queue) {
       continue;
     const g = groups.get(resolve(receipt.root));
     if (!g) continue;
+    g.reverifyReceipt ??= { id: receipt.id, state: receipt.state };
     g.receipt ??= `Last Reverify receipt · ${receipt.state} · ${receipt.id}`;
     if (receipt.state === "reconciling") g.reconciling ??= receipt.next;
     g.history.push({
@@ -732,6 +734,18 @@ function assignment(
     assignment: {
       revision: v.revision,
       issue: target.issue,
+      // Eligibility and byte inspection belong to the supervisor preview.
+      inspectVerification:
+        !target.pr &&
+        v.stage === "held" &&
+        v.failedVerification &&
+        !!candidate.exported &&
+        t.work === "issue" &&
+        !!t.issue &&
+        t.issue === target.issue &&
+        t.project !== "conductor" &&
+        target.root === t.id &&
+        t.id === "board-" + t.project + "-" + t.issue,
       inspectOnly:
         v.retired || !!g.reconciling || v.restrictions.includes("diagnostic"),
       limits: v.operations

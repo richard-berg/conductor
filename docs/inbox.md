@@ -57,6 +57,13 @@ select an offered effect and check the outcome. A recorded request can still
 be waiting for a worker or another gate. Answering a product question leaves
 independent failures, external denials and unexplained worker holds in force.
 
+For an original board build held after a first verification failure, use
+**Inspect saved commit for Reverify** on its Inbox card. This opens the
+supervisor preview for the displayed decision. A changed assignment requires
+a fresh preview. Check the exact commit, failure and continuation before
+requesting verification. **View Reverify receipt** follows the request across
+restarts. A report or file list alone cannot be verified.
+
 The assignment command opens the same interactive selection. Check the root
 and revision when an issue has multiple assignments. Press Enter to leave
 without submitting a request. Copying a command does not execute it. Only
