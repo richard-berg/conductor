@@ -67,9 +67,8 @@ if($Rollback){
 }
 Push-Location $folder
 try{
-  & $node --test 'test/*.test.ts' | Select-Object -Last 10
-  & $node --check src/supervisor.ts
-  & $node --input-type=module -e 'import {DatabaseSync} from "node:sqlite";import {data} from "./src/host.ts";import {snapshot} from "./src/dashboard.ts";import {Queue} from "./src/state.ts";import {readFileSync} from "node:fs";import {join} from "node:path";const db=new DatabaseSync(join(data,"conductor.sqlite"),{readOnly:true});if(db.prepare("pragma quick_check").get().quick_check!=="ok")throw Error("State integrity failed");db.close();let q=new Queue(":memory:");snapshot(q);q.close?.();JSON.parse(readFileSync("result.schema.json","utf8"));'
+  # Use the same isolated checks for older releases without changing their files.
+  & $node "$PSScriptRoot/src/release-check.ts" $version $storage | Select-Object -Last 10
 }finally{Pop-Location}
 if($StageOnly){Write-Output $version;return}
 $task=Get-ScheduledTask -TaskName $name
