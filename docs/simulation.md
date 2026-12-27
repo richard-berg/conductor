@@ -8,6 +8,9 @@ and Linux checks discover every top-level `test/*.test.ts`.
 * Pass `s.q` and `s.now` to production code. Advance milliseconds with
   `s.advance(ms)`. Call `s.restart()` and read `s.q` again to simulate
   process loss (including rollback of an unfinished transaction).
+  The test context binds Date.now to the same clock for persisted events,
+  notices and job history. Use one scenario per test and avoid concurrent
+  tests in the same process. I/O timers still run normally.
 * Use `s.repo().commit(label, ...parents)` for deterministic empty Git
   commits and a moving main ref. Each repository has its own directory.
   Use the returned git function for file trees, topic refs or conflicts.
