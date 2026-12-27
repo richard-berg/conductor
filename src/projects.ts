@@ -1,4 +1,5 @@
 import { snapshots, type SnapshotExport } from "./candidates.ts";
+import { checkMigrationExport } from "./migrations.ts";
 import {
   workspaceEvidence,
   proposalChecks,
@@ -453,6 +454,12 @@ export function assertScope(t: Task, cwd = work(t.id)) {
   )
     throw Error("Out-of-scope changes held");
   if (t.kind === "build" && !paths.length) throw Error("No edits to verify");
+  checkMigrationExport(
+    t,
+    paths,
+    (p) => readFileSync(sourceDestination(cwd, p, false)),
+    cwd,
+  );
   if (!t.work) checkHistoricalEdit(t, paths, cwd, git);
   return paths;
 }

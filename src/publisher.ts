@@ -7,6 +7,7 @@ import { branch, pythonProject, spec } from "./registry.ts";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { snapshots } from "./candidates.ts";
+import { checkMigrationExport } from "./migrations.ts";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -116,6 +117,13 @@ export function candidate(t: Task, patch: string, cwd = work(t.id)): Candidate {
       throw Error("Expected UTF-8 source");
     return { path, contents: bytes.toString("base64") };
   });
+  checkMigrationExport(
+    t,
+    additions.map((a) => a.path),
+    (path) =>
+      Buffer.from(additions.find((a) => a.path === path)!.contents, "base64"),
+    cwd,
+  );
   return { tree: git(["write-tree"]).toString().trim(), additions };
 }
 export type Check = {
