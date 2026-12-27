@@ -25,6 +25,7 @@ import {
   installOutcomes,
   measureAsync,
   observeExpiry,
+  reference,
   type Successor,
 } from "./outcomes.ts";
 import {
@@ -771,14 +772,15 @@ export class Queue {
         .map(({ lane, m }) => this.placement(lane, m, now))
         .sort((a, b) => b.score - a.score);
       this.holdInterrupted(now);
-      for (const option of this.choices(
+      const options = this.choices(
         candidates,
         now,
         false,
         this.impactScheduling,
         onlyJob,
         readyBuilds,
-      )) {
+      );
+      for (const option of options) {
         if (!("claim" in option)) continue;
         const t = option.task,
           { lane, m, weekly, short } = option.claim;
@@ -788,6 +790,16 @@ export class Queue {
             "UPDATE jobs SET status='running',lane=?,started=? WHERE id=?",
           )
           .run(lane, now, t.id);
+        // Resume the iterator only after reserving the first choice.
+        try {
+          for (const remaining of options) {
+            if ("claim" in remaining)
+              capacityWait(this.db, remaining.task.id, false);
+          }
+        } catch {
+          // An optional observation of a lower-ranked job cannot replace or
+          // prevent a valid reservation. Its wait can be checked next cycle.
+        }
         this.event(
           t.id,
           "claimed " + lane + (option.reason ? " · " + option.reason : ""),
@@ -851,7 +863,7 @@ export class Queue {
         .all()
         .map((row) => row.project),
     );
-    const full = busy.length + replaying.size >= jobLimit;
+    const full = () => busy.length + replaying.size >= jobLimit;
     const load = (lane: Lane) =>
       busy.filter((b) => b.status === "running" && b.lane === lane).length;
     // Spread equal fits first. A busy account remains available to other jobs.
@@ -949,8 +961,10 @@ export class Queue {
           (order.get(b.task.id) ?? order.size),
       );
     }
+    let remainingWaits: Set<string> | undefined;
     for (const choice of choices) {
       const t = choice.task;
+      if (remainingWaits && !remainingWaits.has(reference(t.id))) continue;
       if (!preview) checkTask(t);
       if (
         typeof onlyJob === "string"
@@ -1043,7 +1057,7 @@ export class Queue {
           ).length >= jobLimit
         )
           return "Project build limit";
-        if (full) return "Worker limit";
+        if (full()) return "Worker limit";
       };
       const wait = blocked();
       if (!preview && wait)
@@ -1104,8 +1118,23 @@ export class Queue {
         if (preview || estimated === 1) break;
       }
       if (!preview && !best) capacityWait(this.db, t.id, true);
-      if (best) yield { ...choice, wait: null, claim: best };
-      else if (preview)
+      if (best) {
+        yield { ...choice, wait: null, claim: best };
+        if (!preview && !remainingWaits) {
+          // route has claimed this turn. Include it in the capacity and
+          // project checks for outstanding waits without ranking again.
+          busy.push({ status: "running", lane: best.lane });
+          running.push(t);
+          if (full()) return;
+          remainingWaits = new Set(
+            this.db
+              .prepare("SELECT job FROM outcome_capacity_v1")
+              .all()
+              .map((r) => String(r.job)),
+          );
+          if (!remainingWaits.size) return;
+        }
+      } else if (preview)
         yield {
           ...choice,
           wait: t.lane
@@ -1157,7 +1186,7 @@ export class Queue {
     check: (t: Task) => Promise<void>,
     onPass?: (t: Task) => void,
     register?: () => void,
-    request?: { reserved(): void; settle(passed: boolean): void },
+    request?: { owns?(): boolean; reserved(): void; settle(passed: boolean): void },
   ) {
     const t = this.tx(() => {
       register?.();
@@ -1193,24 +1222,36 @@ export class Queue {
       request?.reserved();
       return t;
     });
-    const pulse = () =>
+    const pulse = () => {
+      if (!this.db.isOpen || (request?.owns && !request.owns())) return;
       this.db
-        .prepare("INSERT OR REPLACE INTO pulses VALUES(?,?,?,?)")
-        .run(id, Date.now(), "reverification", process.pid);
+        .prepare("INSERT OR REPLACE INTO pulses SELECT ?,?,?,? WHERE EXISTS (SELECT 1 FROM jobs WHERE id=? AND status='verifying' AND task=?)")
+        .run(id, Date.now(), "reverification", process.pid, id, JSON.stringify(t));
+    };
     pulse();
-    const timer = setInterval(pulse, 15000);
+    const timer = setInterval(() => {
+      try {
+        pulse();
+      } catch {
+        // A busy queue can miss a beat. Completion still requires ownership.
+      }
+    }, 15000);
     let passed = false;
     try {
       await measureAsync(this.db, t.id, "offline", () => check(t));
       passed = true;
     } finally {
       clearInterval(timer);
-      this.db.prepare("DELETE FROM pulses WHERE id=?").run(id);
+      if (request?.owns && !request.owns())
+        throw Error("Lost verification supervisor");
       let reason = passed
         ? "Saved commit verified"
         : "Saved commit verification failed";
       const finish = () => {
+        if (request?.owns && !request.owns())
+          throw Error("Lost verification supervisor");
         request?.settle(passed);
+        this.db.prepare("DELETE FROM pulses WHERE id=? AND pid=?").run(id, process.pid);
         const result = this.db
           .prepare(
             "UPDATE jobs SET status=?,reason=?,ended=? WHERE id=? AND status='verifying' AND task=?",

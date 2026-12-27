@@ -1,3 +1,4 @@
+import { decision as decisionView } from "../src/decision.ts";
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { randomUUID } from "node:crypto";
@@ -16,6 +17,7 @@ import {
 } from "../src/assignment-gates.ts";
 import { processAssignments } from "../src/assignment-execution.ts";
 import { assignmentClient } from "../src/assignment-cli.ts";
+import { compareAssignment } from "../src/command-transition.ts";
 import { assignmentApi } from "../src/assignment-api.ts";
 import { assignment, admit } from "../src/pilot.ts";
 import {
@@ -306,10 +308,12 @@ test("approval is exact, cannot lift human merge and stale approval fails asynch
     assert.equal(flow(s.q, board)?.stage, stale ? "held" : "publish");
     assert.equal(inspectionRequired(s.q, board.id), stale);
     assert.ok(requiresHuman(s.q, board, board.id));
-    assert.equal(
-      control(s.q, "approved:" + board.id),
-      stale ? undefined : [head, base, digest(patch)].join(":"),
-    );
+    const pin = control(s.q, "approved:" + board.id);
+    if (stale) assert.equal(pin, undefined);
+    else {
+      assert.match(pin!, /^readiness-v2:[a-f0-9]{64}$/);
+      assert.equal(decisionView(s.q, board.id, context())!.approval, true);
+    }
     s.q.db.prepare("UPDATE deliveries SET head=?").run(commit);
     assert.ok(inspectionRequired(s.q, board.id));
   }
@@ -888,4 +892,27 @@ test("cancelled builds and reverifications retain late results without creating 
     );
     assert.equal(s.q.status().length, 1);
   }
+});
+
+test("#6 shadow compares the adjudicated private #7 offer without consuming its allowance", (t) => {
+  const { q } = exhausted(t);
+  const before = q.db.prepare("SELECT total_changes() n").get()?.n;
+  const view = assignmentPreview(q, item, context()).choices[0]!;
+  const report = compareAssignment(view);
+  assert.ok(report.categories.includes("private-7"));
+  assert.ok(report.categories.includes("budget"));
+  assert.deepEqual(report.offered, ["extra", "pause", "cancel"]);
+  assert.deepEqual(report.unauthorized, []);
+  assert.equal(view.decision.repairs.spent, 2);
+  assert.equal(view.decision.target.pr, null);
+  assert.equal(control(q, "extra-repair:" + view.root), undefined);
+  assert.equal(q.db.prepare("SELECT total_changes() n").get()?.n, before);
+  assert.deepEqual(compareAssignment(view, ["veto"]).unauthorized, ["extra"]);
+  assert.deepEqual(
+    compareAssignment({
+      ...view,
+      options: [...view.options, { action: "approve", effect: "unsafe" }],
+    }).unauthorized,
+    ["approve"],
+  );
 });

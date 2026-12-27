@@ -1,12 +1,15 @@
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { scenario } from "./scenario.ts";
 import { snapshots } from "../src/candidates.ts";
 import {
   flow,
   registerBuildReview,
+  onOutcome,
+  control,
   repair,
   eligible,
   save,
@@ -15,18 +18,26 @@ import { previewDirectedRepair } from "../src/directed-repair.ts";
 import { authorizeRepair } from "../src/extra-repair.ts";
 import {
   rememberBuild,
+  checkIntent,
   recordExport,
   interruptedExport,
 } from "../src/inflight.ts";
-import { compatibleBase } from "../src/intake.ts";
+import { checkPilot } from "../src/pilot-scope.ts";
 import { admit, assignment } from "../src/pilot.ts";
-import { pinPilot } from "../src/pilot-scope.ts";
 import type { Task } from "../src/policy.ts";
 import { digest } from "../src/publisher.ts";
 import { finishReview, resolvePanel } from "../src/quality.ts";
-import { refreshed } from "../src/reconcile.ts";
-import { replayPatch } from "../src/replay.ts";
-import { finalPlan, storeInput } from "../src/review-history.ts";
+import {
+  reconcile,
+  refreshed,
+  type PrivateReplayHost,
+} from "../src/reconcile.ts";
+import {
+  finalPlan,
+  history,
+  reviewPin,
+  storeInput,
+} from "../src/review-history.ts";
 import type { Queue } from "../src/state.ts";
 
 const issue = {
@@ -52,12 +63,19 @@ const finding = (n: number) =>
     resolution: "Keep the heading visible across polls.",
   }) as const;
 
-function specialists(q: Queue, b: Task, n: number, legacy = false) {
+function specialists(
+  q: Queue,
+  b: Task,
+  n: number,
+  legacy = false,
+  clean = false,
+) {
   for (const row of q.db
     .prepare("SELECT task FROM jobs WHERE json_extract(task,'$.subject')=?")
     .all(b.id)) {
     const audit: Task = JSON.parse(String(row.task));
-    const fix = audit.specialist === "architecture";
+    const architecture = audit.specialist === "architecture";
+    const fix = architecture && !clean;
     q.recordLocal(audit, "scripted specialist");
     if (!legacy)
       storeInput(q, b, audit, {
@@ -66,7 +84,7 @@ function specialists(q: Queue, b: Task, n: number, legacy = false) {
         review: {
           findings: fix ? [finding(n)] : [],
           resolved:
-            fix && n
+            architecture && n
               ? [
                   {
                     id: finding(n - 1).id,
@@ -93,40 +111,99 @@ function specialists(q: Queue, b: Task, n: number, legacy = false) {
 
 // Run both ordinary repair transitions. Never set the counter or fabricate
 // the exhausted state. Only worker output, checks and reviewers are scripted.
-function fixture(ctx: TestContext) {
+const dashboard = "<table><th>Project</th><td>initial</td></table>\n".repeat(2);
+const fixedRefresh = `export function refresh(html, value) {
+  return html.replaceAll(/<td>[^<]*<\\/td>/g, "<td>" + value + "</td>");
+}
+`;
+const brokenRefresh = fixedRefresh.replace(
+  "return html.replaceAll",
+  'return html.replace("<th>Project</th>", "").replaceAll',
+);
+const regression = `import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import { refresh } from "../src/dashboard-help.js";
+test("both dashboard headings survive a refresh", () => {
+  let html = readFileSync("src/dashboard.html", "utf8");
+  assert.equal((html.match(/<th>Project<\\/th>/g) ?? []).length, 2);
+  for (const value of ["first", "second"]) {
+    html = refresh(html, value);
+    assert.equal(html.split("<td>" + value + "</td>").length - 1, 2);
+    assert.equal((html.match(/<th>Project<\\/th>/g) ?? []).length, 2, "refresh removed a heading");
+  }
+});
+`;
+
+function fixture(ctx: TestContext, exercise = false) {
   const s = scenario(ctx);
   const repo = s.repo();
   const { cwd, git } = repo;
-  const base = repo.commit("dashboard");
+  let base = repo.commit("dashboard");
+  if (exercise) {
+    mkdirSync(join(cwd, "src"), { recursive: true });
+    git("config", "core.autocrlf", "false");
+    writeFileSync(join(cwd, "src/dashboard.html"), dashboard);
+    writeFileSync(join(cwd, "src/dashboard-help.js"), brokenRefresh);
+    writeFileSync(join(cwd, "README.md"), "Dashboard documentation\n");
+    git("add", "src/dashboard.html", "src/dashboard-help.js", "README.md");
+    git("commit", "-m", "#7 baseline loses a heading on refresh");
+    base = git("rev-parse", "HEAD");
+  }
   const source = { repository: "richard-berg/conductor", issue, base };
   let build = assignment(issue, base);
   const root = build.id;
   const q = s.q;
   admit(q, build, "operator");
+  const meter = {
+    owner: "premium-1",
+    at: s.now,
+    windows: [
+      {
+        windowDurationMins: 10080,
+        usedPercent: 5,
+        resetsAt: s.now / 1000 + 500000,
+      },
+    ],
+  };
+  q.connect("premium-1", meter, s.now);
+  const claim = () => {
+    meter.at = s.now;
+    return s.q.claim("premium-1", meter, s.now);
+  };
   mkdirSync(join(cwd, "test"));
   const file = build.create![0]!;
   function start(b: Task, n: number) {
-    q.db
-      .prepare(
-        "UPDATE jobs SET status='running',started=1,lane='premium-1' WHERE id=? AND status='queued'",
-      )
-      .run(b.id);
+    assert.equal(claim()?.id, b.id);
     rememberBuild(q, b);
     q.record(b.id, "model");
+    if (exercise && n === 2) {
+      writeFileSync(join(cwd, file), regression);
+      writeFileSync(join(cwd, "src/dashboard-help.js"), fixedRefresh);
+      git("add", file, "src/dashboard-help.js");
+      return (
+        git("diff", "--cached", base, "--", file, "src/dashboard-help.js") +
+        "\n"
+      );
+    }
     writeFileSync(join(cwd, file), "// heading test " + n + "\n");
     git("add", file);
     return git("diff", "--cached", base, "--", file) + "\n";
   }
-  function complete(b: Task, patch: string, n: number, legacy = false) {
+  function seal(b: Task, patch: string, n: number) {
+    q.release(b, "premium-1", s.now);
     if (n === 2) snapshots(b, false, cwd).save(patch);
     recordExport(q, b, patch);
+  }
+  function complete(b: Task, patch: string, n: number, legacy = false) {
+    seal(b, patch, n);
     q.finish(
       b,
       "premium-1",
       "review",
       "verified",
       1,
-      { owner: "test", at: 1, windows: [] },
+      meter,
       undefined,
       s.now,
       () => registerBuildReview(q, b, patch, true),
@@ -155,13 +232,16 @@ function fixture(ctx: TestContext) {
     root,
     build,
     patch,
+    meter,
+    claim,
+    seal: () => seal(build, patch, 2),
     finish: (legacy = false) => complete(build, patch, 2, legacy),
     preview: () => previewDirectedRepair(s.q, source, cwd),
   };
 }
 
 test("two repairs lead to adjudication, then an independent hold, never another writer", (ctx) => {
-  const { s, finish, preview, build, patch, root } = fixture(ctx);
+  const { s, finish, preview, build, patch, root, claim, meter } = fixture(ctx);
   finish();
   s.q.db.exec("PRAGMA query_only=ON");
   const view = preview();
@@ -191,16 +271,14 @@ test("two repairs lead to adjudication, then an independent hold, never another 
   const plan = finalPlan(q, review, answer);
   assert.equal(plan.phase, "adjudication");
   assert.equal(plan.decision.reason, "unresolved adjudication");
-  q.db
-    .prepare("UPDATE jobs SET status='running',lane='premium-1' WHERE id=?")
-    .run(review.id);
+  assert.equal(claim()?.id, review.id);
   q.finish(
     review,
     "premium-1",
     plan.status,
     "test",
     1,
-    { owner: "test", at: 1, windows: [] },
+    meter,
     undefined,
     s.now,
     () => assert.ok(finishReview(q, review, answer, plan)),
@@ -237,8 +315,58 @@ test("legacy specialist exhaustion cannot become a directed grant through the bo
   }
 });
 
+function recoverInterrupted(
+  s: ReturnType<typeof scenario>,
+  build: Task,
+  phase: "running" | "verifying",
+) {
+  const job = () =>
+    s.q.db
+      .prepare("SELECT status,started,ended,reason FROM jobs WHERE id=?")
+      .get(build.id)!;
+  assert.equal(job().started, s.now);
+  assert.equal(job().status, phase);
+  assert.deepEqual(
+    s.q.db
+      .prepare(
+        "SELECT phase FROM history WHERE job=? AND phase IN ('running','model','verifying') ORDER BY rowid",
+      )
+      .all(build.id)
+      .map((row) => row.phase),
+    phase === "verifying"
+      ? ["running", "model", "verifying"]
+      : ["running", "model"],
+  );
+  // A restart alone cannot reclaim a live reservation. The age cutoff is strict.
+  s.advance(90 * 60000);
+  s.restart();
+  s.q.recover(s.now);
+  assert.equal(job().status, phase);
+  assert.equal(job().ended, null);
+  interruptedExport(s.q, () =>
+    assert.fail("Live export must remain untouched"),
+  );
+  assert.equal(control(s.q, "interrupted:" + build.id), undefined);
+  s.advance(1);
+  s.q.recover(s.now);
+  const held = job();
+  assert.equal(held.status, "held");
+  assert.equal(held.ended, s.now);
+  assert.equal(held.reason, "Interrupted. Inspect checkout before requeue.");
+  assert.equal(
+    s.q.db
+      .prepare(
+        "SELECT count(*) n FROM notices WHERE job=? AND detail='Interrupted job held'",
+      )
+      .get(build.id)?.n,
+    1,
+  );
+  assert.equal(control(s.q, "interrupted:" + build.id), undefined);
+}
+
 test("an interrupted second writer with an unknown outcome cannot spend again", (ctx) => {
   const { s, preview, build } = fixture(ctx);
+  recoverInterrupted(s, build, "running");
   for (let i = 0; i < 2; i++) {
     s.restart();
     s.q.recover(s.now);
@@ -253,86 +381,390 @@ test("an interrupted second writer with an unknown outcome cannot spend again", 
   }
 });
 
-test("a sealed second repair survives restart and clean replay with fresh reviews at the same cost", async (ctx) => {
-  const {
-    s,
-    source,
-    repo: { git, cwd },
-    root,
-    build,
-    patch,
-    preview,
-  } = fixture(ctx);
-  snapshots(build, false, cwd).save(patch);
-  recordExport(s.q, build, patch);
-  writeFileSync(join(cwd, "other.txt"), "unrelated\n");
-  git("add", "other.txt");
-  git("commit", "-m", "unrelated", "--", "other.txt");
-  const base = git("rev-parse", "HEAD");
-  s.restart();
-  s.q.recover(s.now);
-  let reads = 0;
-  for (let i = 0; i < 2; i++) {
-    interruptedExport(s.q, (task, hash) => {
-      reads++;
-      const bytes = snapshots(task, false, cwd).read();
-      assert.equal(digest(bytes), hash);
-      return bytes;
-    });
-    s.restart();
-  }
-  assert.equal(reads, 1);
-  const q = s.q;
-  assert.equal(flow(q, build)?.stage, "refresh");
-  const next = refreshed(build, base);
-  compatibleBase(
-    build,
-    base,
-    (_, sha) => git("ls-tree", "-r", "-z", sha),
-    () => "same",
-  );
-  assert.deepEqual(replayPatch(build, next, patch, cwd), { patch, files: [] });
-  await q.reverify(
-    next.id,
-    async () => {
-      snapshots(next, false, cwd).save(patch);
-      recordExport(q, next, patch);
+for (const outcome of ["approved", "blocked", "failed checks"] as const)
+  test(
+    "#7 interrupted second repair automatically replays over #28 with " +
+      outcome,
+    async (ctx) => {
+      const {
+        s,
+        source,
+        repo: { git, cwd },
+        root,
+        build,
+        patch,
+        seal,
+        preview,
+        claim,
+        meter,
+      } = fixture(ctx, true);
+      const original = flow(s.q, build)!;
+      assert.equal(original.stage, "repairing");
+      assert.equal(original.attempt, 2);
+      const oldRounds = history(s.q, root);
+      assert.equal(oldRounds.length, 2);
+      seal();
+      const sealed = snapshots(build, false, cwd).inspect();
+      assert.equal(sealed.patch, patch);
+      writeFileSync(join(cwd, "README.md"), "Unrelated documentation update\n");
+      git("add", "README.md");
+      git("commit", "-m", "#28 unrelated documentation", "--", "README.md");
+      const base = git("rev-parse", "HEAD");
+      recoverInterrupted(s, build, "verifying");
+      assert.notEqual(base, build.base);
+      assert.equal(git("diff", "--name-only", build.base, base), "README.md");
+      const next = refreshed(build, base);
+      const checkout = join(cwd, "fresh-verification");
+      const file = build.create![0]!;
+      const checks: number[] = [];
+      let loads = 0;
+      let materializations = 0;
+      let replayed: typeof sealed | undefined;
+      let failedAdditionalCheck = false;
+      const runRegression = (baseline: boolean) => {
+        // Execute only the known fixture sources from the detached checkout.
+        assert.equal(readFileSync(join(checkout, file), "utf8"), regression);
+        assert.equal(
+          readFileSync(join(checkout, "src/dashboard.html"), "utf8"),
+          dashboard,
+        );
+        assert.equal(
+          readFileSync(join(checkout, "src/dashboard-help.js"), "utf8"),
+          baseline ? brokenRefresh : fixedRefresh,
+        );
+        const environment = { ...process.env };
+        delete environment.NODE_TEST_CONTEXT;
+        const result = spawnSync(
+          process.execPath,
+          ["--test", "--test-reporter=tap", file],
+          {
+            cwd: checkout,
+            windowsHide: true,
+            encoding: "utf8",
+            env: environment,
+          },
+        );
+        assert.ifError(result.error);
+        const output = result.stdout + "\n" + result.stderr;
+        assert.equal(result.signal, null, output);
+        assert.equal(result.status, baseline ? 1 : 0, output);
+        assert.match(
+          result.stdout,
+          baseline
+            ? /^not ok 1 - both dashboard headings survive a refresh/m
+            : /^ok 1 - both dashboard headings survive a refresh/m,
+          output,
+        );
+        if (baseline) {
+          assert.match(result.stdout, /refresh removed a heading/, output);
+          assert.match(result.stdout, /ERR_ASSERTION/, output);
+        }
+        checks.push(result.status!);
+      };
+      const io: PrivateReplayHost = {
+        trustedTip: () => git("rev-parse", "HEAD"),
+        readTree: (_, sha) => git("ls-tree", "-r", "-z", sha),
+        inputs: () => "same",
+        reviewedBase: () => undefined,
+        work: () => cwd,
+        load(task, hash) {
+          loads++;
+          assert.equal(task.id, build.id);
+          const bytes = snapshots(task, false, cwd).read();
+          assert.equal(digest(bytes), hash);
+          return bytes;
+        },
+        assertCurrent(task) {
+          assert.equal(task.base, git("rev-parse", "HEAD"));
+          assert.deepEqual(task.brief, build.brief);
+          assert.deepEqual(task.paths, build.paths);
+        },
+        prepare(_, task) {
+          assert.equal(task.id, next.id);
+          return "eligible";
+        },
+        current(queue, task) {
+          checkPilot(queue, task, build.id);
+          checkIntent(queue, task);
+          assert.equal(task.base, git("rev-parse", "HEAD"));
+        },
+        materialize(previous, task, bytes) {
+          assert.equal(++materializations, 1);
+          assert.equal(previous.id, build.id);
+          assert.equal(task.base, base);
+          assert.equal(bytes, patch);
+          git("worktree", "add", "--detach", checkout, task.base);
+          assert.equal(
+            readFileSync(join(checkout, "README.md"), "utf8"),
+            "Unrelated documentation update\n",
+          );
+          assert.equal(git("-C", checkout, "rev-parse", "HEAD"), task.base);
+          const input = join(cwd, "verified.patch");
+          writeFileSync(input, bytes);
+          git(
+            "-C",
+            checkout,
+            "apply",
+            "--index",
+            "--whitespace=error",
+            "--include=" + file,
+            input,
+          );
+          assert.equal(
+            git("-C", checkout, "diff", "--cached", "--name-only", task.base),
+            file,
+          );
+          runRegression(true);
+          git("-C", checkout, "restore", "--staged", "--worktree", "--", file);
+          assert.equal(git("-C", checkout, "status", "--porcelain"), "");
+          git("-C", checkout, "apply", "--index", "--whitespace=error", input);
+        },
+        async verify(task, exported) {
+          const bytes =
+            git("-C", checkout, "diff", "--cached", task.base) + "\n";
+          assert.equal(bytes, patch);
+          snapshots(task, false, cwd).save(bytes);
+          replayed = snapshots(task, false, cwd).inspect();
+          assert.equal(replayed.patch, patch);
+          assert.equal(replayed.tree, git("-C", checkout, "write-tree"));
+          exported(bytes);
+          runRegression(false);
+          if (outcome === "failed checks") {
+            failedAdditionalCheck = true;
+            throw Error("Additional offline check failed");
+          }
+          return bytes;
+        },
+      };
+      await reconcile(s.q, () => true, io);
+      const context = () =>
+        JSON.stringify({
+          loads,
+          materializations,
+          interrupted: control(s.q, "interrupted:" + build.id),
+          delivery: s.q.db
+            .prepare("SELECT job,stage,attempt FROM deliveries WHERE root=?")
+            .get(root),
+          notices: s.q.db
+            .prepare(
+              "SELECT job,detail FROM notices WHERE job IN (?,?) ORDER BY id DESC LIMIT 4",
+            )
+            .all(build.id, next.id),
+        });
+      assert.equal(
+        control(s.q, "interrupted:" + build.id),
+        "reserved",
+        context(),
+      );
+      assert.equal(loads, 2, context());
+      assert.equal(materializations, 1, context());
+      assert.deepEqual(checks, [1, 0], context());
+      assert.equal(
+        failedAdditionalCheck,
+        outcome === "failed checks",
+        context(),
+      );
+      assert.ok(replayed, context());
+      assert.notEqual(replayed.commit, sealed.commit);
+      assert.notEqual(replayed.tree, sealed.tree);
+      s.restart();
+      s.q.recover(s.now);
+      await reconcile(s.q, () => true, io);
+      const q = s.q;
+      assert.deepEqual(snapshots(build, false, cwd).inspect(), sealed);
+      assert.deepEqual(snapshots(next, false, cwd).inspect(), replayed);
+      assert.deepEqual(checks, [1, 0], context());
+      assert.equal(loads, 2);
+      assert.equal(materializations, 1);
+      const delivery = flow(q, next)!;
+      assert.equal(delivery.root, root);
+      assert.equal(delivery.branch, original.branch);
+      assert.equal(delivery.attempt, 2);
+      assert.equal(delivery.pr, null);
+      assert.equal(delivery.head, null);
+      assert.equal(
+        q.db.prepare("SELECT count(*) n FROM deliveries").get()?.n,
+        1,
+      );
+      assert.equal(
+        q.db
+          .prepare(
+            "SELECT count(*) n FROM integrations WHERE previous=? AND job=? AND mode='replay' AND digest=?",
+          )
+          .get(build.id, next.id, digest(patch))?.n,
+        1,
+      );
+      assert.equal(
+        q.db.prepare("SELECT tries FROM refresh_budget WHERE root=?").get(root)
+          ?.tries,
+        1,
+      );
+      assert.equal(
+        q.db.prepare("SELECT turns FROM refresh_budget WHERE root=?").get(root)
+          ?.turns,
+        0,
+      );
+      assert.equal(
+        q.db.prepare("SELECT count(*) n FROM history WHERE phase='model'").get()
+          ?.n,
+        3,
+      );
+      assert.equal(control(q, "extra-repair:" + root), undefined);
+      assert.deepEqual(s.effects, []);
+      assert.deepEqual(history(q, root), oldRounds);
+      if (outcome === "failed checks") {
+        assert.equal(delivery.stage, "held", context());
+        assert.equal(delivery.digest, null);
+        assert.equal(control(q, "approved:" + root), undefined);
+        assert.equal(
+          q.db
+            .prepare(
+              "SELECT count(*) n FROM jobs WHERE json_extract(task,'$.parent')=? OR json_extract(task,'$.subject')=?",
+            )
+            .get(next.id, next.id)?.n,
+          0,
+        );
+        assert.equal(claim(), undefined);
+        assert.equal(
+          q.db
+            .prepare("SELECT count(*) n FROM panel_results WHERE subject=?")
+            .get(next.id)?.n,
+          0,
+        );
+        return;
+      }
+      assert.equal(delivery.stage, "review");
+      assert.equal(delivery.digest, digest(patch));
+      assert.equal(snapshots(next, false, cwd).read(), patch);
+      const pin = reviewPin(q, next);
+      assert.equal(pin.base, base);
+      assert.equal(pin.patch, digest(patch));
+      assert.ok(
+        oldRounds.every((round) => round.pin.revision !== pin.revision),
+      );
+      assert.equal(
+        q.db.prepare("SELECT count(*) n FROM jobs WHERE status='queued'").get()
+          ?.n,
+        3,
+      );
+      specialists(q, next, 2, false, outcome === "approved");
+      const panel = history(q, root).at(-1)!;
+      assert.deepEqual(panel.pin, pin);
+      assert.equal(panel.phase, "panel");
+      assert.deepEqual(panel.inputs.map((input) => input.role).sort(), [
+        "architecture",
+        "security",
+      ]);
+      assert.ok(
+        panel.inputs.every((input) =>
+          oldRounds.every(
+            (round) => !round.inputs.some((old) => old.job === input.job),
+          ),
+        ),
+      );
+      if (outcome === "approved") {
+        assert.equal(panel.decision.action, "final-review");
+        const reviewer = claim()!;
+        assert.equal(reviewer.kind, "review");
+        assert.equal(reviewer.parent, next.id);
+        assert.equal(reviewer.base, base);
+        const answer = {
+          verdict: "approve",
+          disposition: "manual-pr",
+          report: "Both headings survive a refresh on the new base.",
+          publication: {
+            title: "Preserve dashboard headings during refresh",
+            summary:
+              "Keep both project headings visible while updating dashboard rows.",
+            verification:
+              "The local regression reproduced the missing heading and passed after the correction.",
+          },
+          review: { findings: [], resolved: [] },
+        };
+        const plan = finalPlan(q, reviewer, answer);
+        assert.equal(plan.status, "ready");
+        q.finish(
+          reviewer,
+          "premium-1",
+          plan.status,
+          "independent review",
+          1,
+          meter,
+          undefined,
+          s.now,
+          () => {
+            if (!finishReview(q, reviewer, answer, plan))
+              onOutcome(q, reviewer, plan.status, "", answer, true);
+          },
+        );
+        s.restart();
+        await reconcile(s.q, () => true, io);
+        const final = flow(s.q, next)!;
+        assert.equal(final.stage, "local");
+        assert.equal(final.attempt, 2);
+        assert.equal(final.pr, null);
+        assert.equal(final.digest, digest(patch));
+        assert.deepEqual(history(s.q, root).at(-1)?.pin, pin);
+        assert.equal(
+          history(s.q, root).filter(
+            (round) => round.pin.job === next.id && round.phase === "review",
+          ).length,
+          1,
+        );
+        assert.equal(claim(), undefined);
+        assert.equal(materializations, 1);
+        assert.equal(
+          s.q.db.prepare("SELECT count(*) n FROM revisions").get()?.n,
+          0,
+        );
+        assert.deepEqual(s.effects, []);
+        return;
+      }
+      assert.equal(panel.decision.action, "adjudicate");
+      assert.throws(preview, /base changed/);
+      source.base = base;
+      const view = preview();
+      assert.equal(view.candidate.job, next.id);
+      assert.equal(view.candidate.patch, digest(patch));
+      assert.equal(view.budget.spent, 2);
+      assert.equal(view.budget.writers[1]!.job, build.id);
+      assert.equal(view.eligible, false);
+      assert.equal(
+        q.db.prepare("SELECT count(*) n FROM history WHERE phase='model'").get()
+          ?.n,
+        3,
+      );
+      assert.ok(!eligible(q, next, flow(q, next)!));
+      const reviewer = claim()!;
+      assert.equal(reviewer.parent, next.id);
+      const answer = {
+        verdict: "changes",
+        disposition: "repair",
+        review: { findings: [finding(2)], resolved: [] },
+      };
+      const plan = finalPlan(q, reviewer, answer);
+      assert.equal(plan.phase, "adjudication");
+      q.finish(
+        reviewer,
+        "premium-1",
+        plan.status,
+        "independent adjudication",
+        1,
+        meter,
+        undefined,
+        s.now,
+        () => assert.ok(finishReview(q, reviewer, answer, plan)),
+      );
+      s.restart();
+      await reconcile(s.q, () => true, io);
+      assert.equal(flow(s.q, next)?.stage, "held");
+      assert.equal(flow(s.q, next)?.attempt, 2);
+      assert.throws(preview, /review-hold/);
+      assert.equal(claim(), undefined);
+      assert.equal(materializations, 1);
+      assert.deepEqual(s.effects, []);
     },
-    () => registerBuildReview(q, next, patch, true),
-    () => {
-      pinPilot(q, build, next);
-      q.add(next, build.id);
-      q.db.prepare("UPDATE jobs SET status='held' WHERE id=?").run(next.id);
-      q.db
-        .prepare("INSERT INTO integrations VALUES(?,?,?,'replay')")
-        .run(next.id, build.id, digest(patch));
-      q.db
-        .prepare(
-          "UPDATE deliveries SET job=?,stage='repairing',digest=NULL WHERE root=?",
-        )
-        .run(next.id, root);
-      rememberBuild(q, next);
-    },
   );
-  assert.equal(
-    q.db.prepare("SELECT count(*) n FROM jobs WHERE status='queued'").get()?.n,
-    3,
-  );
-  specialists(q, next, 2);
-  assert.throws(preview, /base changed/);
-  source.base = base;
-  const view = preview();
-  assert.equal(view.candidate.job, next.id);
-  assert.equal(view.candidate.patch, digest(patch));
-  assert.equal(view.budget.spent, 2);
-  assert.equal(view.budget.writers[1]!.job, build.id);
-  assert.equal(view.eligible, false);
-  assert.equal(
-    q.db.prepare("SELECT count(*) n FROM history WHERE phase='model'").get()?.n,
-    3,
-  );
-  assert.ok(!eligible(q, next, flow(q, next)!));
-});
 
 test("stale evidence, duplicate grants, competing work and independent restrictions fail closed", (ctx) => {
   const { s, source, repo, finish, preview, root, build } = fixture(ctx);
@@ -403,4 +835,34 @@ test("stale evidence, duplicate grants, competing work and independent restricti
     )
     .run("Updated evidence for the last specialist finding.", build.id);
   assert.notEqual(preview().version, view.version);
+});
+
+test("#7 an interrupted sealed correction cannot clear assignment restrictions", (ctx) => {
+  for (const restriction of [
+    "veto",
+    "rejected",
+    "review-hold",
+    "single",
+    "freeze",
+    "ambiguous",
+  ]) {
+    const { s, build, seal, root, repo, claim } = fixture(ctx);
+    seal();
+    save(s.q, restriction + ":" + root, "operator");
+    recoverInterrupted(s, build, "verifying");
+    for (let i = 0; i < 2; i++) {
+      s.restart();
+      s.q.recover(s.now);
+      interruptedExport(s.q, () => snapshots(build, false, repo.cwd).read());
+      assert.notEqual(flow(s.q, build)?.stage, "refresh");
+      assert.equal(flow(s.q, build)?.attempt, 2);
+      assert.equal(control(s.q, restriction + ":" + root), "operator");
+      assert.equal(
+        s.q.db.prepare("SELECT count(*) n FROM integrations").get()?.n,
+        0,
+      );
+      assert.equal(claim(), undefined);
+      assert.deepEqual(s.effects, []);
+    }
+  }
 });

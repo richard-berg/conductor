@@ -825,6 +825,13 @@ function runSuite(t: Task, images?: GuestImages) {
     images,
   );
 }
+export class SuiteFailure extends Error {
+  readonly evidence: boolean;
+  constructor(status: number | null) {
+    super("Offline verification failed or skipped. See tests.log");
+    this.evidence = status === 0;
+  }
+}
 async function validate(t: Task, paths: string[], images?: GuestImages) {
   const { status, log } =
     spec(t.project).legacy !== "python"
@@ -832,7 +839,7 @@ async function validate(t: Task, paths: string[], images?: GuestImages) {
       : runTests(t, work(t.id), images);
   writeFileSync(join(reports(t.id), "tests.log"), log);
   if (status !== 0 || !testEvidence(t.project, log, { task: t, paths }))
-    throw Error("Offline verification failed or skipped. See tests.log");
+    throw new SuiteFailure(status);
 }
 export function reviewContext(t: Task) {
   if (!t.parent) return "";

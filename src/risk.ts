@@ -9,6 +9,8 @@ export const roles = [
   "performance",
 ] as const;
 export type Role = (typeof roles)[number];
+const personalData = /\bpersonal[\s\p{P}]+data\b/iu;
+
 export function risk(t: Task): Risk {
   if (t.kind === "audit") return "R0";
   if (
@@ -19,6 +21,7 @@ export function risk(t: Task): Risk {
     return "R4";
   if (
     t.manual ||
+    (cantoriWork(t) && personalData.test(t.objective)) ||
     (t.work &&
       t.paths.some((p) =>
         sensitiveFile(t.project, p, !!t.create?.includes(p)),
@@ -37,12 +40,221 @@ export function risk(t: Task): Risk {
     return "R2";
   return "R1";
 }
+export function cantoriWork(t: Task) {
+  return t.project === "cantori-attendance" && !!t.work;
+}
+
+export const cantoriAudiences = [
+  "internal-operators",
+  "synthetic-only",
+  "unaffected",
+  "broader",
+  "unresolved",
+] as const;
+export const cantoriPolicy = "cantori-review-v4";
+export const cantoriBoundaries = [
+  "unchanged",
+  "narrowed",
+  "expanded",
+  "unresolved",
+] as const;
+
+// These are independent review findings about the observed change. They
+// cannot authorize an audience, override a veto or approve a revision.
+export type CantoriReview = {
+  rule:
+    | "internal-diagnostic"
+    | "synthetic-tests"
+    | "unaffected"
+    | "expanded-visibility"
+    | "uncertain";
+  path: string;
+  line: number;
+  audienceEvidence: {
+    before: (typeof cantoriAudiences)[number];
+    after: (typeof cantoriAudiences)[number];
+    boundary: (typeof cantoriBoundaries)[number];
+  };
+  verification: "verified" | "failed" | "unresolved";
+  verificationEvidence: string;
+};
+
+function testPath(path: string) {
+  return /(?:^|\/)(?:tests?|__tests__|test_[^/]+\.py)(?:\/|$)|\.(?:test|spec)\.[jt]sx?$/i.test(
+    path,
+  );
+}
+
+// Ignore Python comments for audience classification. A hash inside a
+// quoted value must never hide a subsequent call on the same line.
+function audienceSource(path: string, row: string) {
+  if (!path.endsWith(".py") || /'''|"""/.test(row)) return row;
+  let quote = "";
+  for (let i = 0; i < row.length; i++) {
+    const c = row[i]!;
+    if (quote) {
+      if (c === "\\") i++;
+      else if (c === quote) quote = "";
+    } else if (c === "'" || c === '"') quote = c;
+    else if (c === "#") return row.slice(0, i);
+  }
+  return row;
+}
+
+// Inspect the exported hunks, including removals. Never infer an approved
+// audience from an issue number, path, objective or diagnostic label.
+function cantoriExport(t: Task, patch: string) {
+  const sections = patch.split(/^diff --git /m);
+  if (sections.shift()?.trim() || !sections.length || !t.paths.length) return;
+  const seen = new Set<string>();
+  const added = new Map<string, Set<number>>();
+  const changes: string[] = [];
+  const statements: string[] = [];
+  const additions: string[] = [];
+  for (const section of sections) {
+    const path = /^a\/(\S+) b\/\1\r?$/m.exec(section.split("\n", 1)[0]!)?.[1];
+    if (!path || seen.has(path) || !t.paths.includes(path)) return;
+    seen.add(path);
+    const lines = new Set<number>();
+    added.set(path, lines);
+    let before = 0,
+      after = 0,
+      line = 0,
+      hunk = false,
+      changed = false;
+    for (const row of section.split("\n").slice(1)) {
+      const header = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(row);
+      if (header) {
+        if (before || after) return;
+        before = Number(header[2] ?? 1);
+        line = Number(header[3]);
+        after = Number(header[4] ?? 1);
+        hunk = true;
+        continue;
+      }
+      if (!hunk) {
+        if (!/^(?:index |new file mode 100644$|--- |\+\+\+ )/.test(row)) return;
+        continue;
+      }
+      if (!row || row === "\\ No newline at end of file") continue;
+      if (!/^[ +\-]/.test(row)) return;
+      if (row[0] !== "+" && --before < 0) return;
+      if (row[0] !== "-") {
+        if (--after < 0) return;
+        if (row[0] === "+" && row.slice(1).trim()) lines.add(line);
+        line++;
+      }
+      if (row[0] !== " ") {
+        changed = true;
+        changes.push(row.slice(1));
+        const source = audienceSource(path, row.slice(1));
+        statements.push(source);
+        if (row[0] === "+") additions.push(source);
+      }
+    }
+    if (!hunk || !changed || before || after) return;
+  }
+  if (seen.size !== t.paths.length) return;
+  const normalize = (rows: string[]) =>
+    rows
+      .join("\n")
+      .replace(/([a-z])([A-Z])/g, "$1 $2")
+      .replace(/[_-]+/g, " ");
+  const text = normalize(statements);
+  const raw = normalize(changes);
+  const introduced = normalize(additions);
+  const tests = t.paths.every(testPath);
+  const diagnostic =
+    /\b(?:diagnostics?|recipients?|members?|emails?|addresses?|logging|logger|warnings?|personal data|PII)\b/i.test(
+      text,
+    );
+  const restricted = (source: string) =>
+    /\b(?:real (?:member|personal|production|customer) data|live (?:data|operations?|notifications?|writes?)|production credentials?)\b/i.test(
+      source,
+    );
+  const exposure = (source: string) =>
+    !tests &&
+    ((/\b(?:public|external|unauthenticated|anonymous|broadcast|webhook|publish|send mail|send email|sendmail|new recipients?)\b/i.test(
+      source,
+    ) &&
+      diagnostic) ||
+      /\b(?:expand|broaden|change|add) (?:the )?(?:audience|visibility|recipients?|access)\b/i.test(
+        source,
+      ));
+  return {
+    added,
+    tests,
+    diagnostic,
+    // Automatic clearance retains the full original screen, including removals.
+    exposure: restricted(raw) || exposure(text),
+    // A removed destination or a Python comment does not establish new use.
+    introducedExposure: exposure(introduced),
+    restricted: restricted(introduced),
+  };
+}
+
+export function qualifiesCantoriReview(
+  t: Task,
+  patch: string,
+  review?: CantoriReview | null,
+  suite?: string,
+  disposition: "low-risk" | "manual-pr" = "low-risk",
+) {
+  if (!cantoriWork(t) || !review || t.manual || risk(t) === "R4") return false;
+  if (disposition === "low-risk" && operatorBoundary(t, patch)) return false;
+  const observed = cantoriExport(t, patch);
+  if (
+    !observed ||
+    observed.restricted ||
+    !Number.isSafeInteger(review.line) ||
+    review.line < 1 ||
+    !observed.added.get(review.path)?.has(review.line) ||
+    !review.audienceEvidence ||
+    review.verification !== "verified" ||
+    typeof suite !== "string" ||
+    suite.trim().length < 20 ||
+    review.verificationEvidence !== suite
+  )
+    return false;
+  const { before, after, boundary } = review.audienceEvidence;
+  if (review.rule === "expanded-visibility")
+    return (
+      disposition === "manual-pr" &&
+      !observed.tests &&
+      (before === "internal-operators" || before === "unaffected") &&
+      after === "broader" &&
+      boundary === "expanded"
+    );
+  if (observed.introducedExposure) return false;
+  if (boundary === "narrowed")
+    return (
+      disposition === "manual-pr" &&
+      !observed.tests &&
+      observed.diagnostic &&
+      review.rule === "internal-diagnostic" &&
+      before === "broader" &&
+      after === "internal-operators"
+    );
+  if (boundary !== "unchanged" || before !== after) return false;
+  if (observed.tests)
+    return review.rule === "synthetic-tests" && after === "synthetic-only";
+  if (observed.diagnostic)
+    return (
+      review.rule === "internal-diagnostic" && after === "internal-operators"
+    );
+  return review.rule === "unaffected" && after === "unaffected";
+}
+
 // R3 selects specialist scrutiny. Only the final independent reviewer can
 // clear routine product work, and these boundaries remain host-enforced.
 export function operatorBoundary(t: Task, patch: string): boolean {
   if (t.manual || risk(t) === "R4") return true;
   if (!t.work) return risk(t) === "R3";
   if (!t.paths.length || t.paths.some(localProposal)) return true;
+  if (cantoriWork(t)) {
+    const observed = cantoriExport(t, patch);
+    if (!observed || observed.exposure) return true;
+  }
   const executable = t.paths.filter(
     (p) =>
       !/(?:^|\/)(?:tests?|__tests__|test_[^/]+\.py)(?:\/|$)|\.(?:test|spec)\.[jt]sx?$|\.md$/i.test(

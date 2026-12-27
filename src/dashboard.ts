@@ -17,11 +17,14 @@ import { productActions } from "./product-actions.ts";
 import { productResponse } from "./product-http.ts";
 import { denialResponse } from "./denial-api.ts";
 import { decisionResponse } from "./decision-api.ts";
+import { outcomeRecorder } from "./decision-recorder.ts";
+import { reference } from "./outcomes.ts";
 import { inboxReader, observationInterval } from "./inbox.ts";
 import { acknowledgement, markRead } from "./inbox-cli.ts";
 import type { Context } from "./decision.ts";
 import {
   Refused,
+  installedReverifyRequests,
   reverifyRequests,
   type ReverifyHost,
 } from "./reverify-request.ts";
@@ -418,13 +421,13 @@ export function snapshot(
 }
 export function dashboard(
   q: Queue,
-  port = 43127,
+  port: number | undefined = undefined,
   selected: () => string | undefined = existsSync(join(root, "release.json"))
     ? selectedRelease
     : () => "development",
   simulation?: ReverifyHost,
 ) {
-  // No installed write protocol while legacy clients still own live queues.
+  // A caller-supplied host is only for disposable source simulations.
   if (simulation && (port !== 0 || existsSync(join(root, "release.json"))))
     throw Error("Reverification requires an isolated supervisor");
   const context = () => {
@@ -434,7 +437,6 @@ export function dashboard(
       throw new Refused("Supervisor release unavailable.");
     return view;
   };
-  const controlRelease = simulation ? () => context()?.release : selected;
   const requests =
     simulation &&
     reverifyRequests(q, {
@@ -443,15 +445,36 @@ export function dashboard(
       verify: (task, patch) => simulation.verify(task, patch),
       context,
     });
+  return serve(q, selected, requests, port);
+}
+
+export function supervisorDashboard(
+  q: Queue,
+  selected: () => string | undefined,
+  draining: () => boolean,
+) {
+  const requests = installedReverifyRequests(q, selected, draining);
+  return { server: serve(q, selected, requests), drain: requests.drain };
+}
+
+function serve(
+  q: Queue,
+  selected: () => string | undefined,
+  requests?: ReturnType<typeof reverifyRequests>,
+  port = 43127,
+) {
+  const context = () => requests?.context();
+  const controlRelease = requests ? () => context()?.release : selected;
   const activity = activityReader(q, join(data, "runs"));
   const readInbox = inboxReader(q);
   const nonce = randomBytes(24).toString("hex");
+  const evidence = outcomeRecorder(q, nonce);
   const products = productActions(q, nonce, () => {
-    const release = controlRelease();
-    if (!release || q.readOnly) throw Error("Unavailable supervisor");
+    const productRelease = controlRelease();
+    if (!productRelease || q.readOnly) throw Error("Unavailable supervisor");
     return (
       context() ?? {
-        release,
+        release: productRelease,
         paused: existsSync(stopFile),
         delivery: existsSync(join(data, "delivery")),
       }
@@ -515,7 +538,7 @@ export function dashboard(
           req.url === "/product" ||
           req.url === "/denials" ||
           req.url === "/activity" ||
-          (requests && req.url === "/reverify"))
+          (requests && !readOnly && req.url === "/reverify"))
       ) {
         res.setHeader("Content-Type", "text/html; charset=utf-8");
         res.end(
@@ -568,10 +591,10 @@ export function dashboard(
                     q,
                     Date.now(),
                     Number(state[1] ?? 1440),
-                    context(),
+                    readOnly ? undefined : context(),
                     readOnly,
                   ),
-                  reverifyProtocol: requests ? 1 : undefined,
+                  reverifyProtocol: requests && !readOnly ? 1 : undefined,
                 }
               : {
                   ...activity(),
@@ -606,19 +629,104 @@ export function dashboard(
           return reject();
         path = "/api/v1/" + action + "/" + project + "/" + kind + "/" + number;
       }
+      const outcome =
+        /^\/api\/v1\/outcomes\/([a-z][a-z0-9-]{0,35})\/([-a-z0-9]{1,80})$/.exec(
+          path,
+        );
+      if (outcome) {
+        const project = outcome[1]!,
+          job = outcome[2]!;
+        const token = req.headers["x-control"];
+        if (
+          token !== nonce ||
+          req.headers.origin !== "http://" + address ||
+          !projectNames.includes(project) ||
+          (req.method !== "GET" && !control) ||
+          req.headers["transfer-encoding"] !== undefined ||
+          (req.headers["content-length"] ?? "0") !== "0"
+        )
+          return reject();
+        const activeRelease = controlRelease();
+        if (!activeRelease || q.readOnly) return reject(409);
+        const releaseRef = reference(activeRelease);
+        res.setHeader("Content-Type", "application/json");
+        try {
+          if (req.method === "GET") {
+            res.end(
+              JSON.stringify({
+                ...evidence.preview(token, project, job),
+                release: releaseRef,
+              }),
+            );
+            return;
+          }
+          const {
+            "x-outcome": code,
+            "x-previous": previous,
+            "x-evidence": id,
+            "x-target": target,
+            "x-release": pin,
+          } = req.headers;
+          if (
+            req.headers["x-protocol"] !== "1" ||
+            typeof previous !== "string" ||
+            !/^[a-f0-9]{32}$/.test(previous) ||
+            typeof id !== "string" ||
+            !/^[a-f0-9]{64}$/.test(id) ||
+            typeof target !== "string" ||
+            typeof pin !== "string"
+          )
+            return reject(400);
+          if (pin !== releaseRef) return reject(409);
+          const current = () => controlRelease() === activeRelease;
+          const base = { project, job, previous, id };
+          if (code === "avoidable" || code === "necessary") {
+            if (!/^[a-f0-9]{32}$/.test(target)) return reject(400);
+            evidence.attest(token, { ...base, code, target }, current);
+          } else if (
+            code === "verified" ||
+            code === "reopened" ||
+            code === "rejected"
+          ) {
+            if (!/^[a-f0-9]{64}$/.test(target)) return reject(400);
+            evidence.attest(
+              token,
+              { ...base, code, candidate: target },
+              current,
+            );
+          } else return reject(400);
+          res.end(
+            JSON.stringify({
+              protocol: 1,
+              recorded: true,
+              evidence: reference(id),
+            }),
+          );
+        } catch {
+          res.statusCode = 409;
+          res.end(
+            JSON.stringify({
+              protocol: 1,
+              error:
+                "Outcome evidence unavailable or stale. Refresh the preview.",
+            }),
+          );
+        }
+        return;
+      }
       if (
         path.startsWith("/api/v1/assignments/") ||
         path.startsWith("/api/v1/assignment-receipts/")
       ) {
         await assignmentApi(q, path, req, res, nonce, control, () => {
-          const release = controlRelease();
-          if (!release)
+          const assignmentRelease = controlRelease();
+          if (!assignmentRelease)
             throw new AssignmentRefused(
               "Supervisor changed. Refresh the assignment.",
             );
           return (
             context() ?? {
-              release,
+              release: assignmentRelease,
               paused: existsSync(stopFile),
               delivery: existsSync(join(data, "delivery")),
             }
@@ -659,7 +767,11 @@ export function dashboard(
         /^\/api\/v1\/requests\/([a-f0-9]{64}|[a-f0-9-]{36})$/.exec(
           req.url ?? "",
         );
-      if (requests && (reverify || request)) {
+      if (
+        requests &&
+        (reverify || request) &&
+        (!readOnly || (req.method === "GET" && request))
+      ) {
         if (
           (req.method !== "GET" &&
             req.headers.origin !== "http://" + address) ||

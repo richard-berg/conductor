@@ -282,6 +282,31 @@ for (const [kind, actor, blocksMerge] of [
       q.db
         .prepare("INSERT INTO controls VALUES(?,?)")
         .run("approved:" + build.id, [head, build.base, patch].join(":"));
+      assert.equal(decision(q, build.id, context)!.approval, false);
+      assert.ok(reasons("ready").includes("approval"));
+      const approvedAt = new Date(s.now + 1000).toISOString();
+      ingestFeedback(
+        q,
+        build,
+        f,
+        { ...f, base: build.base, draft: true },
+        build.base,
+        s.now,
+        [
+          {
+            kind: "issue",
+            c: {
+              id: 2,
+              user: { id: operator, type: "User", login: "richard-berg" },
+              body: "/conductor approve",
+              created_at: approvedAt,
+              updated_at: approvedAt,
+            },
+          },
+        ],
+        () => true,
+      );
+      assert.equal(decision(q, build.id, context)!.approval, true);
       assert.ok(!reasons("ready").includes("approval"));
       assert.ok(reasons("merge").includes("feedback"));
       const nextHead = "f".repeat(40);

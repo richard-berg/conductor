@@ -127,6 +127,8 @@ function pilot(ctx: TestContext, live = false) {
   let pull: Pull | undefined;
   const head = "b".repeat(40);
   const revised = "c".repeat(40);
+  const secondRevision = "d".repeat(40);
+  const trees = new Map([[head, tree]]);
   let update: DraftReceipt | undefined;
   const feedback = "The dashboard loses its heading after a refresh.";
   const correction = {
@@ -170,12 +172,21 @@ function pilot(ctx: TestContext, live = false) {
             body as { variables: { input: { expectedHeadOid: string } } }
           ).variables.input;
           assert.equal(input.expectedHeadOid, pull?.head.sha ?? base);
-          if (pull) pull.head.sha = revised;
+          const oid = pull
+            ? pull.head.sha === head
+              ? revised
+              : secondRevision
+            : head;
+          if (pull) {
+            assert.ok(!trees.has(oid));
+            trees.set(oid, update!.tree);
+            pull.head.sha = oid;
+          }
           return {
             data: {
               createCommitOnBranch: {
                 commit: {
-                  oid: pull ? revised : head,
+                  oid,
                   tree: { oid: pull ? update!.tree : tree },
                 },
               },
@@ -211,9 +222,8 @@ function pilot(ctx: TestContext, live = false) {
       }
       if (path.startsWith("pulls?")) return (pull ? [pull] : []) as T;
       if (path === "pulls/33") return pull as T;
-      if (path === "git/commits/" + head) return { tree: { sha: tree } } as T;
-      if (path === "git/commits/" + revised)
-        return { tree: { sha: update!.tree } } as T;
+      if (path.startsWith("git/commits/") && trees.has(path.slice(12)))
+        return { tree: { sha: trees.get(path.slice(12))! } } as T;
       if (path === "pulls/33/files?per_page=100")
         return [{ filename: file }] as T;
       if (/^(issues|pulls)\/33\/(comments|reviews)\?per_page=100$/.test(path))
@@ -230,45 +240,61 @@ function pilot(ctx: TestContext, live = false) {
     host,
     meter,
     revised,
+    secondRevision,
     correction,
     repo,
     patch,
-    requestRepair(source: "legacy" | "panel" | "review" = "panel") {
+    requestRepair(
+      source: "legacy" | "panel" | "review" = "panel",
+      subject = t,
+      round = 0,
+    ) {
       const q = s.q;
       const finding = {
-        id: "heading-refresh",
+        id: round ? "heading-refresh-" + round : "heading-refresh",
         kind: "acceptance",
         severity: "major",
         scope: "assignment",
-        evidence: feedback,
+        evidence: round
+          ? "The second heading disappears after sorting and refreshing."
+          : feedback,
         impact: "The operator cannot identify the active table.",
         resolution: "Keep both headings visible after a refresh.",
       } as const;
       for (const row of q.db
         .prepare("SELECT task FROM jobs WHERE json_extract(task,'$.subject')=?")
-        .all(t.id)) {
+        .all(subject.id)) {
         const audit: Task = JSON.parse(String(row.task));
         const fix = source !== "review" && audit.specialist === "architecture";
         q.recordLocal(audit, "scripted reviewer");
         if (source !== "legacy")
-          storeInput(q, t, audit, {
+          storeInput(q, subject, audit, {
             verdict: fix ? "changes" : "complete",
             disposition: fix ? "repair" : "operator",
             review: {
               findings: fix ? [finding] : [],
-              resolved: [],
+              resolved:
+                fix && round
+                  ? [
+                      {
+                        id: "heading-refresh",
+                        evidence:
+                          "The original refresh now preserves the first heading.",
+                      },
+                    ]
+                  : [],
             },
           });
         q.db
           .prepare("INSERT INTO panel_results VALUES(?,?,?,?,?)")
           .run(
             audit.id,
-            t.id,
+            subject.id,
             audit.specialist!,
             fix ? "repair" : "complete",
-            fix ? feedback : "No issues detected.",
+            fix ? finding.evidence : "No issues detected.",
           );
-        resolvePanel(q, t.id);
+        resolvePanel(q, subject.id);
       }
       if (source === "review") {
         const reviewer = claim()!;
@@ -296,13 +322,24 @@ function pilot(ctx: TestContext, live = false) {
         );
         correction.feedback = digest(feedback);
       }
-      assert.equal(flow(q, t)?.stage, "repair");
+      assert.equal(flow(q, subject)?.stage, "repair");
     },
-    verify(build: Task, publish = true) {
+    verify(
+      build: Task,
+      publish = true,
+      previous: NonNullable<DraftReceipt["previous"]> = {
+        job: t.id,
+        pr: 33,
+        head,
+        correction: correction.id,
+      },
+    ) {
       rememberBuild(s.q, build);
       writeFileSync(
         join(repo.cwd, file),
-        "// heading regression after refresh\n",
+        previous.job === t.id
+          ? "// heading regression after refresh\n"
+          : "// heading regression after refresh\n// retain second heading after sorting\n",
       );
       repo.git("add", file);
       const bytes = repo.git("diff", "--cached", base) + "\n";
@@ -315,7 +352,7 @@ function pilot(ctx: TestContext, live = false) {
         commit,
         tree: repo.git("rev-parse", commit + "^{tree}"),
         patch: digest(bytes),
-        previous: { job: t.id, pr: 33, head, correction: correction.id },
+        previous,
       };
       s.q.finish(
         build,
@@ -967,5 +1004,80 @@ test("interruption before a confirmed commit never retries a branch write", (ctx
   assert.deepEqual(
     x.s.effects.map((e) => e.kind),
     ["git/refs"],
+  );
+});
+
+test("#7 two separately authorized corrections preserve one draft and three exact revisions", (ctx) => {
+  // Exercise the lower-level receipt protocol. The live dashboard admission
+  // still allows only one correction and cannot issue the second receipt.
+  const x = repairing(ctx);
+  const first = x.verify(x.build);
+  x.revise();
+  const branch = x.pull.head.ref;
+  assert.equal(x.pull.head.sha, x.revised);
+  x.requestRepair("panel", x.build, 1);
+  const reviewed = flow(x.s.q, x.build)!;
+  assert.equal(reviewed.attempt, 1);
+  assert.equal(reviewed.digest, first.patch);
+  assert.equal(history(x.s.q, x.t.id).at(-1)?.pin.head, x.revised);
+  assert.throws(x.revise, /correction permission/);
+  assert.equal(x.claim(), undefined);
+  const second = {
+    id: "independent-second-correction",
+    job: x.build.id,
+    head: x.revised,
+    feedback: digest(reviewed.feedback!),
+    repair: true as const,
+  };
+  x.host.correction = (job) => (job === second.job ? second : undefined);
+  x.s.restart();
+  x.revise();
+  x.revise();
+  const writer = x.claim()!;
+  assert.equal(writer.kind, "build");
+  assert.equal(flow(x.s.q, writer)?.attempt, 2);
+  const update = x.verify(writer, true, {
+    job: x.build.id,
+    pr: 33,
+    head: x.revised,
+    correction: second.id,
+  });
+  assert.notEqual(update.patch, first.patch);
+  assert.equal(x.claim(), undefined);
+  x.s.restart();
+  x.advance(writer.id);
+  x.advance(writer.id);
+  const f = flow(x.s.q, writer)!;
+  assert.equal(f.stage, "review");
+  assert.equal(f.branch, branch);
+  assert.equal(f.pr, 33);
+  assert.equal(f.head, x.secondRevision);
+  assert.equal(f.tree, update.tree);
+  assert.equal(f.attempt, 2);
+  assert.equal(x.pull.draft, true);
+  assert.equal(x.pull.head.sha, f.head);
+  assert.equal(
+    x.s.q.db
+      .prepare("SELECT count(*) n FROM revisions WHERE root=? AND pr=33")
+      .get(x.t.id)?.n,
+    3,
+  );
+  const pin = reviewPin(x.s.q, writer);
+  assert.equal(pin.head, f.head);
+  assert.equal(pin.patch, update.patch);
+  assert.ok(
+    history(x.s.q, x.t.id).every(
+      (round) => round.pin.revision !== pin.revision,
+    ),
+  );
+  assert.equal(x.claim()?.subject, writer.id);
+  assert.ok(!eligible(x.s.q, writer, f));
+  assert.deepEqual(
+    x.s.effects.map((e) => e.kind),
+    ["git/refs", "graphql", "pulls", "graphql", "graphql"],
+  );
+  assert.doesNotMatch(
+    JSON.stringify(x.s.effects),
+    /independent-second-correction|disappears after sorting|Private report/,
   );
 });

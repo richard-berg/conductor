@@ -49,7 +49,8 @@ the older issue-linked analysis below. Do not add those totals to the journal.
   evidence. The authenticated recorder can attest to ordinary verification,
   reopening and maintenance rejection against the current journal head and
   candidate. These observations change metrics only. They do not authorize
-  work or reopen an assignment. No public write route is provided here.
+  work or reopen an assignment. The local evidence protocol below uses the
+  selected supervisor and the existing dashboard control credential.
 - `attempts` counts build entries into running. `retries` includes retry and
   resume admissions and running jobs returned to the queue. Repairs, replacements,
   supersessions, duplicate submissions and duplicate merge receipts have
@@ -61,7 +62,11 @@ the older issue-linked analysis below. Do not add those totals to the journal.
   unconfirmed rejection contributes to `rejectionUnknown`. `rejectedProposals`
   sums the two classified counts. Use all three categories as the denominator
   for rejection-stage coverage. A proposal can predate its rejection window.
-- `interventions` counts operator facts other than classification. Divide
+- `interventions` counts operational operator facts. Historical objective
+  attestations and assessments never count as assistance. Local single-job
+  claims, reverification reservations, approval and repair transitions are
+  observed inside the corresponding state write. A rolled-back reservation
+  contributes nothing. Divide
   `objectivesWithIntervention` by `objectives` for the observed share of
   represented admitted objectives with operator input. `escalations` counts
   distinct human questions and gates opened in the window. `classified` counts
@@ -69,6 +74,11 @@ the older issue-linked analysis below. Do not add those totals to the journal.
   by `classified` for confirmed avoidability and report `unclassified` alongside
   it. A quick answer supplies no classification. The authenticated answer can
   include an explicit assessment when resolving a product question.
+  Matching assessments through the opening event ID and original question
+  reference count once. Disagreement contributes once to both
+  `classificationConflicts` and `unclassified`, outside the confirmed
+  avoidability denominator. The preview marks the escalation `conflicted`.
+  Further assessments are refused. Other objective evidence remains usable.
 - `recoveries` counts successful recorded recoveries in the window. It is the
   denominator for `autonomous`, `assisted` and `recoveryUnknown`.
   `failedRecoveries` is separate. Operator participation is tracked per
@@ -80,7 +90,9 @@ the older issue-linked analysis below. Do not add those totals to the journal.
   `inWindowMs` clips elapsed time to the selection. Cancellation closes only
   explicitly linked waits on that assignment. Human decisions, queue residence,
   worker availability, external approvals, dependency, engineering, repair,
-  CI and integration are separate causes. `causeMs` unions intervals within
+  CI and integration are separate causes. A claim consuming the final worker
+  slot leaves competing capacity waits open. When capacity remains, dispatch
+  checks outstanding waits against the newly reserved turn. `causeMs` unions intervals within
   each cause and objective. `blockedMs` unions across causes per objective.
   `overlapMs` is the sum of cause durations less that union. Independent
   objectives can accrue time concurrently.
@@ -94,6 +106,37 @@ the older issue-linked analysis below. Do not add those totals to the journal.
   events cannot be reconstructed. Zero observed events do not establish that
   none occurred. Earlier installations can lack bindings or confirmation facts.
   Treat references as private pseudonyms, including evidence and release links.
+
+## Recording historical evidence locally
+
+Use `decision PROJECT/JOB --outcome` to inspect the selected supervisor's
+current journal head, candidate reference and escalation event IDs. Supply a
+full patch SHA-256 for objective evidence or the exact opening event ID for
+an escalation assessment. The final argument is the SHA-256 of the private
+supporting evidence. Keep that material with the operator. Only opaque
+references enter the journal.
+
+```text
+decision PROJECT/JOB --outcome verified PATCH_SHA256 EVIDENCE_SHA256
+decision PROJECT/JOB --outcome reopened PATCH_SHA256 EVIDENCE_SHA256
+decision PROJECT/JOB --outcome rejected PATCH_SHA256 EVIDENCE_SHA256
+decision PROJECT/JOB --outcome avoidable EVENT_ID EVIDENCE_SHA256
+decision PROJECT/JOB --outcome necessary EVENT_ID EVIDENCE_SHA256
+```
+
+Append `--port PORT` for another local dashboard port. Confirm the preview
+interactively. The supervisor rechecks the selected release and stream head
+inside the write transaction. Refresh after a conflict. A repeated proof or
+an already classified escalation is refused. Verification requires an active
+ordinary objective and its current ready, complete or merged candidate.
+Reopening requires a completed, rejected or retired objective. Rejection
+requires an active maintenance objective with candidate evidence. Incident
+completion still requires independent external target-green evidence.
+
+An assessment records avoidability only. It leaves the gate or question open.
+These commands never answer a product question, change a proposal or job,
+queue an attempt, approve a candidate or grant delivery permission. No GitHub
+comment, merge or issue state supplies an attestation or classification.
 
 ## Reading the issue-linked analysis
 
