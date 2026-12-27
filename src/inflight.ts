@@ -201,9 +201,31 @@ export function staleBuild(q: Queue, t: Task, patch: string) {
   if (!moved.changes) throw Error("Lost stale delivery reservation");
   q.event(
     job,
-    "Main moved. Saved candidate queued for fresh verification and review.",
+    control(q, "interrupted:" + job) === "reserved"
+      ? "Interrupted export recovered. Saved candidate queued for fresh verification and review."
+      : "Main moved. Saved candidate queued for fresh verification and review.",
   );
   return true;
+}
+
+// Bind the interruption to the exact dispatch, export and delivery. A held
+// job or an interruption marker alone cannot authorize a same-base draft.
+export function interruptedDraftPin(
+  q: Queue,
+  t: Task,
+  f: NonNullable<ReturnType<typeof flow>>,
+) {
+  return digest(
+    JSON.stringify([
+      t,
+      f.root,
+      f.branch,
+      f.attempt,
+      control(q, "intent:" + t.id),
+      control(q, "export:" + t.id),
+      control(q, "pilot-parent:" + t.id),
+    ]),
+  );
 }
 
 // A killed supervisor may have saved the immutable export before recording
@@ -280,6 +302,16 @@ export function interruptedExport(q: Queue, load = sealedPatch) {
           .prepare("UPDATE deliveries SET stage='repairing' WHERE job=?")
           .run(t.id);
       if (!staleBuild(q, t, patch)) throw Error("Inactive interrupted export");
+      if (directedBuild(t)) {
+        if (!patch || control(q, "export:" + t.id) !== row.value)
+          throw Error("Interrupted draft export changed");
+        q.db
+          .prepare("INSERT INTO controls VALUES(?,?)")
+          .run(
+            "interrupted-draft:" + t.id,
+            interruptedDraftPin(q, t, flow(q, t)!),
+          );
+      }
     });
   } catch {
     if (

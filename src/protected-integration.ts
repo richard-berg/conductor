@@ -1234,7 +1234,7 @@ export function advanceProtected(q: Queue, job: string, host: Host) {
     });
     if (!isDeepStrictEqual(evidence, offer.ci))
       throw Error("Squash checks changed");
-    const result = reconcileEntry(q, project, host.api, (live, sha) => {
+    const result = reconcileEntry(q, project, host.api, e.job, (live, sha) => {
       if (!isDeepStrictEqual(live, e))
         throw Error("Squash reservation changed");
       reserve(sha);

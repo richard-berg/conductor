@@ -9,7 +9,7 @@ import {
   observation,
   scans,
 } from "./issues.ts";
-import { blocked, recoveryRoot } from "./main-repair.ts";
+import { blocked, managedRepair, recoveryRoot } from "./main-repair.ts";
 import { boardPriority } from "./projects.ts";
 import { projectNames, spec } from "./registry.ts";
 
@@ -295,7 +295,7 @@ export function rankQueue(
       (!build.work || build.work === "goal") &&
       build.priority === 0 &&
       attempt === 0;
-    const recovery = root.startsWith("main-fix-");
+    const recovery = managedRepair(reader, project, root);
     const rank = priority({
       ...counts,
       maintenance: !!(proactive(task) || proactive(build)),

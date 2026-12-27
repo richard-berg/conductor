@@ -25,7 +25,15 @@ export function recoveryRestrictions(
   const scoped = new Set([job, root, ...lineage.map((r) => String(r.id))]);
   const check = db.prepare("SELECT 1 FROM controls WHERE name=?");
   for (const id of scoped) {
-    for (const name of ["freeze", "ambiguous", "veto", "rejected","assignment-pause","assignment-cancel","assignment-pending"]) {
+    for (const name of [
+      "freeze",
+      "ambiguous",
+      "veto",
+      "rejected",
+      "assignment-pause",
+      "assignment-cancel",
+      "assignment-pending",
+    ]) {
       if (check.get(name + ":" + id)) reasons.add(name);
     }
   }
@@ -53,14 +61,14 @@ export function recoveryRestrictions(
   ) {
     const pending = db
       .prepare("SELECT job,payload FROM merge_entries WHERE project=?")
-      .get(project);
-    if (pending)
+      .all(project);
+    for (const reservation of pending)
       try {
-        const target = JSON.parse(String(pending.payload));
+        const target = JSON.parse(String(reservation.payload));
         if (
           !target.root ||
           target.root === root ||
-          scoped.has(String(pending.job))
+          scoped.has(String(reservation.job))
         )
           reasons.add("integration pending");
       } catch {

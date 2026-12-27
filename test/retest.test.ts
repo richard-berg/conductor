@@ -2,7 +2,8 @@ import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { scenario } from "./scenario.ts";
 import { finishSync, flow, requiresHuman } from "../src/delivery.ts";
-import { recoverTargets } from "../src/main-repair.ts";
+import { recoverTargets, dispatchRecovery } from "../src/main-repair.ts";
+import { recoveryCycle } from "../src/recovery-policy.ts";
 import type { Task } from "../src/policy.ts";
 import { retest, results } from "../src/retest.ts";
 import { targetFor, failureSignal, pollMain } from "../src/watch-main.ts";
@@ -817,7 +818,7 @@ test("native queue arrival during preflight, a local reservation and rule drift 
   const n = native(f);
   record(bad, 1, { test: signal });
   record(tip, 2, {});
-  s.q.db.exec("CREATE TABLE merge_entries(project TEXT,job TEXT,payload TEXT)");
+
   s.q.db
     .prepare("INSERT INTO merge_entries VALUES(?,'j',?)")
     .run(project, JSON.stringify({ mode: "native", pr: 637, root: "a" }));
@@ -2002,3 +2003,76 @@ test("routine runner annotations on PRs preserve only matching source evidence",
     /Different private failure|Expected one concurrent draft|Process completed/,
   );
 });
+
+for (const permission of [
+  "operator",
+  "managed",
+  "revoked",
+  "changed",
+  "expired",
+]) {
+  test(
+    "production policy dispatch keeps retest permissions separate: " +
+      permission,
+    (t) => {
+      const { s, project, record, bad, tip, signal, pulls, api } = fixture(t);
+      const target = targetFor(project)!;
+      pulls.splice(2);
+      record(bad, 1, { test: signal });
+      record(tip, 2, {});
+      const grant = {
+        managed: permission === "managed",
+        operatorUpdates: permission !== "managed",
+        expires: s.now + 1000,
+      };
+      const policy = () =>
+        JSON.stringify({
+          version: 1,
+          projects: [
+            {
+              project,
+              repo: target.repo,
+              repositoryId: target.repositoryId,
+              branch: target.branch,
+              workflow: target.workflow,
+              retest: grant,
+            },
+          ],
+        });
+      let raw: string | undefined = policy();
+      const clock = () => s.now;
+      const resolve = recoveryCycle(() => raw, clock);
+      let prepared = false;
+      const remote: Endpoint = (path, method, body) => api(path, method, body);
+      remote.prepareWrite = () => {
+        prepared = true;
+        if (permission === "revoked") raw = undefined;
+        if (permission === "changed") {
+          grant.managed = true;
+          raw = policy();
+        }
+        if (permission === "expired") s.advance(1000);
+      };
+      dispatchRecovery(s.q, () => true, {
+        resolve,
+        clock,
+        api: () => remote,
+        eligible: () => {
+          throw Error("Unexpected repair");
+        },
+      });
+      assert.equal(prepared, permission !== "managed");
+      assert.deepEqual(
+        s.effects.map((effect) => effect.kind),
+        permission === "operator" ? ["pulls/636/update-branch"] : [],
+      );
+      assert.equal(
+        s.q.db.prepare("SELECT stage FROM deliveries").get()?.stage,
+        permission === "managed" ? "ci" : "held",
+      );
+      assert.equal(s.q.db.prepare("SELECT count(*) n FROM jobs").get()?.n, 2);
+      if (["revoked", "changed", "expired"].includes(permission))
+        assert.deepEqual(results(s.q, project), []);
+    },
+  );
+}

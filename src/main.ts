@@ -15,7 +15,15 @@ import { jobLimit } from "./risk.ts";
 import { configuredRoute } from "./native-queue.ts";
 import { entry as integrationEntry } from "./integration.ts";
 import { results as retestResults } from "./retest.ts";
-import { recoverTargets, blocked, effort, authority } from "./main-repair.ts";
+import {
+  recoverTargets,
+  blocked,
+  effort,
+  authority,
+  managedRepair,
+  checkRepairPaths,
+  checkRepair,
+} from "./main-repair.ts";
 import { mainReport } from "./watch-main.ts";
 import { requestDraft, verifiedDraft } from "./live-draft.ts";
 import { directedBuild } from "./pilot-scope.ts";
@@ -224,6 +232,14 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
   let phase = "checkout",
     launched = false;
   const conflicts = conflictFiles(db, t.id);
+  const recovery = flow(db, t)?.root ?? t.id;
+  const requireRecovery = () => {
+    if (
+      managedRepair(db, t.project, recovery) &&
+      (!deliveryEnabled() || blocked(db, t.project, recovery))
+    )
+      throw Error("Recovery no longer authorized");
+  };
   let warm: ReturnType<typeof prewarm> | undefined;
   const beat = () =>
     db.db
@@ -261,8 +277,7 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
     measure(db.db, t.id, "preflight", () => {
       if (!conflicts) refreshBrief(db, t);
       if (!t.boardDigest) assertCurrent(t);
-      if (t.id.startsWith("main-fix-") && blocked(db, t.project, t.id))
-        throw Error("Recovery no longer authorized");
+      requireRecovery();
     });
     measure(db.db, t.id, "checkout", () => checkout(t));
     const provisioned =
@@ -290,6 +305,7 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
         throw Error("Stopped or reading expired before dispatch");
       if (worker && t.regression && !pythonProject(t.project))
         warm = prewarm(t);
+      requireRecovery();
       launched = true;
       db.record(t.id, "model");
       db.db
@@ -321,6 +337,10 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
             const bound = bindOutput(db, t, edits, treeAt(t.project, t.base));
             Object.assign(t, bound);
           }
+          requireRecovery();
+          checkRepairPaths(db, t.project, recovery, t.paths, t.base);
+          if (managedRepair(db, t.project, recovery) && t.create?.length)
+            throw Error("Main repair cannot create files");
           exportWorker(t, work(t.id), worker, conflicts);
         });
     };
@@ -389,6 +409,9 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
     )
       throw Error("Specialist evidence changed");
     current(db, t);
+    requireRecovery();
+    if (t.kind === "build")
+      checkRepair(db, t.project, recovery, t.paths, patch);
     db.finish(
       t,
       lane,
