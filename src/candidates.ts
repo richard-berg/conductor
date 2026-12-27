@@ -52,8 +52,10 @@ export function snapshots(
       "--",
     ]);
   };
+  const resolveCommit = () =>
+    git(["rev-parse", "--verify", ref + "^{commit}"]).trim();
   function read(expectedTree?: string) {
-    const commit = git(["rev-parse", "--verify", ref + "^{commit}"]).trim();
+    const commit = resolveCommit();
     if (
       expectedTree !== undefined &&
       git(["rev-parse", commit + "^{tree}"]).trim() !== expectedTree
@@ -91,5 +93,11 @@ export function snapshots(
       rmSync(dir, { recursive: true, force: true });
     }
   }
-  return { save, read, ref };
+  // Resolve the ref once so the displayed identity and diff describe one commit.
+  function inspect() {
+    const commit = resolveCommit();
+    const tree = git(["rev-parse", commit + "^{tree}"]).trim();
+    return { commit, tree, patch: diff(commit) };
+  }
+  return { save, read, ref, inspect };
 }
