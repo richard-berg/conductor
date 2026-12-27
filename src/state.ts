@@ -900,9 +900,9 @@ export class Queue {
       if (t.kind === "review" && t.parent) {
         this.db
           .prepare(
-            "UPDATE jobs SET status=?,reason=? WHERE id=? AND status='review'",
+            "UPDATE jobs SET status=?,reason=? WHERE id=? AND status='review' AND NOT EXISTS(SELECT 1 FROM jobs WHERE id=? AND status='queued')",
           )
-          .run(status === "ready" ? "ready" : "held", reason, t.parent);
+          .run(status === "ready" ? "ready" : "held", reason, t.parent, t.id);
       }
     });
   }

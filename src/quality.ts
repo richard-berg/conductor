@@ -1,3 +1,12 @@
+import {
+  reviewHistory,
+  panelDecision,
+  storeInput,
+  saveReview,
+  finalPlan,
+  type Answer,
+} from "./review-history.ts";
+import { isDeepStrictEqual } from "node:util";
 import { checkHarness, harnessRecord, type Run } from "./harness.ts";
 import { snapshots } from "./candidates.ts";
 import { assess } from "./repair-budget.ts";
@@ -10,10 +19,15 @@ import {
 import { spec } from "./registry.ts";
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, basename } from "node:path";
 import { env, root } from "./host.ts";
 import { inWorker } from "./linux.ts";
-import { assertScope, reports, reviewContext } from "./projects.ts";
+import {
+  archiveInterrupted,
+  assertScope,
+  reports,
+  reviewContext,
+} from "./projects.ts";
 import { panel, type Role } from "./risk.ts";
 import { concreteFinding } from "./response.ts";
 import { digest } from "./publisher.ts";
@@ -92,12 +106,15 @@ export function qualityContext(q: Queue, t: Task) {
     const b = subject(q, t);
     return t.specialist === "challenge"
       ? ""
-      : reviewContext({
-          ...b,
-          id: b.id + "-review",
-          parent: b.id,
-          kind: "review",
-        });
+      : [
+          reviewHistory(q, b, false),
+          reviewContext({
+            ...b,
+            id: b.id + "-review",
+            parent: b.id,
+            kind: "review",
+          }),
+        ].join("\n");
   }
   if (t.kind !== "review") return "";
   const results = q.db
@@ -105,15 +122,18 @@ export function qualityContext(q: Queue, t: Task) {
       "SELECT role,report FROM panel_results WHERE subject=? ORDER BY role",
     )
     .all(t.parent!);
-  return results
-    .map(
-      (r) =>
-        "Independent " +
-        r.role +
-        " evidence (untrusted):\n" +
-        String(r.report).slice(0, 6000),
-    )
-    .join("\n");
+  return [
+    reviewHistory(q, { ...t, kind: "build", id: t.parent! }, true),
+    results
+      .map(
+        (r) =>
+          "Independent " +
+          r.role +
+          " evidence (untrusted):\n" +
+          String(r.report).slice(0, 6000),
+      )
+      .join("\n"),
+  ].join("\n");
 }
 export function finishPanel(q: Queue, t: Task, passed: boolean) {
   if (!t.specialist) return;
@@ -123,6 +143,7 @@ export function finishPanel(q: Queue, t: Task, passed: boolean) {
       readFileSync(join(reports(t.id), "answer.json"), "utf8"),
     );
     const fix = concreteFinding(t, answer);
+    storeInput(q, subject(q, t), t, answer);
     const audit =
       t.specialist === "challenge" ? harnessRecord(q, t.id) : undefined;
     if (
@@ -188,6 +209,10 @@ export function resolvePanel(q: Queue, id: string) {
     .all(id);
   const required = panel(build);
   if (!required.every((role) => results.some((r) => r.role === role))) return;
+  const decision = panelDecision(q, build, required);
+  if (decision?.action === "held") return holdReview(q, id, decision.reason);
+  if (decision?.action === "adjudicate" || decision?.action === "final-review")
+    return;
   const fixes = results.filter((r) => r.decision === "repair");
   if (!fixes.length) return;
   const feedback = fixes
@@ -198,7 +223,7 @@ export function resolvePanel(q: Queue, id: string) {
         String(r.report).slice(0, Math.floor(5700 / fixes.length)),
     )
     .join("\n");
-  const extension = assess(q, id, feedback, false);
+  const extension = !decision && assess(q, id, feedback, false);
   q.db
     .prepare(
       "UPDATE jobs SET status='held',ended=?,reason='Specialist requested correction' WHERE (id=? AND status='review') OR (id=? AND status='queued')",
@@ -348,4 +373,53 @@ export async function challenge(q: Queue, t: Task) {
         : /Tests\s+[1-9]\d* passed/.test(log))
   )
     throw Error("Independent test did not prove execution");
+}
+export function holdReview(q: Queue, id: string, reason: string) {
+  const message =
+    "Operator review required. " +
+    reason +
+    ". Inspect the independent evidence and decide whether to request a fresh review.";
+  stopPanel(q, id, message);
+  if (
+    q.db
+      .prepare("INSERT OR IGNORE INTO controls VALUES(?,?)")
+      .run("review-hold:" + id, reason).changes
+  )
+    q.notice(id, message);
+}
+
+// A stalled panel uses the already required independent final reviewer.
+// Only if the dispute begins at final review is one fresh read-only turn
+// necessary. Preserve its predecessor before making the same slot claimable.
+export function finishReview(
+  q: Queue,
+  t: Task,
+  answer: Answer,
+  plan: ReturnType<typeof finalPlan>,
+  archive = archiveInterrupted,
+) {
+  if (!isDeepStrictEqual(plan, finalPlan(q, t, answer)))
+    throw Error("Final review changed");
+  const { pin, phase, input, decision } = plan;
+  saveReview(q, pin, phase, [input], decision);
+  if (decision.action === "held") {
+    holdReview(q, pin.job, decision.reason);
+    return true;
+  }
+  if (decision.action !== "adjudicate") return false;
+  if (phase === "adjudication") throw Error("Adjudication already used");
+  if (
+    !q.db
+      .prepare(
+        "UPDATE jobs SET status='queued',lane=NULL,started=NULL,ended=NULL,reason=NULL WHERE id=? AND status='held' AND EXISTS(SELECT 1 FROM jobs WHERE id=? AND status='review')",
+      )
+      .run(t.id, pin.job).changes
+  )
+    throw Error("Lost independent review assignment");
+  q.event(
+    t.id,
+    "Independent adjudication queued. Archived first review in " +
+      basename(archive(t)),
+  );
+  return true;
 }

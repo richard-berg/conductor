@@ -1,3 +1,10 @@
+import { scenario } from "./scenario.ts";
+import {
+  history as decisions,
+  storeInput,
+  finalPlan,
+  reviewRecords,
+} from "../src/review-history.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -89,68 +96,69 @@ const column: Observation = {
   resolution: "Select the labelled sort control.",
 };
 
-// Feed the same observations through today's specialist verdict contract.
-// No synthetic grants or resets of the ordinary pilot budget.
-function currentPolicy() {
-  const q = new Queue(":memory:");
-  try {
-    let build = pilot;
-    admit(q, build, "operator");
-    const stages = [];
-    for (const [i, snapshot] of history.entries()) {
-      const patch = "synthetic candidate " + i;
-      q.recordLocal(build, "verified");
-      registerBuildReview(q, build, patch, false);
-      for (const { role, findings } of snapshot.reports) {
-        const row = q.db
-          .prepare(
-            "SELECT task FROM jobs WHERE json_extract(task,'$.subject')=? AND json_extract(task,'$.specialist')=?",
-          )
-          .get(build.id, role)!;
-        const task: Task = JSON.parse(String(row.task));
-        const report = findings
-          .map((f) => f.evidence + " " + f.resolution)
-          .join("\n");
-        if (report)
-          assert(
-            concreteFinding(task, {
-              verdict: "changes",
-              disposition: "repair",
-              report,
-              edits: [],
-            }),
-          );
-        q.db
-          .prepare("UPDATE jobs SET status='complete' WHERE id=?")
-          .run(task.id);
-        q.db
-          .prepare("INSERT INTO panel_results VALUES(?,?,?,?,?)")
-          .run(
-            task.id,
-            build.id,
-            role,
-            report ? "repair" : "complete",
-            report || "Checked the candidate against the approved objective.",
-          );
-        resolvePanel(q, build.id);
-      }
-      const f = flow(q, build)!;
-      assert.equal(f.digest, snapshot.revision);
-      assert.equal(f.attempt, snapshot.attempt);
-      stages.push(f.stage);
-      if (f.stage !== "repair") return { stages, repairs: f.attempt };
-      repair(q, build, f, f.feedback!, patch);
-      build = JSON.parse(
-        String(
-          q.db.prepare("SELECT task FROM jobs JOIN deliveries ON job=id").get()!
-            .task,
-        ),
-      );
+// Compare legacy and structured verdicts on identical candidates.
+function exercise(q: Queue, structured = false) {
+  let build = pilot;
+  admit(q, build, "operator");
+  const stages = [];
+  for (const [i, snapshot] of history.entries()) {
+    const patch = "synthetic candidate " + i;
+    q.recordLocal(build, "verified");
+    registerBuildReview(q, build, patch, false);
+    for (const { role, findings, resolved } of snapshot.reports) {
+      const row = q.db
+        .prepare(
+          "SELECT task FROM jobs WHERE json_extract(task,'$.subject')=? AND json_extract(task,'$.specialist')=?",
+        )
+        .get(build.id, role)!;
+      const task: Task = JSON.parse(String(row.task));
+      const report = findings
+        .map((f) => f.evidence + " " + f.resolution)
+        .join("\n");
+      const fix = structured
+        ? findings.some((f) => f.kind !== "robustness")
+        : !!report;
+      if (structured)
+        storeInput(q, build, task, {
+          verdict: fix ? "changes" : "complete",
+          disposition: fix ? "repair" : "operator",
+          review: { findings, resolved },
+        });
+      if (fix)
+        assert(
+          concreteFinding(task, {
+            verdict: "changes",
+            disposition: "repair",
+            report,
+            edits: [],
+          }),
+        );
+      q.db.prepare("UPDATE jobs SET status='complete' WHERE id=?").run(task.id);
+      q.db
+        .prepare("INSERT INTO panel_results VALUES(?,?,?,?,?)")
+        .run(
+          task.id,
+          build.id,
+          role,
+          fix ? "repair" : "complete",
+          report || "Checked the candidate against the approved objective.",
+        );
+      resolvePanel(q, build.id);
     }
-    throw Error("Unexpected further repair");
-  } finally {
-    q.db.close();
+    const f = flow(q, build)!;
+    assert.equal(f.digest, snapshot.revision);
+    assert.equal(f.attempt, snapshot.attempt);
+    stages.push(f.stage);
+    if (f.stage !== "repair") return { stages, repairs: f.attempt };
+    repair(q, build, f, f.feedback!, patch);
+    build = JSON.parse(
+      String(
+        q.db.prepare("SELECT task FROM jobs JOIN deliveries ON job=id").get()!
+          .task,
+      ),
+    );
   }
+  throw Error("Unexpected further repair");
 }
 
 const required = panel(pilot);
@@ -216,8 +224,52 @@ const history = [
   ),
 ];
 
+test("#7 routes the same objective to final review after two product repairs across restart", (t) => {
+  const s = scenario(t);
+  assert.deepEqual(exercise(s.q, true), {
+    stages: ["repair", "repair", "review"],
+    repairs: 2,
+  });
+  s.restart();
+  const row = s.q.db
+    .prepare("SELECT task FROM jobs JOIN deliveries ON job=id")
+    .get()!;
+  const b: Task = JSON.parse(String(row.task));
+  resolvePanel(s.q, b.id);
+  assert.equal(flow(s.q, b)!.attempt, 2);
+  assert.deepEqual(
+    decisions(s.q, pilot.id).map(({ decision: d }) => [
+      d.action,
+      d.blockers,
+      d.followUps,
+    ]),
+    [
+      ["repair", ["filter-test", "refresh"], []],
+      ["repair", ["empty-grid"], []],
+      ["final-review", [], ["pagination"]],
+    ],
+  );
+  const records = reviewRecords(s.q, pilot.id);
+  assert.equal(records.followUps.length, 1);
+  assert.equal(records.followUps[0].evidence[0].id, "pagination");
+  assert.throws(() => reviewRecords(s.q, "*"));
+  const task: Task = {
+    ...b,
+    kind: "review",
+    parent: b.id,
+    id: b.id + "-review",
+  };
+  const plan = finalPlan(s.q, task, {
+    verdict: "approve",
+    disposition: "manual-pr",
+    review: { findings: [pages], resolved: [] },
+  });
+  assert.deepEqual(plan.decision.followUps, []);
+  assert.equal(plan.phase, "review");
+  assert.equal(flow(s.q, b)!.stage, "review");
+});
 test("#7 defers optional pagination and still requires independent review", (t) => {
-  const current = currentPolicy();
+  const current = exercise(scenario(t).q);
   assert.deepEqual(current, {
     stages: ["repair", "repair", "held"],
     repairs: 2,

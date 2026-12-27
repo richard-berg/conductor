@@ -154,6 +154,83 @@
         },
         "required": ["title", "source", "line", "acceptance", "benefit"]
       }
+    },
+    "review": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "findings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "acceptance",
+                  "regression",
+                  "verification",
+                  "security",
+                  "privacy",
+                  "integrity",
+                  "authority",
+                  "pre-existing",
+                  "robustness",
+                  "maintainability",
+                  "speculation"
+                ]
+              },
+              "severity": {
+                "type": "string",
+                "enum": ["critical", "major", "minor"]
+              },
+              "scope": {
+                "type": "string",
+                "enum": ["assignment", "introduced", "outside"]
+              },
+              "evidence": {
+                "type": "string"
+              },
+              "impact": {
+                "type": "string"
+              },
+              "resolution": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "kind",
+              "severity",
+              "scope",
+              "evidence",
+              "impact",
+              "resolution"
+            ]
+          }
+        },
+        "resolved": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "evidence": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "evidence"]
+          }
+        }
+      },
+      "required": ["findings", "resolved"]
     }
   },
   "required": [
@@ -163,6 +240,7 @@
     "disposition",
     "publication",
     "findings",
-    "incidental"
+    "incidental",
+    "review"
   ]
 }

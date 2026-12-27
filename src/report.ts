@@ -118,6 +118,7 @@ export function summary(
  EXISTS(SELECT 1 FROM events e WHERE e.job=d.job AND e.time>=d.updated AND e.detail LIKE 'Green PR requires operator%') green,
  EXISTS(SELECT 1 FROM events e WHERE e.job=d.job AND e.time>=d.updated AND e.detail LIKE 'Review passed. Waiting for operator approval%') approval,
  EXISTS(SELECT 1 FROM controls WHERE name IN ('freeze:'||d.root,'feedback:'||d.root)) veto,
+ EXISTS(SELECT 1 FROM controls WHERE name='review-hold:'||d.job) reviewHold,
  EXISTS(SELECT 1 FROM events e WHERE e.job=d.job AND e.time>=d.updated AND (e.detail LIKE 'Restricted work requires operator%' OR e.detail LIKE 'Operator review required.%' OR e.detail LIKE 'Driver instructions require operator%')) escalation
  FROM deliveries d JOIN jobs j ON j.id=d.job LEFT JOIN pull_status s ON s.job=d.job WHERE d.stage IN ('held','image-wait') AND (d.updated BETWEEN ? AND ? OR d.pr IS NOT NULL) ORDER BY d.pr IS NULL,d.updated DESC`,
     )
@@ -130,6 +131,7 @@ export function summary(
         change: r.change,
         category:
           note ||
+          r.reviewHold ||
           r.veto ||
           r.escalation ||
           ((r.green || r.approval) &&
@@ -142,30 +144,32 @@ export function summary(
             ? "Resolve conflict on PR #" + r.pr
             : r.veto
               ? "Check explicit hold and feedback"
-              : note
-                ? note.action
-                : r.approval && r.github === "draft"
-                  ? "Review draft PR #" + r.pr
-                  : r.pr &&
-                      r.github &&
-                      (r.github !== "open" ||
-                        Number(r.checked) < now - 2 * minute)
-                    ? "Inspect PR #" +
-                      r.pr +
-                      " (" +
-                      (Number(r.checked) < now - 2 * minute
-                        ? "stale"
-                        : r.github) +
-                      ")"
-                    : r.green
-                      ? "Review and merge PR #" + r.pr
-                      : r.stage === "image-wait"
-                        ? "Check validation inputs"
-                        : r.pr
-                          ? "Inspect PR #" + r.pr
-                          : /Specialist/.test(String(r.reason))
-                            ? "Resolve review findings"
-                            : "Inspect hold",
+              : r.reviewHold
+                ? "Inspect independent review and decide whether to request a fresh review"
+                : note
+                  ? note.action
+                  : r.approval && r.github === "draft"
+                    ? "Review draft PR #" + r.pr
+                    : r.pr &&
+                        r.github &&
+                        (r.github !== "open" ||
+                          Number(r.checked) < now - 2 * minute)
+                      ? "Inspect PR #" +
+                        r.pr +
+                        " (" +
+                        (Number(r.checked) < now - 2 * minute
+                          ? "stale"
+                          : r.github) +
+                        ")"
+                      : r.green
+                        ? "Review and merge PR #" + r.pr
+                        : r.stage === "image-wait"
+                          ? "Check validation inputs"
+                          : r.pr
+                            ? "Inspect PR #" + r.pr
+                            : /Specialist/.test(String(r.reason))
+                              ? "Resolve review findings"
+                              : "Inspect hold",
         evidence: r.job,
       };
     });
@@ -220,7 +224,20 @@ export function summary(
       reportedDefects: feedback.defects,
     };
   });
+  const reviews = q.db
+    .prepare(
+      `SELECT
+    count(*) rounds,
+    count(DISTINCT json_extract(value,'$.pin.root')) objectives,
+    count(*) FILTER(WHERE json_extract(value,'$.phase')='adjudication') adjudications,
+    count(*) FILTER(WHERE json_extract(value,'$.decision.action')='repair') repairRequests,
+    count(*) FILTER(WHERE json_extract(value,'$.decision.action')='held') holds,
+    coalesce(sum(json_array_length(value,'$.decision.followUps')),0) followUps
+    FROM controls WHERE name GLOB 'review-round:*' AND json_extract(value,'$.at') BETWEEN ? AND ?`,
+    )
+    .get(since, now)!;
   return {
+    reviews,
     portfolio,
     boardIssues: portfolio.reduce((n, p) => n + p.boardIssues, 0),
     maintenance: portfolio.reduce((n, p) => n + p.maintenance, 0),
@@ -282,6 +299,18 @@ export function writeReport(q: Queue) {
         " observed minutes"
       : "Sampling starts with the supervisor",
     s.retries + " infrastructure retries",
+    s.reviews.rounds +
+      " independent review decisions across " +
+      s.reviews.objectives +
+      " objectives · " +
+      s.reviews.repairRequests +
+      " repair requests · " +
+      s.reviews.adjudications +
+      " adjudications · " +
+      s.reviews.holds +
+      " holds · " +
+      s.reviews.followUps +
+      " private follow-ups",
     "",
     "## Delivery by project",
     "",
