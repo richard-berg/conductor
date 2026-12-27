@@ -441,7 +441,12 @@ export function ci(t: Target, api: Endpoint, previousBase?: string): Result {
   }
   return result;
 }
-export function publish(t: Target, change: Candidate, api: Endpoint) {
+export function publish(
+  t: Target,
+  change: Candidate,
+  api: Endpoint,
+  beforeOpen?: (head: string) => void,
+) {
   if (!/^conductor\/[a-f0-9]{24}$/.test(t.branch) || !!t.pr !== !!t.head)
     throw Error("Invalid branch binding");
   const { title, body } = description(t);
@@ -482,6 +487,8 @@ export function publish(t: Target, change: Candidate, api: Endpoint) {
   const commit = result.data.createCommitOnBranch.commit;
   if (!/^[a-f0-9]{40}$/.test(commit.oid) || commit.tree.oid !== change.tree)
     throw Error("Published tree mismatch");
+  // Persist the acknowledged commit before the PR write can lose its reply.
+  if (!t.pr) beforeOpen?.(commit.oid);
   const pr =
     t.pr ??
     api<Pull>("pulls", "POST", {
