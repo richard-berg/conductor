@@ -116,7 +116,7 @@ const dom = {
   createDocumentFragment: () => new Element("fragment"),
 };
 
-function issue(project: string, title: string, number = 1) {
+export function issue(project: string, title: string, number = 1) {
   return {
     project,
     id: "org/" + project + "#" + number,
@@ -202,7 +202,7 @@ function failRender(): never {
   throw new Error("Unexpected DOM failure");
 }
 
-async function page(
+export async function page(
   t: TestContext,
   pathname: "/" | "/projects" | "/activity" = "/projects",
   data = fixture(),
@@ -1349,6 +1349,18 @@ test("a control replacement failure on first load and refresh leaves project tab
   checkVisibility(view);
 });
 
+export function checkPrOrder(view: Page, name: string, first: number) {
+  const sort = view.button(name, "Sort " + name + " by PR");
+  const headers = view.panel(name).querySelectorAll("th");
+  const column = headers.findIndex((th) => th.querySelector("button") === sort);
+  assert.ok(column >= 0);
+  assert.equal(headers[column]!.getAttribute("aria-sort"), "descending");
+  assert.deepEqual(
+    view.body(name).children.map((row) => row.cells[column]!.textContent),
+    ["PR #" + first, "PR #2"],
+  );
+}
+
 test("Pull requests keeps search and sort when a malformed delivery list recovers", async (t) => {
   const data = fixture();
   const deliveries = data.deliveryQueue;
@@ -1363,14 +1375,7 @@ test("Pull requests keeps search and sort when a malformed delivery list recover
     view.button(name, "Sort Pull requests by PR").click();
   function checkOrder(first: number) {
     assert.equal(view.search().value, "draft");
-    assert.deepEqual(
-      view.body(name).children.map((row) => row.cells[3]!.textContent),
-      ["PR #" + first, "PR #2"],
-    );
-    assert.equal(
-      view.panel(name).querySelectorAll("th")[3]?.getAttribute("aria-sort"),
-      "descending",
-    );
+    checkPrOrder(view, name, first);
   }
   checkOrder(12);
   Reflect.set(data, "deliveryQueue", null);
