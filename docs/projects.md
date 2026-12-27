@@ -52,16 +52,20 @@ implementation files are selected in the isolated checkout.
 
 The [Conductor registration](../projects/conductor.json) is restricted to
 `richard-berg/conductor` on `main`, with directed autonomy. Only the
-[dashboard pilot](operations.md#directed-dashboard-pilot) can queue work.
-Automatic delivery is disabled. The generic discovery
-command still reserves this name. The [operator publishing procedure](operations.md)
+[dashboard pilot](operations.md#directed-dashboard-pilot) can queue builds.
+The project allows automatic delivery, but every pilot assignment remains
+local. Its grant excludes publication. Read-only maintenance reports can
+file issues without initiating builds. The generic discovery command
+still reserves this name. The [operator publishing procedure](operations.md)
 remains in effect until protected PR cutover.
 
 The [CI workflow](../.github/workflows/check.yml) runs `pnpm check` on
 Windows and Linux with read-only contents access. The pilot needs read
 access to issues, comments, metadata, contents and branch rules.
-Do not grant the publisher write access for this trial. Branch protections
-and publisher permissions are separate cutover requirements.
+The separate reporting path needs Issues write permission for the App.
+It requests an issue-only token. The pilot does not require write access
+to contents or PRs. Branch protections and code publication permissions
+remain separate cutover requirements.
 
 Use a private source worktree with its own empty `data/` and a verified,
 owner-authored GitHub main commit. Run the following with Node 24.21.0,

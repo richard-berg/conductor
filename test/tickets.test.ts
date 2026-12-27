@@ -481,3 +481,92 @@ for (const audience of ["intended", "unintended"] as const)
       assert.equal(s.q.status().length, Number(allowed));
     },
   );
+
+import { conductorReport } from "../src/pilot-scope.ts";
+import { acceptReserve, nextReserve } from "../src/reserve.ts";
+import { discoveryAllowed } from "../src/scope.ts";
+import { snapshot as dashboard } from "../src/dashboard.ts";
+import { lanes } from "../src/policy.ts";
+
+test("directed Conductor can run an authorized source-only report and file once without commissioning code", (t) => {
+  const { s, tickets, run } = setup(t);
+  const name = "conductor";
+  const prior = projects[name]!;
+  projects[name] = { ...prior, automaticDelivery: true, maintenance: "report" };
+  t.after(() => {
+    projects[name] = prior;
+  });
+  const row = dashboard(s.q, s.now).projects.find((p) => p.name === name)!;
+  assert.equal(row.maintenance, "report");
+  assert.equal(row.automaticDelivery, true);
+  assert.equal(row.autonomy, "directed");
+  assert.equal(nextReserve(s.q, name), 0);
+  for (const kind of ["issue", "maintenance", "initiative"] as const)
+    assert.equal(discoveryAllowed(name, kind), false);
+  const scan = conductorReport(assignment.base, s.now.toString(36));
+  assert.equal(scan.kind, "audit");
+  assert.ok(proactive(scan));
+  assert.throws(() =>
+    s.q.add({ ...scan, objective: "Start an unrelated proposal" }),
+  );
+  assert.throws(() => s.q.add({ ...scan, proposal: "plan" }));
+  assert.throws(() => s.q.add({ ...scan, publish: true }));
+  assert.throws(() => s.q.add({ ...scan, id: "strategy-conductor-1" }));
+  s.q.add(scan);
+  const lane = lanes[0]!,
+    m = {
+      owner: lane,
+      at: s.now,
+      windows: [
+        {
+          usedPercent: 1,
+          windowDurationMins: 10080,
+          resetsAt: s.now / 1000 + 3600,
+        },
+      ],
+    };
+  s.q.connect(lane, m, s.now);
+  s.restart();
+  assert.equal(s.q.preview(s.now)[0]?.wait, null);
+  projects[name]!.maintenance = "off";
+  assert.equal(s.q.route([{ lane, m }], s.now), undefined);
+  projects[name]!.maintenance = "report";
+  assert.equal(s.q.route([{ lane, m }], s.now)?.task.id, scan.id);
+  const tree = "100644 blob " + scan.base + "\tindex.ts\0";
+  const response = JSON.stringify([
+    { ...item, mode: "fix", decision: null, dependsOn: null },
+  ]);
+  assert.equal(acceptReserve(s.q, scan, response, tree), 0);
+  run();
+  assert.equal(tickets.length, 0, "incomplete scans cannot file");
+  s.q.finish(scan, lane, "complete", "fixture", 0, m, m, s.now);
+  s.restart();
+  projects[name]!.maintenance = "off";
+  run();
+  assert.equal(tickets.length, 0);
+  projects[name]!.maintenance = "report";
+  run();
+  s.restart();
+  run();
+  assert.equal(tickets.length, 1);
+  assert.equal(s.q.status().filter((j) => j.status === "queued").length, 0);
+  let observations = 0;
+  commission(
+    s.q,
+    () => true,
+    () => {
+      observations++;
+      throw Error("Unexpected intake");
+    },
+    () => "eligible",
+  );
+  assert.equal(observations, 0);
+  assert.equal(
+    s.q.db
+      .prepare(
+        "SELECT count(*) n FROM jobs WHERE json_extract(task,'$.kind')='build'",
+      )
+      .get()?.n,
+    0,
+  );
+});

@@ -1,3 +1,6 @@
+import { isDeepStrictEqual } from "node:util";
+import { maintenance } from "./registry.ts";
+import { benefitPrompt } from "./benefit.ts";
 import type { Task } from "./policy.ts";
 import type { Queue } from "./state.ts";
 
@@ -14,7 +17,30 @@ export function dashboardScope(issue: number) {
 
 export const pilotKey = (issue: number) => "pilot:dashboard:" + issue;
 
+// A directed reporting grant covers one fixed read-only task shape. Keep
+// private pilot briefs, prior reviewer feedback and queue history out of it.
+export function conductorReport(base: string, stamp: string): Task {
+  return {
+    id: "reserve-conductor-" + stamp,
+    project: pilotProject,
+    base,
+    kind: "audit",
+    planning: true,
+    paths: [],
+    priority: 6,
+    objective:
+      "Read only the pinned source and tests. Report reproducible deviations from documented behavior. Never propose new features or change policy. Keep sensitive evidence private. Do not implement fixes. Return report as a plain JSON array of up to four findings, [] if none. Each item contains only mode (fix, maintenance or test), title, acceptance, source (tracked file), line (positive number), dependsOn and decision (both null), and benefit. " +
+      benefitPrompt,
+  };
+}
+export function isConductorReport(t: Task) {
+  if (t.project !== pilotProject || maintenance(t.project) !== "report")
+    return false;
+  const stamp = /^reserve-conductor-([a-z0-9]+)$/.exec(t.id)?.[1];
+  return !!stamp && isDeepStrictEqual(t, conductorReport(t.base, stamp));
+}
 export function checkPilot(q: Queue, t: Task, retryOf?: string) {
+  if (isConductorReport(t)) return;
   const n = t.brief?.issue;
   if (
     !n ||

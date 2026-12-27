@@ -18,7 +18,9 @@ test("only the canonical directed registration may use the supervisor name and c
     { branch: "test" },
     { folder: "Conductor" },
     { mode: "other" },
-    { automaticDelivery: true },
+    { automaticDelivery: true, checks: ["untrusted"] },
+    { automaticDelivery: true, mode: "observe" },
+    { maintenance: "automatic" },
     { autonomy: "managed" },
     { watch: ["src/"] },
     { guidance: [] },
@@ -30,6 +32,13 @@ test("only the canonical directed registration may use the supervisor name and c
       ...p,
       repository: "richard-berg/other",
       folder: "other",
+    }),
+  );
+  assert.doesNotThrow(() =>
+    validateConfig(project, {
+      ...p,
+      automaticDelivery: true,
+      maintenance: "report",
     }),
   );
   assert.match(

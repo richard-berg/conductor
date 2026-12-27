@@ -74,8 +74,8 @@ const fields =
   );
 export function validateConfig(name: string, raw: unknown): Entry {
   const p = raw as Entry;
-  // Keep the supervisor reserved for a local, directed pilot. Generic
-  // discovery and every other project must still reject its name and folder.
+  // Reserve the supervisor name for directed builds and source-only reports.
+  // Publication still requires an eligible assignment and both platform checks.
   const self = name === "conductor";
   const invalid = () => {
     throw Error("Invalid project registration: " + name);
@@ -91,7 +91,11 @@ export function validateConfig(name: string, raw: unknown): Entry {
     (self
       ? p.folder !== name ||
         p.branch !== "main" ||
-        p.automaticDelivery !== false ||
+        p.maintenance === "automatic" ||
+        (p.automaticDelivery &&
+          (!strings(p.checks) ||
+            !p.checks.includes("check (ubuntu-24.04)") ||
+            !p.checks.includes("check (windows-2025)"))) ||
         p.autonomy !== "directed" ||
         p.adapter !== "typescript" ||
         p.board !== 0 ||
@@ -212,9 +216,12 @@ export const autonomy = (project: Project): Autonomy =>
 // Neither board intake nor publication implies consent to seek new work.
 export function maintenance(project: Project): Maintenance {
   const p = projects[project];
-  return p?.mode === "active" && autonomy(project) !== "directed"
-    ? (p.maintenance ?? "off")
-    : "off";
+  if (p?.mode !== "active") return "off";
+  if (autonomy(project) === "directed")
+    return project === "conductor" && p.maintenance === "report"
+      ? "report"
+      : "off";
+  return p.maintenance ?? "off";
 }
 export const pythonProject = (project: Project) =>
   spec(project).adapter === "python";

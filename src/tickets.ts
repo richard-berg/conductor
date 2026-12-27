@@ -1,6 +1,7 @@
 import { assessBenefit, recordFinding, type Finding } from "./benefit.ts";
 import { author, publisherApp } from "./identity.ts";
 import { github } from "./publisher.ts";
+import { isConductorReport, pilotProject } from "./pilot-scope.ts";
 import { maintenance } from "./registry.ts";
 import type { Queue } from "./state.ts";
 import type { Task } from "./policy.ts";
@@ -108,6 +109,17 @@ function same(r: Ticket, copy: Copy, bot: string) {
     r.body?.replaceAll("\r\n", "\n") === copy.body
   );
 }
+// Only the dedicated source scan may file on the supervisor repository.
+// A directed pilot and its private review context remain local.
+function confirmedReport(q: Queue, evidence: Evidence) {
+  if (evidence.origin !== "scan") return false;
+  const row = q.db
+    .prepare(
+      "SELECT task FROM jobs WHERE id=? AND project=? AND status='complete'",
+    )
+    .get(evidence.job, pilotProject);
+  return !!row && isConductorReport(JSON.parse(String(row.task)));
+}
 // Reserve the write in SQLite before POST. Loss of the response or process
 // permits reads only. Never assume a missing issue means a failed write.
 export function processFindings(
@@ -129,7 +141,7 @@ export function processFindings(
     const allowed = () =>
       active() &&
       !q.paused(project) &&
-      project !== "conductor" &&
+      (project !== pilotProject || confirmedReport(q, evidence)) &&
       (origin === "incidental" ||
         (origin === "scan" && maintenance(project) !== "off"));
     if (!allowed() || assessBenefit(project, item).state !== "awaiting issue")

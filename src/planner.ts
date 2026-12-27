@@ -1,5 +1,5 @@
 import { acceptReserve } from "./reserve.ts";
-import { maintenance, pythonProject } from "./registry.ts";
+import { autonomy, maintenance, pythonProject } from "./registry.ts";
 import { intakeFlag } from "./intake.ts";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -104,7 +104,11 @@ export function strategize(q: Queue, retry?: string) {
         "SELECT name,value FROM controls WHERE name LIKE 'goal:%' AND json_extract(value,'$.project')=? AND NOT EXISTS(SELECT 1 FROM jobs WHERE id='plan-'||substr(controls.name,6)) LIMIT 1",
       )
       .get(project);
-    if (!goal && maintenance(project) === "off") continue;
+    if (
+      !goal &&
+      (autonomy(project) === "directed" || maintenance(project) === "off")
+    )
+      continue;
     if (
       !goal &&
       q.db

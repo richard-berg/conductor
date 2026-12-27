@@ -18,8 +18,9 @@ submission or prevent unrelated external writes.
 On 2026-12-26 the effective checks were strict for Beancount, Cantori
 and Monday. Honest Onions and Tactus need strict checks before deploying
 this path for unattended merges. Otherwise the reviewed PR is held.
-Conductor itself remains outside automatic delivery. No rule changes
-or transfers are part of this implementation.
+The Conductor registration permits automatic delivery. Its directed pilot
+assignments remain local until protected PR cutover. No rule changes or
+transfers are part of this implementation.
 
 The delivery transition and merge_entries reservation commit together
 before the GitHub write. A lost reply leaves the target reserved. The
