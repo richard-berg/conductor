@@ -848,23 +848,32 @@ the repository and known dependent projects.
 
 ### Comparing impact scheduling
 
-Up next keeps the current dispatch order. **Proposed rank** uses the same
+By default, **Up next** keeps the existing dispatch order. **Proposed rank** uses the same
 eligibility checks, cached worker readings and known validation waits.
 Only eligible jobs receive a position. Fresh dispatch checks still decide
 whether a worker can run. A blocked item keeps its wait reason. The issue
 view shows downstream impact even for work awaiting investigation or an
 operator, with links to affected issues and the next action.
 
-The candidate puts a confirmed incident's own repair first, followed by
+Impact scheduling puts a confirmed incident's authorized repair first, followed by
 explicit board P0 and priority-zero directed requests. After 24 hours in
 queue, other approved turns compete oldest first behind those two groups.
 Next come issues affecting at least three distinct downstream objectives,
-reviews and first repairs, then other product work. Repeat repairs get no
-additional completion boost. Ties preserve existing capacity order.
+reviews and first repairs, then other product work. For equal substantial
+impact, more immediate unlocks win. Repeat repairs follow other routine
+product work until they age or qualify independently for higher priority.
+Remaining ties preserve capacity order.
 Proactive maintenance always uses spare capacity under the existing policy
 and weights. Queue age uses the first recorded enqueue of this job. Missing
 history adds no age. A failed or overdue intake scan cannot supply P0 or
-dependency boosts.
+dependency boosts. A known open dependency remains a wait until intake
+observes it clear. The issue view flags cycles for investigation.
+
+Before applying its per-project limit, intake orders unblocked Ready
+items using the current board and recent observations from other projects.
+It records a separate wait for items skipped by the limit or a busy
+project. A failed scan, blocker or departure from Ready resets that wait.
+All approval, scope, overlap and validation checks still apply.
 
 Potential impact counts distinct reachable issues, including backlog
 items. A diamond counts its shared descendant once. Different roots can
@@ -873,16 +882,24 @@ losing their final known open dependency. It excludes incomplete lists,
 cycles through the parent and missing parents. Validation, approval,
 worker availability and other gates can still block those issues.
 
-The comparison is observation only in the supervisor. Run
-`node --test test/priority.test.ts` for a disposable trial of both policies.
+Run `node --test test/priority.test.ts` for a disposable trial of both policies.
 The six-minute fixture supplies verified outcomes for each distinct
 objective, including work admitted as dependencies close. It reports
 cumulative minutes waiting for a first turn through the end of the window
 (including open waits), admissions, idle worker minutes and objectives
-waiting the entire window. A job finishing alone is insufficient evidence
+waiting the entire window. A second fixture compares distinct merged issues
+in the portfolio report over five minutes with a project pause, an aged
+assignment and a PR in review. A job finishing alone is insufficient evidence
 of delivery in production. Before activating this policy broadly, compare
 the same measures over matching periods using [#13](https://github.com/richard-berg/conductor/issues/13)
 verified outcomes and open waits. Keep missing outcomes unclassified.
+
+For an operator-approved trial, `node src/main.ts impact-scheduling on`
+applies the order to subsequent intake passes and worker claims. **Up next**
+shows **Rank** and claims record the reason. The setting persists in the
+queue across restarts. Check it with `node src/main.ts status` and restore
+the baseline with `node src/main.ts impact-scheduling off`. Changing the
+order grants no permissions and leaves running work in place.
 
 ### Dedicated publisher
 

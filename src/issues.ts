@@ -12,6 +12,7 @@ type Item = {
   closed?: boolean;
   outside?: string;
   priority?: string;
+  waitingSince?: number;
   issue: number;
   title: string;
   dependencies: Board[number]["Dependencies"];
@@ -33,6 +34,11 @@ export function observation(
       error,
     };
   const byIssue = new Map(decisions.map((d) => [d.issue, d.decision]));
+  // Preserve the wait of Ready work skipped by the intake limit or a busy
+  // project. A known blocker, failed scan or departure from Ready resets it.
+  const pending = new Map(
+    prior?.error ? [] : prior?.items.map((r) => [r.issue, r.waitingSince]),
+  );
   return {
     at: now,
     fullBoard: true,
@@ -42,6 +48,13 @@ export function observation(
       priority: r.Priority,
       title: r.Title,
       dependencies: r.Dependencies,
+      ...(!error &&
+      !r.Outside &&
+      !r.BlockedBy &&
+      (!byIssue.has(r.Issue) ||
+        byIssue.get(r.Issue) === "already tracked or project busy")
+        ? { waitingSince: pending.get(r.Issue) ?? now }
+        : {}),
       ...(r.Outside ? { outside: r.Outside } : {}),
       decision:
         r.BlockedBy === "incomplete"
@@ -465,6 +478,9 @@ export function issueStatus(
           "Intake rechecks the approved issue, pinned files and validation image before queuing implementation.";
         manual = true;
       } else if (blocked.length || decision === "incomplete dependencies") {
+        const cycle = blocked.some(
+          (parent) => parent === id || descendants.get(id)?.has(parent),
+        );
         status = "blocked";
         reason =
           decision === "incomplete dependencies"
@@ -475,10 +491,13 @@ export function issueStatus(
         action = row.outside
           ? "Complete prerequisites, then check readiness"
           : "Automatic when clear";
-        if (decision === "incomplete dependencies") {
+        if (cycle || decision === "incomplete dependencies") {
+          if (cycle) reason = "Dependency cycle";
           manual = actionable.has(id);
           category = "Investigation";
-          action = "Check dependencies on GitHub";
+          action = cycle
+            ? "Resolve dependency cycle on GitHub"
+            : "Check dependencies on GitHub";
         }
       } else if (
         stage === "held" ||

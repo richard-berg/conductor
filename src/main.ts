@@ -150,7 +150,7 @@ if (!inspect && !existsSync(data)) {
 const db =
   inspect && !existsSync(file)
     ? new Queue(":memory:")
-    : new Queue(file, false, { readOnly: inspect });
+    : new Queue(file, undefined, { readOnly: inspect });
 function stopped() {
   return existsSync(stopFile) || Date.now() >= cutoff;
 }
@@ -901,6 +901,10 @@ async function main() {
     console.log(JSON.stringify(intake(db), null, 2));
     return;
   }
+  if (command === "impact-scheduling" && (arg === "on" || arg === "off")) {
+    db.setImpactScheduling(arg === "on");
+    return;
+  }
   if (command === "board-builds" && (arg === "on" || arg === "off")) {
     if (arg === "on")
       writeFileSync(
@@ -1068,6 +1072,8 @@ async function main() {
       stopped() ? "paused" : "active",
       "Board builds:",
       existsSync(intakeFlag) ? "on" : "off",
+      "Impact scheduling:",
+      db.impactScheduling ? "on" : "off",
       "Delivery:",
       deliveryEnabled() ? "on" : "off",
       "Unread:",
@@ -1118,7 +1124,7 @@ async function main() {
     return;
   }
   throw Error(
-    "Use pilot ISSUE [--scheduled], resume-board BUILD_ID REVIEWED_MAIN_SHA, authorize-repair BUILD_ID PATCH_SHA256 --effort max, approve-pr BUILD_ID PATCH_SHA256, status, report, review-history ROOT, meters, handoffs, strategize [PROJECT], goal FILE, reconcile JOB, inbox [all | ack ID], delivery on|off, check-project [PROJECT], recheck-ci PROJECT PR... [--resume], check-github, check-routes [--all], connect-all [--resume], connect LANE, disable LANE, once LANE JOB, scan, plan, board-builds on|off, add FILE [--deliver | --reviewed-manifest], recover-patches FILE [--deliver], reverify JOB, tick, cycle, stop or resume",
+    "Use pilot ISSUE [--scheduled], resume-board BUILD_ID REVIEWED_MAIN_SHA, authorize-repair BUILD_ID PATCH_SHA256 --effort max, approve-pr BUILD_ID PATCH_SHA256, status, report, review-history ROOT, meters, handoffs, strategize [PROJECT], goal FILE, reconcile JOB, inbox [all | ack ID], delivery on|off, check-project [PROJECT], recheck-ci PROJECT PR... [--resume], check-github, check-routes [--all], connect-all [--resume], connect LANE, disable LANE, once LANE JOB, scan, plan, board-builds on|off, impact-scheduling on|off, add FILE [--deliver | --reviewed-manifest], recover-patches FILE [--deliver], reverify JOB, tick, cycle, stop or resume",
   );
 }
 try {

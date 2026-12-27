@@ -2,6 +2,7 @@ import { checkExportPin, pinPilot, directedBuild } from "./pilot-scope.ts";
 import { checkIntent, rememberBuild } from "./inflight.ts";
 import { observeFinding, verifyFinding } from "./commission.ts";
 import { observation, updateImpact } from "./issues.ts";
+import { intakeOrder } from "./ranking.ts";
 import { pgSetup, dependencyInputs } from "../adapters/legacy-images.ts";
 export { dependencyInputs } from "../adapters/legacy-images.ts";
 import { isolatedEngine, spec, pythonProject } from "./registry.ts";
@@ -825,7 +826,7 @@ export function intake(q: Queue, active?: () => boolean) {
                 ? "incomplete dependencies"
                 : "blocked by " + r.BlockedBy,
           });
-      const rows = candidates.filter((r) => !r.BlockedBy);
+      const rows = intakeOrder(q, project, observed, Date.now());
       if (rows.length) {
         stage = "verified owner-authored main";
         const base = trustedTip(project);

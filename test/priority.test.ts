@@ -4,6 +4,9 @@ import { scenario } from "./scenario.ts";
 import { Queue } from "../src/state.ts";
 import { projects, lanes, type Task } from "../src/policy.ts";
 import { recordIntake } from "../src/intake.ts";
+import { intakeOrder, priority } from "../src/ranking.ts";
+import { snapshot } from "../src/dashboard.ts";
+import { summary } from "../src/report.ts";
 import { spec } from "../src/registry.ts";
 import { dependencyGraph } from "../src/issues.ts";
 import { join } from "node:path";
@@ -84,6 +87,7 @@ function populate(q: Queue, now: number) {
   );
   q.add(job(5, { priority: 1 }));
   q.add(job(8, { priority: 1 }));
+  q.db.prepare("UPDATE history SET at=? WHERE phase='queued'").run(now);
 }
 test("diamond and P0 outrank finishing work in shadow, without changing claims", (t) => {
   const s = scenario(t);
@@ -202,8 +206,16 @@ test("maintenance can take the spare compatible lane but cannot age into product
     q.db
       .prepare("UPDATE history SET at=? WHERE job='reserve-spare'")
       .run(now - 3 * 86400000);
+    q.add(job(6));
+    assert.equal(q.preview(now)[0]?.task.issue, 6);
+    q.db.exec("INSERT INTO controls VALUES ('blocked:work-6','image')");
     assert.match(q.preview(now)[0]!.reason, /Spare capacity/);
-    assert.equal(q.route([{ lane, m }], now)?.task.id, "reserve-spare");
+    const claim = () =>
+      q.route([{ lane, m }], now, undefined, new Set<string>());
+    projects[project] = { ...cfg, maintenance: "off" };
+    assert.equal(claim(), undefined);
+    projects[project] = { ...cfg, maintenance: "report" };
+    assert.equal(claim()?.task.id, "reserve-spare");
   } finally {
     q.db.close();
     projects[project] = cfg;
@@ -214,6 +226,7 @@ test("repair counters do not manufacture urgency, and stale board rank expires",
   populate(s.q, s.now);
   const q = s.q;
   q.add(job(9, { priority: 0 }));
+  q.db.prepare("UPDATE history SET at=? WHERE job='work-9'").run(s.now);
   q.db.exec(
     "INSERT INTO deliveries(root,job,project,stage,branch,updated,attempt) VALUES('root-9','work-9','tactus','repairing','branch',1,1)",
   );
@@ -305,6 +318,9 @@ function compare(impact: boolean) {
           if (!row.BlockedBy && !arrived.has(row.Issue)) {
             arrived.set(row.Issue, tick);
             q.add(job(row.Issue, { priority: 1 }));
+            q.db
+              .prepare("UPDATE history SET at=? WHERE job=? AND phase='queued'")
+              .run(start + tick * 60000, "work-" + row.Issue);
           }
         }
         recordIntake(
@@ -377,4 +393,316 @@ test("a newly blocked P0 loses its proposed slot without blocking independent wo
       q.db.close();
     }
   }
+});
+
+test("expired impact loses its tie and never clears a known dependency", (t) => {
+  const s = scenario(t);
+  const { q } = s;
+  recordIntake(q, project, [], s.now, [
+    board(6),
+    board(1),
+    board(2, [1]),
+    board(3, [1]),
+    board(4, [2, 3]),
+    board(5, [99], "P0"),
+  ]);
+  q.add(job(6));
+  q.add(job(1));
+  q.add(job(5, { priority: 1 }));
+  q.db.prepare("UPDATE history SET at=?").run(s.now);
+  s.advance(3600000);
+  const { lane, m } = profile(s.now);
+  q.connect(lane, m, s.now);
+  assert.equal(q.preview(s.now).find((r) => r.proposed === 1)?.task.issue, 6);
+  q.setImpactScheduling(true);
+  assert.equal(
+    q.preview(s.now).find((r) => r.task.issue === 5)?.proposed,
+    null,
+  );
+  assert.equal(q.claim(lane, m, s.now)?.issue, 6);
+});
+
+test("a generated repeat repair yields to product work and exact and review-only claims stay scoped", (t) => {
+  const { q, now } = scenario(t);
+  q.setImpactScheduling(true);
+  const { lane, m } = profile(now);
+  q.connect(lane, m, now);
+  q.add(job(9, { priority: 0 }));
+  q.db.exec(
+    "INSERT INTO deliveries(root,job,project,stage,branch,updated,attempt) VALUES('root-9','work-9','tactus','repairing','branch',1,2)",
+  );
+  q.add(job(6));
+  q.db.prepare("UPDATE history SET at=?").run(now);
+  assert.equal(q.preview(now)[0]?.task.issue, 6);
+  for (const n of [1, 5]) {
+    const task = job(n, { paths: ["doc.md"], create: [] });
+    q.add(task);
+    q.recordLocal(task, "Verified fixture");
+  }
+  recordIntake(q, project, [], now, [
+    board(1),
+    board(5, [], "P0"),
+    board(6),
+    board(9),
+  ]);
+  const readings = [{ lane, m }];
+  assert.equal(q.route(readings, now, "work-5"), undefined);
+  assert.equal(q.route(readings, now, new Set(["work-6"])), undefined);
+  assert.equal(
+    q.route(readings, now, new Set(["work-1-review", "work-5-review"]))?.task
+      .id,
+    "work-5-review",
+  );
+});
+
+test("the rollout survives restart and dispatch claims the dashboard's eligible first choice", async (t) => {
+  const s = scenario(t);
+  populate(s.q, s.now);
+  const view = () =>
+    snapshot(s.q, s.now, 60, {
+      paused: false,
+      delivery: true,
+      release: "trial",
+    }).upNext;
+  const admin = new Queue(join(s.root, "queue.sqlite"));
+  try {
+    assert.equal(view()[0]?.job, "change-7-review");
+    admin.setImpactScheduling(true);
+    assert.equal(view()[0]?.job, "work-5");
+    s.q.db.exec("INSERT INTO controls VALUES ('blocked:work-5','image')");
+    const before = view();
+    assert.equal(before[0]?.job, "work-1");
+    assert.equal(before[0]?.scheduling, "Rank 1 · 3 downstream · 2 immediate");
+    s.restart();
+    assert.deepEqual(view(), before);
+    s.reply("work-1", "complete");
+    await s.workers(1, (task) => task.issue !== 5);
+    assert.equal(
+      s.q.db
+        .prepare(
+          "SELECT detail FROM events WHERE job='work-1' AND detail LIKE 'claimed %'",
+        )
+        .get()?.detail,
+      "claimed premium-1 · 3 downstream · 2 immediate",
+    );
+    admin.setImpactScheduling(false);
+    assert.equal(view()[0]?.job, "change-7-review");
+  } finally {
+    admin.db.close();
+  }
+});
+
+test("intake ranks the current graph before the cap and preserves only uninterrupted Ready waits", (t) => {
+  const s = scenario(t);
+  const boardRows = [
+    board(6, [], "P1"),
+    board(8),
+    board(1, [], "P3"),
+    board(2, [1]),
+    board(3, [1]),
+    board(4, [2, 3]),
+    board(5, [], "P0"),
+    board(9, [99], "P0"),
+    { ...board(10, [], "P0"), Outside: "Backlog" },
+  ];
+  const ids = () =>
+    intakeOrder(s.q, project, boardRows, s.now).map((r) => r.Issue);
+  assert.deepEqual(ids(), [6, 8, 1, 5]);
+  s.q.setImpactScheduling(true);
+  assert.deepEqual(ids(), [5, 1, 6, 8]);
+  recordIntake(s.q, project, [], s.now, [board(8)]);
+  s.advance(86400000);
+  recordIntake(
+    s.q,
+    project,
+    [{ issue: 8, decision: "already tracked or project busy" }],
+    s.now,
+    boardRows,
+  );
+  s.restart();
+  assert.deepEqual(ids(), [5, 8, 1, 6]);
+  recordIntake(s.q, project, [], s.now, [board(8, [99])]);
+  assert.deepEqual(ids(), [5, 1, 6, 8]);
+  assert.equal(s.q.status().length, 0);
+});
+
+test("equal impact prefers more immediate unlocks across repositories and flags cycles for investigation", (t) => {
+  const { q, now } = scenario(t);
+  q.setImpactScheduling(true);
+  const { lane, m } = profile(now);
+  q.connect(lane, m, now);
+  const rows = [
+    board(1),
+    board(2, [1]),
+    board(3, [2]),
+    board(4, [3]),
+    board(5),
+    board(6, [5]),
+    board(7, [5]),
+    board(8, [9]),
+    board(9, [8]),
+  ];
+  recordIntake(q, project, [], now, rows);
+  recordIntake(q, "honest-onions", [], now, [board(6, [5])]);
+  q.add(job(1));
+  q.add(job(5));
+  q.db.prepare("UPDATE history SET at=?").run(now);
+  assert.deepEqual(
+    intakeOrder(q, project, rows, now).map((r) => r.Issue),
+    [5, 1],
+  );
+  const view = snapshot(q, now, 60, {
+    paused: false,
+    delivery: true,
+    release: "trial",
+  });
+  const cycle = view.issues.find(
+    (r) => r.project === project && r.issue === 8,
+  )!;
+  assert.equal(cycle.manual, true);
+  assert.match(cycle.reason, /cycle/);
+  assert.match(view.upNext[0]!.scheduling!, /3 downstream.*3 immediate/);
+  assert.equal(q.route([{ lane, m }], now)?.task.issue, 5);
+});
+
+test("a confirmed incident precedes urgency but a name alone cannot authorize recovery", (t) => {
+  const signals = {
+    incident: false,
+    urgent: true,
+    maintenance: false,
+    age: 0,
+    downstream: 0,
+    immediate: 0,
+    finishing: false,
+  };
+  assert.ok(
+    priority({ ...signals, urgent: false, incident: true }).tier <
+      priority(signals).tier,
+  );
+  const { q, now } = scenario(t);
+  q.setImpactScheduling(true);
+  populate(q, now);
+  q.add({
+    kind: "build",
+    id: "main-fix-unconfirmed",
+    project,
+    base: "a".repeat(40),
+    work: "goal",
+    priority: -1,
+    paths: [],
+    objective: "Check incident",
+  });
+  const item = q
+    .preview(now)
+    .find((r) => r.task.id === "main-fix-unconfirmed")!;
+  assert.equal(item.proposed, null);
+  assert.match(item.wait!, /authority/);
+  assert.equal(q.route([profile(now)], now)?.task.issue, 5);
+});
+
+// Five minutes with a one-minute project pause. Only the fixture's explicit
+// merged outcomes count in the portfolio report. A completed investigation
+// (#1) and unfinished long build (#8) have no delivery evidence.
+function mixedWindow(enabled: boolean) {
+  const q = new Queue(":memory:");
+  const start = Date.UTC(2026, 11, 26);
+  try {
+    q.setImpactScheduling(enabled);
+    const { lane, m } = profile(start);
+    q.connect(lane, m, start);
+    recordIntake(q, project, [], start, [
+      board(1),
+      board(2, [1]),
+      board(3, [1]),
+      board(4, [2, 3]),
+      board(5, [], "P0"),
+      board(6),
+      board(7),
+      board(8),
+    ]);
+    const review = job(7, { paths: ["doc.md"], create: [] });
+    q.add(review);
+    q.recordLocal(review, "Verified fixture");
+    q.db.exec(
+      "INSERT INTO deliveries(root,project,job,stage,branch,pr,updated) VALUES('work-7','tactus','work-7','review','topic',7,1)",
+    );
+    for (const n of [5, 8, 6, 1])
+      q.add(job(n, { priority: n === 1 ? 4 : n === 6 ? 3 : 1 }));
+    q.db
+      .prepare(
+        "UPDATE history SET at=?-CASE WHEN job='work-6' THEN 86400000 ELSE 0 END",
+      )
+      .run(start);
+    q.db.prepare("INSERT INTO paused_projects VALUES(?)").run(project);
+    const waits = new Map([1, 5, 6, 7, 8].map((n) => [n, 5]));
+    const order: number[] = [];
+    let idle = 0;
+    for (let minute = 0; minute < 5;) {
+      if (minute === 1) q.db.exec("DELETE FROM paused_projects");
+      const now = start + minute * 60000;
+      const claim = q.route([profile(now)], now);
+      if (!claim) {
+        idle++;
+        minute++;
+        continue;
+      }
+      const { task, lane, before } = claim;
+      const n = task.issue!;
+      order.push(n);
+      waits.set(n, minute);
+      minute += n === 8 ? 3 : 1;
+      if (minute > 5) break;
+      const end = start + minute * 60000;
+      q.finish(
+        task,
+        lane,
+        task.kind === "review" ? "ready" : "complete",
+        "Fixture",
+        1,
+        before,
+        before,
+        end,
+      );
+      if (n === 7)
+        q.db
+          .prepare(
+            "UPDATE deliveries SET stage='merged',updated=? WHERE root='work-7'",
+          )
+          .run(end);
+      if (n === 5 || n === 6)
+        q.db
+          .prepare(
+            "INSERT INTO deliveries(root,project,job,stage,branch,pr,updated) VALUES(?,?,?,'merged',?,?,?)",
+          )
+          .run(task.id, project, task.id, task.id, n, end);
+    }
+    return {
+      order,
+      completed: summary(q, start + 300000, start).boardIssues,
+      waitMinutes: [...waits.values()].reduce((a, b) => a + b, 0),
+      idleMinutes: idle,
+      waitingEntireWindow: [...waits.values()].filter((n) => n === 5).length,
+    };
+  } finally {
+    q.db.close();
+  }
+}
+test("compare merged objectives and open waits with a nearly complete PR, a pause and an aged assignment", (t) => {
+  const before = mixedWindow(false),
+    after = mixedWindow(true);
+  t.diagnostic(JSON.stringify({ before, after }));
+  assert.deepEqual(before, {
+    order: [7, 5, 8],
+    completed: 2,
+    waitMinutes: 16,
+    idleMinutes: 1,
+    waitingEntireWindow: 2,
+  });
+  assert.deepEqual(after, {
+    order: [5, 6, 1, 7],
+    completed: 3,
+    waitMinutes: 15,
+    idleMinutes: 1,
+    waitingEntireWindow: 1,
+  });
 });

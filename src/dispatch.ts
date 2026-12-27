@@ -104,6 +104,8 @@ export async function dispatch(db: Queue, options: Options) {
           let claim;
           if (at < deadline)
             claim = db.route(readings, at, undefined, readyBuilds);
+          else if (db.impactScheduling)
+            claim = db.route(readings, at, followups, readyBuilds);
           else
             for (const id of followups) {
               claim = db.route(readings, at, id, readyBuilds);
