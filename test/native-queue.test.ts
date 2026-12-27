@@ -93,6 +93,9 @@ for (const outcome of ["ejected", "merged", "changed"])
         const data: Record<string, unknown> = {
           "pulls/11": p,
           "pulls/11/reviews": [],
+          "pulls/11/reviews?per_page=100": [],
+          "pulls/11/comments?per_page=100": [],
+          "issues/11/comments?per_page=100": [],
           ["git/commits/" + head]: { tree: { sha: d.tree } },
           "rules/branches/main": [
             { type: "merge_queue" },
@@ -132,7 +135,7 @@ for (const outcome of ["ejected", "merged", "changed"])
         integrate(s.q, d, api, "job", "digest", () => true, s.now, {
           mode: "native",
           groupChecks: config.checks,
-        });
+        }, () => true);
       assert.throws(send, /organization/);
       remote.owner.__typename = "Organization";
       p.mergeable = false;
@@ -148,7 +151,7 @@ for (const outcome of ["ejected", "merged", "changed"])
         assert.equal(reconcileEntry(s.q, project, api), "waiting");
         assert.equal(
           s.q.db.prepare("SELECT count(*) n FROM notices").get()?.n,
-          1,
+          2,
         );
       }
       if (outcome === "merged") {

@@ -211,7 +211,7 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
       throw Error("Recovery no longer authorized");
     checkout(t);
     const executeModel = async (worker?: string) => {
-      if (t.boardDigest || t.finding) current(db, t);
+      if (t.boardDigest || t.finding || flow(db,t)?.pr) current(db, t);
       if (t.kind === "review") checkEvidence(db, t);
       const effort = modelEffort(db, t);
       if (worker && !conflicts) seedReplacement(db, t, worker);

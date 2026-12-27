@@ -4,6 +4,7 @@ import { digest } from "./publisher.ts";
 import { checkTask, localOnly, type Task } from "./policy.ts";
 import { control, requiresHuman } from "./delivery.ts";
 import { mergeFeedback } from "./integration.ts";
+import {productFeedback} from "./product-feedback.ts";
 import { panel, risk } from "./risk.ts";
 import { recoveryRestrictions } from "./recovery-restrictions.ts";
 import { discoveryAllowed } from "./scope.ts";
@@ -420,6 +421,7 @@ export function evidence(q: Queue, root: string, now: number) {
     approval,
     readinessFeedback,
     feedback,
+    productFeedback:productFeedback(q,root,d?.head??""),
     local,
     stage: d?.stage ?? String(row.status),
     updated: d?.updated ?? row.ended ?? null,

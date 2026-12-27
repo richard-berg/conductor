@@ -1,6 +1,7 @@
 import { queueProblem, type QueueRule } from "./queue-policy.ts";
 import { route, type Route, nativeState, enqueue } from "./native-queue.ts";
-import { activity, operator, untracked } from "./discussion.ts";
+import { operator, refreshDiscussion } from "./discussion.ts";
+import { productFeedback } from "./product-feedback.ts";
 import { blocked } from "./main-repair.ts";
 import { spec } from "./registry.ts";
 import {
@@ -82,7 +83,7 @@ function verifyCandidate(e: Entry, api: Endpoint) {
 // A newer head does not clear an operator comment. Only count feedback,
 // never the publisher's review receipts or an operational command.
 export function mergeFeedback(q: Queue, root: string, head: string) {
-  return !!q.db
+  return productFeedback(q,root,head).blocked || !!q.db
     .prepare(
       `SELECT 1 FROM controls WHERE name=? AND value=?
        UNION ALL SELECT 1 FROM discussion WHERE root=? AND outcome='feedback'
@@ -179,6 +180,9 @@ export function integrate(
   allowed: () => boolean,
   now: number,
   policy: Route = route(t.project),
+  // No installed route currently proves atomic enforcement for ordinary
+  // comments. Isolated queue replays supply an enforcing remote.
+  enforced?: (entry:Readonly<Entry>)=>boolean,
 ) {
   const target = targetFor(t.project);
   if (
@@ -208,6 +212,19 @@ export function integrate(
   };
   const p = api<Remote>("pulls/" + e.pr);
   same(e, p);
+  const admit=()=>{
+    api.prepareWrite?.();
+    const live = api<Remote>("pulls/" + e.pr);
+    same(e, live);
+    assertPull(t, live);
+    if (live.mergeable !== true || live.mergeable_state !== "clean")
+      throw Error("PR mergeability changed");
+    if(refreshDiscussion(q,t,live,api).length)
+      throw Error("Unprocessed GitHub feedback");
+    if(mergeFeedback(q,e.root,e.head)) throw Error("Inspect outstanding PR feedback before integration");
+    if(enforced?.(e)!==true) throw Error("Unattended integration disabled. Verify enforced merge-time feedback protection");
+    reserve(q,e,allowed);
+  };
   verifyCandidate(e, api);
   if (
     api<{ sha: string }>("commits/" + encodeURIComponent(e.branch)).sha !==
@@ -238,31 +255,19 @@ export function integrate(
     )
       throw Error("Queue ejected this revision. Inspect before a new review");
     if (prior) e.priorRemoval = prior.id;
-    api.prepareWrite?.();
-    reserve(q, e, allowed);
+    admit();
     enqueue(api, e, node.id);
     return;
   }
   // Only reserve immediately before the one mutation, after publisher.inspect
   // repeats ownership, discussion, tree, mergeability and base checks.
   const sha = merge(t, <T>(path: string, method?: string, body?: unknown) => {
-    if (method && method !== "GET") {
+    if (method && method !== "GET" && !(path==="graphql" && method==="POST" && (body as {query:string}).query.startsWith("query"))) {
       if (method !== "PUT" || path !== "pulls/" + e.pr + "/merge")
         throw Error("Unexpected mutation");
       // Comment counters can lag behind publication. Read all three lists
       // after the last base check, even when the PR reports no comments.
-      const live = api<Remote>("pulls/" + e.pr);
-      same(e, live);
-      assertPull(t, live);
-      if (live.mergeable !== true || live.mergeable_state !== "clean")
-        throw Error("PR mergeability changed");
-      const items = activity(live, api, true);
-      api.prepareWrite?.();
-      reserve(q, e, () => {
-        if (untracked(q, t, items).length)
-          throw Error("Unprocessed GitHub feedback");
-        return allowed();
-      });
+      admit();
     }
     return api<T>(path, method, body);
   });
@@ -274,6 +279,19 @@ export function reconcileEntry(q: Queue, project: string, api: Endpoint) {
   if (!e) return;
   const p = api<Remote>("pulls/" + e.pr);
   same(e, p);
+  // A pre-cutover write may already be irrevocable. Never retry or claim
+  // withdrawal without proof. Keep observing the result even on read errors.
+  if(p.state==="open"){
+    const target:Target={...e,branch:p.head.ref};
+    let unsafe=true;
+    try{
+      unsafe=refreshDiscussion(q,target,p,api).length>0 || mergeFeedback(q,e.root,e.head);
+    }catch{ /* incomplete discussion is a restriction */ }
+    if(unsafe || e.mode==="native") q.tx(()=>{
+      if(q.db.prepare("INSERT OR IGNORE INTO controls VALUES(?,?)").run("feedback-investigate:"+e.job,"yes").changes)
+        q.notice(e.job,"Integration already submitted. Inspect PR #"+e.pr+" immediately and withdraw any pending queue entry. Withdrawal is unconfirmed.");
+    });
+  }
   if (e.mode === "native") {
     if (p.merged && p.state === "closed" && p.merge_commit_sha) {
       complete(q, e, p.merge_commit_sha, api);
