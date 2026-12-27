@@ -12,7 +12,7 @@ import { inspectPartial } from "./partial.ts";
 import { maintenanceBlock, discoveryAllowed } from "./scope.ts";
 import { checkTask, type Task } from "./policy.ts";
 import { decisionScope } from "./decision-evidence.ts";
-import { decisionHistory } from "./decision-history.ts";
+import { decisionHistory, type Outcome } from "./decision-history.ts";
 
 type Delivery = {
   project: string;
@@ -61,19 +61,35 @@ function resolvedQuestions(
     return;
   try {
     checkTask(t);
-    const { current } = decisionHistory({ db }, t.project, root);
+    const { current, history } = decisionHistory({ db }, t.project, root);
     const questions = current.filter(
       ({ event }) => event.reason === "product-question",
     );
     if (!questions.length) return;
     const { scope } = decisionScope(t, root);
+    // A late answer records the active attempt even for an older question.
+    // Match both ends of the transition to this worker report.
+    const onHold = (event: Outcome) =>
+      event.attempt === t.id && event.recorded >= (active.ended ?? 0);
+    const openings = new Set(
+      history
+        .filter(
+          ({ event }) =>
+            event.reason === "product-question" &&
+            (event.outcome === "opened" || event.outcome === "reopened") &&
+            onHold(event),
+        )
+        .map(({ event }) => event.id),
+    );
     if (
       questions.some(
         ({ event }) => event.scope !== scope || event.outcome !== "resolved",
       ) ||
       !questions.some(
         ({ event }) =>
-          event.attempt === t.id && event.recorded >= (active.ended ?? 0),
+          onHold(event) &&
+          event.supersedes !== null &&
+          openings.has(event.supersedes),
       )
     )
       return;

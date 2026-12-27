@@ -16,7 +16,9 @@ import { rememberBuild, recordExport } from "../src/inflight.ts";
 import { schedulePanel, stopPanel } from "../src/quality.ts";
 import { recoveryRestrictions } from "../src/recovery-restrictions.ts";
 import { inventory } from "../src/inventory.ts";
+import { captureBlocked } from "../src/partial.ts";
 import { preview, planKey } from "../src/recovery-preview.ts";
+import { WorkerBlocker } from "../src/response.ts";
 import {
   previewReplacement,
   requestReplacement,
@@ -285,11 +287,22 @@ test("Tactus #71 settles one question, retains the image wait and never schedule
 
 function boardPreview(
   { s, root }: ReturnType<typeof fixture>,
-  revision = task.boardDigest,
-  inputs = "no declared wait",
+  {
+    revision = task.boardDigest,
+    inputs = "no declared wait",
+    partial = false,
+  } = {},
 ) {
+  const pinned = partial
+    ? {
+        root,
+        artifact: "partial",
+        savedTree: undefined,
+        replayDigest: undefined,
+      }
+    : undefined;
   return preview(
-    inventory(s.q.db, s.root, task.project, s.now),
+    inventory(s.q.db, s.root, task.project, s.now, pinned),
     ([item]) =>
       new Map([
         [
@@ -328,9 +341,9 @@ test("recovery stops asking for recorded intent on the same board hold without a
     JSON.stringify(row),
     /private reasoning|private fixture|Better Auth|API clients|Audited adapter/,
   );
-  assert.equal(boardPreview(f, "e".repeat(64)).after, "decision");
+  assert.equal(boardPreview(f, { revision: "e".repeat(64) }).after, "decision");
   assert.equal(
-    boardPreview(f, task.boardDigest, "offline image check required").owner,
+    boardPreview(f, { inputs: "offline image check required" }).owner,
     "image maintainer",
   );
   s.q.db.exec("PRAGMA query_only=OFF");
@@ -358,7 +371,10 @@ test("the journal preserves a separate installation wait and invalid evidence ca
   const edited = { ...task, boardDigest: "e".repeat(64) };
   const update = s.q.db.prepare("UPDATE jobs SET task=?");
   update.run(JSON.stringify(edited));
-  assert.equal(boardPreview(f, edited.boardDigest).after, "decision");
+  assert.equal(
+    boardPreview(f, { revision: edited.boardDigest }).after,
+    "decision",
+  );
   update.run(JSON.stringify(task));
   s.q.db.exec(
     "UPDATE decision_events_v1 SET record=json_set(record,'$.event.actor','supervisor') WHERE sequence=3",
@@ -366,20 +382,84 @@ test("the journal preserves a separate installation wait and invalid evidence ca
   assert.equal(boardPreview(f).after, "decision");
 });
 
-test("a replacement worker hold needs its own evidence and all current questions settled", (t) => {
+test("an empty capture still requires rebuild authorization after a product answer", (t) => {
   const f = fixture(t);
-  const { s, root, open, log, answer } = f;
+  const { s, open, log, answer } = f;
+  s.q.db.exec("UPDATE jobs SET status='running'");
+  captureBlocked(
+    s.q,
+    task,
+    "fixture",
+    new WorkerBlocker([]),
+    undefined,
+    s.root,
+  );
+  s.q.db.prepare("UPDATE jobs SET status='held',ended=?").run(s.now);
   open(dependency);
   log().answer(token, answer("library"));
+  const row = boardPreview(f);
+  assert.equal(row.artifact, "empty");
+  assert.deepEqual(row.resolvedQuestions?.sequences, [2]);
+  assert.equal(row.after, "decision");
+  assert.match(row.action, /authorize rebuild/);
+  assert.equal(row.assessment.needsDecision, true);
+  assert.equal(planKey(row), false);
+});
+
+function replaceAndHold({ s, root }: ReturnType<typeof fixture>) {
   const next = { ...task, id: "replace-" + "a".repeat(32) };
   s.q.add(next);
   s.q.db.prepare("UPDATE deliveries SET job=?").run(next.id);
   s.q.db
     .prepare("INSERT INTO controls VALUES(?,?)")
     .run("superseded:" + root, next.id);
-  s.q.db.exec(
-    "UPDATE jobs SET status='held',reason='Worker reported a blocker. See result.md'",
-  );
+  s.q.db
+    .prepare(
+      "UPDATE jobs SET status='held',reason='Worker reported a blocker. See result.md',ended=? WHERE id=?",
+    )
+    .run(s.now, next.id);
+  return next;
+}
+
+test("a late answer cannot settle a replacement hold until the question is reopened and answered there", (t) => {
+  const f = fixture(t);
+  const { s, open, log, answer, request } = f;
+  open(dependency);
+  // Both attempts can report in the same clock tick.
+  const next = replaceAndHold(f);
+  s.advance(1);
+  assert.equal(log().answer(token, answer("library")).attempt, next.id);
+  const read = () => boardPreview(f, { partial: true });
+  const row = read();
+  assert.equal(row.artifact, "partial");
+  assert.equal(row.after, "decision");
+  assert.equal(row.assessment.needsDecision, true);
+  assert.equal(row.resolvedQuestions, undefined);
+  log().answer(token, {
+    ...request("again"),
+    previous: "answer",
+    outcome: "reopened",
+  });
+  log().answer(token, answer("again", "second"));
+  assert.equal(read().after, "investigate");
+});
+
+test("an opening before the current hold cannot settle it even on the same attempt", (t) => {
+  const f = fixture(t);
+  const { s, open, log, answer } = f;
+  open(dependency);
+  s.advance(1);
+  s.q.db.prepare("UPDATE jobs SET ended=?").run(s.now);
+  log().answer(token, answer("library"));
+  assert.equal(boardPreview(f).assessment.needsDecision, true);
+});
+
+test("a replacement worker hold needs its own evidence and all current questions settled", (t) => {
+  const f = fixture(t);
+  const { s, root, open, log, answer } = f;
+  open(dependency);
+  log().answer(token, answer("library"));
+  replaceAndHold(f);
   const read = () => boardPreview(f);
   assert.equal(read().after, "decision");
   open({ ...dependency, key: "audience", audience: "External users" });
