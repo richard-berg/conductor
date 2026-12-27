@@ -946,7 +946,7 @@ determine the approval signal. Operator, external, blocked and review holds
 take precedence. Issue content is untrusted input. Neither titles nor
 Markdown formatting select files or grant host permissions.
 
-Conductor admits one outstanding board build per project. It rechecks
+Conductor admits distinct approved board issues on the same base in parallel. Each has a private worktree and can overlap files with other board assignments. Integration still checks for conflicts. It rechecks
 the issue, its approval, the protected base and competing PRs throughout
 development and delivery. It recognizes existing assignments and holds,
 including older operator handoffs. Reassess those before starting new work.
@@ -984,9 +984,11 @@ fixture attributes leave the install fingerprint intact. An altered tag,
 recipe or dependency package requires investigation. Dispatch never builds
 or pulls images.
 
-The four concurrent model slots can run any combination of builds, audits
-and reviews. The seven combined execution and verification slots, project
-build limits, dependency checks, file conflicts and profile pins still apply.
+The fleet admits up to 20 jobs across model sessions, verification and
+replay. Distinct board issues can fill the available slots. A profile may
+serve concurrent sessions. Each claim checks the current account identity,
+quota and job pins. Overlapping turns keep separate reservations and omit
+per-job usage deltas when a provider reading covers multiple sessions.
 Approved requests take the first compatible slot. Blocked requests leave
 capacity available for independent work.
 

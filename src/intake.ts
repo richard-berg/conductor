@@ -9,7 +9,7 @@ import { imageKey } from "../adapters/images.ts";
 import { discoveryAllowed } from "./scope.ts";
 import { execFileSync } from "node:child_process";
 import { author } from "./identity.ts";
-import { conflicts } from "./risk.ts";
+import { jobLimit } from "./risk.ts";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -279,12 +279,7 @@ export function enqueue(q: Queue, t: Task) {
       q.paused(t.project) ||
       !discoveryAllowed(t.project, t.work) ||
       trackedIssue(q, t.project, t.issue) ||
-      q.db
-        .prepare(
-          "SELECT task FROM jobs WHERE project=? AND status IN ('queued','running','verifying','review') AND json_extract(task,'$.work')='issue' AND NOT EXISTS(SELECT 1 FROM deliveries d JOIN controls c ON c.name='freeze:'||d.root WHERE d.job IN (jobs.id,json_extract(task,'$.parent'),json_extract(task,'$.subject')))",
-        )
-        .all(t.project)
-        .some((r) => conflicts(t, JSON.parse(String(r.task))))
+      q.boardWait(t)
     )
       return false;
     q.add(t);
@@ -829,6 +824,7 @@ export function intake(q: Queue, active?: () => boolean) {
         const base = trustedTip(project);
         stage = "open PRs";
         const prs = openPulls(project);
+        let queued = 0;
         for (const row of rows) {
           if (active && !active()) return result;
           const issue = row.Issue;
@@ -869,12 +865,7 @@ export function intake(q: Queue, active?: () => boolean) {
             paths: task.paths,
             ...(waits.size ? { prerequisites: [...waits] } : {}),
           });
-          if (
-            result.filter(
-              (r) => r.project === project && r.decision === "queued",
-            ).length >= 2
-          )
-            break;
+          if (decision === "queued" && ++queued >= jobLimit) break;
         }
       }
     } catch {

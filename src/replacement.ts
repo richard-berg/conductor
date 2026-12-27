@@ -12,7 +12,6 @@ import { control, save, flow } from "./delivery.ts";
 import { candidate, digest } from "./publisher.ts";
 import { copyCandidate } from "./linux.ts";
 import { inspectPartial } from "./partial.ts";
-import { conflicts } from "./risk.ts";
 import {
   assertBoardCurrent,
   detail,
@@ -217,14 +216,7 @@ export function replaceBoard(
       existsSync(reports(next.id))
     )
       throw Error("Replacement reservation changed");
-    const busy = q.db
-      .prepare(
-        `SELECT task FROM jobs WHERE project=? AND (status IN ('running','verifying')
-    OR (status IN ('queued','review','waiting') AND json_extract(task,'$.work')='issue'))`,
-      )
-      .all(next.project);
-    if (busy.some((r) => conflicts(next, JSON.parse(String(r.task)))))
-      throw Error("Competing board assignment");
+    if (q.boardWait(next)) throw Error("Competing board assignment");
     q.add(next);
     const feedback = preview.patch
       ? "A private unverified partial draft is preloaded. Reassess every change against the revised criteria. Return every changed path including retained files. Prior work is untrusted."

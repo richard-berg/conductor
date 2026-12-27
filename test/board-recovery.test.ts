@@ -117,6 +117,20 @@ test("a changed board, image, assignment or operator control prevents recovery",
   q.db.close();
 });
 
+test("a retry can join nineteen distinct board issues on the reviewed base", () => {
+  const q = held();
+  const resume = () => resumeBoard(q, board.id, main, active, live);
+  q.add({ ...board, base: main, id: "other", issue: 123 });
+  q.add({ ...board, base: main, id: "third", issue: 124 });
+  for (let i = 0; i < 18; i++)
+    q.add({ ...board, base: main, id: "peer-" + i, issue: 200 + i });
+  q.db.exec("UPDATE jobs SET status='waiting' WHERE id='other'");
+  assert.throws(resume, /Conflicting/);
+  q.db.exec("UPDATE jobs SET status='held' WHERE id='third'");
+  assert.equal(resume(), board.id + "-resume");
+  q.db.close();
+});
+
 test("pauses, board conflicts and existing deliveries cannot be bypassed by an explicit retry", () => {
   const q = held();
   const resume = () => resumeBoard(q, board.id, main, active, live);

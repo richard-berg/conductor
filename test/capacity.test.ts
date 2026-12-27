@@ -11,22 +11,20 @@ const names = [
   "monday-to-azure",
   "beancount-household",
 ];
-const profiles = lanes
-  .slice(0, 4)
-  .map((lane) => ({
-    lane,
-    m: {
-      owner: lane,
-      at: now,
-      windows: [
-        {
-          usedPercent: 2,
-          windowDurationMins: 10080,
-          resetsAt: now / 1000 + 20000,
-        },
-      ],
-    },
-  }));
+const profiles = lanes.slice(0, 4).map((lane) => ({
+  lane,
+  m: {
+    owner: lane,
+    at: now,
+    windows: [
+      {
+        usedPercent: 2,
+        windowDurationMins: 10080,
+        resetsAt: now / 1000 + 20000,
+      },
+    ],
+  },
+}));
 const defaults = { ...projects };
 function setup() {
   const q = new Queue(":memory:");
@@ -68,7 +66,7 @@ const scan = (i: number): Task => ({
 });
 for (const kind of ["build", "review", "audit"] as const)
   test(
-    "all four slots admit independent " +
+    "four profiles admit independent " +
       kind +
       " requests before compatible scans",
     () => {
@@ -80,11 +78,83 @@ for (const kind of ["build", "review", "audit"] as const)
         assert.equal(q.preview(now).find((x) => !x.wait)?.task.id, t.id);
         assert.equal(q.route(profiles, now)?.task.id, t.id);
       }
-      assert.equal(q.preview(now)[0]?.wait, "Worker limit");
-      assert.equal(q.route(profiles, now), undefined);
+      assert.equal(q.preview(now)[0]?.wait, null);
+      assert.equal(q.route(profiles, now)?.task.id, scan(4).id);
       q.db.close();
     },
   );
+test("twenty independent same-project jobs share one account, with separate reservations", () => {
+  const q = setup();
+  const { lane, m } = profiles[0]!;
+  for (let i = 0; i < 21; i++)
+    q.add({
+      ...job(0, "build"),
+      id: "board-candidate-" + i,
+      issue: i + 1,
+    });
+  const before = q.preview(now);
+  assert.equal(before[0]?.wait, null);
+  for (let i = 0; i < 20; i++) {
+    const t = q.claim(lane, m, now);
+    assert.equal(t?.id, "board-candidate-" + i);
+  }
+  assert.equal(q.claim(lane, m, now), undefined);
+  assert.equal(
+    q.db.prepare("SELECT count(*) n FROM usage_turns WHERE released=0").get()!
+      .n,
+    20,
+  );
+  const t = { ...job(0, "build"), id: "board-candidate-0" };
+  q.release(t, lane, now);
+  assert.equal(q.claim(lane, m, now), undefined);
+  q.finish(
+    t,
+    lane,
+    "held",
+    "complete",
+    1,
+    m,
+    { ...m, windows: [{ ...m.windows[0]!, usedPercent: 6 }] },
+    now,
+  );
+  assert.equal(
+    q.db.prepare("SELECT weekly FROM jobs WHERE id=?").get(t.id)!.weekly,
+    null,
+  );
+  assert.equal(q.claim(lane, m, now)?.id, "board-candidate-20");
+  assert.equal(q.claim(lane, { ...m, limited: true }, now), undefined);
+  q.db.close();
+});
+test("one account can dispatch twelve independent jobs before any completes", async () => {
+  const q = setup();
+  const { lane, m } = profiles[0]!;
+  for (let i = 0; i < 12; i++)
+    q.add({ ...job(0, "build"), id: "parallel-" + i, issue: i + 1 });
+  for (const p of profiles.slice(1)) q.disable(p.lane);
+  let peak = 0;
+  const { dispatch } = await import("../src/dispatch.ts");
+  await dispatch(q, {
+    clock: () => now,
+    deadline: now + 60000,
+    limit: 20,
+    stopped: () => false,
+    imageReady: () => true,
+    read: async (l) => profiles.find((p) => p.lane === l)!.m,
+    execute: async (t, l) => {
+      assert.equal(l, lane);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      peak = Math.max(
+        peak,
+        q.status().filter((r) => r.status === "running").length,
+      );
+      q.finish(t, l, "held", "done", 1, m, m, now);
+      return t.id + " held";
+    },
+  });
+  assert.equal(peak, 12);
+  assert.equal(q.status().filter((r) => r.status === "held").length, 12);
+  q.db.close();
+});
 test("overlap leaves a slot for independent maintenance and a blocked build cannot take it", () => {
   const q = setup();
   q.add(job(0, "audit"));

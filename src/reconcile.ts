@@ -19,6 +19,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync, mkdirSync, existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Queue } from "./state.ts";
+import { jobLimit } from "./risk.ts";
 import { checkTask, type Task } from "./policy.ts";
 import { env } from "./host.ts";
 import { trustedTip, assertBoardCurrent, prepare } from "./intake.ts";
@@ -148,7 +149,7 @@ export async function reconcile(q: Queue, active: () => boolean) {
          AND NOT EXISTS (SELECT 1 FROM controls WHERE name IN ('freeze:'||deliveries.root,'ambiguous:'||deliveries.job))
          AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.project=deliveries.project AND j.status IN ('running','verifying'))
          AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.stage='replaying')
-         AND (SELECT count(*) FROM jobs WHERE status IN ('running','verifying')) < 7`,
+         AND (SELECT count(*) FROM jobs WHERE status IN ('running','verifying')) < ${jobLimit}`,
       )
       .run(Date.now(), id, f.digest, f.head ?? null, f.updated).changes
   )

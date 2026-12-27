@@ -273,7 +273,7 @@ test("stale approvals, partial data and claimed work are never builds", () => {
     "object",
   );
 });
-test("one board build per issue across schedulers, including held jobs, and one in flight per project", () => {
+test("twenty distinct board issues per project across schedulers, without duplicating held work", () => {
   const path = join(
     mkdtempSync(join(tmpdir(), "conductor-board-")),
     "jobs.sqlite",
@@ -285,10 +285,15 @@ test("one board build per issue across schedulers, including held jobs, and one 
     assert.equal(enqueue(q, t), true);
     assert.equal(enqueue(other, t), false);
     const another = { ...t, issue: 43, id: "other" };
-    assert.equal(enqueue(other, another), false);
-    q.db.exec("UPDATE jobs SET status='held'");
-    assert.equal(enqueue(other, { ...t, base: "c".repeat(40) }), false);
+    const third = { ...t, issue: 44, id: "third" };
+    assert.equal(enqueue(other, { ...another, base: "c".repeat(40) }), false);
     assert.equal(enqueue(other, another), true);
+    for (let i = 0; i < 18; i++)
+      assert.ok(enqueue(q, { ...t, id: "another-" + i, issue: 200 + i }));
+    assert.equal(enqueue(q, third), false);
+    q.db.prepare("UPDATE jobs SET status='held' WHERE id=?").run(t.id);
+    assert.equal(enqueue(other, { ...t, base: "c".repeat(40) }), false);
+    assert.equal(enqueue(other, third), true);
   } finally {
     q.db.close();
     other.db.close();
@@ -306,6 +311,7 @@ test("a paused issue review does not reserve the project for intake", () => {
     .run(t.id, t.project, t.id);
   q.db.prepare("INSERT INTO controls VALUES(?,?)").run("freeze:" + t.id, base);
   assert.ok(enqueue(q, { ...t, issue: 43, id: "other" }));
+  assert.ok(enqueue(q, { ...t, issue: 44, id: "third" }));
   q.db.close();
 });
 test("only named engine imports and the amount helper body may change in the cook route", () => {

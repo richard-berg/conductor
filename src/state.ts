@@ -8,7 +8,7 @@ import { checkPilot, isConductorReport, pilotProject } from "./pilot-scope.ts";
 import { discoveryAllowed, maintenanceBlock } from "./scope.ts";
 import { rankQueue } from "./ranking.ts";
 import { capacityOrder } from "./capacity.ts";
-import { conflicts } from "./risk.ts";
+import { parallelBoard, jobLimit, projectWait } from "./risk.ts";
 import { DatabaseSync } from "node:sqlite";
 import { admitWriter } from "./writer.ts";
 import {
@@ -93,7 +93,8 @@ export class Queue {
  CREATE TABLE IF NOT EXISTS usage_floors(lane TEXT NOT NULL, minutes INTEGER NOT NULL, reset INTEGER NOT NULL, expires INTEGER NOT NULL, used REAL NOT NULL, PRIMARY KEY(lane,minutes));
  CREATE TABLE IF NOT EXISTS usage_turns(job TEXT NOT NULL,lane TEXT NOT NULL,minutes INTEGER NOT NULL,reset INTEGER NOT NULL,expires INTEGER NOT NULL,observed REAL NOT NULL,estimate REAL NOT NULL,released INTEGER NOT NULL DEFAULT 0);
  CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,project TEXT NOT NULL,task TEXT NOT NULL,priority INTEGER NOT NULL,status TEXT NOT NULL, lane TEXT,started INTEGER,ended INTEGER,reason TEXT,tokens INTEGER,weekly REAL,short REAL);
- CREATE UNIQUE INDEX IF NOT EXISTS one_worker ON jobs(lane) WHERE status='running';
+ DROP INDEX IF EXISTS one_worker;
+ CREATE INDEX IF NOT EXISTS running_profile ON jobs(lane) WHERE status='running';
  DROP INDEX IF EXISTS one_writer;
  CREATE TABLE IF NOT EXISTS pulses(id TEXT PRIMARY KEY,at INTEGER,phase TEXT,pid INTEGER);
  CREATE TABLE IF NOT EXISTS proposals(id TEXT PRIMARY KEY,project TEXT,base TEXT,plan TEXT,state TEXT,created INTEGER);
@@ -145,6 +146,22 @@ export class Queue {
         .prepare("SELECT 1 FROM paused_projects WHERE project=?")
         .get(project)
     );
+  }
+  // Check inside the same write transaction that reserves the assignment.
+  // Frozen work releases its place only once the worker has stopped.
+  boardWait(t: Task) {
+    const peers = this.db
+      .prepare(
+        `SELECT task FROM jobs j WHERE project=? AND (
+          status IN ('running','verifying') OR (
+            status IN ('queued','review','waiting') AND json_extract(task,'$.work')='issue'
+            AND NOT EXISTS (SELECT 1 FROM deliveries d JOIN controls c ON c.name='freeze:'||d.root
+              WHERE d.job IN (j.id,json_extract(j.task,'$.parent'),json_extract(j.task,'$.subject')))
+          ))`,
+      )
+      .all(t.project)
+      .map((row) => JSON.parse(String(row.task)) as Task);
+    return projectWait(t, peers);
   }
   release(t: Task, lane: Lane, now = Date.now()) {
     this.tx(() => {
@@ -392,7 +409,23 @@ export class Queue {
     weekly: number,
     short: number,
   ) {
-    // The lane is idle at claim time. Its previous model turns have ended.
+    // One account reading cannot attribute a delta to overlapping model
+    // turns. Mark both sides in the same transaction as the claim, even
+    // if one finishes first or releases its profile before verification.
+    if (
+      this.db
+        .prepare("SELECT 1 FROM jobs WHERE lane=? AND status='running'")
+        .get(lane)
+    ) {
+      this.db
+        .prepare(
+          "INSERT OR IGNORE INTO controls SELECT 'shared-meter:'||id,'1' FROM jobs WHERE lane=? AND status='running'",
+        )
+        .run(lane);
+      this.db
+        .prepare("INSERT OR IGNORE INTO controls VALUES(?, '1')")
+        .run("shared-meter:" + job);
+    }
     this.db
       .prepare(
         "DELETE FROM usage_turns WHERE lane=? AND (expires<=? OR reset*1000<=?)",
@@ -654,9 +687,11 @@ export class Queue {
         .all()
         .map((row) => row.project),
     );
-    const full =
-      busy.filter((b) => b.status === "running").length >= 4 ||
-      busy.length + replaying.size >= 7;
+    const full = busy.length + replaying.size >= jobLimit;
+    const load = (lane: Lane) =>
+      busy.filter((b) => b.status === "running" && b.lane === lane).length;
+    // Spread equal fits first. A busy account remains available to other jobs.
+    candidates.sort((a, b) => load(a.lane) - load(b.lane));
     const running = busy.map((b) => JSON.parse(String(b.task)) as Task);
     // Board priorities run through 5. A generated repair or review inherits
     // priority zero, but should follow board builds and precede routine audits.
@@ -724,8 +759,8 @@ export class Queue {
         )
           return "Waiting for draft or operator";
         if (replaying.has(t.project)) return "Waiting for integration";
-        if (running.some((other) => conflicts(other, t)))
-          return "Waiting for overlapping work";
+        const wait = projectWait(t, running);
+        if (wait) return wait;
         if (
           t.specialist &&
           !this.db
@@ -748,7 +783,8 @@ export class Queue {
           running.some(
             (a) =>
               a.project === t.project &&
-              (a.kind === "build" || a.specialist === "challenge"),
+              (a.kind === "build" || a.specialist === "challenge") &&
+              !parallelBoard(a, t),
           )
         )
           return "Private engine busy";
@@ -759,7 +795,7 @@ export class Queue {
               a.kind === "build" &&
               a.project === t.project &&
               busy[i]?.status === "running",
-          ).length >= 2
+          ).length >= jobLimit
         )
           return "Project build limit";
         if (full) return "Worker limit";
@@ -771,13 +807,14 @@ export class Queue {
       }
       let best:
         { lane: Lane; m: Meter; weekly: number; short: number } | undefined;
-      let bestFit = -1,
-        bestEstimated = -1;
+      let bestLoad = Infinity;
+      let bestFit = -1;
+      let bestEstimated = -1;
       // Sorted by placement score. Keep that order for equally good fits.
       for (const { lane, m, budget } of candidates) {
         if (!eligible(m, lane, t, now)) continue;
-        if (busy.some((b) => b.status === "running" && b.lane === lane))
-          continue;
+        if (load(lane) > bestLoad) break;
+
         const history = this.db
           .prepare(
             "SELECT weekly,short FROM jobs WHERE lane=? AND json_extract(task,'$.kind')=? AND project=? AND weekly IS NOT NULL ORDER BY ended DESC LIMIT 30",
@@ -801,6 +838,7 @@ export class Queue {
         const estimated = coverage(budget, weekly, short);
         if (fit > bestFit || (fit === bestFit && estimated > bestEstimated)) {
           best = { lane, m, weekly, short };
+          bestLoad = load(lane);
           bestFit = fit;
           bestEstimated = estimated;
         }
@@ -852,7 +890,10 @@ export class Queue {
           "SELECT project FROM jobs WHERE status IN ('running','verifying') UNION ALL SELECT project FROM deliveries WHERE stage='replaying'",
         )
         .all();
-      if (busy.length >= 7 || busy.some((row) => row.project === t.project))
+      if (
+        busy.length >= jobLimit ||
+        busy.some((row) => row.project === t.project)
+      )
         throw Error("Verification waiting for capacity");
       this.db
         .prepare(
@@ -976,6 +1017,12 @@ export class Queue {
     transition?: () => void,
   ) {
     const cost = (mins: number) => {
+      if (
+        this.db
+          .prepare("SELECT 1 FROM controls WHERE name=?")
+          .get("shared-meter:" + t.id)
+      )
+        return null;
       const a = before.windows.find((w) => w.windowDurationMins === mins),
         b = after?.windows.find((w) => w.windowDurationMins === mins);
       return a &&
