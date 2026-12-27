@@ -50,7 +50,7 @@ function fetchPull(project: Project, pr: number): Remote {
   );
 }
 type Observation = { state: string; at?: number; sha?: string };
-function observe(
+export function observe(
   d: Handoff,
   p: Remote,
   expected: string,
