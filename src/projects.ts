@@ -477,8 +477,17 @@ export async function verify(
 ) {
   checkTask(t);
   if (images) {
-    if (!expectedPatch || warm || t.regression || t.work !== "issue")
-      throw Error("Expected a saved board candidate");
+    // A historical manual draft can also use immutable images for an
+    // exact-patch diagnostic. It has no board dispatch or review authority.
+    const diagnostic =
+      t.manual && t.generation && /^diagnostic-[a-f0-9]{32}$/.test(t.id);
+    if (
+      !expectedPatch ||
+      warm ||
+      t.regression ||
+      (t.work !== "issue" && !diagnostic)
+    )
+      throw Error("Expected a saved board candidate or draft diagnostic");
     checkGuestImages(t, images);
   }
   const cwd = work(t.id);
