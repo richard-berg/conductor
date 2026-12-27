@@ -3,6 +3,12 @@ import {
   issueStatus,
   retryReconciliation,
 } from "./issues.ts";
+import {
+  applyProjectControl,
+  projectControl,
+  receipt,
+} from "./project-control.ts";
+import { selectedRelease } from "./upgrade.ts";
 import { readHandoffs } from "./operator-queue.ts";
 import { spec, autonomy, maintenance, projectNames } from "./registry.ts";
 import { workLabel, workDetails } from "./work-label.ts";
@@ -161,6 +167,9 @@ export function snapshot(q: Queue, now = Date.now(), minutes = 1440) {
     )
     .get(since, now)!;
   const path = join(root, "release.json");
+  const version = existsSync(path)
+    ? JSON.parse(readFileSync(path, "utf8")).version
+    : "development";
   const paused = existsSync(stopFile);
   const service =
     q.db.prepare("SELECT phase FROM pulses WHERE id='@supervisor'").get()
@@ -211,9 +220,7 @@ export function snapshot(q: Queue, now = Date.now(), minutes = 1440) {
       readHandoffs(data),
       (id) => !!reportPath(id),
     ),
-    version: existsSync(path)
-      ? JSON.parse(readFileSync(path, "utf8")).version
-      : "development",
+    version,
     paused,
     delivery: existsSync(join(data, "delivery")),
     ciBlocks: ciBlocks(q),
@@ -240,6 +247,7 @@ export function snapshot(q: Queue, now = Date.now(), minutes = 1440) {
       maintenance: maintenance(name),
       automaticDelivery: spec(name).automaticDelivery,
       paused: q.paused(name),
+      control: projectControl(q, name, version),
       board: spec(name).board,
       refill: existsSync(intakeFlag) ? (nextReserve(q, name) ?? null) : null,
     })),
@@ -363,7 +371,13 @@ export function snapshot(q: Queue, now = Date.now(), minutes = 1440) {
     })),
   };
 }
-export function dashboard(q: Queue, port = 43127) {
+export function dashboard(
+  q: Queue,
+  port = 43127,
+  selected: () => string | undefined = existsSync(join(root, "release.json"))
+    ? selectedRelease
+    : () => "development",
+) {
   const activity = activityReader(q, join(data, "runs"));
   const nonce = randomBytes(24).toString("hex");
   return createServer((req, res) => {
@@ -477,6 +491,29 @@ export function dashboard(q: Queue, port = 43127) {
         res.end("ok");
         return;
       }
+      const preview = /^\/project-control\/([a-z][a-z0-9-]*)$/.exec(
+        req.url ?? "",
+      );
+      const lookup = /^\/receipts\/([0-9a-f]{64})$/.exec(req.url ?? "");
+      if (req.method === "GET" && (preview || lookup)) {
+        const release = selected();
+        if (!release) {
+          res.writeHead(503);
+          res.end();
+          return;
+        }
+        const value = lookup
+          ? receipt(q, lookup[1]!)
+          : projectControl(q, preview![1]!, release);
+        if (!value) {
+          res.writeHead(404);
+          res.end();
+          return;
+        }
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify(value));
+        return;
+      }
       const match = /^\/(pause|resume)\/([a-z][a-z0-9-]*)$/.exec(req.url ?? "");
       if (
         req.method !== "POST" ||
@@ -486,17 +523,16 @@ export function dashboard(q: Queue, port = 43127) {
         !Object.hasOwn(projects, match[2]!)
       )
         return reject();
-      const project = match[2]!;
-      if (match[1] === "pause")
-        q.db
-          .prepare("INSERT OR IGNORE INTO paused_projects VALUES(?)")
-          .run(project);
-      else
-        q.db
-          .prepare("DELETE FROM paused_projects WHERE project=?")
-          .run(project);
-      q.event(project, "Dashboard " + match[1]);
-      res.end("ok");
+      const id = req.headers["x-request"];
+      if (typeof id !== "string" || !/^[0-9a-f]{64}$/.test(id)) return reject();
+      const result = applyProjectControl(q, match[2]!, match[1]!, id, selected);
+      if (!result) {
+        res.writeHead(409);
+        res.end();
+        return;
+      }
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify(result));
     } catch {
       res.writeHead(503);
       res.end();
