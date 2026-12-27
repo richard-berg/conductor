@@ -105,6 +105,7 @@ function original(q: Queue, id: string) {
         "superseded",
         "ambiguous",
         "extra-repair",
+        "review-hold",
         "rejected",
         "veto",
         "single",
@@ -313,7 +314,7 @@ export function seedReplacement(q: Queue, t: Task, worker: string) {
     !f ||
     f.pr ||
     f.head ||
-    ["freeze", "veto", "ambiguous", "rejected"].some(
+    ["freeze", "review-hold", "veto", "ambiguous", "rejected"].some(
       (k) => control(q, k + ":" + f.root) || control(q, k + ":" + plan.id),
     )
   )

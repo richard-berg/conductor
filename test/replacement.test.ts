@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import type { Task } from "../src/policy.ts";
 import { scenario } from "./scenario.ts";
 import * as recovery from "../src/replacement.ts";
-import { enqueue } from "../src/intake.ts";
+import { enqueue, prerequisiteWait } from "../src/intake.ts";
 
 const prior: Task = {
   id: "board-tactus-71-resume",
@@ -250,6 +250,72 @@ test("release reconciliation uses only the previewed existing receipt, even acro
       ?.n,
     1,
   );
+  assert.equal(
+    s.q.db.prepare("SELECT attempt FROM deliveries").get()?.attempt,
+    2,
+  );
+});
+test("a single dependency decision survives importer, lock and image waits before exactly one replacement dispatch", async (ctx) => {
+  const s = fixture(ctx);
+  const task = {
+    ...next,
+    objective:
+      "Untrusted requirements follow.\n" +
+      JSON.stringify({
+        body: "Requires package @aws-sdk/client-s3 in packages/store",
+      }),
+  };
+  const source = new Map<string, string>();
+  let loads = false;
+  const check = () =>
+    prerequisiteWait(
+      task,
+      (p) => source.get(p),
+      () => loads,
+    ) ?? "eligible";
+  const deps = { ...live, plan: () => task, image: check };
+  const plan = recovery.previewReplacement(s.q, prior.id, deps);
+  assert.match(plan.wait, /direct/);
+  const now = Date.now();
+  recovery.requestReplacement(
+    s.q,
+    prior.id,
+    plan.receipt,
+    now + 3600000,
+    false,
+    deps,
+    now,
+  );
+  const tick = (i: number) =>
+    recovery.pendingReplacement(s.q, () => true, deps, now + i * 300001);
+  assert.equal(tick(0), undefined);
+  source.set(
+    "packages/store/package.json",
+    JSON.stringify({ dependencies: { "@aws-sdk/client-s3": "1.0.0" } }),
+  );
+  assert.match(check(), /lockfile/);
+  assert.equal(tick(1), undefined);
+  source.set(
+    "pnpm-lock.yaml",
+    "importers:\n  packages/store:\n    dependencies:\n      '@aws-sdk/client-s3':\n        specifier: 1.0.0\n        version: 1.0.0",
+  );
+  assert.match(check(), /offline/);
+  assert.equal(tick(2), undefined);
+  assert.equal(
+    s.q.db.prepare("SELECT count(*) n FROM jobs WHERE status='queued'").get()
+      ?.n,
+    0,
+  );
+  s.restart();
+  loads = true;
+  const id = tick(3);
+  assert.ok(id);
+  s.restart();
+  assert.equal(tick(4), undefined);
+  s.reply(id, "held");
+  await s.workers(1, () => check() === "eligible");
+  await s.workers(1);
+  assert.equal(s.effects.filter((e) => e.kind === "worker").length, 1);
   assert.equal(
     s.q.db.prepare("SELECT attempt FROM deliveries").get()?.attempt,
     2,
