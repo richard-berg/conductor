@@ -821,10 +821,17 @@
         $(id + "Count").textContent = list.length;
         const node = $(id),
           top = node.scrollTop;
-        node.replaceChildren(
-          ...(list.length
-            ? list.map((item, i) => card(item, id === "live", i, expanded))
-            : [el("div", empty, "empty")]),
+        renderPanel(
+          () =>
+            node.replaceChildren(
+              ...(list.length
+                ? list.map((item, i) => card(item, id === "live", i, expanded))
+                : [el("div", empty, "empty")]),
+            ),
+          () => {
+            // Replacement itself can fail after the count has changed.
+            node.textContent = "Could not render work items.";
+          },
         );
         node.scrollTop = top;
       }
@@ -1403,7 +1410,43 @@
       return shown;
     }
 
+    function validateProjects({ projects, repositories, issues }) {
+      if (!Array.isArray(projects)) throw Error();
+      const names = new Set();
+      for (const p of projects) {
+        // The picker compares comma-joined lists of registry keys.
+        if (
+          !isRecord(p) ||
+          typeof p.name !== "string" ||
+          !/^[a-z][a-z0-9-]{0,35}$/.test(p.name) ||
+          names.has(p.name) ||
+          (p.mode !== "observe" && p.mode !== "active")
+        )
+          throw Error();
+        names.add(p.name);
+      }
+
+      // Both lists come from the same registry. A missing repository map
+      // is handled separately by the issue panel.
+      if (isRecord(repositories)) {
+        const registered = Object.keys(repositories);
+        if (
+          registered.length !== names.size ||
+          registered.some((name) => !names.has(name))
+        )
+          throw Error();
+      }
+      // Select none can only hide projects that have a checkbox.
+      if (
+        Array.isArray(issues) &&
+        issues.some((r) => typeof r?.project === "string" && !names.has(r.project))
+      )
+        throw Error();
+    }
+
     function renderSnapshot(s) {
+      // Offline visibility changes repaint from state even in the same range.
+      if (projectsPage) validateProjects(s);
       const previous = state;
       const reset =
         previous && previous.now - previous.since !== s.now - s.since;
