@@ -292,10 +292,12 @@ export function operatorBoundary(t: Task, patch: string): boolean {
     );
   });
 }
-export function panel(t: Task): Role[] {
+export function panel(t: Task, managed = false): Role[] {
   if (t.kind !== "build" || risk(t) === "R4") return [];
   const result: Role[] = [];
   if (
+    managed ||
+    t.id.startsWith("main-fix-") ||
     t.paths.some(
       (p) =>
         /\.(?:py|tsx?)$/.test(p) &&

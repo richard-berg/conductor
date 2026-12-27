@@ -5,7 +5,11 @@ import { queueProblem, type QueueRule } from "./queue-policy.ts";
 import { route, type Route, nativeState, enqueue } from "./native-queue.ts";
 import { operator, refreshDiscussion } from "./discussion.ts";
 import { productFeedback } from "./product-feedback.ts";
-import { blocked } from "./main-repair.ts";
+import {
+  blocked,
+  recordIntegration,
+  requireRepairProof,
+} from "./main-repair.ts";
 import { spec } from "./registry.ts";
 import {
   assertPull,
@@ -128,6 +132,7 @@ export function reserveIntegration(q: Queue, e: Entry, allowed: () => boolean) {
       throw Error("Inspect outstanding PR feedback before integration");
     const permitted = allowed();
     checkTarget(q, e.project, e.root);
+    requireRepairProof(q, e.project, e.root, e.job, e.base, e.digest);
     if (
       !permitted ||
       assignmentBlocked(q, e.root) ||
@@ -195,6 +200,7 @@ function complete(q: Queue, e: Entry, sha: string, api: Endpoint) {
         .run(Date.now(), e.job, e.head, e.digest).changes
     )
       throw Error("Merge reservation changed");
+    recordIntegration(q, e, sha);
     if (e.handoff)
       q.db
         .prepare("INSERT INTO controls VALUES(?,?)")

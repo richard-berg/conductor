@@ -1,12 +1,20 @@
 import { assignmentBlocked, inspectionRequired } from "./assignment-gates.ts";
 import {
+  blocked,
+  checkRepair,
+  managedRepair,
+  recoveryRoot,
+  requireRepairProof,
+  settleRecovery,
+} from "./main-repair.ts";
+import {
   denied,
   guardedWrites,
   requireClear,
   ExternalDenial,
   type Effect,
 } from "./denials.ts";
-import { blocked, checkRepair } from "./main-repair.ts";
+
 import {
   entry,
   integrate,
@@ -1354,7 +1362,9 @@ export function queueDraft(q: Queue, t: Task) {
     const prior = answer(String(previous.previous)).publication;
     if (prior) save(q, "draft-copy:" + f.root, JSON.stringify(prior));
   }
-  stage(q, f, "draft");
+  // A managed repair must first pass its independent paired execution.
+  // Leave it in review so the ordinary panel and final reviewer can run.
+  if (!managedRepair(q, f.project, f.root)) stage(q, f, "draft");
 }
 export function revision(q: Queue, t: Task, f: Flow) {
   feedbackBoundary(q, f.root);
@@ -1661,6 +1671,14 @@ function processFlow(
   active: () => boolean,
   io: typeof deliveryIO,
 ) {
+  if (managedRepair(q, f.project, f.root)) {
+    if (blocked(q, f.project, f.root) || io.trustedTip(t.project) !== t.base)
+      throw Error(
+        "Main repair evidence changed. Inspect target and existing candidate",
+      );
+    if (f.stage !== "repair")
+      requireRepairProof(q, f.project, f.root, f.job, t.base, f.digest ?? "");
+  }
   const revised = revisedDraft(q, t, f);
   if (revised) {
     if (
@@ -1749,7 +1767,6 @@ function processFlow(
   }
   if (!draftStepAllowed(q, f) && f.stage !== "repair")
     throw Error("No delivery permission for this revised candidate");
-
   if (f.stage === "redraft-review" || f.stage === "redraft-repair") {
     const dest = target(q, t, f),
       api = io.github(t.project, active);
@@ -2163,9 +2180,9 @@ export function nextPublished(q: Queue, project: string) {
     LEFT JOIN issue_impact x ON x.project=d.project AND x.issue=json_extract(j.task,'$.issue')
     WHERE d.project=? AND d.pr IS NOT NULL AND d.stage='ci'
     AND NOT EXISTS(SELECT 1 FROM controls WHERE name IN ('freeze:'||d.root,'assignment-pause:'||d.root,'assignment-cancel:'||d.root,'assignment-pending:'||d.root))
-    ORDER BY d.root LIKE 'main-fix-%' DESC, coalesce(x.downstream,0) DESC, i.job IS NULL, d.pr`,
+    ORDER BY d.root=? DESC, coalesce(x.downstream,0) DESC, i.job IS NULL, d.pr`,
     )
-    .all(project)
+    .all(project, recoveryRoot(q, project) ?? "")
     .find((d) => !denied(q, project, String(d.root), "merge"))?.job;
 }
 // Give a blocker in final review up to five minutes to publish first.
@@ -3019,6 +3036,20 @@ export function advance(
       f.stage === "image-wait"
     )
       continue;
+    // Reconcile persisted work even after a grant expires or is removed.
+    // Do this before discussion polling and both single-PR gates. A local
+    // retirement never authorizes a GitHub mutation.
+    if (f.stage === "ci" && managedRepair(q, f.project, f.root)) {
+      settleRecovery(q, f.project, Date.now());
+      if (
+        !q.db
+          .prepare(
+            "SELECT 1 FROM deliveries WHERE root=? AND job=? AND stage='ci' AND updated=?",
+          )
+          .get(f.root, f.job, f.updated)
+      )
+        continue;
+    }
     // A failed revised request stays held for inspection. In particular, a
     // stale approval or discussion command cannot turn it into a publication.
     if (f.stage === "held" && control(q, "revise-draft:" + f.root)) continue;
@@ -3163,7 +3194,9 @@ export function advance(
     if (
       (f.stage === "draft" || f.stage === "publish") &&
       !f.pr &&
-      !f.root.startsWith("main-fix-") &&
+      !(
+        managedRepair(q, f.project, f.root) && !blocked(q, f.project, f.root)
+      ) &&
       ciBlocks(q).some((b) => b.project === f.project)
     )
       continue;
@@ -3190,12 +3223,18 @@ export function advance(
     if (
       f.stage === "publish" &&
       !f.pr &&
-      !f.root.startsWith("main-fix-") &&
       q.db
         .prepare(
-          "SELECT root,stage FROM deliveries WHERE project=? AND job!=? AND (stage IN ('publishing','merging','sync') OR (stage='ci' AND NOT EXISTS(SELECT 1 FROM controls WHERE name IN ('freeze:'||deliveries.root,'assignment-pause:'||deliveries.root,'assignment-cancel:'||deliveries.root,'assignment-pending:'||deliveries.root))))",
+          "SELECT root,stage FROM deliveries WHERE project=? AND job!=? AND (stage IN ('publishing','merging','sync') OR (?=0 AND stage='ci' AND NOT EXISTS(SELECT 1 FROM controls WHERE name IN ('freeze:'||deliveries.root,'assignment-pause:'||deliveries.root,'assignment-cancel:'||deliveries.root,'assignment-pending:'||deliveries.root))))",
         )
-        .all(f.project, f.job)
+        .all(
+          f.project,
+          f.job,
+          Number(
+            managedRepair(q, f.project, f.root) &&
+              !blocked(q, f.project, f.root),
+          ),
+        )
         .some(
           (d) =>
             d.stage !== "ci" || !denied(q, f.project, String(d.root), "merge"),
