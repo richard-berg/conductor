@@ -1,3 +1,5 @@
+import { pinPilot } from "./pilot-scope.ts";
+import { checkIntent, rememberBuild } from "./inflight.ts";
 import { observation, updateImpact } from "./issues.ts";
 import { pgSetup, dependencyInputs } from "../adapters/legacy-images.ts";
 export { dependencyInputs } from "../adapters/legacy-images.ts";
@@ -306,6 +308,37 @@ export function treeAt(project: Project, base: string) {
 }
 // Before checkout the reservation has no output to replay. Keep its identity
 // and repair number. Never move a published branch or silently change scope.
+// Compare the exact scoped blobs and verification inputs, independent of
+// whether a three-way text merge could be made to succeed.
+export function compatibleBase(
+  t: Task,
+  base: string,
+  tree = treeAt,
+  key = fingerprint,
+) {
+  const previous = tree(t.project, t.base),
+    next = tree(t.project, base);
+  const scope = new Set([...t.paths, ...(t.reviewSources ?? [])]);
+  const inputs = (value: string) =>
+    value.split("\0").filter((entry) => {
+      const path = entry.split("\t")[1];
+      return (
+        path &&
+        (scope.has(path) ||
+          /(^|\/)(?:AGENTS\.md|\.gitattributes|\.gitmodules|\.github\/workflows\/|[^/]+\.config\.|tsconfig[^/]*\.json)/.test(
+            path,
+          ) ||
+          (t.project === "conductor" &&
+            /^(?:src\/|adapters\/|validation\/|projects\/conductor\.json$)/.test(
+              path,
+            )))
+      );
+    });
+  if (JSON.stringify(inputs(previous)) !== JSON.stringify(inputs(next)))
+    throw Error("Approved scope or inputs changed before checkout");
+  if (key(t.project, t.base, previous) !== key(t.project, base, next))
+    throw Error("Installation inputs changed before checkout");
+}
 export function repin(q: Queue, t: Task, base: string) {
   checkTask(t);
   if (t.kind !== "build" || !/^[0-9a-f]{40}$/.test(base))
@@ -318,8 +351,14 @@ export function repin(q: Queue, t: Task, base: string) {
       .get(t.id)
   )
     throw Error("Published or verified work needs reconciliation");
-  if (t.project === "conductor" && t.base !== base)
-    throw Error("Pilot base moved. Request operator reassessment.");
+  if (t.project === "conductor" && t.base !== base) {
+    try {
+      checkIntent(q, t);
+    } catch {
+      throw Error("Pilot base moved. Request operator reassessment.");
+    }
+    compatibleBase(t, base);
+  }
   const next = { ...t, base };
   const oldTree = treeAt(t.project, t.base),
     newTree = treeAt(t.project, base);
@@ -352,12 +391,14 @@ export function refreshBrief(q: Queue, t: Task) {
   if (base === t.base) return;
   const next = repin(q, t, base);
   q.tx(() => {
+    pinPilot(q, t, next);
     const changed = q.db
       .prepare(
         "UPDATE jobs SET task=? WHERE id=? AND task=? AND status='running'",
       )
       .run(JSON.stringify(next), t.id, JSON.stringify(t));
     if (changed.changes !== 1) throw Error("Lost pending work reservation");
+    rememberBuild(q, next);
     q.event(t.id, "Unchanged scope verified on " + base.slice(0, 12));
   });
   t.base = base;

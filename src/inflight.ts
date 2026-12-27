@@ -1,0 +1,203 @@
+import type { Queue } from "./state.ts";
+import { checkTask, type Task } from "./policy.ts";
+import { pilotKey } from "./pilot-scope.ts";
+import { digest, sealedPatch } from "./publisher.ts";
+import { control, flow, onOutcome, save } from "./delivery.ts";
+import { discoveryAllowed } from "./scope.ts";
+import { deferRefresh } from "./replay.ts";
+
+function authority(q: Queue, t: Task) {
+  const f = flow(q, t);
+  const root = f?.root ?? t.id;
+  const pilot =
+    t.project === "conductor" && t.brief
+      ? control(q, pilotKey(t.brief.issue))
+      : undefined;
+  if (
+    t.kind !== "build" ||
+    q.paused(t.project) ||
+    q.maintenanceHold(t) ||
+    !discoveryAllowed(t.project, t.work) ||
+    (t.project === "conductor" && !pilot) ||
+    control(q, "freeze:" + root) ||
+    control(q, "ambiguous:" + t.id) ||
+    control(q, "superseded:" + t.id) ||
+    control(q, "partial:" + t.id)
+  )
+    throw Error(
+      "Recovery authority changed. Inspect assignment and restrictions.",
+    );
+  return {
+    root,
+    attempt: f?.attempt ?? 0,
+    pr: f?.pr ?? null,
+    head: f?.head ?? null,
+    local: !!control(q, "local:" + root),
+    pilot: pilot ? digest(pilot) : null,
+  };
+}
+// Durable before checkout. The worker can bind output paths but cannot
+// alter the brief, scope envelope, delivery restrictions or repair count.
+export function rememberBuild(q: Queue, t: Task) {
+  checkTask(t);
+  const row = q.db
+    .prepare(
+      "SELECT task FROM jobs WHERE id=? AND status IN ('running','verifying','held')",
+    )
+    .get(t.id);
+  if (row?.task !== JSON.stringify(t)) throw Error("Build reservation changed");
+  save(q, "intent:" + t.id, JSON.stringify({ task: t, ...authority(q, t) }));
+}
+export function checkIntent(q: Queue, t: Task) {
+  const entry = control(q, "intent:" + t.id);
+  if (!entry) throw Error("Missing dispatch intent. Reassess the assignment.");
+  const { task, ...pin } = JSON.parse(entry);
+  const bound =
+    t.work && !task.paths.length
+      ? { ...task, paths: t.paths, ...(t.create ? { create: t.create } : {}) }
+      : task;
+  if (
+    JSON.stringify(bound) !== JSON.stringify(t) ||
+    JSON.stringify(authority(q, t)) !== JSON.stringify(pin)
+  )
+    throw Error(
+      "Dispatch scope or permission changed. Reassess before replay.",
+    );
+}
+export function recordExport(q: Queue, t: Task, patch: string) {
+  checkIntent(q, t);
+  save(
+    q,
+    "export:" + t.id,
+    JSON.stringify({ task: digest(JSON.stringify(t)), patch: digest(patch) }),
+  );
+}
+// Called from the existing finish transaction. Only a specific stale-base
+// failure can select this path. Failed checks and vetoes stay held.
+export function staleBuild(q: Queue, t: Task, patch: string) {
+  const job = t.subject ?? t.parent ?? t.id;
+  const build: Task = JSON.parse(
+    String(q.db.prepare("SELECT task FROM jobs WHERE id=?").get(job)?.task),
+  );
+  const f = flow(q, build);
+  if (control(q, "single:" + job)) return false;
+  if (f?.stage === "refresh" && !patch) return true;
+  if (f && f.stage !== (patch ? "repairing" : "review")) return false;
+  if (!f?.pr) {
+    try {
+      checkIntent(q, build);
+      const exported = JSON.parse(control(q, "export:" + job) ?? "null");
+      if (
+        !exported ||
+        exported.task !== digest(JSON.stringify(build)) ||
+        exported.patch !== (patch ? digest(patch) : f?.digest)
+      )
+        return false;
+    } catch {
+      return false;
+    }
+  }
+  if (patch) onOutcome(q, build, "review", patch, undefined, true);
+  const owner = flow(q, build);
+  if (!owner?.digest) return false;
+  deferRefresh(q, owner.root, Date.now());
+  const moved = q.db
+    .prepare(
+      "UPDATE deliveries SET stage='refresh',updated=? WHERE job=? AND digest=? AND stage='review'",
+    )
+    .run(Date.now(), job, owner.digest);
+  if (!moved.changes) throw Error("Lost stale delivery reservation");
+  q.event(
+    job,
+    "Main moved. Saved candidate queued for fresh verification and review.",
+  );
+  return true;
+}
+
+// A killed supervisor may have saved the immutable export before recording
+// the test result. Never treat that export as having passed verification.
+export function interruptedExport(q: Queue, load = sealedPatch) {
+  // Before the new export exists, only the last sealed predecessor
+  // can be retried. Its original branch and budget remain unchanged.
+  const abandoned = q.db
+    .prepare(
+      `SELECT d.job,d.root,i.previous,i.digest FROM deliveries d
+    JOIN jobs j ON j.id=d.job JOIN integrations i ON i.job=j.id AND i.mode='replay'
+    JOIN controls c ON c.name='intent:'||i.previous
+    WHERE d.pr IS NULL AND d.head IS NULL AND d.digest IS NULL AND d.stage IN ('repairing','held')
+    AND j.status='held' AND j.reason='Interrupted. Inspect checkout before requeue.'
+    AND NOT EXISTS(SELECT 1 FROM controls WHERE name IN ('single:'||i.previous,'freeze:'||d.root,'export:'||j.id,'ambiguous:'||j.id))
+    AND d.project NOT IN (SELECT project FROM paused_projects) LIMIT 1`,
+    )
+    .get();
+  if (abandoned)
+    q.tx(() => {
+      if (
+        q.db
+          .prepare(
+            "UPDATE deliveries SET job=?,digest=?,stage='refresh',updated=? WHERE job=? AND stage IN ('held','repairing') AND digest IS NULL AND pr IS NULL",
+          )
+          .run(
+            abandoned.previous!,
+            abandoned.digest!,
+            Date.now(),
+            abandoned.job!,
+          ).changes
+      ) {
+        save(q, "retry-replay:" + abandoned.previous, String(abandoned.job));
+        q.event(
+          String(abandoned.job),
+          "Replay interrupted before export. Retry from sealed predecessor.",
+        );
+      }
+    });
+  const row = q.db
+    .prepare(
+      `SELECT j.task,c.value FROM jobs j JOIN controls c ON c.name='export:'||j.id
+ WHERE j.status='held' AND j.reason='Interrupted. Inspect checkout before requeue.'
+ AND NOT EXISTS(SELECT 1 FROM deliveries WHERE (job=j.id OR root=j.id) AND (pr IS NOT NULL OR digest IS NOT NULL OR stage NOT IN ('repairing','held')))
+ AND NOT EXISTS(SELECT 1 FROM jobs r WHERE r.id=j.id||'-review' OR json_extract(r.task,'$.subject')=j.id)
+ AND NOT EXISTS(SELECT 1 FROM controls WHERE name IN ('interrupted:'||j.id,'freeze:'||j.id,'single:'||j.id))
+ AND j.project NOT IN (SELECT project FROM paused_projects) LIMIT 1`,
+    )
+    .get();
+  if (!row) return;
+  const t: Task = JSON.parse(String(row.task));
+  try {
+    const saved = JSON.parse(String(row.value));
+    checkIntent(q, t);
+    const patch = load(t, saved.patch);
+    q.tx(() => {
+      if (
+        !q.db
+          .prepare(
+            "SELECT 1 FROM jobs WHERE id=? AND status='held' AND task=? AND reason='Interrupted. Inspect checkout before requeue.'",
+          )
+          .get(t.id, row.task!)
+      )
+        return;
+      if (
+        !q.db
+          .prepare("INSERT OR IGNORE INTO controls VALUES(?,?)")
+          .run("interrupted:" + t.id, "reserved").changes
+      )
+        return;
+      const f = flow(q, t);
+      if (f?.stage === "held" && !f.pr && !f.digest)
+        q.db
+          .prepare("UPDATE deliveries SET stage='repairing' WHERE job=?")
+          .run(t.id);
+      if (!staleBuild(q, t, patch)) throw Error("Inactive interrupted export");
+    });
+  } catch {
+    if (
+      q.db
+        .prepare("INSERT OR IGNORE INTO controls VALUES(?,?)")
+        .run("interrupted:" + t.id, "inspect").changes
+    )
+      q.notice(
+        t.id,
+        "Interrupted export cannot be verified. Inspect original scope, intent and saved bytes.",
+      );
+  }
+}
