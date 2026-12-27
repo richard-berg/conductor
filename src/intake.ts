@@ -20,6 +20,7 @@ import {
   type Task,
 } from "./policy.ts";
 import type { Queue } from "./state.ts";
+import { offlineLoad, prerequisites } from "./prerequisites.ts";
 import { imageReady } from "./linux.ts";
 
 export const intakeFlag = join(data, "board-builds");
@@ -265,6 +266,8 @@ export function enqueue(q: Queue, t: Task) {
     if (!t.boardDigest || !t.issue || t.kind !== "build")
       throw Error("Expected a board build");
     if (
+      q.paused(t.project) ||
+      !discoveryAllowed(t.project, t.work) ||
       trackedIssue(q, t.project, t.issue) ||
       q.db
         .prepare(
@@ -495,8 +498,35 @@ export function approveImage(q: Queue, project: Project, base: string) {
   q.event(project, "Approved validation " + key + " " + id);
   return key;
 }
+export function prerequisiteWait(...args: Parameters<typeof prerequisites>) {
+  const waits = prerequisites(...args);
+  if (waits.size)
+    return "Prerequisite • " + [...waits.values()].join(" ").slice(0, 600);
+}
 function prepareImage(q: Queue, t: Task, tree: string, live: boolean) {
   const { project, base } = t;
+  const cache = new Map<string, string>();
+  const read = (path: string) => {
+    if (!cache.has(path)) {
+      if (
+        !tree
+          .split("\0")
+          .some(
+            (entry) =>
+              entry.startsWith("100644 blob ") && entry.endsWith("\t" + path),
+          )
+      )
+        return;
+      cache.set(path, git(project, "show", base + ":" + path));
+    }
+    return cache.get(path);
+  };
+  try {
+    const wait = prerequisiteWait(t, read);
+    if (wait) return wait;
+  } catch {
+    return "Prerequisite • Engineering must inspect uncertain dependency inputs.";
+  }
   const row = q.db
     .prepare("SELECT value FROM controls WHERE name=?")
     .get(fingerprint(project, base, tree));
@@ -507,6 +537,12 @@ function prepareImage(q: Queue, t: Task, tree: string, live: boolean) {
     imageId(expected.id) !== expected.id
   )
     return "reviewed image identity changed";
+  if (live) {
+    const wait = prerequisiteWait(t, read, (dir, name) =>
+      offlineLoad(expected.id, dir, name),
+    );
+    if (wait) return wait;
+  }
   const tag = "conductor-" + project + ":" + base;
   if (!imageReady(t)) {
     if (!live) return "eligible with matching local dependencies";
@@ -566,9 +602,22 @@ export function recordIntake(
   const name = "intake:" + project;
   const old = q.db.prepare("SELECT value FROM controls WHERE name=?").get(name);
   const prev = old ? JSON.parse(String(old.value)) : undefined;
-  const details = rows.map(
-    (r) => "Intake " + (r.issue ? "#" + r.issue + " " : "") + r.decision,
-  );
+  // A shared prerequisite has one project-level entry, with every
+  // dependent still visible in the issue scan.
+  const waits = new Map<string, number[]>();
+  const details: string[] = [];
+  for (const r of rows) {
+    if (r.issue && r.decision.startsWith("Prerequisite • ")) {
+      const ids = waits.get(r.decision) ?? [];
+      ids.push(r.issue);
+      waits.set(r.decision, ids);
+    } else
+      details.push(
+        "Intake " + (r.issue ? "#" + r.issue + " " : "") + r.decision,
+      );
+  }
+  for (const [wait, ids] of waits)
+    details.push("Intake #" + ids.join(", #") + " " + wait);
   const scan = observation(board, rows, now, prev?.scan);
   for (const item of historical)
     scan.items.push({

@@ -835,3 +835,27 @@ operation is replayed.
   reviewers can also request excerpts from the pinned revision.
 - See [validation environments](projects.md#validation-environments)
   for the isolated runners, protected paths and container requirements.
+
+### Offline prerequisites
+
+Intake checks linked GitHub blockers and the reviewed validation image.
+For a precise dependency check, include one requirement per line in the
+issue body. For example, use these forms with the real package and paths.
+
+- `Requires package @aws-sdk/client-s3 in packages/object-store`
+- `Requires export seed from packages/db/src/index.ts from #41`
+- `Requires contract docs/api.md`
+- `Requires helper packages/db/src/shared.ts from #41`
+
+An explicit new workspace and a named dependency list can also identify the
+consumer. For npm and pnpm, verify a direct production declaration and the
+matching lockfile entry. Live intake tests module loading in a disposable
+networkless container using the approved image digest. A dry scan skips
+the load probe. There is no installation or external approval in this step.
+A required homelab benchmark stays outstanding until its evidence or an
+authorized scope change is reflected in the task. Local tests cannot prove it.
+
+Shared waits are grouped in intake history. Rechecks use the ordinary board
+scan, eligibility and duplicate protections. A prior worker hold still needs
+a recovery decision. Free-form mentions and dynamic re-exports may require
+engineering assessment. These checks supplement independent verification.

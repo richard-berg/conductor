@@ -406,6 +406,14 @@ export function issueStatus(
         status = row.closed ? "closed" : stage;
         reason = row.closed ? "Closed on GitHub" : "Delivery " + stage;
         action = "Complete";
+      } else if (!j && decision.startsWith("Prerequisite • ")) {
+        status = "blocked";
+        category = "Engineering";
+        reason = decision.slice("Prerequisite • ".length);
+        action = "Resolve prerequisite";
+        detail =
+          "Intake rechecks the approved issue, pinned files and validation image before queuing implementation.";
+        manual = true;
       } else if (blocked.length || decision === "incomplete dependencies") {
         status = "blocked";
         reason =

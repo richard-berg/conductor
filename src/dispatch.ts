@@ -46,7 +46,12 @@ export async function dispatch(db: Queue, options: Options) {
       // Probe outside the SQLite write transaction, once per pinned revision.
       for (const task of queued) {
         if (task.kind !== "build" || !open() || clock() >= deadline) continue;
-        const key = task.project + ":" + task.base;
+        // Image identity is shared, issue-specific offline prerequisites are not.
+        const key =
+          task.project +
+          ":" +
+          task.base +
+          (task.work === "issue" ? ":" + task.id : "");
         if (!images.has(key)) {
           const ready = options.imageReady(task);
           images.set(key, ready);
