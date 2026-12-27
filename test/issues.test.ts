@@ -224,6 +224,18 @@ test("local evidence and handoffs follow the complete set of current jobs, indep
   );
   q.db.close();
 });
+test("published conflicts preserve the branch and offer fresh review without requiring a replacement", () => {
+  for (const reason of [
+    "Merge conflict with main",
+    "Published branch conflict",
+  ]) {
+    const advice = guidance("held", reason, true, ["build"], []);
+    assert.equal(advice.category, "Engineering");
+    assert.doesNotMatch(advice.detail, /replacement PR/i);
+    assert.match(advice.detail, /published branch intact/i);
+    assert.match(advice.detail, /\/conductor review/);
+  }
+});
 function record(q: Queue, closed = false) {
   const rows = boardRows(
     project,

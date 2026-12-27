@@ -656,12 +656,32 @@ Use `node src/main.ts reconcile BUILD_ID` to recheck a historical verified
 patch on newer main. This route stays local even for a former board build.
 Repeat the command after resolving an image hold on the original local
 patch. Reconciliation runs while delivery is enabled. Active deliveries refresh
-automatically when eligible. A GitHub merge conflict holds only that PR.
-The engine cancels queued reviews
-of the obsolete patch, preserves the published branch and repair budget and
-continues other CI. Resolve via a new isolated worktree and replacement PR.
-If the original head becomes mergeable again, request /conductor review.
-A pause, repair or pending review does not reserve another PR's merge slot.
+automatically when eligible. A pause, repair or pending review does not
+reserve another PR's merge slot.
+
+### Resolving a conflict on an open PR
+
+**Interactive sessions.** Keep the existing PR for an ordinary update to
+your own branch. Follow [Updating an open PR](../AGENTS.md#updating-an-open-pr).
+Confirm the open PR still targets the approved repository and base and that
+its head is the last commit you published. In your private worktree, fetch
+and merge the approved base into your topic branch. For example, if two
+changes appended tests to the same file, keep both sets and run them together.
+If the changes imply incompatible behavior, report the decision needed.
+
+Inspect the combined diff against the new base and rerun verification.
+Recheck the head before a normal push. Stop if ownership is uncertain, the
+head changed unexpectedly or the push was rejected. Never force an update.
+Repeat required review and CI on the new head. If continuing the original
+PR is unsafe or impractical, explain why in the replacement PR, link the
+original and close it as superseded only when authorized.
+
+**Conductor deliveries.** A GitHub merge conflict holds only the affected
+PR. The supervisor cancels queued reviews of the obsolete patch, preserves
+the published branch and repair budget and continues other CI. Leave the
+branch intact for operator investigation. If the original head becomes
+mergeable again, request `/conductor review` for fresh verification.
+An operator chat inspecting a Conductor delivery does not own its branch.
 
 ### Following an issue
 
