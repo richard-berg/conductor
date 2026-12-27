@@ -65,6 +65,12 @@ export function maintenanceBlock(t: Task, root?: string) {
           (id && /^maintenance-[a-f0-9]{30}(?:-|$)/.test(id)),
       ))
   ) {
+    if (
+      t.finding &&
+      (t.specialist || t.boardDigest) &&
+      discoveryAllowed(t.project, t.work)
+    )
+      return;
     // Pre-migration assignments have no confirmed finding-to-issue binding.
     // A later opt-in cannot supply that missing evidence.
     return maintenance(t.project) === "automatic"

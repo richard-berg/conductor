@@ -60,6 +60,7 @@ export type Task = {
   parent?: string;
   issue?: number;
   boardDigest?: string;
+  finding?: string;
   lane?: Lane;
   estimate?: number;
   regression?: boolean;
@@ -104,6 +105,12 @@ export function checkTask(t: Task) {
     (t.kind !== "review" && t.parent !== undefined)
   )
     throw Error("Invalid task or unpinned base");
+  if (
+    t.finding !== undefined &&
+    (!/^finding-[a-f0-9]{30}$/.test(t.finding) ||
+      !["issue", "maintenance"].includes(t.work ?? ""))
+  )
+    throw Error("Invalid finding binding");
   const manualPath = (p: string) =>
     t.project === pilotProject
       ? !!t.brief && dashboardScope(t.brief.issue).paths.includes(p)
@@ -121,7 +128,8 @@ export function checkTask(t: Task) {
         (!t.idea?.title || !t.idea?.body || !t.idea?.goal)) ||
       (t.work !== "initiative" && !!t.idea) ||
       (t.kind === "audit" && !t.specialist) ||
-      (!t.specialist && (t.work === "issue") !== !!t.boardDigest) ||
+      (!t.specialist &&
+        (t.work === "issue" || !!t.finding) !== !!t.boardDigest) ||
       (t.create &&
         (!Array.isArray(t.create) ||
           t.create.some((p) => !t.paths.includes(p)))) ||
