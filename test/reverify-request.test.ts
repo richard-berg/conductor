@@ -183,6 +183,14 @@ test("an ordinary supervisor never advertises, serves or resumes the new protoco
   assert.deepEqual(s.effects, []);
 });
 
+// Building the full dashboard snapshot is independent of the submission
+// deadlock check. Keep it outside the slow verifier's watchdog.
+test("a supervisor with a verifier advertises the receipt protocol", async (t) => {
+  const { open } = fixture(t);
+  const api = await open();
+  assert.equal((await (await api.get("/state")).json()).reverifyProtocol, 1);
+});
+
 test(
   "#637 records once across surfaces before a slow check and retains the outcome on restart",
   { timeout: 10000 },
@@ -198,7 +206,6 @@ test(
       return bytes;
     };
     let api = await open();
-    assert.equal((await (await api.get("/state")).json()).reverifyProtocol, 1);
     const preview = await api.get();
     assert.equal(preview.status, 200);
     const { selection, revision } = await preview.json();
