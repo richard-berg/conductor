@@ -123,6 +123,29 @@ export function evidence(
       (result.state === "merged" && p.mergeCommit?.tree.oid !== d.tree)
     )
       return { state: "changed", tip };
+    if (
+      result.state === "draft" &&
+      item.origin === "issue" &&
+      i?.number === item.issue &&
+      i?.state === "OPEN" &&
+      i.labels.nodes.length === i.labels.totalCount
+    ) {
+      const revision = digest(
+        JSON.stringify({
+          number: i.number,
+          title: i.title,
+          body: i.body,
+          labels: i.labels.nodes.map((l) => l.name).sort(),
+        }),
+      );
+      return {
+        ...result,
+        tip,
+        pr: p.number,
+        revision,
+        requirements: revision === item.revision ? "same" : "revised",
+      };
+    }
     return { ...result, tip, pr: p.number };
   }
   if (!item.issue) return { state: "no PR", tip };
@@ -251,7 +274,7 @@ export function github(items: Item[], active = () => true, folder = data) {
       const requests = batch.map(({ delivery, issue, savedTree }, k) => {
         const pr = delivery?.pr;
         if (pr && Number.isSafeInteger(pr))
-          return `p${k}:pullRequest(number:${pr}){${fields}}`;
+          return `p${k}:pullRequest(number:${pr}){${fields}} ${issue && Number.isSafeInteger(issue) ? `i${k}:issue(number:${issue}){state number title body labels(first:100){totalCount nodes{name}}}` : ""}`;
         if (issue && Number.isSafeInteger(issue))
           return `i${k}:issue(number:${issue}){state number title body labels(first:100){totalCount nodes{name}} ${savedTree ? `timelineItems(last:60,itemTypes:[CROSS_REFERENCED_EVENT]){pageInfo{hasPreviousPage} nodes{... on CrossReferencedEvent{source{... on PullRequest{${fields}}}}}}` : ""}}`;
         return "";
@@ -490,6 +513,17 @@ export function proposal(item: Item, remote: Evidence = { state: "unknown" }) {
       "engineering",
       "Compare failed replay with recorded draft and verify missing evidence",
       "offline verification",
+    );
+  if (
+    item.delivery?.pr &&
+    remote.state === "draft" &&
+    remote.requirements === "revised"
+  )
+    return plan(
+      "decision",
+      "operator",
+      "Compare the revised issue with recover-board JOB --revise-draft. Preserve findings and review draft CI permission separately.",
+      "revised assignment",
     );
   if (item.delivery?.pr)
     return plan(

@@ -28,6 +28,8 @@ import { collectIncidental, processFindings } from "./tickets.ts";
 import { replenish } from "./reserve.ts";
 import {
   previewReplacement,
+  previewDraftRevision,
+  authorizeDraftRevision,
   replaceBoard,
   requestReplacement,
   discoverReplacements,
@@ -655,16 +657,47 @@ async function main() {
     if (rebuild) args.shift();
     const active = () =>
       !stopped() && deliveryEnabled() && existsSync(intakeFlag);
+    if (!rebuild && args[0] === "--revise-draft") {
+      if (args.length === 1)
+        console.log(JSON.stringify(previewDraftRevision(db, arg), null, 2));
+      else if (args.length === 3 && args[1] === "--draft-ci" && args[2])
+        console.log(authorizeDraftRevision(db, arg, args[2], active));
+      else
+        throw Error(
+          "Use recover-board JOB --revise-draft [--draft-ci RECEIPT]",
+        );
+      return;
+    }
+    const draftCI = args[0] === "--draft-ci";
+    if (draftCI) args.shift();
     if (!args.length)
-      console.log(previewReplacement(db, arg, undefined, rebuild));
+      console.log(
+        JSON.stringify(
+          previewReplacement(db, arg, undefined, rebuild, draftCI),
+          null,
+          2,
+        ),
+      );
     else if (
       args[0] === "--authorize" &&
       args[1] &&
       /^[a-f0-9]{64}$/.test(args[1]) &&
       args.length === 2
     )
-      console.log(replaceBoard(db, arg, args[1], active, undefined, rebuild));
+      console.log(
+        replaceBoard(
+          db,
+          arg,
+          args[1],
+          active,
+          undefined,
+          rebuild,
+          undefined,
+          draftCI,
+        ),
+      );
     else if (
+      !draftCI &&
       args[0] === "--until" &&
       args[1] &&
       args[2] &&
@@ -676,7 +709,7 @@ async function main() {
       console.log("Registered pending recovery");
     } else
       throw Error(
-        "Use recover-board JOB [--rebuild] [--authorize RECEIPT | --until ISO_TIME RECEIPT]",
+        "Use recover-board JOB [--rebuild] [--draft-ci] [--authorize RECEIPT] or recover-board JOB [--rebuild] --until ISO_TIME RECEIPT",
       );
     return;
   }
