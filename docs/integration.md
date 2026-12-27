@@ -1,0 +1,29 @@
+# Managed integration
+
+Each registered project has one target branch. Conductor admits at most
+one reviewed, ready PR for that target after existing approval and policy
+checks. A second project can proceed independently. A moving base returns
+to the normal draft refresh path with its bounded refresh budget. Every
+replacement must earn verification, review and CI for its own revision.
+
+The PR head must already contain the latest target. Its tree is therefore
+the combined tree. Re-read required GitHub Actions results on that exact
+head and require strict up-to-date checks in the effective ruleset in
+addition to the existing no-bypass rules audit. The squash API compares
+the expected head. GitHub must reject a target advance after our final
+read through [strict protection](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches).
+Conductor cannot protect against an administrator removing rules during
+submission or prevent unrelated external writes.
+
+On 2026-12-26 the effective checks were strict for Beancount, Cantori
+and Monday. Honest Onions and Tactus need strict checks before deploying
+this path for unattended merges. Otherwise the reviewed PR is held.
+Conductor itself remains outside automatic delivery. No rule changes
+or transfers are part of this implementation.
+
+The delivery transition and merge_entries reservation commit together
+before the GitHub write. A lost reply leaves the target reserved. The
+next poll reads the PR and verifies identity, head, parent and tree before
+confirming success. An unresolved write stays reserved for investigation.
+Inspect the PR, target history and App activity. Never retry a write on
+the strength of a timeout. A notice is emitted once per uncertain job.

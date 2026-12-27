@@ -1,3 +1,4 @@
+import { entry, integrate, reconcileEntry, uncertain } from "./integration.ts";
 import { snapshots } from "./candidates.ts";
 import { schedulePanel } from "./quality.ts";
 import { assess, extended, ceiling } from "./repair-budget.ts";
@@ -47,7 +48,6 @@ import {
   guards,
   inspect,
   inspectPublished,
-  merge,
   publish,
   sealedPatch,
   type Endpoint,
@@ -1158,13 +1158,17 @@ function processFlow(q: Queue, t: Task, f: Flow, active: () => boolean) {
   guards(project, true);
   gate(t, f);
   if (!active()) return;
-  stage(q, f, "merging");
-  const sha = merge(dest, api);
-  stage(
+  integrate(
     q,
-    { ...f, stage: "merging" },
-    "merged",
-    "Merged reviewed patch " + sha.slice(0, 12),
+    dest,
+    api,
+    f.job,
+    f.digest!,
+    () =>
+      active() &&
+      !requiresHuman(q, t, f.root) &&
+      control(q, "feedback:" + f.root) !== f.head,
+    Date.now(),
   );
 }
 // Only an explicit operator command can return a reviewed, read-only CI
@@ -1750,6 +1754,7 @@ export function advance(
       continue;
     // Drain a batch of rechecked PRs one at a time. Main can advance
     // between them, so each following PR must go through reconciliation.
+    if (f.stage === "ci" && entry(q, f.project)) continue;
     if (f.stage === "ci" && f.pr && nextPublished(q, f.project) !== f.job)
       continue;
     if (
@@ -1776,6 +1781,18 @@ export function advance(
       f.stage !== "repair"
     )
       continue;
+    if (f.stage === "merging" && entry(q, f.project)?.job === f.job) {
+      try {
+        if (
+          !reconcileEntry(q, f.project, github(f.project, active)) &&
+          Date.now() - f.updated > 15 * 60000
+        )
+          uncertain(q, f.job);
+      } catch {
+        uncertain(q, f.job);
+      }
+      continue;
+    }
     if (f.stage === "publishing" || f.stage === "merging") {
       if (Date.now() - f.updated > 15 * 60000) {
         save(q, "ambiguous:" + f.job, "yes");
@@ -1830,6 +1847,13 @@ export function advance(
       if (!live || live.stage === "held" || live.stage === "merged") continue;
       if (e instanceof MergeConflict && live.pr) {
         holdConflict(q, live);
+        continue;
+      }
+      if (
+        live.stage === "merging" &&
+        entry(q, live.project)?.job === live.job
+      ) {
+        uncertain(q, live.job);
         continue;
       }
       const writing = live.stage === "publishing" || live.stage === "merging";
