@@ -55,6 +55,7 @@ export function schedulePanel(q: Queue, t: Task) {
           }
         : {}),
       ...(t.work ? { work: t.work, create: t.create ?? [] } : {}),
+      ...(t.finding ? { finding: t.finding } : {}),
       subject: t.id,
       project: t.project,
       base: t.base,
