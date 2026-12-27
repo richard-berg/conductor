@@ -1,3 +1,4 @@
+import { personalOnions } from "./scenario.ts";
 import { publisherApp } from "../src/identity.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -128,7 +129,8 @@ test("Python requires the shared app lock, pinned actions and up-to-date protect
     assert.ok(checkBranchRules(project, s).length);
   }
 });
-test("ordinary admin exemption belongs only to the branch lock", () => {
+test("ordinary admin exemption belongs only to the branch lock", (t) => {
+  personalOnions(t);
   const snapshot = fixture();
   assert.deepEqual(checkBranchRules("tactus", snapshot), []);
   assert.ok(

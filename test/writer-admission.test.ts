@@ -465,7 +465,7 @@ for (const outcome of [
     );
     const cli = await decisionCli(
       [
-        "https://github.com/richard-berg/honest-onions/issues/637",
+        "https://github.com/honest-onions/honest-onions/issues/637",
         "--reverify",
       ],
       async () => {

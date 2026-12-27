@@ -292,7 +292,7 @@ test("intake reports current decisions once, backs off and resets on a changed r
   q.db.close();
 });
 test("board priority favors the last open dependency, ignoring other repositories", () => {
-  const repository = { nameWithOwner: "richard-berg/" + project };
+  const repository = { nameWithOwner: "honest-onions/honest-onions" };
   function row(number: number, priority: string, blocking = false) {
     return {
       executor: { name: "Agent" },

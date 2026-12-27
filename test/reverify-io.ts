@@ -31,7 +31,7 @@ child.execFileSync = ((cmd: string, args: string[], options: object) => {
           executor: { name: "Agent" },
           content: {
             ...issue,
-            repository: { nameWithOwner: "richard-berg/honest-onions" },
+            repository: { nameWithOwner: "honest-onions/honest-onions" },
           },
         },
       ];
