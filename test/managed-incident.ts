@@ -11,7 +11,7 @@ import {
 } from "../src/integration.ts";
 import { spec } from "../src/registry.ts";
 
-export function managedIncident(
+export function managedCandidate(
   s: ReturnType<typeof scenario>,
   reply: "lost" | "acknowledged" = "lost",
 ) {
@@ -130,6 +130,9 @@ export function managedIncident(
     const data: Record<string, unknown> = {
       "pulls/624": p,
       "pulls/624/reviews": [],
+      "issues/624/comments?per_page=100": [],
+      "pulls/624/comments?per_page=100": [],
+      "pulls/624/reviews?per_page=100": [],
       "rules/branches/main": [
         {
           type: "required_status_checks",
@@ -193,6 +196,28 @@ export function managedIncident(
   assert.throws(send, /paused/);
   assert.equal(entry(s.q, project), undefined);
   s.q.db.prepare("DELETE FROM paused_projects WHERE project=?").run(project);
+  return {
+    d,
+    p,
+    api,
+    project,
+    send,
+    second,
+    fixed,
+    landed,
+    advance() {
+      tip = git("commit-tree", reviewedTree, "-p", landed, "-m", "later push");
+    },
+  };
+}
+
+export function managedIncident(
+  s: ReturnType<typeof scenario>,
+  reply: "lost" | "acknowledged" = "lost",
+) {
+  const start = s.effects.length;
+  const { p, api, project, send, second, fixed, landed, advance } =
+    managedCandidate(s, reply);
   assert.throws(send, reply === "lost" ? /lost response/ : /target/);
   uncertain(s.q, "managed-job");
   s.restart();
@@ -212,7 +237,7 @@ export function managedIncident(
   );
   assert.ok(entry(s.q, project));
   assert.throws(send);
-  tip = git("commit-tree", reviewedTree, "-p", landed, "-m", "later push");
+  advance();
   assert.equal(reconcileEntry(s.q, project, api), landed);
   assert.equal(reconcileEntry(s.q, project, api), undefined);
   assert.equal(entry(s.q, project), undefined);

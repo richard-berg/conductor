@@ -1,8 +1,10 @@
 import { route, type Route, nativeState, enqueue } from "./native-queue.ts";
-import { inspect } from "./publisher.ts";
+import { activity, operator, untracked } from "./discussion.ts";
 import { blocked } from "./main-repair.ts";
 import { spec } from "./registry.ts";
 import {
+  assertPull,
+  inspect,
   merge,
   type Target,
   type Endpoint,
@@ -101,8 +103,21 @@ function verifyCandidate(e: Entry, api: Endpoint) {
       "Required combined candidate checks changed. Inspect current head CI",
     );
 }
+// A newer head does not clear an operator comment. Only count feedback,
+// never the publisher's review receipts or an operational command.
+export function mergeFeedback(q: Queue, root: string, head: string) {
+  return !!q.db
+    .prepare(
+      `SELECT 1 FROM controls WHERE name=? AND value=?
+       UNION ALL SELECT 1 FROM discussion WHERE root=? AND outcome='feedback'
+       AND (kind='review' OR actor=?) LIMIT 1`,
+    )
+    .get("feedback:" + root, head, root, operator);
+}
 function reserve(q: Queue, e: Entry, allowed: () => boolean) {
   q.tx(() => {
+    if (mergeFeedback(q, e.root, e.head))
+      throw Error("Inspect outstanding PR feedback before integration");
     if (
       !allowed() ||
       blocked(q, e.project, e.root) ||
@@ -257,7 +272,19 @@ export function integrate(
     if (method && method !== "GET") {
       if (method !== "PUT" || path !== "pulls/" + e.pr + "/merge")
         throw Error("Unexpected mutation");
-      reserve(q, e, allowed);
+      // Comment counters can lag behind publication. Read all three lists
+      // after the last base check, even when the PR reports no comments.
+      const live = api<Remote>("pulls/" + e.pr);
+      same(e, live);
+      assertPull(t, live);
+      if (live.mergeable !== true || live.mergeable_state !== "clean")
+        throw Error("PR mergeability changed");
+      const items = activity(live, api, true);
+      reserve(q, e, () => {
+        if (untracked(q, t, items).length)
+          throw Error("Unprocessed GitHub feedback");
+        return allowed();
+      });
     }
     return api<T>(path, method, body);
   });
