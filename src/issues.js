@@ -45,10 +45,12 @@ function projectIssues(nonce, repaint, reload) {
     paint();
   };
   $("issuePrev").onclick = () => {
+    if ($("issuePrev").disabled) return;
     page--;
     paint();
   };
   $("issueNext").onclick = () => {
+    if ($("issueNext").disabled) return;
     page++;
     paint();
   };
@@ -310,7 +312,7 @@ function projectIssues(nonce, repaint, reload) {
           (r.manual && (!category.value || r.category === category.value))) &&
         matches(r),
     );
-    page = Math.min(page, Math.max(0, Math.ceil(filtered.length / size) - 1));
+    page = Math.max(0, Math.min(page, Math.ceil(filtered.length / size) - 1));
     const start = page * size,
       items = filtered.slice(start, start + size);
     const none = names.every((n) => !show(n));

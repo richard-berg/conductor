@@ -170,10 +170,9 @@ const tableTools = (() => {
     table.append(head, body);
     scroll.append(table);
     box.append(bar, scroll, empty);
-    let keys = [],
-      records = [];
-    const controls = create(name, toolbar, draw);
-    function draw() {
+    let current = { keys: [], records: [] };
+    const controls = create(name, toolbar, () => draw(current));
+    function draw({ keys, records }) {
       const rows = controls.rows(records);
       body.replaceChildren(
         ...rows.map(({ item }) => {
@@ -192,22 +191,27 @@ const tableTools = (() => {
       box,
       firstPage: controls.firstPage,
       update(rows) {
-        if (rows.length && !keys.length) {
-          keys = Object.keys(rows[0]);
-          const tr = make("tr");
+        // A failed first update may have different columns from the first
+        // usable rows. Save them only after the whole grid renders.
+        const first = rows.length && !current.keys.length;
+        const keys = first ? Object.keys(rows[0]) : current.keys;
+        const next = { keys, records: rows.map((row) => record(row, keys)) };
+        let header;
+        if (first) {
+          header = make("tr");
           for (const key of keys) {
             const th = make("th");
             th.textContent = key
               .replace(/([a-z])([A-Z])/g, "$1 $2")
               .replace(/^pr(s?)$/, "PR$1")
               .replace(/^github$/, "GitHub");
-            tr.append(th);
+            header.append(th);
           }
-          head.append(tr);
-          controls.headers(tr.cells);
+          controls.headers(header.cells);
         }
-        records = rows.map((row) => record(row, keys));
-        draw();
+        draw(next);
+        if (header) head.replaceChildren(header);
+        current = next;
       },
     };
   }

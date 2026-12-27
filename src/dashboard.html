@@ -1041,10 +1041,8 @@
 
     function failedTable(name, panel) {
       const box = panel?.box ?? el("section");
-      // Remove stale rows from the page. A fully built grid can retain the
-      // user's filters and sorting until a successful refresh.
-      if (panel?.initialized) panel.content ??= Array.from(box.children);
-      else panels.delete(name);
+      // Keep the controls even when the first rows have yet to arrive.
+      if (panel) panel.content ??= Array.from(box.children);
       box.textContent = "";
       box.append(
         el("h2", name),
@@ -1056,9 +1054,6 @@
     function updateTable(panel, rows) {
       if (!Array.isArray(rows)) throw Error();
       panel.update(rows);
-      // The grid records its keys before creating the sort buttons. Only a
-      // successful nonempty update guarantees that its headers are complete.
-      if (rows.length) panel.initialized = true;
       if (panel.content) {
         panel.box.replaceChildren(...panel.content);
         delete panel.content;
@@ -1105,6 +1100,7 @@
     let issuesUnavailable = false;
     function showIssueError() {
       issuesUnavailable = true;
+      $("issuePrev").disabled = $("issueNext").disabled = true;
       // Row replacement itself may have failed.
       $("issueRows").textContent = "Could not render issue status.";
       $("issueCount").textContent = "";
