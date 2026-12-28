@@ -67,8 +67,10 @@ if needed. There is no activation, binding or rollback step in this tool.
   trusted candidate digests or permissions in SQLite.
 - A linked checkout uses a freshly generated HEAD index. The original index
   stays separately in `indexes/ID` with its SHA-256 in the report. Review
-  `indexChanged` for staged changes or index flags. The tool counts modified,
-  missing, executable-mode and untracked files against the raw HEAD tree.
+  `indexChanged` for staged changes or index flags. Intent-to-add holds the
+  worktree even when the file is empty in both HEAD and the working copy.
+  The tool counts modified files, missing files, executable-mode changes
+  and untracked files against the raw HEAD tree.
   This includes ignored files and line-ending differences. It preserves
   working bytes without checkout, filters, reset or cleanup. Any differences
   hold the result. Review the saved index before interpreting staged-only
@@ -76,9 +78,12 @@ if needed. There is no activation, binding or rollback step in this tool.
 - Review every `holds` target. A malformed link, attached HEAD, missing
   object, unexpected worktree operation or orphan registration requires
   investigation. The tool never follows an old pointer. It compares the
-  drive-qualified Windows or absolute POSIX path strings in both directions
-  and checks `commondir` before writing new links. Archived quota worktrees
-  outside `work/` require separate reconciliation.
+  drive-qualified Windows or absolute POSIX path strings in both directions.
+  Only drive-qualified Windows pointers accept backslash separators.
+  The tool holds the worktree without writing a new gitfile if a POSIX
+  pointer contains a backslash, the roots differ or `commondir` differs
+  from `../..`. Archived quota worktrees outside `work/` require separate
+  reconciliation.
 
 ## Coverage and limits
 
@@ -93,9 +98,10 @@ evidence.
 Git runs only against rebuilt bare metadata with an isolated environment,
 disabled hooks and transports, and no source config. Remote definitions,
 credentials, hooks, reflogs, auxiliary caches and old administrative files
-are excluded. Their original bytes remain in the backup. No Git command
-runs from a copied checkout. Treat all copied content as untrusted and keep
-reports, indexes and working files private.
+are excluded. An empty `branches/` directory from older Git templates is
+ignored. Any entry inside it holds the mirror. The original bytes remain in
+the backup. No Git command runs from a copied checkout. Treat all copied
+content as untrusted and keep reports, indexes and working files private.
 
 Supported inputs use SHA-1 Git objects, conventional files-based refs,
 ordinary full indexes with checksums and regular files. Alternates, grafts,

@@ -301,6 +301,8 @@ function repository(root: string, stage: string, entries: Inventory, name: strin
   for (const file of entries.values()) {
     if (!file.path.startsWith(prefix)) continue;
     const path = file.path.slice(prefix.length);
+    // Older Git templates create this empty directory. Check every child as usual.
+    if (path === "branches" && !file.hash) continue;
     if (/^(config|description|FETCH_HEAD|ORIG_HEAD)$/.test(path) ||
         /^(hooks|logs|worktrees)(\/|$)/.test(path) ||
         /^info(\/(exclude|refs|attributes))?$/.test(path) ||
@@ -355,28 +357,33 @@ function repository(root: string, stage: string, entries: Inventory, name: strin
 
 // Both pointers are inert strings. Match their old root and exact suffixes.
 // Never join an old path to a local path or pass one to Git.
-function oldRoot(pointer: string, suffix: string) {
-  const path = pointer.replaceAll("\\", "/");
-  requireSafe(/^(?:[a-zA-Z]:)?\/[^/]/.test(path) && path.endsWith("/" + suffix),
-    "Invalid worktree pointer");
+function pointerPath(pointer: string) {
+  // A backslash is a literal character on POSIX, never a separator.
+  const path = /^[a-zA-Z]:[\\/]/.test(pointer) ? pointer.replaceAll("\\", "/") : pointer;
+  requireSafe(/^(?:[a-zA-Z]:)?\/[^/]/.test(path), "Invalid worktree pointer");
   const parts = path.replace(/^(?:[a-zA-Z]:)?\//, "").split("/");
   for (const part of parts) component(part);
+  return path;
+}
+
+function oldRoot(path: string, suffix: string) {
+  requireSafe(path.endsWith("/" + suffix), "Invalid worktree pointer");
   return path.slice(0, -suffix.length);
 }
 
 function link(root: string, entries: Inventory, id: string) {
   const pointer = read(root, entries, "work/" + id + "/.git");
   requireSafe(pointer.startsWith("gitdir: "), "Invalid gitfile");
-  const path = pointer.slice(8);
-  const parts = path.replaceAll("\\", "/").split("/");
+  const path = pointerPath(pointer.slice(8));
+  const parts = path.split("/");
   const name = parts.at(-3)!;
   const admin = parts.at(-1)!;
   requireSafe(project.test(name) && job.test(admin), "Invalid worktree identity");
   const key = "repos/" + name + "/worktrees/" + admin;
   const original = oldRoot(path, key);
-  const back = read(root, entries, key + "/gitdir");
+  const back = pointerPath(read(root, entries, key + "/gitdir"));
   requireSafe(oldRoot(back, "work/" + id + "/.git") === original &&
-    read(root, entries, key + "/commondir").replaceAll("\\", "/") === "../..",
+    read(root, entries, key + "/commondir") === "../..",
     "Conflicting worktree links");
   const head = read(root, entries, key + "/HEAD");
   requireSafe(oid.test(head), "Expected detached HEAD");
@@ -449,7 +456,13 @@ function rebuild(
   const rebuilt = join(dest, "index");
   directory(dest);
   git(repo, ["read-tree", head], rebuilt);
-  const indexChanged = !saved.equals(git(repo, list, rebuilt));
+  // ls-files can show intent-to-add exactly like a tracked empty blob.
+  // Excluding those entries from the cached diff exposes the staged deletion.
+  const indexChanged = !saved.equals(git(repo, list, rebuilt)) ||
+    git(repo, [
+      "diff", "--cached", "--ita-invisible-in-index", "--name-only", "-z",
+      "--no-renames", "--no-ext-diff", "--no-textconv", head, "--",
+    ], join(stage, evidence)).length > 0;
 
   write(join(dest, "HEAD"), head + "\n");
   write(join(dest, "commondir"), "../..\n");

@@ -48,7 +48,7 @@ function temporary(t: TestContext) {
   return path;
 }
 
-function fixture(t: TestContext) {
+function fixture(t: TestContext, { intentToAdd = false } = {}) {
   const root = temporary(t);
   const backup = join(root, "backup");
   const stage = join(root, "private stage");
@@ -75,10 +75,14 @@ function fixture(t: TestContext) {
   git(repo, "pack-refs", "--all");
   git(repo, "update-ref", "refs/conductor/partial/trial", partial.sha);
   git(repo, "repack", "-ad");
-  const detached = commit("detached\n", base.sha);
+  const detached = commit(intentToAdd ? "" : "detached\n", base.sha);
   const orphan = commit("unreachable\n", base.sha);
   rmSync(join(repo, "index"));
   git(repo, "-c", "core.hideDotFiles=false", "worktree", "add", "--detach", work, detached.sha);
+  if (intentToAdd) {
+    git(work, "rm", "--cached", "--", "tracked");
+    git(work, "add", "-N", "--", "tracked");
+  }
   writeFileSync(join(work, ".git"), "gitdir: C:/old/data/repos/sample.git/worktrees/trial\r\n");
   writeFileSync(join(admin, "gitdir"), "C:\\old\\data\\work\\trial\\.git\n");
   writeFileSync(join(backup, "supervisor-home.txt"), "old binding");
@@ -135,6 +139,36 @@ test("stages packed, loose, detached and unreachable objects without using old c
   assert.ok(!existsSync(join(stage + "-changed", "repos")));
 });
 
+test("only an empty legacy branches directory is accepted from a bare template", (t) => {
+  const { backup, stage, repo } = fixture(t);
+  const branches = join(repo, "branches");
+  mkdirSync(branches, { recursive: true });
+  const clean = stageRepositories(backup, stage);
+  assert.deepEqual(clean.holds, []);
+  assert.ok(!existsSync(join(stage, "repos", "sample.git", "branches")));
+
+  writeFileSync(join(branches, "origin"), "unexpected\n");
+  const held = stageRepositories(backup, stage + "-occupied");
+  assert.equal(held.status, "held");
+  assert.ok(held.holds.some((h) => h.target === "repos/sample.git" &&
+    h.reason.includes("branches/origin")));
+  assert.ok(!existsSync(join(stage + "-occupied", "work", "trial", ".git")));
+});
+
+test("intent-to-add holds even when HEAD and the working file are both empty", (t) => {
+  const { backup, stage, admin } = fixture(t, { intentToAdd: true });
+  const saved = readFileSync(join(admin, "index"));
+  const report = stageRepositories(backup, stage);
+  assert.equal(report.status, "held");
+  assert.deepEqual(report.holds, [
+    { target: "work/trial", reason: "Index or worktree differs from HEAD" },
+  ]);
+  const linked = report.worktrees[0]!.linked!;
+  assert.deepEqual(linked.changes, { modified: 0, untracked: 0, deleted: 0, modeChanges: 0 });
+  assert.equal(linked.indexChanged, true);
+  assert.deepEqual(readFileSync(join(stage, "indexes", "trial")), saved);
+});
+
 test("holds and preserves dirty, ignored and staged bytes separately", (t) => {
   const { backup, stage, work, repo, admin, build } = fixture(t);
   const index = join(admin, "index");
@@ -153,6 +187,30 @@ test("holds and preserves dirty, ignored and staged bytes separately", (t) => {
   assert.deepEqual(readFileSync(join(stage, "indexes", "trial")), readFileSync(index));
   assert.equal(readFileSync(join(stage, "work", "trial", "tracked"), "utf8"), "dirty\n");
   assert.deepEqual(readFileSync(join(stage, "work", "trial", "private")), Buffer.from([255, 0]));
+});
+
+test("POSIX pointers never alias different roots by folding backslashes", (t) => {
+  const { backup, stage, work, admin } = fixture(t);
+  const forward = "/old/data/repos/sample.git/worktrees/trial";
+  const back = "/old/data/work/trial/.git";
+  writeFileSync(join(work, ".git"), "gitdir: " + forward + "\n");
+  writeFileSync(join(admin, "gitdir"), back + "\n");
+  assert.deepEqual(stageRepositories(backup, stage).holds, []);
+  const invalid = [
+    ["/old\\data/repos/sample.git/worktrees/trial", back, "../.."],
+    [forward, "/old\\data/work/trial/.git", "../.."],
+    [forward, "/old/data/work\\trial/.git", "../.."],
+    [forward, back, "..\\.."],
+  ] as const;
+  for (const [i, [path, reverse, common]] of invalid.entries()) {
+    writeFileSync(join(work, ".git"), "gitdir: " + path + "\n");
+    writeFileSync(join(admin, "gitdir"), reverse + "\n");
+    writeFileSync(join(admin, "commondir"), common + "\n");
+    const held = stageRepositories(backup, stage + i);
+    assert.equal(held.status, "held");
+    assert.ok(held.holds.some((h) => h.target === "work/trial"));
+    assert.ok(!existsSync(join(stage + i, "work", "trial", ".git")));
+  }
 });
 
 test("conflicting links, traversal and attached HEADs never reconnect", (t) => {
