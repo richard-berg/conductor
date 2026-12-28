@@ -14,7 +14,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { syncBuiltinESMExports } from "node:module";
@@ -159,12 +159,32 @@ async function proof() {
   writeFileSync(join(data, "supervisor-home.txt"), dir);
   writeFileSync(stop, "paused");
   const { Queue } = await load("state");
+  new Queue(file).db.close();
   const { dispatch } = await load("dispatch");
   const { inWorker, exportWorker, imageReady } = await load("linux");
   const { verify } = await load("projects");
   const { snapshots } = await load("candidates");
   const { selectedRelease } = await load("writer");
   assert.equal(selectedRelease(), version);
+  // Verify what a real subprocess receives, before creating any resources on
+  // the engine. The host must keep these restrictive settings for this run.
+  const { run: hostRun } = await load("host");
+  const childEnv = JSON.parse(
+    hostRun(process.execPath, [
+      "-e",
+      "process.stdout.write(JSON.stringify(process.env))",
+    ]),
+  );
+  for (const key of [
+    "HOME",
+    "TMPDIR",
+    "GIT_CONFIG_NOSYSTEM",
+    "GIT_ALLOW_PROTOCOL",
+    "POWERSHELL_TELEMETRY_OPTOUT",
+    "POWERSHELL_UPDATECHECK",
+  ])
+    assert.equal(childEnv[key], process.env[key], key);
+  assert.equal(childEnv.PATH.split(":")[0], dirname(process.execPath));
   await paused(false);
 
   const seed = join(dir, "seed");
@@ -221,8 +241,23 @@ async function proof() {
     },
   });
   syncBuiltinESMExports();
-  docker("image", "tag", image, tag);
+  const requireExistingTag = () => {
+    const tags = JSON.parse(
+      docker("image", "inspect", image, "--format", "{{json .RepoTags}}"),
+    );
+    assert(
+      Array.isArray(tags) &&
+        tags.some(
+          (name) =>
+            name !== tag &&
+            /^conductor-beancount-household:[a-f0-9]{40}$/.test(name),
+        ),
+      "Expected an independently tagged Beancount worker image",
+    );
+  };
+  requireExistingTag();
   try {
+    docker("image", "tag", image, tag);
     const q = new Queue(file);
     const now = Date.UTC(2026, 11, 27, 12);
     const meter = {
@@ -363,12 +398,16 @@ async function proof() {
       );
       if (ref === tag + " " + image) docker("stop", "--timeout", "2", id);
     }
-    assert.equal(
-      lookup(),
-      image,
-      "fixture image tag moved, inspect before cleanup",
-    );
-    docker("image", "rm", tag);
+    const current = lookup();
+    if (current) {
+      assert.equal(
+        current,
+        image,
+        "fixture image tag moved, inspect before cleanup",
+      );
+      requireExistingTag();
+      docker("image", "rm", tag);
+    }
   }
 }
 try {
