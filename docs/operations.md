@@ -725,7 +725,7 @@ date formatting inside an authentication module does not change access
 policy. A new permission in an unrelated module still requires a decision.
 Ordinary changes to dependencies, documentation and tests can be proposed
 within the assignment. Changes to installation sources or hooks stay local.
-The host accepts only same-package patch versions on plain, exact Python
+The host accepts only same-package patch upgrades on plain, exact Python
 requirement lines and description or homepage edits in package manifests
 for the routine installation path. A mixed change inherits the stricter limit.
 Retain meaningful test coverage and check any change to expected behavior.

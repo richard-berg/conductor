@@ -114,19 +114,43 @@ function routineManifest(path: string, section: string) {
     .filter((row) => /^[+-]/.test(row));
   if (!rows.length) return false;
   if (/(^|\/)package\.json$/.test(path)) {
-    return rows.every((row) =>
-      /^[+-]  "(?:description|homepage)": "[^"\\]*",?$/.test(row),
+    // Prove the top-level location from the opening brace and all preceding
+    // members. Indentation alone cannot distinguish a script named description.
+    const [header, open, ...body] = section.slice(hunk + 1).split("\n");
+    if (!/^@@ -1(?:,\d+)? \+1(?:,\d+)? @@/.test(header!) || open !== " {")
+      return false;
+    const prefix = body.slice(
+      0,
+      body.findLastIndex((row) => /^[+-]/.test(row)) + 1,
+    );
+    return (
+      prefix.length > 0 &&
+      prefix.every((row) =>
+        row[0] === " "
+          ? /^   "[\w-]+": (?:"[^"\\]*"|true|false|null),$/.test(row)
+          : /^[+-]  "(?:description|homepage)": "[^"\\]*",?$/.test(row),
+      )
     );
   }
   if (!/^requirements(?:-dev)?\.txt$/.test(path)) return false;
-  const old = new Set<string>();
+  const old = new Map<string, number>();
+  const seen = new Set<string>();
   for (const row of rows) {
-    const m = /^[+-]([a-zA-Z0-9][a-zA-Z0-9_.-]*==\d+\.\d+\.)(\d+)$/.exec(row);
-    if (!m) return false;
+    const m =
+      /^[+-]([a-zA-Z0-9][a-zA-Z0-9_.-]*==(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.)(0|[1-9]\d*)$/.exec(
+        row,
+      );
+    if (!m || !Number.isSafeInteger(Number(m[2]))) return false;
+    const key = m[1]!;
     if (row[0] === "-") {
-      if (old.has(m[1]!)) return false;
-      old.add(m[1]!);
-    } else if (!old.delete(m[1]!)) return false;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      old.set(key, Number(m[2]));
+    } else {
+      const previous = old.get(key);
+      if (previous === undefined || Number(m[2]) <= previous) return false;
+      old.delete(key);
+    }
   }
   return !old.size;
 }

@@ -454,8 +454,33 @@ test("execution input screening rejects mixed workflow, governance, hook and ins
     "showError(message)",
     "showError(file, message)",
   );
+  const metadata =
+    changed(
+      "package.json",
+      '  "description": "one",',
+      '  "description": "two",',
+    ).replace("@@ -1 +1 @@", '@@ -1,4 +1,4 @@\n {\n   "name": "test",') +
+    '   "private": true\n';
+  const packageTask = exportPaths(["package.json"]);
+  assert.equal(operatorBoundary(packageTask, metadata), false);
+  assert.equal(
+    operatorBoundary(
+      packageTask,
+      metadata.replace('"name": "test",', '"scripts": {'),
+    ),
+    true,
+  );
+  assert.equal(
+    operatorBoundary(packageTask, metadata.replace("-1,4", "-2,4")),
+    true,
+  );
   for (const [path, from, to, allow] of [
     ["requirements.txt", "mock==1.2.3", "mock==1.2.4", true],
+    ["requirements.txt", "mock==1.2.9", "mock==1.2.1", false],
+    ["requirements.txt", "mock==1.2.0", "mock==1.2.01", false],
+    ["scripts/foo.test.ts", "check()", "fetch(url)", false],
+    ["scripts/foo.test.ts", "check()", "check(process.env)", false],
+    ["scripts/foo.test.ts", "check()", "++count && fetch(url)", false],
     ["requirements.txt", "mock==1.2.3", "other==1.2.3", false],
     ["requirements.txt", "mock==1.2.3", "mock==1.3.0", false],
     ["requirements.txt", "mock==1.2.3", "mock @ file:bad", false],
@@ -463,7 +488,7 @@ test("execution input screening rejects mixed workflow, governance, hook and ins
       "package.json",
       '  "description": "one",',
       '  "description": "two",',
-      true,
+      false,
     ],
     [
       "package.json",
