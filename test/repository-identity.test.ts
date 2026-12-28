@@ -25,11 +25,19 @@ const personalRepo = "richard-berg/honest-onions";
 const project = "honest-onions";
 const orgRepo = "honest-onions/honest-onions";
 const permissions = { contents: "write", pull_requests: "write" };
+const nativePermissions = { ...permissions, merge_queues: "write" };
 
-test("Honest Onions requires its own installation and awaits queue qualification", () => {
+test("Only the qualified Honest Onions target selects the native queue", () => {
   assert.equal(spec(project).repository, orgRepo);
   assert.equal(spec(project).board, 2);
-  assert.equal(configuredRoute(project), undefined);
+  assert.equal(spec(project).branch, "main");
+  assert.deepEqual(configuredRoute(project), {
+    mode: "native",
+    groupChecks: spec(project).checks,
+  });
+  assert.equal(spec(project).checks.length, 7);
+  for (const other of Object.keys(projects).filter((p) => p !== project))
+    assert.notEqual(configuredRoute(other)?.mode, "native");
   assert.throws(() => publisherPin(project, personal), /Missing/);
   assert.equal(publisherPin(project, app).id, 11);
   assert.equal(configuredRoute("tactus")?.mode, "managed");
@@ -285,7 +293,10 @@ test("the registered owner selects exactly one installation, repository and boar
     const repository = login + "/" + name;
     projects[name] = validateConfig(name, { ...spec(name), repository });
     if (login !== "richard-berg") {
-      assert.equal(configuredRoute(name), undefined);
+      assert.equal(
+        configuredRoute(name)?.mode,
+        repository === orgRepo ? "native" : undefined,
+      );
       assert.throws(
         () => scopedToken(name, personal, false, () => assert.fail()),
         /Missing publisher installation/,
@@ -294,7 +305,11 @@ test("the registered owner selects exactly one installation, repository and boar
     assert.equal(targetFor(name)?.workflow, workflow);
     assert.equal(targetFor(name)?.repo, repository);
     for (const issuesOnly of [true, false]) {
-      const expected = issuesOnly ? { issues: "write" } : permissions;
+      const expected = issuesOnly
+        ? { issues: "write" }
+        : repository === orgRepo
+          ? nativePermissions
+          : permissions;
       const calls: string[] = [];
       assert.equal(
         scopedToken(
@@ -379,14 +394,20 @@ test("a wrong account, App, installation, repository or permission never yields 
     { repositories: [{ ...repo, full_name: personalRepo }] },
     { repositories: [repo, repo] },
     { permissions: { contents: "write" } },
-    { permissions: { ...permissions, actions: "write" } },
+    { permissions },
+    { permissions: { ...nativePermissions, actions: "write" } },
     { token: "" },
   ])
     assert.throws(
       () =>
         scopedToken(project, app, false, (_path, body) =>
           body
-            ? { token: "mock", repositories: [repo], permissions, ...change }
+            ? {
+                token: "mock",
+                repositories: [repo],
+                permissions: nativePermissions,
+                ...change,
+              }
             : installation,
         ),
       /Unexpected repository token/,

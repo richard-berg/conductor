@@ -1,7 +1,13 @@
+import { operator } from "./identity.ts";
 import type { Incident } from "./main-health.ts";
 import type { Route } from "./native-queue.ts";
 import type { Check, Endpoint } from "./publisher.ts";
-import type { QueueRule } from "./queue-policy.ts";
+import {
+  admissionChecks,
+  organizationQueue,
+  queueProblem,
+  type QueueRule,
+} from "./queue-policy.ts";
 import { spec } from "./registry.ts";
 import { evidence, type Summary, type targetFor } from "./watch-main.ts";
 
@@ -122,7 +128,7 @@ export function inherited(
     return;
   // The health reader intentionally selects configured jobs. A PR run
   // can also contain a separate failure outside that set.
-  const read = <T>(path: string) => {
+  const read = <T,>(path: string) => {
     const page = api<T>(path);
     if (path.includes("/jobs?")) {
       const { jobs } = page as { jobs: { name: string; conclusion: string }[] };
@@ -151,18 +157,38 @@ export function inherited(
   if (matches.length) return matches;
 }
 
+export const awaitingCLA = "Await license/cla on the current PR head";
+
 // Retesting needs enforced Actions contexts in either mode. Strict
 // up-to-date protection is checked separately at managed admission.
-export function rulesProblem(api: Endpoint, project: string, queue: Route) {
-  const { branch, checks } = spec(project);
+export function rulesProblem(
+  api: Endpoint,
+  project: string,
+  queue: Route,
+  head: string,
+) {
+  const { branch } = spec(project);
+  const checks = admissionChecks(project);
   const rules = api<QueueRule[]>(
     "rules/branches/" + encodeURIComponent(branch),
   );
   if (rules.some((r) => r.type === "merge_queue") !== (queue.mode === "native"))
     return "Reconcile queue mode with target rules before refreshing";
+  const org = organizationQueue(project);
+  if (org) {
+    const problem = queueProblem(project, queue.mode, rules);
+    if (problem) return problem;
+  }
   const required = rules
     .filter((r) => r.type === "required_status_checks")
     .flatMap((r) => r.parameters?.required_status_checks ?? []);
+  // GitHub exposes CLA Assistant as a commit status, not an Actions job.
+  // Only the verified organization routes can have this separate context.
+  if (org) {
+    const cla = required.filter((c) => c.context === "license/cla");
+    if (cla.length !== 1 || cla[0]?.integration_id !== undefined)
+      return "Verify license/cla provider on " + branch;
+  }
   if (
     !checks.length ||
     checks.some(
@@ -173,10 +199,49 @@ export function rulesProblem(api: Endpoint, project: string, queue: Route) {
         (queue.mode === "native" && !queue.groupChecks.includes(name)),
     ) ||
     required.some(
-      (c) => !checks.includes(c.context) || c.integration_id !== 15368,
+      (c) =>
+        !(org && c.context === "license/cla") &&
+        (!checks.includes(c.context) || c.integration_id !== 15368),
     )
   )
     return "Verify required Actions checks and provider on " + branch;
+  if (org) {
+    const page = api<{
+      sha: string;
+      total_count: number;
+      statuses: { id: number; context: string; state: string }[];
+    }>("commits/" + head + "/status?per_page=100");
+    const cla = page.statuses.filter((c) => c.context === "license/cla");
+    if (
+      page.sha !== head ||
+      page.total_count !== page.statuses.length ||
+      cla.length > 1
+    )
+      return "Inspect incomplete or conflicting CLA evidence";
+    const current = cla[0];
+    if (!current || current.state === "pending") return awaitingCLA;
+    if (!valid(current.id) || current.state !== "success")
+      return "Verify license/cla on the current PR head";
+    // The combined status identifies the current result but omits its writer.
+    // CLA Assistant publishes through the operator's OAuth authorization.
+    const latest = api<
+      {
+        id: number;
+        context: string;
+        state: string;
+        creator?: { id: number; type: string };
+      }[]
+    >("commits/" + head + "/statuses?per_page=100").find(
+      (s) => s.context === "license/cla",
+    );
+    if (
+      latest?.id !== current.id ||
+      latest.state !== "success" ||
+      latest.creator?.id !== operator ||
+      latest.creator.type !== "User"
+    )
+      return "Inspect license/cla writer or changed status";
+  }
 }
 
 // Green names alone can come from a different workflow or a rerun of
@@ -231,6 +296,38 @@ export function counted(api: Endpoint, checks: string[], run: Summary) {
         hit.conclusion === "success"
       );
     })
+  );
+}
+
+// Tactus runs E2E alongside ordinary CI. The other required jobs belong
+// to a separate PR workflow. Check both attempts on the recovered pair.
+export function recoveryChecks(
+  api: Endpoint,
+  t: Source,
+  p: Pull,
+  tip: string,
+  run: Summary,
+) {
+  const required = admissionChecks(t.project);
+  if (t.repo !== "tactus-project/tactus") return counted(api, required, run);
+  const security = required.filter(
+    (name) => name.startsWith("codeql (") || name === "dependency-review",
+  );
+  const ci = required.filter((name) => !security.includes(name));
+  if (!counted(api, ci, run)) return false;
+  const latest = () =>
+    workflows(api, { ...t, workflow: 465238041 }, p.head.sha)(p, tip)?.fresh;
+  const scan = latest();
+  if (!scan) return false;
+  if (scan.status !== "completed") return "pending" as const;
+  if (scan.conclusion !== "success" || !counted(api, security, scan))
+    return false;
+  const confirmed = latest();
+  return (
+    confirmed?.id === scan.id &&
+    confirmed.run_attempt === scan.run_attempt &&
+    confirmed.status === "completed" &&
+    confirmed.conclusion === "success"
   );
 }
 
