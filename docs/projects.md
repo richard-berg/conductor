@@ -81,6 +81,17 @@ and [publication decisions](operations.md#publication-decisions). Product
 ownership and temporary exclusions belong on the issue or board. Specific
 implementation files are selected in the isolated checkout.
 
+### Moving a Beancount test
+
+As a standalone assignment a regular module in `tests/test_*.py` can
+move to another unused name in the same directory. Keep every byte and
+use the normal deletion plus creation inventory. The host checks both
+names for callers on the pinned base and again at reconstruction. It
+compares every passing pytest ID in separate baseline and candidate
+guests, allowing only the module path to differ. A lost case, changed
+upstream source, ambiguous destination, protected control or missing
+evidence stops the move. A standalone test deletion remains ineligible.
+
 ## Conductor dashboard pilot
 
 The [Conductor registration](../projects/conductor.json) is restricted to
