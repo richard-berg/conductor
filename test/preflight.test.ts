@@ -20,7 +20,7 @@ import { guestUnavailable } from "../src/linux.ts";
 import type { Task } from "../src/policy.ts";
 import { scenario } from "./scenario.ts";
 import { Queue } from "../src/state.ts";
-test("fixture attributes do not invalidate the workspace install, ancestor attributes still do", () => {
+test("only workspace and pinned fixture ancestors affect archive inputs", () => {
   const tree = [
     "package.json",
     "pnpm-lock.yaml",
@@ -48,7 +48,14 @@ test("fixture attributes do not invalidate the workspace install, ancestor attri
     key("packages/import/src/connectors/choirgenius/fixtures/shapes"),
     key(""),
   );
-  for (const p of ["packages", "packages/import"])
+  assert.equal(key("packages/object-store/src/other"), key(""));
+  for (const p of [
+    "packages",
+    "packages/import",
+    "packages/test-db/src",
+    "packages/object-store/src",
+    "packages/object-store/src/fixtures",
+  ])
     assert.notEqual(key(p), key(""));
 });
 test("only Git PAX comment metadata can be removed", () => {

@@ -1,18 +1,22 @@
 import assert from "node:assert/strict";
 import child from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   copyFileSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
+  writeFileSync,
 } from "node:fs";
 import { registerHooks, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 import { enginePins, fixtureError, fixtures } from "../adapters/engine.ts";
+import { fixtureChecksums } from "../adapters/fixture-archive.ts";
+import { scenario } from "./scenario.ts";
 import {
   approveImage,
   checkSavedImage,
@@ -74,6 +78,8 @@ test("both fixture files need an unambiguous exact image reference", () => {
       good.replace("@sha256:", "@sha256:f"),
       good.replace("@sha256:", "-other@sha256:"),
       good + "\n" + good.replace(/@sha256:\w+/, ""),
+      good + '\nconst other = "docker.io/dxflrs/garage:latest";',
+      good + '\nconst other = "docker.io/library/postgres:latest";',
       good + "\n" + good.replace(/:[^@]+@/, "@"),
       good + '\nconst other = "dxflrs/garage@sha256:' + "f".repeat(64) + '";',
       good + "\nconst other = `postgres@sha256:${digest}`;",
@@ -102,6 +108,8 @@ test("quoted URLs and comment delimiters cannot hide conflicting image literals"
       'const url = `http://${host}:${port}`; ',
       String.raw`const url = "escaped \" http://localhost"; `,
       'const marker = "/*"; ',
+      "const failed = /container runtime strategy/i.test(cause.message); ",
+      "const id = z.string().regex(/^[0-9a-f]{64}$/); ",
     ]) {
       assert.equal(check(prefix + good), undefined);
       assert.match(check(good + "; " + prefix + conflict)!, /pin review/);
@@ -126,6 +134,51 @@ test("quoted URLs and comment delimiters cannot hide conflicting image literals"
   }
 });
 
+test("real fixture archives preserve binary bytes or block admission", (ctx) => {
+  const s = scenario(ctx);
+  const { cwd, git } = s.repo();
+  const env = {
+    PATH: process.env.PATH,
+    SystemRoot: process.env.SystemRoot,
+    HOME: s.root,
+    USERPROFILE: s.root,
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: join(s.root, "empty"),
+    GIT_ALLOW_PROTOCOL: "",
+  };
+  git("config", "core.autocrlf", "false");
+  const write = (path: string, content: Buffer | string) => {
+    mkdirSync(dirname(join(cwd, path)), { recursive: true });
+    writeFileSync(join(cwd, path), content);
+  };
+  const expected = Object.values(fixtures).map((path) => {
+    const bytes = Buffer.concat([
+      Buffer.from(setup(path) + "\r\n// $Format:%H$ "),
+      Buffer.from([255, 0, 13, 10]),
+    ]);
+    write(path, bytes);
+    return createHash("sha256").update(bytes).digest("hex") + "  " + path;
+  });
+  function check() {
+    git("add", ".");
+    git("commit", "-qm", "fixture");
+    return fixtureChecksums(join(cwd, ".git"), git("rev-parse", "HEAD"), env);
+  }
+  assert.deepEqual(check(), expected);
+  write("packages/object-store/src/other/.gitattributes", "* export-ignore\n");
+  assert.deepEqual(check(), expected);
+  for (const [dir, rule] of [
+    ["packages/test-db/src", "global-setup.ts export-ignore"],
+    ["packages/object-store/src", "fixtures export-ignore"],
+    ["packages/object-store/src/fixtures", "garage.ts export-subst"],
+  ] as const) {
+    const path = dir + "/.gitattributes";
+    write(path, rule + "\n");
+    assert.equal(check(), "needs fixture archive review", rule);
+    write(path, "");
+  }
+});
+
 test("the guest packages both pinned repositories for local digest imports", () => {
   const dir = join(import.meta.dirname, "../validation/engine");
   const recipe = readFileSync(join(dir, "Dockerfile"), "utf8");
@@ -147,10 +200,13 @@ test("the guest packages both pinned repositories for local digest imports", () 
   }
 });
 
-test("retagging after preflight cannot redirect either KVM launch", (ctx) => {
+test("baseline fixture checks precede overlays and both KVM launches stay pinned", (ctx) => {
   const root = mkdtempSync(join(tmpdir(), "engine-admission-"));
   ctx.after(() => rmSync(root, { recursive: true, force: true }));
   const validation = join(root, "validation");
+  const work = join(root, "data/work/synthetic");
+  mkdirSync(work, { recursive: true });
+  writeFileSync(join(work, "synthetic.ts"), "candidate");
   mkdirSync(join(validation, "engine"), { recursive: true });
   for (const file of ["start.ps1", "source.ps1", "engine/start.ps1", "save.ps1"])
     copyFileSync(
@@ -319,18 +375,25 @@ test("onboarding, reserve, dispatch and saved verification require the approved 
   let tags = 0;
   let current = engine;
   let garage = setup(fixtures.garage);
+  let exported = garage;
   const archive = Buffer.alloc(2048);
   archive.write("pax_global_header");
   archive[156] = 103;
   archive.write("52 comment=" + base + "\n", 512);
   ctx.mock.method(child, "execFileSync", (cmd: string, args: string[]) => {
+    if (cmd === "tar")
+      return Buffer.from(
+        args.at(-1) === fixtures.garage ? exported : setup(fixtures.postgres),
+      );
     if (cmd === "git") {
       if (args[1] === "ls-tree") return tree;
       if (args[1] === "archive") return archive;
-      assert.equal(args[1], "show");
-      return args[2] === base + ":" + fixtures.garage
-        ? garage
-        : setup(fixtures.postgres);
+      assert.equal(args[1], "cat-file");
+      return Buffer.from(
+        args[3] === base + ":" + fixtures.garage
+          ? garage
+          : setup(fixtures.postgres),
+      );
     }
     assert.equal(cmd, "docker");
     if (args[1] === "tag") {
@@ -391,6 +454,15 @@ test("onboarding, reserve, dispatch and saved verification require the approved 
     assert.deepEqual(JSON.parse(receipt), { id, engine, base });
     assert.deepEqual(saved(), { id, engine });
     assert.equal(dispatchImageReady(q, task), true);
+    // Even an existing approval for this exact commit cannot bypass export checks.
+    for (exported of ["", garage + "\n"]) {
+      assert.throws(approve, /fixture archive review/);
+      assert.throws(saved, /fixture archive review/);
+      assert.equal(prepare(q, task, false), "needs fixture archive review");
+      assert.equal(dispatchImageReady(q, task), false);
+      assert.equal(tags, 0);
+    }
+    exported = garage;
     const admitted = engineImages(q, task);
     current = "sha256:" + "3".repeat(64);
     assert.deepEqual(admitted, { id, engine });

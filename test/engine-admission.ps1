@@ -12,12 +12,21 @@ $fixture.moved = 'sha256:' + ('5' * 64)
 $fixture.workerTag = "conductor-tactus:$($fixture.baseSha)"
 $fixture.engineTag = 'conductor-engine:pg-garage-' + ('6' * 64)
 $fixture.runs = [Collections.Generic.List[string]]::new()
+$fixture.checksums = @(
+  ('7' * 64) + '  packages/test-db/src/global-setup.ts'
+  ('8' * 64) + '  packages/object-store/src/fixtures/garage.ts'
+)
 $LASTEXITCODE = 0
 
 function node {
   if ($args[0] -eq '--input-type=module' -and $args[-2] -eq 'synthetic.ts') { return }
   if ($args[0] -like '*describe.ts') {
     return '{"adapter":"typescript","engine":true,"branch":"main"}'
+  }
+  if ($args[0] -like '*fixture-archive.ts') {
+    if ($args[1] -cne $repo -or $args[2] -cne $fixture.baseSha) { throw 'Wrong fixture source' }
+    if ($scenario -eq 'checksum-error') { Set-Variable LASTEXITCODE 1 -Scope 1 }
+    return $fixture.checksums
   }
   if ($args[0] -like '*engine.ts') {
     return (@{tag=$fixture.engineTag; postgresRef='pg'; garageRef='garage'} | ConvertTo-Json)
@@ -28,9 +37,13 @@ function node {
 function git {
   if ($args -contains '--git-common-dir') { return $repo }
   if ($args -contains 'rev-parse') { return $fixture.baseSha }
+  if ($args[2] -eq 'diff' -and $args -notcontains '--diff-filter=D' -and
+      $scenario -eq 'altered-fixture') { return 'synthetic.ts' }
   if ($args[2] -in 'diff','archive') { return }
   throw "Unexpected source operation $args"
 }
+
+function tar { throw 'Premature candidate overlay' }
 
 function devcontainer {
   if ($Simulation -eq 'launch-error') { throw 'Launch result unavailable' }
@@ -79,6 +92,24 @@ function docker {
     }
     'exec' {
       if ($args[-1] -eq 'synthetic.ts') { return 'synthetic content' }
+      if ($args -contains 'tar') {
+        if ($fixture.extracted -and !$fixture.checked) { throw 'Premature overlay' }
+        $fixture.extracted = $true
+        if ($scenario -eq 'extraction-error') { Set-Variable LASTEXITCODE 1 -Scope 1 }
+        return
+      }
+      if ($args -contains 'fixtures') {
+        if (!$fixture.extracted -or $args[3] -cne $fixture.worker -or
+            $args[6] -notlike '*sha256sum*' -or
+            $args[-2] -cne 'packages/test-db/src/global-setup.ts' -or
+            $args[-1] -cne 'packages/object-store/src/fixtures/garage.ts') { throw 'Wrong baseline probe' }
+        $fixture.checked = $true
+        if ($scenario -eq 'missing-fixture') { return $fixture.checksums[1] }
+        if ($scenario -eq 'altered-fixture') { return $fixture.checksums -replace '^8','9' }
+        if ($scenario -eq 'probe-failed') { Set-Variable LASTEXITCODE 1 -Scope 1 }
+        return $fixture.checksums
+      }
+      if (!$fixture.checked) { throw 'Unchecked worker baseline' }
       return
     }
     'stop' { return }
@@ -92,7 +123,10 @@ if ($Simulation) {
   return
 }
 
-foreach ($scenario in 'missing','worker-retag','engine-retag','wrong-worker','late-retag') {
+foreach ($scenario in 'missing','worker-retag','engine-retag','wrong-worker','extraction-error',
+    'checksum-error','missing-fixture','altered-fixture','probe-failed','late-retag') {
+  $fixture.extracted = $false
+  $fixture.checked = $false
   $fixture.currentWorker = $fixture.approvedWorker
   $fixture.currentEngine = $fixture.approvedEngine
   $fixture.runs.Clear()
@@ -100,9 +134,15 @@ foreach ($scenario in 'missing','worker-retag','engine-retag','wrong-worker','la
   if ($scenario -ne 'missing') {
     $pins = @{ImageId=$fixture.approvedWorker; EngineId=$fixture.approvedEngine}
   }
+  if ($scenario -eq 'altered-fixture') { $pins.Candidate = 'synthetic.ts' }
   $expected = switch ($scenario) {
     'missing' { 'Missing approved worker and engine identities' }
     'wrong-worker' { 'Unexpected container isolation settings' }
+    'extraction-error' { 'Worker archive extraction failed' }
+    'checksum-error' { 'Invalid fixture checksums' }
+    'missing-fixture' { 'Worker fixture archive mismatch' }
+    'altered-fixture' { 'Worker fixture archive mismatch' }
+    'probe-failed' { 'Worker fixture archive mismatch' }
     'late-retag' { $null }
     default { 'Unexpected engine or worker image' }
   }

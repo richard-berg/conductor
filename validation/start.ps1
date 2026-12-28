@@ -89,6 +89,24 @@ try {
   }
   # PowerShell 7.4+ preserves bytes between native commands.
   git -C $dir archive --format=tar $sha | docker exec -i -w /source $id tar -xf - --no-same-owner
+  if ((!$? -or $LASTEXITCODE -ne 0) -and $workerProfile.engine) { throw 'Worker archive extraction failed' }
+  if ($workerProfile.engine) {
+    # Check the actual extracted baseline before any candidate can replace it.
+    # Keep binary data out of PowerShell and check each native result separately.
+    $expected = @(node "$root/adapters/fixture-archive.ts" $repo $sha)
+    if ($LASTEXITCODE -ne 0 -or $expected.Count -ne 2 -or
+        @($expected -cnotmatch '\A[a-f0-9]{64}  [a-z0-9./-]+\z').Count) {
+      throw 'Invalid fixture checksums'
+    }
+    $fixtures = @($expected | ForEach-Object { ($_ -split '  ')[1] })
+    $observed = @(docker exec -w /source $id sh -ec '
+      for file in "$@"; do test -f "$file"; test ! -L "$file"; done
+      exec sha256sum -- "$@"
+    ' fixtures @fixtures)
+    if ($LASTEXITCODE -ne 0 -or ($observed -join "`n") -cne ($expected -join "`n")) {
+      throw 'Worker fixture archive mismatch'
+    }
+  }
   if ($typescript) {
     # Provide a local diff base for pnpm verify without exposing host Git metadata.
     docker exec -w /source $id sh -ec '

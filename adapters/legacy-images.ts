@@ -38,11 +38,16 @@ export function preGarageBase(project: Project, tree: string) {
 }
 
 function workspaceInputs(tree: string, setup: string[]) {
+  const fixtureInputs = new Set(setup);
+  for (const path of setup) {
+    for (let i = path.indexOf("/"); i >= 0; i = path.indexOf("/", i + 1))
+      fixtureInputs.add(path.slice(0, i) + "/.gitattributes");
+  }
   const inputs = tree
     .split("\0")
     .filter(
       (line) =>
-        setup.some((path) => line.endsWith("\t" + path)) ||
+        fixtureInputs.has(line.slice(line.indexOf("\t") + 1)) ||
         /\t(?:(?:apps|packages|tooling)\/[^/]+\/package\.json|package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|(?:(?:apps|packages|tooling)\/(?:[^/]+\/)?)?\.gitattributes)$/.test(
           line,
         ),

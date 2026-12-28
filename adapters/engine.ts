@@ -38,7 +38,8 @@ export function enginePins(
 // or escaped quote in an unrelated literal must not hide the rest of a line.
 function imageRefs(source: string) {
   const refs: string[] = [];
-  const image = /^(?:postgres|dxflrs\/garage)[:@]/;
+  const image =
+    /^(?:(?:[a-z0-9.-]+(?::\d+)?\/)?(?:library\/)?postgres|(?:[a-z0-9.-]+(?::\d+)?\/)?dxflrs\/garage)[:@]/i;
   // Template expressions contain code, including other quoted literals.
   const expressions: number[] = [];
   let depth = 0;
@@ -51,10 +52,17 @@ function imageRefs(source: string) {
       i = end + 2;
     } else {
       let quote = source[i++];
-      // Outside strings and comments, a slash could start a regexp whose
-      // quotes or comment delimiters would desynchronize this scanner.
-      // Distinguishing division requires a parser, so require review for both.
-      if (quote === "/") return;
+      // The fixture sources use a literal phrase test and a fixed-width
+      // character class. Neither form can contain a quote, escape, nested
+      // slash or comment boundary. Anything more complex needs review.
+      if (quote === "/") {
+        const simple = /^(?:[a-zA-Z0-9 _-]+|\^\[[a-zA-Z0-9-]+\]\{\d+\}\$)\/i?(?=\.test\(|\))/.exec(
+          source.slice(i),
+        );
+        if (!simple) return;
+        i += simple[0].length;
+        continue;
+      }
       if (quote === "{") depth++;
       const continuation = quote === "}" && expressions.at(-1) === depth;
       if (quote === "}") {

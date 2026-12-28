@@ -3,7 +3,8 @@ import { checkIntent, rememberBuild } from "./inflight.ts";
 import { observeFinding, verifyFinding } from "./commission.ts";
 import { observation, updateImpact } from "./issues.ts";
 import { intakeOrder, intakeReservations } from "./ranking.ts";
-import { enginePins, fixtureError } from "../adapters/engine.ts";
+import { enginePins } from "../adapters/engine.ts";
+import { fixtureChecksums } from "../adapters/fixture-archive.ts";
 import { dependencyInputs } from "../adapters/legacy-images.ts";
 export { dependencyInputs } from "../adapters/legacy-images.ts";
 import { isolatedEngine, spec, pythonProject } from "./registry.ts";
@@ -473,10 +474,14 @@ export function scopeError(t: Task, tree: string) {
   return pinError(t.project, t.base, tree);
 }
 function pinError(project: Project, base: string, tree: string) {
-  if (isolatedEngine(project))
-    return fixtureError(tree, (path) =>
-      git(project, "show", base + ":" + path),
-    );
+  if (!isolatedEngine(project)) return;
+  const result = fixtureChecksums(
+    join(data, "repos", project + ".git"),
+    base,
+    env(),
+    tree,
+  );
+  if (typeof result === "string") return result;
 }
 // Reuse a reviewed Linux image after a merge only for identical inputs.
 export function dispatchImageReady(q: Queue, t: Task) {
