@@ -6,6 +6,7 @@ import { digest, sealedPatch } from "./publisher.ts";
 import { control, flow, onOutcome, save } from "./delivery.ts";
 import { bindFiles, discoveryAllowed } from "./scope.ts";
 import { deferRefresh } from "./replay.ts";
+import { managedRepair } from "./main-repair.ts";
 import { recoveryRestrictions } from "./recovery-restrictions.ts";
 
 function authority(q: Queue, t: Task) {
@@ -17,6 +18,7 @@ function authority(q: Queue, t: Task) {
       : undefined;
   if (
     t.kind !== "build" ||
+    (t.remove?.length && managedRepair(q, t.project, root)) ||
     q.paused(t.project) ||
     q.maintenanceHold(t) ||
     !discoveryAllowed(t.project, t.work) ||
@@ -62,6 +64,9 @@ export function bindOutput(q: Queue, t: Task, edits: unknown, tree: string) {
   checkTask(bound);
   return q.tx(() => {
     checkIntent(q, t);
+    // An existing assignment can be nominated for a main repair after
+    // planning. Enforce its host-recorded role before accepting the output.
+    if (bound.remove?.length) authority(q, bound);
     const key = "binding:" + t.id;
     if (
       control(q, key) ||
@@ -91,7 +96,12 @@ export function checkIntent(q: Queue, t: Task) {
   const binding = control(q, "binding:" + t.id);
   const bound =
     t.work && (binding || !task.paths.length)
-      ? { ...task, paths: t.paths, ...(t.create ? { create: t.create } : {}) }
+      ? {
+          ...task,
+          paths: t.paths,
+          ...(t.create ? { create: t.create } : {}),
+          ...(binding && t.remove ? { remove: t.remove } : {}),
+        }
       : task;
   if (
     (binding && binding !== digest(JSON.stringify(t))) ||
