@@ -272,22 +272,20 @@ export function operatorBoundary(t: Task, patch: string): boolean {
     )
   )
     return true;
-  // A security-sensitive location requires specialists. Never clear one on
-  // a summary or an incomplete diff. Review the actual changed behavior.
-  if (
-    executable.some(
-      (p) =>
-        sensitiveFile(t.project, p) &&
-        !patch.includes("diff --git a/" + p + " b/" + p + "\n"),
-    ) ||
-    (executable.some((p) =>
-      /(?:^|[\/_.-])(?:auth\w*|security|permissions?|identity|sessions?|credentials?|secrets?|privacy|tenant\w*|billing|payments?|roles?|password\w*|oauth\w*|tokens?|schema)(?:[\/_.-]|$)|^packages\/audience\/|\/go-live-gates\.ts$/i.test(
-        p,
-      ),
-    ) &&
-      !/^@@ /m.test(patch))
-  )
-    return true;
+  // Match evidence by path. A hunk in a different file cannot establish
+  // what changed here, even when both files have the same reviewer.
+  const changes = patch.split(/^diff --git /m);
+  for (const p of executable) {
+    if (!sensitiveFile(t.project, p)) continue;
+    const sections = changes.filter((s) =>
+      s.startsWith("a/" + p + " b/" + p + "\n"),
+    );
+    if (
+      sections.length !== 1 ||
+      !/^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/m.test(sections[0]!)
+    )
+      return true;
+  }
   if (!executable.length) return false;
   if (
     /\b(?:(?:change|expand|grant|relax|disable|remove) (?:access control|tenant isolation|authorization|authentication|security boundary|data retention|consent policy|billing policy)|secret rotation|breaking schema change|contract-change|mass[- ](?:send|update|delete)|live (?:writes?|notifications?))\b/i.test(
@@ -297,7 +295,6 @@ export function operatorBoundary(t: Task, patch: string): boolean {
     return true;
   // Inspect both additions and removals. A neutral filename or brief
   // assignment must not hide changes to an authorization or write guard.
-  const changes = patch.split(/^diff --git /m);
   return changes.some((section) => {
     const file = /^a\/\S+ b\/(\S+)/.exec(section)?.[1];
     if (file && !executable.includes(file)) return false;

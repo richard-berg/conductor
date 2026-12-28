@@ -154,7 +154,7 @@ test("R3 keeps its specialist panel but routine work can earn digest-bound merge
     ],
     ["apps/api/src/dates.ts", "-if (!hasRole(actor)) return deny()", true],
     ["apps/api/src/dates.ts", "+await send_email(message)", true],
-    ["apps/api/src/auth/login.ts", "+return result", true],
+    ["apps/api/src/auth/login.ts", "+return hasRole(actor)", true],
   ] as const) {
     const q = new Queue(":memory:");
     try {
@@ -168,7 +168,9 @@ test("R3 keeps its specialist panel but routine work can earn digest-bound merge
         q,
         t,
         "review",
-        "diff --git a/" + path + " b/" + path + "\n" + line,
+        line.startsWith("-")
+          ? changed(path, line.slice(1), "return result")
+          : changed(path, "return previous", line.slice(1)),
         undefined,
         true,
       );
@@ -461,6 +463,26 @@ test("execution input screening rejects mixed workflow, governance, hook and ins
       '  "description": "two",',
     ).replace("@@ -1 +1 @@", '@@ -1,4 +1,4 @@\n {\n   "name": "test",') +
     '   "private": true\n';
+  const missingHunk =
+    "diff --git a/apps/api/src/user.ts b/apps/api/src/user.ts\n";
+  assert.equal(
+    operatorBoundary(exportPaths(["apps/api/src/user.ts"]), missingHunk),
+    true,
+  );
+  assert.equal(
+    operatorBoundary(
+      exportPaths([file, "apps/api/src/user.ts"]),
+      missingHunk + ordinary,
+    ),
+    true,
+  );
+  assert.equal(
+    operatorBoundary(
+      exportPaths([file, "apps/api/src/user.ts"]),
+      ordinary + missingHunk,
+    ),
+    true,
+  );
   const packageTask = exportPaths(["package.json"]);
   assert.equal(operatorBoundary(packageTask, metadata), false);
   assert.equal(
@@ -616,6 +638,18 @@ test("routine tooling needs the exact offline security panel and final approval 
         mode === "complete",
         mode,
       );
+      if (mode === "complete") {
+        const published = {
+          ...flow(q, t)!,
+          pr: 32,
+          head: "c".repeat(40),
+          tree: "d".repeat(40),
+        };
+        assert.ok(!eligible(q, t, flow(q, t)!));
+        assert.ok(eligible(q, t, published));
+        assert.ok(!eligible(q, t, { ...published, digest: digest("stale") }));
+        assert.ok(!eligible(q, t, { ...published, job: "next" }));
+      }
       assert.equal(safeCI(q, t, f.root, digest("stale")), false);
       assert.equal(
         safeCI(q, { ...t, base: "b".repeat(40) }, f.root, digest(patch)),

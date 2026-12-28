@@ -1404,7 +1404,17 @@ function deliveryPolicy(q: Queue, t: Task, f: Flow) {
   return (
     spec(t.project).automaticDelivery &&
     (t.boardDigest || t.publish) &&
-    !localOnly(t) &&
+    (!localOnly(t) ||
+      (!!f.pr &&
+        !!f.head &&
+        !!f.tree &&
+        f.job === t.id &&
+        !!f.digest &&
+        !!t.work &&
+        !t.manual &&
+        t.kind === "build" &&
+        control(q, "reviewed-input:" + t.id) ===
+          screeningPin(t, f.root, f.digest))) &&
     control(q, "local:" + f.root) === undefined &&
     risk(t) !== "R4" &&
     !productHold(q, t, f.root) &&
