@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { env } from "./host.ts";
 import { work } from "./projects.ts";
+import { conflictSource, flow } from "./delivery.ts";
 import { sealedPatch } from "./publisher.ts";
 import type { Task } from "./policy.ts";
 import type { Queue } from "./state.ts";
@@ -219,11 +220,13 @@ export function retryConflict(
 ) {
   const files = conflictFiles(q, t.id);
   if (!files) return false;
+  const f = flow(q, t);
+  if (!f || (f.pr ? !conflictSource(q, t, f) : !!f.head)) return false;
   const row = q.db
     .prepare(
       `SELECT d.root,d.feedback,i.previous,i.digest FROM deliveries d JOIN integrations i ON i.job=d.job
     JOIN refresh_budget b ON d.root=b.root
-    WHERE d.job=? AND d.stage='repairing' AND d.pr IS NULL AND d.head IS NULL AND i.mode='conflict'
+    WHERE d.job=? AND d.stage='repairing' AND d.digest IS NULL AND i.mode='conflict'
       AND b.turns<6 AND b.started>? AND (SELECT count(*) FROM refresh_conflicts WHERE root=d.root AND base=?)<2`,
     )
     .get(t.id, now - 6 * hour, t.base);

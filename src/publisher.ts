@@ -193,8 +193,16 @@ export type Pull = {
   state: string;
   draft: boolean;
   merged: boolean;
-  base: { repo: { full_name: string; id?: number }; ref: string; sha: string };
-  head: { repo: { full_name: string; id?: number }; ref: string; sha: string };
+  base: {
+    repo: { full_name: string; id?: number; node_id?: string };
+    ref: string;
+    sha: string;
+  };
+  head: {
+    repo: { full_name: string; id?: number; node_id?: string };
+    ref: string;
+    sha: string;
+  };
   labels: unknown[];
   assignees: unknown[];
   comments: number;

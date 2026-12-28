@@ -303,6 +303,9 @@ export function reviewHistory(
     latest.decision.action === "adjudicate";
   return [
     marker,
+    q.db.prepare("SELECT 1 FROM refresh_conflicts WHERE job=?").get(b.id)
+      ? "Conflict resolution. Check that the combined change preserves both current main and the previous patch, including tests and earlier corrections. Block if either intent is uncertain."
+      : "",
     adjudicate && b.project === "conductor" && b.brief && pin.head === null && pin.attempt === 2 && latest.phase === "panel" && latest.decision.reason === "repair limit"
       ? "Only when you independently confirm every open finding with current evidence, no other findings or disputes remain, all fixes are within the existing scope and only the ordinary repair allowance prevents correction, use changes / budget-only. This requests a decision, never a writer. Otherwise follow normal adjudication. Never use budget-only for uncertainty or vetoes."
       : "",

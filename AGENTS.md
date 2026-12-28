@@ -18,7 +18,7 @@ January 1, 2027, use the default tier. Conductor applies this in `codexArgs`.
 
 - An interactive session may update its own authorized PR in its assigned private worktree. Verify the repository, base and topic branch on GitHub. Confirm the remote head still matches the last SHA this session published.
 - When the base advances and an update is needed, merge the fetched base into the topic branch. Resolve ordinary conflicts within the approved scope, preserving both changes' intent. Verify the combined result, recheck the remote head and push normally to the same branch. Stop on rejection. Repeat required review and CI on the new head before merging.
-- If ownership, scope, authorization or the intended resolution is unclear, leave the PR intact, report the specific uncertainty and continue unrelated work. Conductor keeps conflicting published PRs on hold. Supervised workers have no Git or publication authority.
+- If ownership, scope, authorization or the intended resolution is unclear, leave the PR intact, report the specific uncertainty and continue unrelated work. Conductor may update its own reviewed PR after isolated conflict resolution, verification and independent review. Require a conditional non-force update on the acknowledged head and repeat verification, review and CI on the final head. Supervised workers have no Git or publication authority.
 - Replace a PR only when continuing it is unsafe or impractical. Use a fresh isolated worktree, repeat verification and review, link the replacement to its predecessor and retire the superseded PR only when authorized.
 
 # Repository workflow

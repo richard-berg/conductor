@@ -69,6 +69,7 @@ import {
   risk,
   type CantoriReview,
 } from "./risk.ts";
+import { inspectResolution, publishResolution } from "./publish-resolution.ts";
 import { syncBranch, confirmSync } from "./publisher.ts";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -221,6 +222,165 @@ export function target(q: Queue, t: Task, f: Flow): Target {
   }
   return result;
 }
+function reviewedRevision(
+  q: Queue,
+  f: Flow,
+  job: string,
+  base: string,
+  hash: string,
+  tree: string,
+) {
+  const review = history(q, f.root).findLast((e) => e.pin.job === job);
+  const saved = JSON.parse(control(q, "review-snapshot:" + job) ?? "null");
+  return (
+    saved?.tree === tree &&
+    saved.base === base &&
+    saved.patch === hash &&
+    !!review &&
+    review.phase !== "panel" &&
+    review.pin.root === f.root &&
+    review.pin.head === f.head &&
+    review.pin.base === base &&
+    review.pin.patch === hash &&
+    review.pin.attempt === f.attempt &&
+    review.decision.revision === review.pin.revision &&
+    review.decision.action === "final-review" &&
+    !review.decision.blockers.length &&
+    review.inputs.some(
+      (i) =>
+        i.job === job + "-review" &&
+        i.role === "review" &&
+        i.verdict === "approve" &&
+        i.disposition === "low-risk",
+    ) &&
+    !!q.db
+      .prepare(
+        `SELECT 1 FROM jobs j JOIN jobs r ON r.id=j.id||'-review'
+     WHERE j.id=? AND j.status='ready' AND r.status='ready' AND json_extract(r.task,'$.parent')=j.id`,
+      )
+      .get(job)
+  );
+}
+// Only a fully reviewed board revision may enter automatic conflict repair.
+// The source stays pinned while the successor is built, verified and posted.
+export function conflictSource(q: Queue, t: Task, f: Flow) {
+  if (
+    t.kind !== "build" ||
+    t.work !== "issue" ||
+    !t.boardDigest ||
+    !t.issue ||
+    t.id !== f.job ||
+    t.project !== f.project ||
+    !f.head ||
+    !f.pr ||
+    !f.tree ||
+    !/^conductor\/[a-f0-9]{24}$/.test(f.branch) ||
+    t.remove?.length ||
+    risk(t) >= "R3" ||
+    !eligible(q, t, f) ||
+    managedRepair(q, f.project, f.root) ||
+    q.paused(f.project) ||
+    denied(q, f.project, f.root, "publishDraft") ||
+    recoveryRestrictions(q.db, f.project, f.root, f.job).length ||
+    productFeedback(q, f.root, f.head).blocked ||
+    !["yes", "no"].includes(control(q, "draft:" + f.root) ?? "") ||
+    [
+      "legacy-owner",
+      "revise-draft",
+      "revised-delivery",
+      "human",
+      "review-stop",
+      "inspection",
+      "feedback",
+      "feedback-wait",
+      "ambiguous-notice",
+    ].some((key) => control(q, key + ":" + f.root) !== undefined)
+  )
+    return;
+  const row = q.db
+    .prepare(
+      `SELECT j.id,j.task,v.base,
+      CASE WHEN j.id=d.job THEN d.digest ELSE i.digest END hash
+    FROM deliveries d JOIN revisions v ON v.root=d.root AND v.pr=d.pr AND v.head=d.head AND v.tree=d.tree
+    JOIN jobs j ON j.id=v.job AND j.project=d.project AND j.status='ready'
+    LEFT JOIN integrations i ON i.job=d.job AND i.mode='conflict'
+    WHERE d.root=? AND d.job=? AND d.project=? AND d.branch=? AND d.pr=? AND d.head=? AND d.tree=? AND d.digest IS ?
+    AND (j.id=d.job OR i.previous=j.id)
+    AND NOT EXISTS (SELECT 1 FROM deliveries x WHERE x.project=d.project AND x.pr=d.pr AND x.root<>d.root)
+    AND NOT EXISTS (SELECT 1 FROM jobs x WHERE x.project=d.project AND x.id<>d.job
+      AND json_extract(x.task,'$.issue')=? AND json_extract(x.task,'$.kind')='build'
+      AND x.status IN ('queued','waiting','running','verifying','review'))
+    AND NOT EXISTS (SELECT 1 FROM controls WHERE name IN ('requested-repair:'||j.id,'repair-sync:'||j.id,
+      'ci-stop:'||j.id,'partial:'||j.id,'correction:'||j.id,'review-hold:'||j.id))`,
+    )
+    .get(
+      f.root,
+      f.job,
+      f.project,
+      f.branch,
+      f.pr,
+      f.head,
+      f.tree,
+      f.digest,
+      t.issue,
+    );
+  if (!row) return;
+  const source: Task = JSON.parse(String(row.task));
+  if (!reviewedRevision(q, f, source.id, source.base, String(row.hash), f.tree))
+    return;
+  if (
+    source.id !== row.id ||
+    source.base !== row.base ||
+    !/^[a-f0-9]{64}$/.test(String(row.hash)) ||
+    JSON.stringify({
+      ...source,
+      id: t.id,
+      base: t.base,
+      priority: t.priority,
+      generation: t.generation,
+      lineage: t.lineage,
+    }) !== JSON.stringify(t)
+  )
+    return;
+  return { source, hash: String(row.hash) };
+}
+// If main moves again before publication, only the last acknowledged
+// revision can seed another integration. Never retry an uncertain write.
+export function deferPublishedConflict(q: Queue, t: Task, f: Flow) {
+  if (
+    !["repairing", "publish"].includes(f.stage) ||
+    !f.pr ||
+    !conflictFiles(q, t.id)
+  )
+    return false;
+  const prior = conflictSource(q, t, f);
+  if (!prior || prior.source.id === t.id || control(q, "conflict-head:" + t.id))
+    return false;
+  const changed = q.db
+    .prepare(
+      `UPDATE deliveries SET job=?,stage='refresh',digest=?,feedback=NULL,updated=?
+    WHERE job=? AND stage=? AND head=? AND updated=?`,
+    )
+    .run(
+      prior.source.id,
+      prior.hash,
+      Date.now(),
+      t.id,
+      f.stage,
+      f.head,
+      f.updated,
+    );
+  if (!changed.changes) throw Error("Stale conflict reservation");
+  q.db
+    .prepare(
+      `UPDATE jobs SET status='held',ended=?,reason='Superseded by new base'
+    WHERE (id=? AND status='review') OR (status='queued' AND (json_extract(task,'$.parent')=? OR json_extract(task,'$.subject')=?))`,
+    )
+    .run(Date.now(), t.id, t.id, t.id);
+  deferRefresh(q, f.root, Date.now());
+  q.event(t.id, "Main advanced. Retry from the acknowledged PR revision");
+  return true;
+}
 // A conflict is a disposition of this revision, never a failed CI check.
 // Only abandon work that has not started. In-flight reviewers cannot publish
 // after the delivery leaves review.
@@ -344,7 +504,7 @@ function priorJob(q: Queue, id: string) {
 function priorPin(q: Queue, f: Flow) {
   const row = q.db
     .prepare(
-      "SELECT json_extract(task,'$.base') pin FROM integrations i JOIN jobs j ON i.previous=j.id WHERE i.job=? AND i.mode='replay'",
+      "SELECT json_extract(task,'$.base') pin FROM integrations i JOIN jobs j ON i.previous=j.id WHERE i.job=? AND (i.mode='replay' OR (i.mode='conflict' AND NOT EXISTS (SELECT 1 FROM revisions v WHERE v.job=i.job)))",
     )
     .get(f.job);
   return row ? String(row.pin) : undefined;
@@ -381,6 +541,12 @@ export function current(
   if (build.boardDigest) io.assertBoardCurrent(build, f);
   else (io.assertCurrent ?? assertCurrent)(build);
   if (f?.pr) {
+    if (
+      f.stage === "repairing" &&
+      conflictFiles(q, build.id) &&
+      !conflictSource(q, build, f)
+    )
+      throw Error("Published conflict authority changed");
     const pull = io.inspect(
       target(q, build, f),
       io.github(t.project, () => true),
@@ -1440,6 +1606,9 @@ export function registerBuildReview(
 export function queueDraft(q: Queue, t: Task) {
   const f = flow(q, t);
   if (!f || f.stage !== "review" || !eligible(q, t, f)) return;
+  // The resolution must pass the entire independent panel privately before
+  // the first write. Publish only by conditional update of the old draft.
+  if (f.pr && conflictFiles(q, t.id)) return;
   const previous = q.db
     .prepare("SELECT previous FROM integrations WHERE job=?")
     .get(t.id);
@@ -1640,6 +1809,9 @@ export function finishSync(
 ) {
   q.tx(() => {
     const request = control(q, "repair-sync:" + t.id);
+    const resolution = conflictFiles(q, t.id);
+    if (resolution && (request || control(q, "conflict-head:" + t.id) !== sha))
+      throw Error("Unexpected conflict resolution head");
     const revised = revisedDraft(q, t, f);
     if (revised && (!request || revised.synced || revised.plan.base !== t.base))
       throw Error("Unexpected revised draft synchronization");
@@ -1668,6 +1840,16 @@ export function finishSync(
         "held",
         "Reconciled PR head verified after cancellation. Remaining work stopped",
       );
+    if (resolution) {
+      // Reverify the acknowledged head and run a new panel tied to its SHA.
+      save(q, "rereview:" + t.id, sha);
+      return stage(
+        q,
+        f,
+        "refresh",
+        "Resolution verified on GitHub. Recheck the final revision",
+      );
+    }
     if (!request) return stage(q, f, "review", "Reconciled PR head verified");
     const r = JSON.parse(request);
     if (
@@ -1886,6 +2068,11 @@ function processFlow(
       ? io.trustedTip(t.project)
       : t.base;
   if (deliveryBase !== t.base) {
+    if (f.stage === "publish" && f.pr && conflictFiles(q, t.id)) {
+      if (!q.tx(() => deferPublishedConflict(q, t, f)))
+        throw Error("Published conflict authority changed");
+      return;
+    }
     if (f.pr && control(q, "draft:" + f.root) === "no") {
       const api = io.github(t.project, active);
       const dest = { ...target(q, t, f), base: deliveryBase };
@@ -1907,6 +2094,8 @@ function processFlow(
     } else stage(q, f, "refresh");
     return;
   }
+  if (f.stage === "repair" && f.pr && conflictFiles(q, t.id))
+    return holdConflict(q, f);
   if (f.stage === "repair" && io.trustedTip(t.project) !== t.base) {
     if (t.project === "conductor" && !control(q, "intent:" + t.id))
       throw Error("Missing original pilot intent. Reassess the assignment.");
@@ -2002,7 +2191,8 @@ function processFlow(
     if (sha) {
       finishSync(q, t, f, sha, tree);
     } else if (Date.now() - f.updated > 600000) {
-      if (assignmentBlocked(q, f.root)) holdUnconfirmedSync(q, f);
+      if (assignmentBlocked(q, f.root) || conflictFiles(q, t.id))
+        holdUnconfirmedSync(q, f);
       else stage(q, f, "held", "Branch update timed out");
       observeExpiry(q.db, f.job, "sync", f.updated);
     }
@@ -2016,6 +2206,81 @@ function processFlow(
     }
     const change = io.change(t, patch, dest);
     if (io.trustedTip(project) !== t.base) throw Error("Main advanced");
+    if (f.pr && conflictFiles(q, t.id)) {
+      const previous = priorPin(q, f);
+      const original = conflictSource(q, t, f);
+      if (
+        !previous ||
+        !original ||
+        original.source.id === t.id ||
+        previous !== original.source.base ||
+        f.stage !== "publish" ||
+        !reviewedRevision(q, f, t.id, t.base, f.digest!, change.tree) ||
+        operatorBoundary(t, patch) ||
+        change.deletions?.length ||
+        change.additions.length !== t.paths.length ||
+        t.paths.some((path) => !change.additions.some((a) => a.path === path))
+      )
+        throw Error("Incomplete or restricted conflict resolution");
+      const check = () => {
+        const live = flow(q, t);
+        if (
+          !active() ||
+          !live ||
+          live.stage !== "publishing" ||
+          live.root !== f.root ||
+          live.pr !== f.pr ||
+          live.head !== f.head ||
+          live.tree !== f.tree ||
+          live.branch !== f.branch ||
+          live.digest !== f.digest ||
+          live.attempt !== f.attempt ||
+          !reviewedRevision(q, f, t.id, t.base, f.digest!, change.tree) ||
+          control(q, "draft:" + f.root) !== "yes" ||
+          conflictSource(q, t, live)?.hash !== original.hash
+        )
+          throw Error("Published conflict authority changed");
+      };
+      gate(t, f, io.assertBoardCurrent);
+      api.prepareWrite?.();
+      const { pull } = inspectResolution(dest, api, previous);
+      if (
+        !conflictSource(q, t, f) ||
+        !reviewedRevision(q, f, t.id, t.base, f.digest!, change.tree)
+      )
+        throw Error("Published conflict authority changed");
+      beginPublication(q, f, api, "publishDraft");
+      if (!dest.draft) {
+        const live = flow(q, t);
+        if (
+          !active() ||
+          !live ||
+          live.stage !== "publishing" ||
+          control(q, "draft:" + f.root) !== "no" ||
+          conflictSource(q, t, live)?.hash !== original.hash
+        )
+          throw Error("Draft conversion authority changed");
+        changeDraft(pull, guardedWrites(q, f, "publishDraft", api), true);
+        q.tx(() => {
+          save(q, "draft:" + f.root, "yes");
+          stage(q, { ...f, stage: "publishing" }, "publish");
+        });
+        return;
+      }
+      const sha = publishResolution(
+        dest,
+        change,
+        previous,
+        guardedWrites(q, f, "publishDraft", api),
+        () => gate(t, f, io.assertBoardCurrent),
+        check,
+      );
+      q.tx(() => {
+        save(q, "conflict-head:" + t.id, sha);
+        stage(q, { ...f, stage: "publishing" }, "sync");
+      });
+      return;
+    }
     if (f.stage === "publish" && f.pr && dest.draft) {
       if (reviewStop(q, f.root)?.blocked) {
         stage(q, f, "held", "Stop for my review. Inspect the reviewed draft.");
@@ -2880,6 +3145,34 @@ export function poll(
     // image preflight and the merge queue, even for a stale base.
     assertPull({ ...dest, base: currentBase }, p);
     if (!active()) return;
+    if (["review", "publish"].includes(f.stage) && conflictFiles(q, t.id)) {
+      if (!conflictSource(q, t, f)) return holdConflict(q, f);
+      // processFlow handles a newer base before publication. Inspection on
+      // a stale pin here would prevent it from reaching that check.
+      if (f.stage === "review") inspect(dest, api, priorPin(q, f));
+      return;
+    }
+    if (
+      (f.stage === "publish" || f.stage === "ci") &&
+      conflictSource(q, t, f) &&
+      (currentBase !== t.base || trustedTip(t.project) !== t.base)
+    ) {
+      q.tx(() => {
+        const live = flow(q, t);
+        if (
+          live?.stage !== f.stage ||
+          live.updated !== f.updated ||
+          !active() ||
+          !conflictSource(q, t, f)
+        )
+          return;
+        stage(q, f, "refresh");
+        q.db
+          .prepare("DELETE FROM controls WHERE name=?")
+          .run("approved:" + f.root);
+      });
+      return;
+    }
     if (f.stage !== "held") return holdConflict(q, f);
     conflictNotice(q, f);
   }
@@ -3360,7 +3653,8 @@ export function advance(
             : (f.stage === "redraft-repair" || f.stage === "redraft-review") &&
                 row.status === "held"
               ? "held"
-              : f.stage === "draft" || f.stage === "sync"
+              : f.stage === "draft" ||
+                  (f.stage === "sync" && !conflictFiles(q, f.job))
                 ? "review"
                 : "ready")
       )
@@ -3384,6 +3678,10 @@ export function advance(
       if (!writing && e instanceof ExternalDenial) continue;
       if (writing) save(q, "ambiguous:" + f.job, "yes");
       if (!writing && (!canProcess() || live.stage !== f.stage)) continue;
+      if (live.stage === "sync" && conflictFiles(q, live.job)) {
+        holdUnconfirmedSync(q, live);
+        continue;
+      }
       if (live.stage === "sync" && assignmentBlocked(q, live.root)) {
         if (Date.now() - live.updated > 600000) {
           holdUnconfirmedSync(q, live);
