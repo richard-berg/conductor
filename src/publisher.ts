@@ -150,9 +150,10 @@ export function checkPartialReplay(
   patch: string,
   cwd: string,
   conflicts: string[],
-): void {
+) {
   const { paths, read } = reconstruct(t, patch, cwd);
   checkReplayMigrations(t, paths, read, cwd, conflicts);
+  return paths.filter((path) => creates(t, path));
 }
 
 export function candidate(t: Task, patch: string, cwd = work(t.id)): Candidate {

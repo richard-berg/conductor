@@ -11,18 +11,6 @@ $PSNativeCommandUseErrorActionPreference=$true
 
 . "$PSScriptRoot/src/release-selection.ps1"
 
-# Keep state outside the disposable linked source tree.
-$common = git -C $PSScriptRoot rev-parse --path-format=absolute --git-common-dir
-$homeTree = [IO.Path]::GetDirectoryName($common)
-$storage = Join-Path $homeTree 'data'
-
-$base=Join-Path $env:LOCALAPPDATA 'Conductor'
-$node=node -p 'require("node:fs").realpathSync(process.execPath)'
-if((& $node -v) -ne 'v24.21.0'){throw 'Use the pinned Node installation'}
-$pythonw=(Get-Command pythonw.exe -CommandType Application | Select-Object -First 1).Source
-$name='Conductor-'+[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-$launcher=Join-Path $base 'launch.pyw'
-
 function New-ReleaseArchive($folder, $commit, $isolated, $toolsCommit) {
   Push-Location $PSScriptRoot
   try{
@@ -36,6 +24,24 @@ function New-ReleaseArchive($folder, $commit, $isolated, $toolsCommit) {
     if (Get-ChildItem -LiteralPath $folder -Recurse -Force -Attributes ReparsePoint) {throw 'Unexpected link in release'}
   }finally{Pop-Location}
 }
+
+if ($IsLinux) {
+  . "$PSScriptRoot/src/linux-release.ps1"
+  Invoke-LinuxRelease -Source $PSScriptRoot -Install:$Install -Rollback $Rollback -StageOnly:$StageOnly -ApprovedCommit $ApprovedCommit -ImageId $ImageId
+  return
+}
+
+# Keep state outside the disposable linked source tree.
+$common = git -C $PSScriptRoot rev-parse --path-format=absolute --git-common-dir
+$homeTree = [IO.Path]::GetDirectoryName($common)
+$storage = Join-Path $homeTree 'data'
+
+$base=Join-Path $env:LOCALAPPDATA 'Conductor'
+$node=node -p 'require("node:fs").realpathSync(process.execPath)'
+if((& $node -v) -ne 'v24.21.0'){throw 'Use the pinned Node installation'}
+$pythonw=(Get-Command pythonw.exe -CommandType Application | Select-Object -First 1).Source
+$name='Conductor-'+[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$launcher=Join-Path $base 'launch.pyw'
 
 function Initialize-ReleaseLauncher($version, $isolated) {
   $task=Get-ScheduledTask -TaskName $name

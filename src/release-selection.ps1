@@ -99,7 +99,11 @@ function Complete-ReleaseReceipt($Base, $Pointer, [switch]$InspectOnly) {
   [IO.File]::Move($pending, $receipt)
 }
 
-# deploy.ps1 supplies the Git archive and Windows launcher operations.
+function Open-ReleaseLock($Base) {
+  [IO.File]::Open((Join-Path $Base 'deploy.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+}
+
+# deploy.ps1 supplies the archive and platform-specific launcher operations.
 function Invoke-ReleaseSelection {
   param(
     [Parameter(Mandatory)][string]$Base,
@@ -109,10 +113,14 @@ function Invoke-ReleaseSelection {
     [ValidatePattern('^$|^[0-9]{8}-[0-9]{6}-[0-9a-f]{8}$')][string]$Rollback,
     [string]$ApprovedCommit,
     [string]$ImageId,
-    [switch]$StageOnly
+    [switch]$StageOnly,
+    [switch]$IsolatedOnly
   )
   $ErrorActionPreference = 'Stop'
   $PSNativeCommandUseErrorActionPreference = $true
+  if ($IsolatedOnly -and !$Rollback -and !$ApprovedCommit) {
+    throw 'An independently approved isolated release is required'
+  }
   if (($Rollback -and ($ApprovedCommit -or $ImageId)) -or
       ([bool]$ApprovedCommit -ne [bool]$ImageId) -or
       ($ApprovedCommit -and ($ApprovedCommit -cnotmatch '\A[a-f0-9]{40}\z' -or $ImageId -cnotmatch '\Asha256:[a-f0-9]{64}\z'))) {
@@ -124,7 +132,7 @@ function Invoke-ReleaseSelection {
   # Serialize validation through launcher handoff, including operator rollbacks.
   # FileShare.None also releases ownership if PowerShell is interrupted.
   New-Item -ItemType Directory -Force -Path $Base | Out-Null
-  $lock = [IO.File]::Open((Join-Path $Base 'deploy.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+  $lock = Open-ReleaseLock $Base
   try {
     # Finish the previous selection before another pointer can replace it.
     $pendingVersion = Complete-ReleaseReceipt $Base $pointer -InspectOnly:$StageOnly
@@ -138,9 +146,17 @@ function Invoke-ReleaseSelection {
       $receipt = Join-Path $Base "selected-$version.json"
       if ($pendingVersion -ceq $version) { $receipt = Join-Path $Base "pending-$version.json" }
       $legacy = !($manifest.PSObject.Properties['selection']) -and !(Test-Path -LiteralPath $receipt)
+      if ($IsolatedOnly -and ($manifest.selection -isnot [string] -or $manifest.selection -cne 'isolated')) {
+        throw 'Rollback requires a prior isolated selection'
+      }
       if (!$legacy) {
         if (!(Test-Path -LiteralPath $receipt)) {throw 'No prior selection recorded for rollback'}
-        $prior = Get-Content -Raw -LiteralPath $receipt | ConvertFrom-Json
+        if ($IsolatedOnly) {
+          $rollbackReceipt = Get-LinuxRollbackReceipt $Node $Base $Storage $version
+          $prior = $rollbackReceipt | ConvertFrom-Json
+        } else {
+          $prior = Get-Content -Raw -LiteralPath $receipt | ConvertFrom-Json
+        }
         if ($prior -isnot [pscustomobject] -or $prior.inventory -isnot [string] -or
             $prior.version -isnot [string] -or $prior.commit -isnot [string] -or
             $prior.inventory -cne (Get-FileHash -LiteralPath "$folder/inventory.json").Hash -or
@@ -231,6 +247,11 @@ function Invoke-ReleaseSelection {
       }
       $record = @{version=$version;commit=$commit;image=$ImageId;inventory=$digest;checks=$checks;tools=$head}
       [IO.File]::WriteAllText($pendingReceipt, ($record | ConvertTo-Json))
+    } elseif ($IsolatedOnly) {
+      # The receipt or its links could have changed during guest validation.
+      if ((Get-LinuxRollbackReceipt $Node $Base $Storage $version) -cne $rollbackReceipt) {
+        throw 'Rollback receipt changed during validation'
+      }
     }
     Set-ReleasePointer $tmp $pointer
     if (!$Rollback) { [IO.File]::Move($pendingReceipt, $receipt) }

@@ -252,6 +252,20 @@ capacity. Each background command such as integration holds a separate
 SQLite write lock in `data/supervisor-<key>.sqlite` while it runs. These
 files can remain after exit. Do not delete them during operation.
 
+On Linux each scheduled command starts in a private process group. Selection
+handoff leaves that group running under its original watchdog. At the time
+limit the scheduler checks the leader's parent, group, session and start time
+in procfs. It sends one group SIGKILL while it still owns the leader. This
+also stops descendants that ignore SIGTERM. If the original identity can
+no longer be verified, the scheduler sends no signal. If procfs was unavailable
+at launch or the group signal fails, it uses only the direct child handle.
+After the leader closes, the scheduler allows up to two seconds for the
+signaled group to disappear before releasing the command lock. An unconfirmed
+exit produces a notice if the scheduler is still selected. Unreaped zombies
+can keep a group visible. Check for remaining processes, especially if procfs
+is unavailable or a process is stuck in kernel I/O. Independently detached
+processes and Docker resources need separate inspection and cleanup.
+
 `status`, `report`, `review-history`, `inbox` without acknowledgement and
 `main-health` without polling can inspect a compatible local queue read-only.
 `decision` still uses the running dashboard. Private worktrees have their own
