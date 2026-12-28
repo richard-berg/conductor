@@ -78,6 +78,7 @@ function fake(t: TestContext) {
         }
         return (args.includes("--push") ? state.push : state.fetch) + "\n";
       case "ls-remote":
+        if (arg === "--get-url") return repo + "\n";
         state.remoteReads++;
         assert.deepEqual(args.slice(-3), [repo, "refs/heads/main", topic + id]);
         return state.main + "\trefs/heads/main\n" +
@@ -327,7 +328,7 @@ test("Linux private Git checkout with a file-only synthetic remote", {
     ...f,
     git(cwd, ...argv) {
       // Only the test transport substitutes the local fixture after validation.
-      if (argv[0] === "fetch" || argv[0] === "ls-remote") {
+      if (argv[0] === "fetch" || (argv[0] === "ls-remote" && argv[1] !== "--get-url")) {
         const i = argv.indexOf(argv[0] === "fetch" ? "origin" : "https://github.com/honest-onions/honest-onions.git");
         assert.ok(i >= 0);
         argv[i] = source;
@@ -346,6 +347,11 @@ test("Linux private Git checkout with a file-only synthetic remote", {
   assert.equal(invoke(tree, "branch", "--show-current"), "agent/" + id + "\n");
   assert.equal(invoke(tree, "rev-parse", "--absolute-git-dir"), join(tree, ".git") + "\n");
   assert.equal(run("--check-retirement", id), 0);
+  invoke(tree, "remote", "set-url", "origin", "git@github.com:honest-onions/honest-onions.git");
+  invoke(tree, "config", "url.https://wrong.invalid/.insteadOf", "https://github.com/");
+  assert.throws(() => run("--check-retirement", id), /query destination/);
+  invoke(tree, "config", "--unset", "url.https://wrong.invalid/.insteadOf");
+  invoke(tree, "remote", "set-url", "origin", "https://github.com/honest-onions/honest-onions.git");
   const broken = join(tree, ".git", "refs", "heads", "broken");
   writeFileSync(broken, "invalid ref");
   assert.throws(() => run("--check-retirement", id), /Incomplete Git inspection/);
@@ -392,14 +398,21 @@ test("Linux private Git checkout with a file-only synthetic remote", {
   invoke(tree, "restore", "file");
   const nested = join(tree, "dependency");
   mkdirSync(nested);
-  invoke(nested, "init", "--quiet", "--initial-branch=main");
   writeFileSync(join(nested, "file"), "original");
+  invoke(tree, "add", "dependency/file");
+  invoke(tree, "-c", "user.name=test", "-c", "user.email=test@example.invalid",
+    "commit", "-qm", "ordinary tracked file");
+  invoke(nested, "init", "--quiet", "--initial-branch=main");
   invoke(nested, "add", "file");
   const save = (dir: string, ...args: string[]) =>
     invoke(dir, "-c", "user.name=test", "-c", "user.email=test@example.invalid", ...args);
   save(nested, "commit", "-qm", "nested");
   writeFileSync(join(nested, "file"), "unpublished");
   save(nested, "stash", "push", "--quiet");
+
+  assert.equal(invoke(tree, "status", "--porcelain"), "");
+  assert.throws(() => run("--check-retirement", id), /Nested repository/);
+  invoke(tree, "rm", "--cached", "dependency/file");
   invoke(tree, "update-index", "--add", "--cacheinfo", "160000", invoke(nested, "rev-parse", "HEAD").trim(), "dependency");
   save(tree, "commit", "-qm", "gitlink");
   assert.equal(invoke(tree, "status", "--porcelain"), "");

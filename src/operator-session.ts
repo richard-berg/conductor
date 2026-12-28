@@ -146,8 +146,11 @@ const sha = /^[0-9a-f]{40}$/;
 
 function published(run: Git, cwd: string, branch: string, repository: string) {
   const topic = "refs/heads/" + branch;
+  const url = "https://github.com/" + repository + ".git";
+  if (run(cwd, "ls-remote", "--get-url", url) !== url + "\n")
+    throw Error("Unexpected GitHub query destination");
   const output = run(
-    cwd, "ls-remote", "--exit-code", "--refs", "https://github.com/" + repository + ".git", main, topic,
+    cwd, "ls-remote", "--exit-code", "--refs", url, main, topic,
   );
   const refs = new Map<string, string>();
   for (const line of output.split("\n").slice(0, -1)) {
@@ -258,6 +261,25 @@ function retirement(run: Git, tree: string, branch: string, head: string, reposi
   if (lstatSync(join(tree, ".git", "modules"), { throwIfNoEntry: false }) ||
       run(tree, "ls-files", "--stage", "-z").split("\0").some(e => e.startsWith("160000 ")))
     throw Error("Submodule state needs separate inspection");
+  // Status can also miss a standalone repository in a tracked directory.
+  const pending = [tree];
+  while (pending.length) {
+    const dir = pending.pop()!;
+    const entries = (() => {
+      try {
+        return readdirSync(dir, { withFileTypes: true });
+      } catch (cause) {
+        throw Error("Incomplete Git inspection", { cause });
+      }
+    })();
+    for (const entry of entries) {
+      if (entry.name === ".git") {
+        if (dir !== tree) throw Error("Nested repository needs separate inspection");
+      } else if (entry.isDirectory()) {
+        pending.push(join(dir, entry.name));
+      }
+    }
+  }
   clean(run, tree);
   // Status can hide changes to assume-unchanged and skip-worktree entries.
   const entries = run(tree, "ls-files", "-v", "-z").split("\0");
