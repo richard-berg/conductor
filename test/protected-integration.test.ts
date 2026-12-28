@@ -202,6 +202,7 @@ function fixture(ctx: TestContext) {
   const run = {
     id: 123,
     workflow_id: 469590479,
+    path: ".github/workflows/check.yml",
     run_attempt: 1,
     repository: repo,
     head_repository: repo,
@@ -222,8 +223,28 @@ function fixture(ctx: TestContext) {
     ...r,
     run_id: run.id,
     run_attempt: run.run_attempt,
+    labels: [r.name.slice(7, -1)],
+    runner_group_name: "GitHub Actions",
+    steps: [
+      { name: "Run pnpm check", status: "completed", conclusion: "success" },
+    ],
   }));
+  const inputs = [
+    ".github/workflows/check.yml",
+    ".node-version",
+    "package.json",
+    "tsconfig.json",
+    "pnpm-lock.yaml",
+  ].map((path) => ({
+    path,
+    mode: "100644",
+    type: "blob",
+    sha: digest(path).slice(0, 40),
+  }));
+  const qualified = { sha: "9".repeat(40), truncated: false, tree: inputs };
   const remote = {
+    qualified,
+    candidate: { ...structuredClone(qualified), sha: tree },
     p: p as Pull & { merged_by: typeof user; merge_commit_sha: string },
     rules,
     runs,
@@ -349,6 +370,13 @@ function fixture(ctx: TestContext) {
           user,
           "pulls/33": p,
           ["git/commits/" + head]: { tree: { sha: tree } },
+          ["git/commits/" + base]: { sha: base, tree: { sha: qualified.sha } },
+          ["git/commits/" + "f".repeat(40)]: {
+            sha: "f".repeat(40),
+            tree: { sha: qualified.sha },
+          },
+          ["git/trees/" + qualified.sha + "?recursive=1"]: remote.qualified,
+          ["git/trees/" + tree + "?recursive=1"]: remote.candidate,
           "issues/33/comments?per_page=100": remote.comments,
           "pulls/33/comments?per_page=100": [],
           "pulls/33/reviews?per_page=100": remote.reviews,
@@ -611,6 +639,64 @@ test("strict effective protection, installation and the exact combined Linux and
   r.run.pull_requests = [linked];
   r.jobs[1]!.id = 7;
   assert.throws(advance, /platform check/);
+  assert.equal(s.effects.length, 0);
+});
+
+test("green check names cannot replace the qualified workflow, runner and verification inputs", (ctx) => {
+  const { remote: r, advance, grantAction, s } = fixture(ctx);
+  grantAction();
+  r.run.path = ".github/workflows/other.yml";
+  assert.throws(advance, /workflow/);
+  r.run.path = ".github/workflows/check.yml";
+  for (const job of r.jobs) {
+    const original = structuredClone(job);
+    const step = original.steps[0]!;
+    for (const change of [
+      { labels: [] },
+      { labels: ["self-hosted", ...original.labels] },
+      {
+        labels: [
+          original.labels[0] === "ubuntu-24.04"
+            ? "windows-2025"
+            : "ubuntu-24.04",
+        ],
+      },
+      { runner_group_name: "custom" },
+      { steps: undefined },
+      { steps: [] },
+      { steps: [step, step] },
+      { steps: [{ ...step, status: "in_progress" }] },
+      { steps: [{ ...step, conclusion: "skipped" }] },
+      { steps: [{ ...step, conclusion: "failure" }] },
+    ]) {
+      Object.assign(job, change);
+      assert.throws(advance, /platform check/);
+      Object.assign(job, original);
+    }
+  }
+  // Preserving the workflow ID, runner, step name and green result is insufficient.
+  for (const blob of r.candidate.tree) {
+    const trusted = blob.sha;
+    blob.sha = landed;
+    assert.throws(advance, /verification input/);
+    blob.sha = trusted;
+  }
+  const good = structuredClone(r.candidate);
+  const input = good.tree[0]!;
+  for (const change of [
+    { sha: head },
+    { truncated: true },
+    { tree: good.tree.slice(1) },
+    { tree: [...good.tree, input] },
+    { tree: [...good.tree, { ...input, path: input.path.toUpperCase() }] },
+    { tree: [{ ...input, mode: "120000" }, ...good.tree.slice(1)] },
+  ]) {
+    Object.assign(r.candidate, change);
+    assert.throws(advance, /verification input/);
+    Object.assign(r.candidate, good);
+  }
+  r.qualified.truncated = true;
+  assert.throws(advance, /verification input/);
   assert.equal(s.effects.length, 0);
 });
 
@@ -1287,6 +1373,14 @@ test("a newly qualified release can confirm only the original timely squash and 
   assert.notEqual(fresh.offer.version, old.offer.version);
   assert.equal(fresh.commit, landed);
   assert.equal(fresh.offer.commit, commit);
+  const inputs = structuredClone(f.remote.candidate.tree);
+  f.remote.candidate.tree[0]!.sha = head;
+  assert.throws(() => f.send(f.input(fresh.selection)), /verification input/);
+  f.remote.candidate.tree = inputs;
+  const platform = f.remote.jobs[0]!;
+  platform.steps[0]!.conclusion = "skipped";
+  assert.throws(() => f.send(f.input(fresh.selection)), /platform check/);
+  platform.steps[0]!.conclusion = "success";
   const mergedAt = Reflect.get(f.remote.p, "merged_at");
   Object.assign(f.remote.p, { merged_at: f.tick() });
   assert.throws(() => f.send(f.input(fresh.selection)), /timely/);

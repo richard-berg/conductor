@@ -2,13 +2,13 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
-const inputs = [
+export const inputs: readonly string[] = Object.freeze([
   ".node-version",
   "package.json",
   "pnpm-lock.yaml",
   "tsconfig.json",
   ".github/workflows/check.yml",
-];
+]);
 const paths = [
   ...inputs,
   "src",
