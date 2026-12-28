@@ -66,6 +66,14 @@ function reconcile(db: DatabaseSync) {
   if (db.prepare("SELECT 1 FROM deliveries WHERE stage='replaying'").get())
     throw Error("Active replay must drain");
 
+  // A remote write can remain unresolved across a repair or supersession.
+  // Keep older snapshots readable when relationship tables are absent.
+  const has = (name: string) => inventory.some((r) => r.name === name);
+  const previous = [
+    has("superseded_predecessors") &&
+      "SELECT job FROM superseded_predecessors WHERE successor=d.job",
+    has("revisions") && "SELECT job FROM revisions WHERE root=d.root",
+  ].filter(Boolean);
   const count = (sql: string) =>
     Number(db.prepare("SELECT count(*) AS n FROM " + sql).get()!.n);
   return {
@@ -76,8 +84,11 @@ function reconcile(db: DatabaseSync) {
     heldJobs: count("jobs WHERE status='held'"),
     heldDeliveries: count("deliveries WHERE stage='held'"),
     ambiguousDeliveries: count(`deliveries d WHERE EXISTS (
-      SELECT 1 FROM controls c WHERE c.name IN (
-        'ambiguous:'||d.job,'ambiguous-notice:'||d.root))`),
+      SELECT 1 FROM controls c WHERE c.name='ambiguous-notice:'||d.root
+      OR c.name IN (SELECT 'ambiguous:'||job FROM (
+        SELECT d.job AS job UNION SELECT d.root
+        ${previous.map((sql) => "UNION " + sql).join(" ")}
+      )))`),
     ambiguousControls: count("controls WHERE name GLOB 'ambiguous:*' OR name GLOB 'ambiguous-notice:*'"),
     unconfirmedDeliveries: count("deliveries WHERE stage IN ('publishing','merging','sync')"),
     frozenAssignments: count("controls WHERE name GLOB 'freeze:*'"),

@@ -93,7 +93,8 @@ Its paths are relative to the source or stage and use forward slashes.
   ROWID tables and shadowed rowids. It does no schema upgrade.
 - `records.requests` separately fingerprints receipt, request and pending
   control keys and values. The record counts flag held jobs and deliveries,
-  ambiguous controls and matching deliveries, freezes, pending and paused
+  ambiguous controls and matching deliveries (including earlier revisions and
+  recorded predecessors, counting each delivery once), freezes, pending and paused
   assignments, and publishing, merging or sync stages with potentially
   unconfirmed effects. These categories can overlap. Inspect the actual
   records, queued work and pending requests privately before any later

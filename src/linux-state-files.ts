@@ -31,6 +31,14 @@ export function createStage(source: string, stage: string) {
   local(dirname(stage));
   if (!portable(basename(stage)) || resolve(stage) !== stage)
     throw Error("Invalid stage");
+  // Case folding and short names can hide containment from path comparisons.
+  const input = lstatSync(source, { bigint: true });
+  for (let dir = dirname(stage); ; dir = dirname(dir)) {
+    const parent = lstatSync(dir, { bigint: true });
+    if (parent.dev === input.dev && parent.ino === input.ino)
+      throw Error("Stage overlaps source (same directory identity)");
+    if (dirname(dir) === dir) break;
+  }
   const distance = relative(source, stage);
   if (!distance || !(distance === ".." || distance.startsWith(".." + sep) || isAbsolute(distance)))
     throw Error("Stage overlaps source");

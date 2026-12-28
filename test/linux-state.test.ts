@@ -211,7 +211,10 @@ test("transferred stage is self-contained, stale SHM stays behind, large artifac
 
 test("requires STOP, disjoint fresh output and ordinary queue files", async (t) => {
   const { source, stage, path, base } = setup(t);
-  await assert.rejects(importState(source, join(source, "new")));
+  await assert.rejects(importState(source, join(source, "new")), /same directory identity/);
+  mkdirSync(join(source, "nested"));
+  await assert.rejects(importState(source, join(source, "nested", "stage")), /same directory identity/);
+  assert.deepEqual(readdirSync(join(source, "nested")), []);
   assert.ok(!existsSync(join(source, "new")));
   const linked = join(base, "linked");
   symlinkSync(source, linked, "junction");
@@ -323,4 +326,24 @@ test("CLI prints only the pin and pause status, fails closed on validation error
   const failure = run("validate", stage, pin);
   assert.equal(failure.status, 1);
   assert.ok(!failure.stderr.includes(stage));
+});
+
+test("predecessor ambiguity follows repairs and counts each delivery once", async (t) => {
+  const { source, stage, sql } = setup(t);
+  sql(`
+    CREATE TABLE superseded_predecessors(job TEXT PRIMARY KEY, successor TEXT);
+    CREATE TABLE revisions(root TEXT, job TEXT);
+    INSERT INTO jobs VALUES ('repair','done','{}'), ('before','done','{}');
+    UPDATE deliveries SET job='repair', stage='superseded' WHERE root='a';
+    INSERT INTO superseded_predecessors VALUES ('before','repair');
+    INSERT INTO revisions VALUES ('a','before'), ('b','earlier');
+    DELETE FROM controls WHERE name='ambiguous:a';
+    INSERT INTO controls VALUES ('ambiguous:before','reserved'),
+      ('ambiguous:earlier','reserved'), ('ambiguous:orphan','reserved');
+  `);
+  const pin = await importState(source, stage);
+  validateState(stage, pin);
+  const { records } = JSON.parse(readFileSync(join(stage, report), "utf8"));
+  assert.equal(records.ambiguousDeliveries, 2);
+  assert.equal(records.ambiguousControls, 3);
 });
