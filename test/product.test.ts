@@ -6,7 +6,15 @@ import { checkTask, creates, localOnly, type Task } from "../src/policy.ts";
 import { risk, conflicts, panel, operatorBoundary } from "../src/risk.ts";
 import { Queue } from "../src/state.ts";
 import { schedulePanel } from "../src/quality.ts";
-import { flow, onOutcome, requiresHuman } from "../src/delivery.ts";
+import { digest } from "../src/publisher.ts";
+import { reviewPin, saveReview, type Input } from "../src/review-history.ts";
+import {
+  flow,
+  onOutcome,
+  requiresHuman,
+  safeCI,
+  eligible,
+} from "../src/delivery.ts";
 const assignment: Task = {
   id: "feature",
   base: "a".repeat(40),
@@ -103,7 +111,7 @@ test("reject traversal, git internals, secrets, aliases and collisions before co
   ])
     assert.throws(() => validateFiles(files));
 });
-test("sensitive work can reach a PR but never automatic merge, CI inputs stay local", () => {
+test("sensitive work without a complete patch cannot earn clearance and CI inputs start local", () => {
   for (const file of [
     "apps/api/src/auth/login.ts",
     "packages/db/migrations/new.sql",
@@ -146,7 +154,7 @@ test("R3 keeps its specialist panel but routine work can earn digest-bound merge
     ],
     ["apps/api/src/dates.ts", "-if (!hasRole(actor)) return deny()", true],
     ["apps/api/src/dates.ts", "+await send_email(message)", true],
-    ["apps/api/src/auth/login.ts", "+return result", true],
+    ["apps/api/src/auth/login.ts", "+return hasRole(actor)", true],
   ] as const) {
     const q = new Queue(":memory:");
     try {
@@ -160,7 +168,9 @@ test("R3 keeps its specialist panel but routine work can earn digest-bound merge
         q,
         t,
         "review",
-        "diff --git a/" + path + " b/" + path + "\n" + line,
+        line.startsWith("-")
+          ? changed(path, line.slice(1), "return result")
+          : changed(path, "return previous", line.slice(1)),
         undefined,
         true,
       );
@@ -381,5 +391,282 @@ test("operator handoffs with a legacy project and issue prefix retain their loca
     );
   } finally {
     q.db.close();
+  }
+});
+
+function changed(path: string, before: string, after: string) {
+  return (
+    "diff --git a/" +
+    path +
+    " b/" +
+    path +
+    "\nindex 1111111..2222222 100644\n--- a/" +
+    path +
+    "\n+++ b/" +
+    path +
+    "\n@@ -1 +1 @@\n-" +
+    before +
+    "\n+" +
+    after +
+    "\n"
+  );
+}
+
+test("ordinary engineering follows behavior, review still covers security-sensitive areas", () => {
+  for (const path of [
+    "apps/api/src/auth/login.ts",
+    "packages/audience/src/types.ts",
+    "src/roles.ts",
+  ]) {
+    const task = exportPaths([path]);
+    assert.ok(panel(task).includes("security"));
+    assert.equal(
+      operatorBoundary(task, changed(path, "format(date)", "formatUTC(date)")),
+      false,
+    );
+    assert.equal(
+      operatorBoundary(
+        task,
+        changed(path, "if (!canAccess(user)) return deny()", "return allow()"),
+      ),
+      true,
+    );
+    assert.equal(
+      operatorBoundary(task, changed(path, "return deny()", "grant(user)")),
+      true,
+    );
+  }
+  for (const path of [
+    "packages/engines/test/batch.test.ts",
+    "docs/roadmap.md",
+  ]) {
+    const t = exportPaths(
+      [path],
+      { ...assignment, project: "honest-onions" },
+      "100644 blob " + assignment.base + "\t" + path + "\0",
+    );
+    assert.ok(!panel(t).includes("security"));
+  }
+});
+
+test("execution input screening rejects mixed workflow, governance, hook and install changes", () => {
+  const file = "scripts/verify.ts";
+  const ordinary = changed(
+    file,
+    "showError(message)",
+    "showError(file, message)",
+  );
+  const metadata =
+    changed(
+      "package.json",
+      '  "description": "one",',
+      '  "description": "two",',
+    ).replace("@@ -1 +1 @@", '@@ -1,4 +1,4 @@\n {\n   "name": "test",') +
+    '   "private": true\n';
+  const publicRead = "apps/web/src/read.ts";
+  assert.equal(
+    operatorBoundary(
+      exportPaths([publicRead]),
+      changed(publicRead, 'fetch("/news")', 'fetch("/news?page=1")'),
+    ),
+    false,
+  );
+  const missingHunk =
+    "diff --git a/apps/api/src/user.ts b/apps/api/src/user.ts\n";
+  assert.equal(
+    operatorBoundary(exportPaths(["apps/api/src/user.ts"]), missingHunk),
+    true,
+  );
+  assert.equal(
+    operatorBoundary(
+      exportPaths([file, "apps/api/src/user.ts"]),
+      missingHunk + ordinary,
+    ),
+    true,
+  );
+  assert.equal(
+    operatorBoundary(
+      exportPaths([file, "apps/api/src/user.ts"]),
+      ordinary + missingHunk,
+    ),
+    true,
+  );
+  const packageTask = exportPaths(["package.json"]);
+  assert.equal(operatorBoundary(packageTask, metadata), false);
+  assert.equal(
+    operatorBoundary(
+      packageTask,
+      metadata.replace('"name": "test",', '"scripts": {'),
+    ),
+    true,
+  );
+  assert.equal(
+    operatorBoundary(packageTask, metadata.replace("-1,4", "-2,4")),
+    true,
+  );
+  for (const [path, from, to, allow] of [
+    ["requirements.txt", "mock==1.2.3", "mock==1.2.4", true],
+    ["requirements.txt", "mock==1.2.9", "mock==1.2.1", false],
+    ["requirements.txt", "mock==1.2.0", "mock==1.2.01", false],
+    ["scripts/foo.test.ts", "check()", "fetch(url)", false],
+    ["scripts/foo.test.ts", "check()", "check(process.env)", false],
+    ["scripts/foo.test.ts", "check()", "++count && fetch(url)", false],
+    ["requirements.txt", "mock==1.2.3", "other==1.2.3", false],
+    ["requirements.txt", "mock==1.2.3", "mock==1.3.0", false],
+    ["requirements.txt", "mock==1.2.3", "mock @ file:bad", false],
+    [
+      "package.json",
+      '  "description": "one",',
+      '  "description": "two",',
+      false,
+    ],
+    [
+      "package.json",
+      '  "description": "one",',
+      '  "preinstall": "hook",',
+      false,
+    ],
+    [".github/workflows/ci.yml", "before", "after", false],
+    [".github/CODEOWNERS", "before", "after", false],
+    [".github/pull_request_template.md", "before", "after", true],
+    ["scripts/deploy.ts", "before", "after", false],
+    ["AGENTS.md", "before", "after", false],
+    ["infra/main.tf", "before", "after", false],
+  ] as const) {
+    const task = exportPaths([file, path]);
+    assert.equal(operatorBoundary(task, ordinary), true, path);
+    assert.equal(
+      operatorBoundary(task, ordinary + changed(path, from, to)),
+      !allow,
+      path + " " + to,
+    );
+  }
+});
+
+test("routine tooling needs the exact offline security panel and final approval before GitHub publication", () => {
+  const file = "scripts/verify.ts";
+  const patch = changed(file, "showError(message)", "showError(file, message)");
+  for (const mode of [
+    "complete",
+    "stale",
+    "no security",
+    "missing final",
+    "manual",
+    "operator hold",
+    "private",
+  ]) {
+    const q = new Queue(":memory:");
+    try {
+      const t = exportPaths([file]);
+      if (mode === "private") {
+        delete t.boardDigest;
+        delete t.issue;
+        t.work = "goal";
+      }
+      q.add(t);
+      onOutcome(q, t, "review", patch, undefined, true);
+      const f = flow(q, t)!;
+      assert.ok(!eligible(q, t, f));
+      const pin = reviewPin(q, t);
+      if (mode === "stale") pin.revision = digest("another candidate");
+      const decision = {
+        revision: pin.revision,
+        action: "final-review" as const,
+        reason: "no open blockers",
+        blockers: [],
+        followUps: [],
+        advice: [],
+        dismissed: [],
+      };
+      const evidence: Input = {
+        job: "check-arch",
+        role: "architecture",
+        findings: [],
+        resolved: [],
+        verdict: "complete",
+        disposition: "operator",
+      };
+      const inputs: Input[] = [evidence];
+      if (mode !== "no security")
+        inputs.push({ ...evidence, role: "security", job: "check-security" });
+      saveReview(q, pin, "panel", inputs, decision);
+      const review: Task = {
+        ...t,
+        kind: "review",
+        id: t.id + "-review",
+        parent: t.id,
+      };
+      const disposition = mode === "manual" ? "manual-pr" : "low-risk";
+      if (mode !== "missing final")
+        saveReview(
+          q,
+          pin,
+          "review",
+          [
+            {
+              ...evidence,
+              job: review.id,
+              role: "review",
+              verdict: "approve",
+              disposition,
+            },
+          ],
+          decision,
+        );
+      if (mode === "operator hold")
+        q.db
+          .prepare("INSERT INTO controls VALUES(?,?)")
+          .run("human:" + f.root, "required");
+      onOutcome(
+        q,
+        review,
+        "ready",
+        "",
+        {
+          verdict: "approve",
+          disposition,
+          report: "Verified",
+          publication: {
+            title: "Identify the failing file",
+            summary:
+              "Include the filename when reporting a verification failure.",
+            verification:
+              "Verified that diagnostics identify the failing file and check.",
+          },
+        },
+        true,
+      );
+      assert.equal(
+        flow(q, t)?.stage,
+        mode === "complete" ? "publish" : "local",
+        mode,
+      );
+      assert.equal(
+        safeCI(q, t, f.root, digest(patch)),
+        mode === "complete",
+        mode,
+      );
+      if (mode === "complete") {
+        const published = {
+          ...flow(q, t)!,
+          pr: 32,
+          head: "c".repeat(40),
+          tree: "d".repeat(40),
+        };
+        assert.ok(!eligible(q, t, flow(q, t)!));
+        assert.ok(eligible(q, t, published));
+        assert.ok(!eligible(q, t, { ...published, digest: digest("stale") }));
+        assert.ok(!eligible(q, t, { ...published, job: "next" }));
+      }
+      assert.equal(safeCI(q, t, f.root, digest("stale")), false);
+      assert.equal(
+        safeCI(q, { ...t, base: "b".repeat(40) }, f.root, digest(patch)),
+        false,
+      );
+      assert.equal(safeCI(q, t, "other", digest(patch)), false);
+      assert.equal(requiresHuman(q, t, f.root), mode !== "complete", mode);
+    } finally {
+      q.db.close();
+    }
   }
 });

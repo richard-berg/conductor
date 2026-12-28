@@ -114,9 +114,9 @@ The [prompt builder](src/host.ts) runs from Conductor. The [guide selector](src/
 
 Python verification requires at least 30 MondaySync or 40 Cantori tests with no skips. The historical test helper grants apply only to legacy fixed-scope work. Product reviewers assess changes to tests against the original contract.
 
-The [legacy guide replacements](instructions/) stay local. The registration pins both the upstream text and the replacement with LF-normalized SHA-256 hashes. Missing or changed guidance holds the job before launch. Once the replacement lands upstream, retire its local copy and use the reviewed upstream pin directly.
+Each project supplies its own guidance directly. Register the reviewed files using LF-normalized SHA-256 hashes from the exact upstream revision. Missing or changed guidance holds the job before launch. When changing guidance, review the effect on authority, verify the new hashes and update the registration in the same rollout. Retain older pins only for guidance still suitable for outstanding assignments.
 
-The standalone driver retains its own Claude and Pi instructions. Conductor never invokes it. The worker has a real shell and can see tracked files in its guest. The request to ignore other workflow prompts is behavioral. Isolation, tool selection, export checks and independent verification enforce the actual boundaries.
+Conductor owns assignment selection, delegation, review and publication. The worker has a real shell and can see tracked files in its guest. The request to ignore other workflow prompts is behavioral. Isolation, tool selection, export checks and independent verification enforce the actual boundaries.
 
 ## Execution and verification
 
@@ -129,7 +129,7 @@ Each build uses a disposable non-root [Linux container](validation/start.ps1) wi
 
 ## Delivery and repair
 
-The [delivery controller](src/delivery.ts) records a digest of the verified patch in the same transaction as the build outcome. The reviewer must explicitly identify a low-risk approval or actionable repair. Architecture decisions, sensitive data, security, ambiguous requirements and other high-impact changes require operator intervention. This classification relies on model judgment in addition to fixed file and workflow constraints.
+The [delivery controller](src/delivery.ts) records a digest of the verified patch in the same transaction as the build outcome. The reviewer must explicitly identify a low-risk approval or actionable repair. Unsettled product choices, changes to trust or authority, external effects and material commitments require operator intervention. Independent reviewers handle routine engineering within those limits. This classification relies on model judgment in addition to fixed file and workflow constraints.
 
 The host reconstructs the approved Git tree from the pinned base and sealed patch using a temporary index. It checks file names, types and modes, then creates a unique branch under `conductor/`. GitHub's commit mutation must see the expected branch head and return the expected tree. A board PR links its issue. Only that exact PR is exempt from duplicate detection during a repair. A local task needs explicit publication authorization. Both Python repos support approved issue intake and the same automated delivery path. Their protected CI runs Ruff, mypy and the full offline test suite on Python 3.13.
 

@@ -45,3 +45,30 @@ recorded in `data/linux-worker.jsonl`. Scripts and output are omitted from that 
 Run `node validation/python/smoke.ts` with the Monday review worktree and pinned
 image available. This checks CLI config parsing, the stdio protocol, a disposable
 edit, the test suite, restricted export and cleanup without sending a model request.
+
+## Native Linux verification trial
+
+On a private Linux trial host with Git, Node 24 and local Docker access, supply
+the existing approved Monday and Cantori validation image IDs in that order.
+Each must be a full `sha256:` ID. Use a private temporary directory.
+
+```sh
+node validation/python/linux-verification.ts "$MONDAY_IMAGE_ID" "$CANTORI_IMAGE_ID"
+```
+
+The trial sets its process umask to `0077` and creates temporary synthetic
+repositories. It expects one specific regression failure on each baseline
+and a passing candidate, checks both output streams and host permissions,
+then removes its temporary directories. It uses no product checkout, queue,
+build, pull or network service. It exercises the verifier directly and does
+not test approval, replay orchestration or the real project suites.
+
+On Linux, verification sends only regular stage-zero index entries from the
+scoped checkout, reading their bytes from the candidate or baseline export.
+The index must fit in 16 MB and have UTF-8 paths without control characters,
+backslashes, colons or traversal. Links and submodules are unsupported.
+File contents are limited to 128 MiB in total. The guest needs a 256 MiB
+tmpfs at `/source` owned by UID and GID 65534. The guest can change the
+permissions of its own disposable copy. No host checkout is mounted.
+Output beyond the 16 MB capture limit cannot establish verification.
+Windows verification retains its read-only bind mount.

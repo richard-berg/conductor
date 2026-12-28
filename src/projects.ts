@@ -39,12 +39,12 @@ import { createHash } from "node:crypto";
 import {
   inWorker,
   checkGuestImages,
-  UncertainGuest,
   type GuestImages,
   sourceDestination,
   copyCandidate,
   type prewarm,
 } from "./linux.ts";
+import { runTests } from "./python-verification.ts";
 import { data, root, run, env } from "./host.ts";
 import { execFile, spawnSync } from "node:child_process";
 const git = (cwd: string, ...args: string[]) => run("git", args, cwd);
@@ -586,7 +586,7 @@ export function verifyRegression(t: Task) {
       throw Error("Expected a tracked regular test file");
     copyFileSync(from, to);
   }
-  const { status, log } = runTests(t, source);
+  const { status, log } = runTests(t, work(t.id), undefined, source);
   writeFileSync(join(reports(t.id), "before.log"), log);
   if (status !== 1 || !observedFailure(log))
     throw Error("Missing regression on the original code. See before.log");
@@ -598,43 +598,6 @@ export function observedFailure(log: string) {
     /^FAILED \((?:failures|errors)=[1-9]/m.test(log) &&
     !log.includes("_FailedTest")
   );
-}
-function runTests(t: Task, source: string, images?: GuestImages) {
-  if (!pythonProject(t.project)) throw Error("No runner for this project");
-  const result = spawnSync(
-    "docker",
-    [
-      "run",
-      "--rm",
-      "--pull=never",
-      "--network=none",
-      "--read-only",
-      "--cap-drop=ALL",
-      "--security-opt=no-new-privileges",
-      "--pids-limit=128",
-      "--memory=2g",
-      "--cpus=2",
-      "--tmpfs",
-      "/tmp:rw,nosuid,nodev,size=128m",
-      "--mount",
-      "type=bind,source=" + source + ",target=/source,readonly",
-      images?.id ?? "conductor-" + t.project + ":" + t.base,
-    ],
-    {
-      cwd: root,
-      env: env(),
-      encoding: "utf8",
-      timeout: 600000,
-      windowsHide: true,
-    },
-  );
-  if (
-    images &&
-    (result.error || result.status === null || result.status >= 125)
-  )
-    throw new UncertainGuest("Docker run completion unconfirmed");
-  const log = String(result.stdout ?? "") + String(result.stderr ?? "");
-  return { status: result.status, log };
 }
 export function testEvidence(
   project: Project,

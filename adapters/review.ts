@@ -43,23 +43,18 @@ export function ciExceptions(project: Project, p: Pull, runs: Check[]) {
   );
   return { advisory, red };
 }
-export function productSensitive(
-  project: Project,
-  p: string,
-  created: boolean,
-) {
+export function productSensitive(project: Project, p: string) {
   return (
     ((project === "cantori-attendance" || project === "monday-to-azure") &&
       serviceFile(p)) ||
     (project === "tactus" &&
-      /^(?:packages\/(?:audience|db)\/|apps\/api\/src\/|packages\/commands\/src\/people\/go-live-gates\.ts|docs\/(?:technical-design\.md|product-requirements\.md|decisions\/))/i.test(
+      /^(?:packages\/(?:audience|db)\/|apps\/api\/src\/|packages\/commands\/src\/people\/go-live-gates\.ts|apps\/web\/security-headers\.ts)/i.test(
         p,
       )) ||
     (project === "honest-onions" &&
-      (/^(?:fixtures\/|docs\/|packages\/reference-data\/|packages\/recipe-schema\/src\/(?:canonical|schema)\.ts|(?:.*\/)?(?:LICENSE|THIRD_PARTY\.md)$)/i.test(
+      /^(?:fixtures\/|packages\/reference-data\/|packages\/recipe-schema\/src\/(?:canonical|schema)\.ts|(?:.*\/)?(?:LICENSE|THIRD_PARTY\.md)$)/i.test(
         p,
-      ) ||
-        (!created && /^(?:apps|packages)\/[^/]+\/test\//i.test(p))))
+      ))
   );
 }
 

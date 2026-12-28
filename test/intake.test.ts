@@ -86,7 +86,54 @@ function task(): Task {
   if (typeof t === "string") throw Error(t);
   return t;
 }
-test("only named existing board tests can explain an Honest Onions golden notice", () => {
+test("current Honest Onions verifier binds changed contracts to the export instead of issue prose", () => {
+  const testFile = "apps/api/test/format.test.ts",
+    data = "packages/reference-data/src/units.ts",
+    fixture = "fixtures/recipes/test.json";
+  const paths = [testFile, fixture, data];
+  const t = { ...task(), paths, create: [fixture] };
+  const log = [
+    "$ node scripts/verify.ts --all",
+    "GOLDEN FILES CHANGED (vs origin/main). Check changed expectations against the domain contract:",
+    "  M " + testFile,
+    "  M " + data,
+    "  ? " + fixture,
+    "",
+    "PASS  typecheck",
+    "PASS  lint",
+    "PASS  test",
+    "PASS  fixtures (hon check)",
+    "PASS  build (apps)",
+    "PASS  format",
+    "PASS  action pins",
+    "verify: all checks passed (no source formatting).",
+  ].join("\n");
+  const evidence = (s: string) => testEvidence(project, s, { task: t, paths });
+  assert.match(evidence(log)!, /preserve the domain contract/);
+  assert.ok(evidence(log.replaceAll("\n", "\r\n")));
+  assert.ok(evidence(log.replace("  ? ", "  A ")));
+  const clean = log.slice(log.indexOf("PASS  typecheck"));
+  assert.ok(testEvidence(project, clean));
+  assert.equal(testEvidence(project, log), undefined);
+  assert.equal(
+    testEvidence(project, log, { task: { ...t, paths: [testFile] }, paths }),
+    undefined,
+  );
+  for (const bad of [
+    clean,
+    log.replace("  ? ", "  M "),
+    log.replace("  M ", "  D "),
+    log.replace(data, testFile),
+    log.replace(data, "hidden.ts"),
+    log.replace("origin/main", "HEAD"),
+    log.replace("PASS  lint", "FAIL  lint"),
+    log.replace("PASS  test\n", ""),
+    log + " Cached",
+    "GOLDEN FILES CHANGED\n" + log,
+  ])
+    assert.equal(evidence(bad), undefined);
+});
+test("only named existing board tests can explain a historical Honest Onions golden notice", () => {
   const file = "apps/api/test/draft-concurrent.test.ts";
   const second = "apps/web/test/editor.test.tsx";
   const build = (body: string): Task => {

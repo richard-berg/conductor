@@ -27,6 +27,7 @@ import {
 } from "./integration.ts";
 import { configuredRoute } from "./native-queue.ts";
 import { snapshots } from "./candidates.ts";
+import { history, reviewPin } from "./review-history.ts";
 import { schedulePanel } from "./quality.ts";
 import { assess, extended, ceiling } from "./repair-budget.ts";
 import {
@@ -448,7 +449,7 @@ export function checkEvidence(q: Queue, t: Task) {
 }
 // Bump when the host qualification rules change independently of registration.
 const reviewPolicy = (t: Task) =>
-  cantoriWork(t) ? cantoriPolicy : "review-policy-v2";
+  cantoriWork(t) ? cantoriPolicy : "review-policy-v3";
 
 function cantoriSuite(t: Task, job: string) {
   try {
@@ -506,7 +507,7 @@ export function onOutcome(
     if (t.work) {
       if (operatorBoundary(t, patch))
         save(q, "human:" + (f?.root ?? t.id), "required");
-      else if (cantoriWork(t))
+      else if (cantoriWork(t) || localOnly(t))
         save(
           q,
           "screened:" + t.id,
@@ -612,7 +613,11 @@ export function onOutcome(
         stage(q, f, "held", "Restricted work requires operator review");
         return;
       }
-      if (t.work && localOnly(t)) {
+      if (t.work && localOnly(t) && reviewedInput(q, t, f, decision)) {
+        const pin = screeningPin(t, f.root, f.digest!);
+        save(q, "reviewed-input:" + f.job, pin);
+        save(q, "routine:" + f.job, f.digest!);
+      } else if (t.work && localOnly(t)) {
         stage(
           q,
           f,
@@ -814,10 +819,64 @@ export function readinessApproved(q: Queue, t: Task, f: ReadinessRevision) {
   return !!pin && control(q, "approved:" + f.root) === pin;
 }
 
-function safeCI(q: Queue, t: Task, digest: string) {
-  return !!q.db
-    .prepare("SELECT 1 FROM controls WHERE name=? AND value=?")
-    .get("safe-ci:" + t.id, t.base + ":" + digest);
+// A local execution input cannot be posted as an early draft. A narrow
+// engineering change needs matching host, specialist and final decisions
+// made offline on this exact revision, before even creating a branch.
+function reviewedInput(q: Queue, t: Task, f: Flow, decision: Decision) {
+  if (
+    !f.digest ||
+    f.project !== t.project ||
+    !(t.boardDigest || t.publish) ||
+    !spec(t.project).automaticDelivery ||
+    control(q, "local:" + f.root) !== undefined ||
+    !t.work ||
+    t.manual ||
+    t.parent !== f.job ||
+    t.id !== f.job + "-review" ||
+    decision.disposition !== "low-risk" ||
+    risk(t) !== "R3" ||
+    control(q, "human:" + f.root) !== undefined ||
+    control(q, "screened:" + f.job) !== screeningPin(t, f.root, f.digest)
+  )
+    return false;
+  const pin = reviewPin(q, { ...t, kind: "build", id: f.job });
+  const rounds = history(q, f.root).filter(
+    (e) =>
+      e.pin.revision === pin.revision &&
+      e.decision.revision === pin.revision &&
+      e.decision.action === "final-review" &&
+      !e.decision.blockers.length,
+  );
+  return (
+    rounds.some(
+      (e) =>
+        e.phase === "panel" &&
+        ["security", "architecture"].every((role) =>
+          e.inputs.some((i) => i.role === role && i.verdict === "complete"),
+        ),
+    ) &&
+    rounds.some(
+      (e) =>
+        e.phase === "review" &&
+        e.inputs.some(
+          (i) =>
+            i.job === t.id &&
+            i.role === "review" &&
+            i.verdict === "approve" &&
+            i.disposition === "low-risk",
+        ),
+    )
+  );
+}
+
+export function safeCI(q: Queue, t: Task, root: string, hash: string) {
+  return (
+    control(q, "safe-ci:" + t.id) === t.base + ":" + hash ||
+    (!!t.work &&
+      t.kind === "build" &&
+      !t.manual &&
+      control(q, "reviewed-input:" + t.id) === screeningPin(t, root, hash))
+  );
 }
 // Approval is bound to this exact local proposal. Integration or repair
 // generates a new job and invalidates it. Never promote a legacy local grant.
@@ -1345,7 +1404,17 @@ function deliveryPolicy(q: Queue, t: Task, f: Flow) {
   return (
     spec(t.project).automaticDelivery &&
     (t.boardDigest || t.publish) &&
-    !localOnly(t) &&
+    (!localOnly(t) ||
+      (!!f.pr &&
+        !!f.head &&
+        !!f.tree &&
+        f.job === t.id &&
+        !!f.digest &&
+        !!t.work &&
+        !t.manual &&
+        t.kind === "build" &&
+        control(q, "reviewed-input:" + t.id) ===
+          screeningPin(t, f.root, f.digest))) &&
     control(q, "local:" + f.root) === undefined &&
     risk(t) !== "R4" &&
     !productHold(q, t, f.root) &&
@@ -1900,7 +1969,7 @@ function processFlow(
   }
   if (
     !spec(t.project).automaticDelivery ||
-    (localOnly(t) && (!t.work || !safeCI(q, t, f.digest!))) ||
+    (localOnly(t) && (!t.work || !safeCI(q, t, f.root, f.digest!))) ||
     !(t.boardDigest || t.publish)
   )
     throw Error("Local-only job");
