@@ -29,6 +29,7 @@ export function sealedPatch(t: Task, hash: string) {
 export type Candidate = {
   tree: string;
   additions: { path: string; contents: string }[];
+  deletions?: { path: string }[];
 };
 // Reconstruct from the verified bytes in a private index. Never stage a worktree,
 // trust current file contents, or send Git credentials to product code.
@@ -96,7 +97,23 @@ function reconstruct(t: Task, patch: string, cwd: string) {
     .toString()
     .trimEnd()
     .split("\n");
-  const additions = changes.map((line) => {
+  const deletions: { path: string }[] = [];
+  const additions: Candidate["additions"] = [];
+  for (const line of changes) {
+    const removed = /^:100644 000000 ([a-f0-9]{40}) 0{40} D\t(.+)$/.exec(line);
+    if (removed) {
+      const path = removed[2]!;
+      if (!t.remove?.includes(path)) throw Error("Unapproved deletion");
+      const original = git(["cat-file", "blob", removed[1]!]);
+      if (
+        original.length > 1048576 ||
+        original.includes(0) ||
+        !Buffer.from(original.toString()).equals(original)
+      )
+        throw Error("Expected removable UTF-8 source");
+      deletions.push({ path });
+      continue;
+    }
     const m =
       /^:(100644|000000) 100644 [a-f0-9]{40} ([a-f0-9]{40}) ([AM])\t(.+)$/.exec(
         line,
@@ -106,6 +123,7 @@ function reconstruct(t: Task, patch: string, cwd: string) {
       !path ||
       !m ||
       !t.paths.includes(path) ||
+      t.remove?.includes(path) ||
       (m[3] === "A") !== creates(t, path)
     )
       throw Error("Unapproved publication path or mode");
@@ -116,12 +134,14 @@ function reconstruct(t: Task, patch: string, cwd: string) {
       !Buffer.from(bytes.toString()).equals(bytes)
     )
       throw Error("Expected UTF-8 source");
-    return { path, contents: bytes.toString("base64") };
-  });
-  const paths = additions.map((a) => a.path);
+    additions.push({ path, contents: bytes.toString("base64") });
+  }
+  if (deletions.length !== (t.remove?.length ?? 0))
+    throw Error("Incomplete deletion inventory");
+  const paths = [...additions, ...deletions].map((a) => a.path);
   const read = (path: string) =>
     Buffer.from(additions.find((a) => a.path === path)!.contents, "base64");
-  return { git, additions, paths, read };
+  return { git, additions, deletions, paths, read };
 }
 
 // A conflict seed can be checked but must never produce a candidate tree.
@@ -136,9 +156,15 @@ export function checkPartialReplay(
 }
 
 export function candidate(t: Task, patch: string, cwd = work(t.id)): Candidate {
-  const { git, additions, paths, read } = reconstruct(t, patch, cwd);
+  const { git, additions, deletions, paths, read } = reconstruct(t, patch, cwd);
+  if (deletions.length && t.create?.some((p) => !paths.includes(p)))
+    throw Error("Missing new file paired with deletion");
   checkMigrationExport(t, paths, read, cwd);
-  return { tree: git(["write-tree"]).toString().trim(), additions };
+  return {
+    tree: git(["write-tree"]).toString().trim(),
+    additions,
+    ...(deletions.length ? { deletions } : {}),
+  };
 }
 export type Check = {
   output?: {
@@ -509,18 +535,34 @@ export function publish(
   if (!/^conductor\/[a-f0-9]{24}$/.test(t.branch) || !!t.pr !== !!t.head)
     throw Error("Invalid branch binding");
   const { title, body } = description(t);
+  let deletions = change.deletions ?? [];
   if (t.pr) {
     if (conflicting(inspectPublished(t, api, null, undefined, expectedAuthor)))
       throw new MergeConflict();
-    const files = api<{ filename: string }[]>(
-      "pulls/" + t.pr + "/files?per_page=100",
+    const files = api<
+      { filename: string; status?: string; previous_filename?: string }[]
+    >("pulls/" + t.pr + "/files?per_page=100");
+    const covered = new Set(
+      [...change.additions, ...deletions].map((f) => f.path),
     );
-    if (
-      !files.length ||
-      files.length >= 100 ||
-      files.some((f) => !change.additions.some((a) => a.path === f.filename))
-    )
+    const absent = new Set<string>();
+    if (!files.length || files.length >= 100)
       throw Error("Repair drops a previously published path");
+    for (const f of files) {
+      if (!covered.has(f.filename))
+        throw Error("Repair drops a previously published path");
+      if (f.status === "removed") absent.add(f.filename);
+      if (f.status === "renamed") {
+        if (!f.previous_filename || !covered.has(f.previous_filename))
+          throw Error("Repair drops a previously published path");
+        absent.add(f.previous_filename);
+      }
+    }
+    // GitHub applies fileChanges to the current PR head, while the reviewed
+    // candidate describes the complete change relative to its pinned base.
+    deletions = deletions.filter((d) => !absent.has(d.path));
+    if (!change.additions.length && !deletions.length)
+      throw Error("No remaining publication change");
   } else {
     // Creation must succeed. Never adopt an existing ref or overwrite a third party.
     api("git/refs", "POST", { ref: "refs/heads/" + t.branch, sha: t.base });
@@ -540,7 +582,10 @@ export function publish(
         },
         expectedHeadOid: t.head ?? t.base,
         message: { headline: t.headline ?? title },
-        fileChanges: { additions: change.additions },
+        fileChanges: {
+          ...(change.additions.length ? { additions: change.additions } : {}),
+          ...(deletions.length ? { deletions } : {}),
+        },
       },
     },
   });

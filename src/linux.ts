@@ -2,7 +2,14 @@ import { isolatedEngine } from "./registry.ts";
 import { join } from "node:path";
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdirSync, lstatSync, readFileSync, writeFileSync } from "node:fs";
+import { isUtf8 } from "node:buffer";
+import {
+  mkdirSync,
+  lstatSync,
+  readFileSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { env, run, root } from "./host.ts";
 import { checkMigrationExport } from "./migrations.ts";
 import { checkTask, creates, newTestFile, type Task } from "./policy.ts";
@@ -117,6 +124,7 @@ async function launchWorker(
         ? ["-Tofu"]
         : []),
       ...(candidate.length ? ["-Candidate", candidate.join(",")] : []),
+      ...removalArgs(task, candidate),
     ],
     {
       cwd: root,
@@ -150,6 +158,34 @@ function stopWorker(task: Task, id: string) {
   }
 }
 
+function removalArgs(t: Task, paths: string[]) {
+  const removed = paths.filter((p) => t.remove?.includes(p));
+  return removed.length ? ["-Removals", removed.join(",")] : [];
+}
+
+export function guestRemovals(
+  id: string,
+  paths: string[],
+  mode: "remove" | "absent",
+  execute = run,
+) {
+  if (!paths.length) return;
+  const receipt = execute("docker", [
+    "exec",
+    "-w",
+    "/source",
+    id,
+    "python3",
+    "-I",
+    "-c",
+    readFileSync(join(root, "validation/removals.py"), "utf8"),
+    mode,
+    ...paths,
+  ]);
+  if (receipt !== "verified " + paths.length)
+    throw Error("Guest deletion mismatch");
+}
+
 export function exportWorker(
   task: Task,
   cwd: string,
@@ -172,6 +208,7 @@ export function exportWorker(
     id,
     "-Files",
     files.join(","),
+    ...removalArgs(task, files),
     ...(task.manual || task.work ? ["-Manual"] : []),
   ]);
   if (
@@ -181,6 +218,12 @@ export function exportWorker(
     throw Error("Worker revision mismatch");
   const edits = files.map((file) => {
     const dest = sourceDestination(cwd, file, creates(task, file));
+    if (task.remove?.includes(file)) {
+      const before = readFileSync(dest);
+      if (before.length > 1048576 || before.includes(0) || !isUtf8(before))
+        throw Error("Expected removable UTF-8 source");
+      return { file, dest, bytes: undefined, create: false };
+    }
     const bytes = readFileSync(join(folder, file));
     return { file, dest, bytes, create: creates(task, file) };
   });
@@ -194,11 +237,13 @@ export function exportWorker(
       readFileSync(sourceDestination(cwd, path, false)),
     cwd,
   );
-  for (const { dest, bytes, create } of edits)
-    writeFileSync(dest, bytes, { flag: create ? "wx" : "w" });
+  for (const { dest, bytes, create } of edits) {
+    if (bytes === undefined) unlinkSync(dest);
+    else writeFileSync(dest, bytes, { flag: create ? "wx" : "w" });
+  }
 }
 
-// Called only for paths accepted by checkTask. Existing tests are golden.
+// Called only for paths accepted by checkTask.
 export function sourceDestination(
   cwd: string,
   file: string,
@@ -247,8 +292,10 @@ export function copyCandidate(
 ) {
   if (!/^[a-f0-9]{64}$/.test(id)) throw Error("Invalid guest");
   checkTask(t);
+  if (paths.some((path) => !t.paths.includes(path) || t.remove?.includes(path)))
+    throw Error("Unexpected warm input");
+  if (t.remove?.length) guestRemovals(id, t.remove, "remove");
   for (const path of paths) {
-    if (!t.paths.includes(path)) throw Error("Unexpected warm input");
     const bytes =
       typeof source === "string"
         ? readFileSync(join(source, path))
