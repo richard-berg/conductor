@@ -21,8 +21,8 @@ const runExit = {
   message: "Process completed with exit code 1.",
 };
 
-function fixture(t: TestContext) {
-  personalOnions(t);
+function fixture(t: TestContext, organization = false) {
+  if(!organization)personalOnions(t);
   const s = scenario(t),
     project = "honest-onions",
     target = targetFor(project)!;
@@ -784,6 +784,107 @@ for (const mode of ["native", "managed"]) {
     },
   );
 }
+
+test("organization recovery counts CLA separately and keeps operator PRs check-only", (t) => {
+  const f = fixture(t, true);
+  let state = "pending";
+  const {
+    s,
+    project,
+    pulls,
+    record,
+    signal,
+    bad,
+    tip,
+    poll,
+    head,
+    updated,
+    runs,
+    fresh,
+  } = f;
+  const n = native(f);
+  pulls.splice(2);
+  const api: Endpoint = <T,>(
+    path: string,
+    method?: string,
+    body?: unknown,
+  ): T => {
+    if (path === "rules/branches/main") {
+      const rules = n.api<unknown[]>(path);
+      rules.push({
+        type: "required_status_checks",
+        parameters: { required_status_checks: [{ context: "license/cla" }] },
+      });
+      return rules as T;
+    }
+    if (path.endsWith("/statuses?per_page=100"))
+      return [
+        {
+          id: 123,
+          context: "license/cla",
+          state: "success",
+          creator: { id: operator, type: "User" },
+        },
+      ] as T;
+    if (path.endsWith("/status?per_page=100")) {
+      const sha = path.split("/")[1];
+      assert.ok([head, pulls[1]!.head.sha, updated].includes(sha!));
+      return {
+        sha,
+        total_count: 1,
+        statuses: [{ id: 123, context: "license/cla", state }],
+      } as T;
+    }
+    return n.api(path, method, body);
+  };
+  record(bad, 1, { test: signal });
+  record(tip, 2, {});
+  poll(api, n.route);
+  assert.equal(s.effects.length, 0);
+  assert.equal(
+    results(s.q, project).filter((r) =>
+      String(r.status).startsWith("Await license"),
+    ).length,
+    2,
+  );
+  state = "success";
+  s.restart();
+  poll(api, n.route);
+  assert.deepEqual(
+    s.effects.map((e) => [e.kind, e.value]),
+    [["pulls/636/update-branch", { expected_head_sha: head }]],
+  );
+  assert.equal(
+    results(s.q, project).find((r) => r.pr === 637)?.status,
+    "managed",
+  );
+  pulls[0]!.head.sha = updated;
+  runs.unshift(fresh(0, updated));
+  state = "pending";
+  s.restart();
+  poll(api, n.route);
+  assert.equal(
+    results(s.q, project).find((r) => r.pr === 636)?.status,
+    "pending",
+  );
+  state = "success";
+  s.restart();
+  poll(api, n.route);
+  poll(api, n.route);
+  assert.equal(
+    results(s.q, project).find((r) => r.pr === 636)?.status,
+    "verified",
+  );
+  assert.equal(s.effects.length, 1);
+  assert.equal(
+    s.q.db.prepare("SELECT count(*) n FROM deliveries WHERE pr=636").get()?.n,
+    0,
+  );
+  assert.equal(
+    s.q.db.prepare("SELECT count(*) n FROM merge_entries").get()?.n,
+    0,
+  );
+});
 
 test("native waiting, prior removal and disappearance require reconciliation without resubmission", (t) => {
   const f = fixture(t);
