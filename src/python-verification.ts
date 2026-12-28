@@ -1,4 +1,5 @@
 import { isUtf8 } from "node:buffer";
+import { join } from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
   closeSync,
@@ -15,7 +16,7 @@ import {
   UncertainGuest,
   type GuestImages,
 } from "./linux.ts";
-import type { Task } from "./policy.ts";
+import { checkTask, type Task } from "./policy.ts";
 import { pythonProject } from "./registry.ts";
 
 // assertScope has checked the index against the pin. add -N also lists
@@ -30,9 +31,23 @@ function tracked(checkout: string) {
   });
 }
 
+// A removed path can leave its whole parent directory absent. A symlink
+// or non-directory ancestor is not evidence of an absent tracked file.
+function absent(source: string, name: string) {
+  let path = source;
+  for (const part of name.split("/")) {
+    path = join(path, part);
+    const entry = lstatSync(path, { throwIfNoEntry: false });
+    if (!entry) return true;
+    if (!entry.isDirectory()) return false;
+  }
+  return false;
+}
+
 // A single JSON header followed by exact file bytes. No directory traversal
 // by an archiver, checkout filters, export attributes or untracked inputs.
-function verificationInput(source: string, index: Buffer) {
+function verificationInput(source: string, index: Buffer, removed: string[]) {
+  const pending = new Set(removed);
   if (!isUtf8(index) || index.at(-1) !== 0)
     throw Error("Invalid verification index");
   const entries: [string, number, boolean][] = [];
@@ -51,6 +66,13 @@ function verificationInput(source: string, index: Buffer) {
     )
       throw Error("Unsafe verification entry");
     seen.add(name);
+    // git add -N leaves deleted files in the index. Only omit a declared
+    // regular file after confirming it is absent from the candidate.
+    if (pending.delete(name)) {
+      if (match[1] !== "100644" || !absent(source, name))
+        throw Error("Unexpected Python deletion target");
+      continue;
+    }
     const path = sourceDestination(source, name, false);
     const fd = openSync(
       path,
@@ -69,6 +91,7 @@ function verificationInput(source: string, index: Buffer) {
       closeSync(fd);
     }
   }
+  if (pending.size) throw Error("Missing Python deletion entry");
   return Buffer.concat([Buffer.from(JSON.stringify(entries) + "\n"), ...files]);
 }
 
@@ -144,7 +167,12 @@ export function runTests(
   if (host.platform === "linux") {
     if (!lstatSync(checkout).isDirectory() || !lstatSync(source).isDirectory())
       throw Error("Invalid verification directory");
-    input = verificationInput(source, host.tracked(checkout));
+    if (t.remove?.length) checkTask(t);
+    input = verificationInput(
+      source,
+      host.tracked(checkout),
+      source === checkout ? (t.remove ?? []) : [],
+    );
     args.push(
       "-i",
       "--user=65534:65534",

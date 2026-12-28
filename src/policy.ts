@@ -13,7 +13,13 @@ export {
   allowedSource,
   cookRoute,
 } from "../adapters/historical.ts";
-import { localProposal, validateFiles, productFile } from "./scope.ts";
+import {
+  localProposal,
+  validateFiles,
+  productFile,
+  permitsRemoval,
+  removableProductFile,
+} from "./scope.ts";
 import { roles, risk, type Role } from "./risk.ts";
 import { createHash } from "node:crypto";
 export const briefHash = (body: string) =>
@@ -68,6 +74,8 @@ export type Task = {
   publish?: true;
   manual?: true;
   create?: string[];
+  // Explicit old paths, including the source half of a rename.
+  remove?: string[];
   fixture?: "cursor" | "response";
   brief?: { issue: number; hash: string; tables?: true };
   planning?: true;
@@ -112,6 +120,19 @@ export function checkTask(t: Task) {
       !["issue", "maintenance"].includes(t.work ?? ""))
   )
     throw Error("Invalid finding binding");
+  if (
+    t.remove !== undefined &&
+    (!permitsRemoval(t) ||
+      !Array.isArray(t.remove) ||
+      new Set(t.remove).size !== t.remove.length ||
+      t.remove.some(
+        (p) =>
+          !t.paths.includes(p) ||
+          t.create?.includes(p) ||
+          !removableProductFile(t.project, p),
+      ))
+  )
+    throw Error("Invalid managed deletion");
   const manualPath = (p: string) =>
     t.project === pilotProject
       ? !!t.brief &&

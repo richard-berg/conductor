@@ -95,7 +95,12 @@ export function captureBlocked(
         transfer(bound, cwd, worker, conflicts);
         phase = "storage";
         const { paths, patch } = saveDraft(bound, cwd);
-        result = { state: "partial" as const, paths, digest: digest(patch) };
+        result = {
+          state: "partial" as const,
+          paths,
+          digest: digest(patch),
+          ...(bound.remove?.length ? { remove: bound.remove } : {}),
+        };
       }
     } catch {
       result = { state: "failed" as const, reason: phase };
@@ -153,7 +158,21 @@ export function inspectPartial(q: Pick<Queue, "db">, t: Task, repo?: string) {
       JSON.stringify(paths) !== JSON.stringify(record.paths)
     )
       throw Error("Invalid draft evidence");
-    return { state: "partial" as const, paths, patch };
+    const remove = Array.from(
+      patch.matchAll(/^diff --git a\/(\S+) b\/\1\ndeleted file mode 100644$/gm),
+      (m) => m[1]!,
+    );
+    if (
+      JSON.stringify(remove.sort()) !==
+      JSON.stringify([...(record.remove ?? [])].sort())
+    )
+      throw Error("Partial deletion inventory changed");
+    return {
+      state: "partial" as const,
+      paths,
+      patch,
+      ...(remove.length ? { remove } : {}),
+    };
   } catch {
     return {
       state: "failed" as const,

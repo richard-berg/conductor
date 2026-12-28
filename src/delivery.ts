@@ -479,6 +479,7 @@ function screeningPin(t: Task, root: string, patch: string) {
       t.objective,
       t.paths,
       t.create,
+      ...(t.remove?.length ? [t.remove, t.proposal] : []),
       t.manual,
       t.publish,
       patch,

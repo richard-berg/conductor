@@ -1,4 +1,5 @@
 import { spec } from "./registry.ts";
+import { changedPaths, type ChangedFile } from "./github.ts";
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { maintenance } from "./registry.ts";
@@ -14,6 +15,20 @@ export function matches(project: Project, file: string) {
         ? file.startsWith(s)
         : file === s,
   );
+}
+export function watchedChange(
+  project: Project,
+  comparison: { status: string; files: ChangedFile[] },
+) {
+  if (
+    comparison.status !== "ahead" ||
+    !Array.isArray(comparison.files) ||
+    comparison.files.length >= 300
+  )
+    throw Error("Incomplete comparison");
+  return comparison.files
+    .flatMap(changedPaths)
+    .some((path) => matches(project, path));
 }
 // Every new audit is bounded to trusted main and a fixed source bundle. No issue text becomes a command.
 export function watch(q: Queue) {
@@ -63,16 +78,10 @@ export function watch(q: Queue) {
           "api",
           endpoint + "/compare/" + base + "..." + tip.sha,
           "--jq",
-          "{status,files:[.files[].filename]}",
+          "{status,files:[.files[] | {status,filename,previous_filename}]}",
         ]),
       );
-      if (
-        comparison.status !== "ahead" ||
-        !Array.isArray(comparison.files) ||
-        comparison.files.length >= 300
-      )
-        throw Error("Incomplete comparison");
-      if (comparison.files.some((file: string) => matches(project, file))) {
+      if (watchedChange(project, comparison)) {
         const task: Task = {
           id: "watch-" + project + "-" + tip.sha.slice(0, 16),
           project,

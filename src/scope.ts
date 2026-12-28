@@ -205,17 +205,57 @@ export function sensitiveFile(project: Project, p: string) {
   );
 }
 
+// Only planner-created goal assignments carry the operator's proposal ID.
+// Other goals include onboarding trials and host-reserved main repairs.
+export function permitsRemoval(t: Task) {
+  return (
+    !!t.work &&
+    (t.work !== "goal" ||
+      (typeof t.proposal === "string" &&
+        /^[a-z][a-z0-9-]{1,36}$/.test(t.proposal) &&
+        ![t.id, t.parent, t.subject, t.lineage].some((id) =>
+          id?.startsWith("main-fix-"),
+        )))
+  );
+}
+
+// A deletion can retire ordinary product code or documentation. Keep executable
+// controls, tests, data contracts and migrations outside this authority even if
+// a future delivery policy permits routine edits to them.
+export function removableProductFile(project: Project, path: string) {
+  return (
+    project !== "conductor" &&
+    autonomy(project) !== "directed" &&
+    productFile(path) &&
+    /^(?:(?:(?:apps|packages)\/[^/]+\/)?src\/.+\.(?:py|[jt]sx?|css)|docs\/.+\.md|[a-zA-Z_]\w*\.py)$/.test(
+      path,
+    ) &&
+    !/(?:^|\/)\.|(?:^|[\/_.-])(?:tests?|testing|__tests__|specs?|conftest|fake_cloud|setup_webhooks|fixtures?|snapshots?|migrations?|licen[cs]es?|third_party|legal|runbook|operator-guide|roadmap|protocol|codeowners|decisions?|adr|contracts?|requirements|technical-design|domain-model|canonical|deployment|bootstrap|release|install|verify|preflight|secrets?|credentials?|governance|review|agents|claude|setup|deploy|ci|infra|scripts|tooling|config|guidance|guard|acl|access|redact(?:ion)?|polic(?:y|ies))(?=[\/_.-]|$)/i.test(
+      path,
+    ) &&
+    !sensitiveFile(project, path)
+  );
+}
+
 // Never derive authority, project, execution mode or creation flags from a
 // worker. Edits in Linux name exports only. Actual contents come from save.ps1.
 export function bindFiles(t: Task, edits: unknown, tree: string): Task {
   if (!t.work || t.kind !== "build" || !Array.isArray(edits))
     throw Error("Expected product build");
+  const remove: string[] = [];
   const paths = edits.map((e) => {
-    if (!e || typeof e.path !== "string" || e.before !== "" || e.after !== "")
+    if (
+      !e ||
+      typeof e.path !== "string" ||
+      (e.before !== "" && e.before !== "DELETE") ||
+      e.after !== ""
+    )
       throw Error("Expected export names only");
+    if (e.before === "DELETE") remove.push(e.path);
     return e.path as string;
   });
   validateFiles(paths);
+  const removalKeys = new Set(remove.map((p) => p.toLowerCase()));
   const tactus = t.project === "tactus";
   const entries = new Map<string, string>();
   for (const line of tree.split("\0")) {
@@ -223,18 +263,29 @@ export function bindFiles(t: Task, edits: unknown, tree: string): Task {
     if (path) {
       const key = path.toLowerCase();
       if (
-        tactus &&
-        key === journal &&
-        entries.has(key) &&
-        paths.includes(journal)
+        ((tactus && key === journal && paths.includes(journal)) ||
+          removalKeys.has(key)) &&
+        entries.has(key)
       )
-        throw Error("Ambiguous pinned migration journal");
+        throw Error(
+          removalKeys.has(key)
+            ? "Ambiguous removal"
+            : "Ambiguous pinned migration journal",
+        );
       entries.set(key, line);
     }
   }
   const create: string[] = [];
   for (const p of paths) {
     const line = entries.get(p.toLowerCase());
+    if (
+      remove.includes(p) &&
+      (!permitsRemoval(t) ||
+        !removableProductFile(t.project, p) ||
+        !line ||
+        !/^100644 blob [a-f0-9]{40}\t/.test(line))
+    )
+      throw Error("Expected an eligible tracked source for deletion");
     if (line === undefined) create.push(p);
     else if (!line.startsWith("100644 blob ") || !line.endsWith("\t" + p))
       throw Error("Expected pinned regular file");
@@ -258,5 +309,10 @@ export function bindFiles(t: Task, edits: unknown, tree: string): Task {
     !paths.includes(journal)
   )
     throw Error("Missing Tactus migration journal append");
-  return { ...t, paths, create };
+  return {
+    ...t,
+    paths,
+    create,
+    ...(remove.length || t.remove ? { remove } : {}),
+  };
 }
