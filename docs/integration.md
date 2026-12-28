@@ -38,6 +38,18 @@ replay can verify local behavior only. Until an installed provider proves
 that guarantee, both managed and native routes hold the reviewed PR for
 operator integration. A local approval cannot override the missing gate.
 
+For submissions with enforced protection, Conductor saves a digest of
+the published PR discussion from the final read in the reservation. It
+checks that digest after proving the merge is on the target branch.
+Changed or unreadable feedback generates an operator notice alongside
+the recorded merge. Review the PR for follow-up. The observation does
+not authorize another write. Older reservations without a digest and
+separately authorized manual handoffs lack that comparison.
+
+Feedback observed on a pending submission invalidates the local approval.
+Verify withdrawal on GitHub before considering a replacement. These
+observations cannot prevent a remote merge or replace the gate above.
+
 When the final preflight reaches this gate, Inbox records which queue
 stopped and the reviewed revision. No admission or merge was submitted.
 Open the PR and check the current head, base, required checks, feedback,

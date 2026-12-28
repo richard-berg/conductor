@@ -6,6 +6,8 @@ import { join } from "node:path";
 import { Queue } from "../src/state.ts";
 import {
   operator,
+  activity,
+  discussionDigest,
   record,
   refreshDiscussion,
   type Activity,
@@ -36,6 +38,7 @@ import {
 } from "../src/publisher.ts";
 import {
   integrate,
+  reserveIntegration,
   entry,
   reconcileEntry,
   mergeFeedback,
@@ -682,9 +685,15 @@ for (const mode of ["native", "managed"] as const) {
       );
       late = false;
       assert.throws(() => submit(true), /unconfirmed/);
+      assert.equal(
+        entry(s.q, project)?.discussionDigest,
+        discussionDigest(activity(s.p, s.api, true)),
+      );
+      save(s.q, "approved:" + root, head);
       s.issue(10);
       s.restart();
       reconcileEntry(s.q, project, api);
+      assert.ok(!control(s.q, "approved:" + root));
       assert.equal(s.view().blocked, true);
       assert.equal(entry(s.q, project)?.head, head);
       assert.ok(control(s.q, "feedback-investigate:" + root));
@@ -692,6 +701,98 @@ for (const mode of ["native", "managed"] as const) {
       assert.equal(writes.length, 1);
     },
   );
+}
+
+for (const mode of ["native", "managed"] as const) {
+  for (const event of [
+    "added",
+    "edited",
+    "deleted",
+    "unavailable",
+    "reordered",
+  ] as const) {
+    test(
+      mode +
+        " confirms a landed PR once when discussion was " +
+        event +
+        " between polls",
+      (t) => {
+        const s = fixture(t);
+        s.issue(1);
+        s.issue(2);
+        const before = discussionDigest(activity(s.p, s.api, true));
+        reserveIntegration(
+          s.q,
+          {
+            project,
+            repository: repo.id,
+            mode,
+            root,
+            job: root,
+            branch: "main",
+            pr: 11,
+            head,
+            base,
+            tree,
+            digest: digest("patch"),
+            at: origin,
+            feedbackEnforced: true,
+            discussionDigest: before,
+          },
+          () => true,
+        );
+        assert.ok(!JSON.stringify(entry(s.q, project)).includes("Question"));
+        save(s.q, "approved:" + root, head);
+        if (event === "added") s.issue(3);
+        if (event === "edited") s.issues[0]!.body = "/conductor repair";
+        if (event === "deleted") {
+          s.issues.pop();
+          s.p.comments--;
+        }
+        if (event === "reordered") s.issues.reverse();
+        const sha = "e".repeat(40);
+        const writes: string[] = [];
+        const api: Endpoint = <T>(route: string, method?: string) => {
+          if (method && method !== "GET") writes.push(route);
+          if (route === "pulls/11")
+            return {
+              ...s.p,
+              merged: true,
+              state: "closed",
+              merge_commit_sha: sha,
+            } as T;
+          if (route === "git/commits/" + sha)
+            return { tree: { sha: tree }, parents: [{ sha: base }] } as T;
+          if (route === "compare/" + sha + "...main")
+            return { merge_base_commit: { sha } } as T;
+          if (event === "unavailable") throw Error("offline");
+          return s.api<T>(route, method);
+        };
+        s.restart();
+        assert.equal(reconcileEntry(s.q, project, api), sha);
+        assert.equal(flow(s.q, task)?.stage, "merged");
+        assert.equal(entry(s.q, project), undefined);
+        s.restart();
+        assert.equal(reconcileEntry(s.q, project, api), undefined);
+        assert.deepEqual(writes, []);
+        const alerts = s.q.db
+          .prepare(
+            "SELECT detail FROM notices WHERE job=? AND detail LIKE '%merged. Discussion%'",
+          )
+          .all(root);
+        assert.equal(alerts.length, event === "reordered" ? 0 : 1);
+        if (event !== "reordered") {
+          assert.ok(!control(s.q, "approved:" + root));
+          assert.match(
+            String(alerts[0]!.detail),
+            event === "unavailable"
+              ? /could not be verified/
+              : /changed since admission/,
+          );
+        }
+      },
+    );
+  }
 }
 
 test("historical reviews retain integrity without hiding a new correction after restart", (t) => {

@@ -14,7 +14,13 @@ import {
   observeReceipt,
   type NativeReceipt,
 } from "./native-queue.ts";
-import { operator, refreshDiscussion } from "./discussion.ts";
+import {
+  activity,
+  discussionDigest,
+  inspectDiscussion,
+  operator,
+  refreshDiscussion,
+} from "./discussion.ts";
 import { productFeedback } from "./product-feedback.ts";
 import {
   blocked,
@@ -46,6 +52,7 @@ export type Entry = {
   receipt?: NativeReceipt;
   mode: "managed" | "native";
   feedbackEnforced?: true;
+  discussionDigest?: string;
   job: string;
   root: string;
   pr: number;
@@ -364,12 +371,33 @@ export function reserveIntegration(q: Queue, e: Entry, allowed: () => boolean) {
     );
   });
 }
+// GitHub can land a change before the next poll. Report late activity
+// without treating it as a new command or retrying an irreversible merge.
+function finalDiscussion(
+  e: Entry,
+  sha: string,
+  api: Endpoint,
+  merged?: Remote,
+) {
+  if (!e.discussionDigest) return;
+  try {
+    const p = merged ?? api<Remote>("pulls/" + e.pr);
+    same(e, p);
+    if (p.state !== "closed" || p.merged !== true || p.merge_commit_sha !== sha)
+      return "could not be verified";
+    if (discussionDigest(activity(p, api, true)) !== e.discussionDigest)
+      return "changed since admission";
+  } catch {
+    return "could not be verified";
+  }
+}
 function complete(
   q: Queue,
   e: Entry,
   sha: string,
   api: Endpoint,
   payload = JSON.stringify(e),
+  merged?: Remote,
   confirm?: (entry: Entry, sha: string) => void,
 ) {
   // A squash object can exist without being on the target. Accept a later
@@ -379,12 +407,22 @@ function complete(
   );
   if (result.merge_base_commit.sha !== sha)
     throw Error("Queue result missing on target");
+  const discussion = finalDiscussion(e, sha, api, merged);
   q.tx(() => {
     if (e.handoff?.manual && !confirm)
       throw Error("Explicit squash observation required");
     confirm?.(e, sha);
     release(q, e, payload, "merged");
     recordIntegration(q, e, sha);
+    if (discussion) {
+      q.db
+        .prepare("DELETE FROM controls WHERE name=?")
+        .run("approved:" + e.root);
+      q.notice(
+        e.job,
+        `PR #${e.pr} merged. Discussion ${discussion}. Inspect feedback on https://github.com/${spec(e.project).repository}/pull/${e.pr} before follow-up.`,
+      );
+    }
     if (e.handoff)
       q.db
         .prepare("INSERT INTO controls VALUES(?,?)")
@@ -567,8 +605,8 @@ export function integrate(
     if (conflicting(live)) throw new MergeConflict();
     if (live.mergeable !== true || live.mergeable_state !== "clean")
       throw Error("PR mergeability changed");
-    if (refreshDiscussion(q, t, live, api).length)
-      throw Error("Unprocessed GitHub feedback");
+    const discussion = inspectDiscussion(q, t, live, api);
+    if (discussion.fresh.length) throw Error("Unprocessed GitHub feedback");
     if (mergeFeedback(q, e.root, e.head))
       throw Error("Inspect outstanding PR feedback before integration");
     if (enforced?.(e) !== true) {
@@ -581,6 +619,7 @@ export function integrate(
       );
     }
     e.feedbackEnforced = true;
+    e.discussionDigest = discussionDigest(discussion.items);
     reserveIntegration(q, e, allowed);
   }
   if (policy.mode === "native") {
@@ -737,6 +776,10 @@ export function reconcileEntry(
     }
     if (unsafe || (e.mode === "native" && !e.feedbackEnforced))
       q.tx(() => {
+        if (!owns(q, e, payload)) return;
+        q.db
+          .prepare("DELETE FROM controls WHERE name=?")
+          .run("approved:" + e.root);
         if (
           q.db
             .prepare("INSERT OR IGNORE INTO controls VALUES(?,?)")
@@ -773,7 +816,7 @@ export function reconcileEntry(
     if (p.merged) {
       if (changed || p.state !== "closed" || !p.merge_commit_sha)
         throw Error("Merged PR or reviewed revision changed");
-      complete(q, e, p.merge_commit_sha, api, payload);
+      complete(q, e, p.merge_commit_sha, api, payload, p);
       return p.merge_commit_sha;
     }
     if (p.merged !== false) throw Error("Unconfirmed native merge state");
@@ -871,7 +914,7 @@ export function reconcileEntry(
     commit.parents[0]?.sha !== e.base
   )
     throw Error("Merged result changed. Inspect tree and parent");
-  complete(q, e, p.merge_commit_sha, api, payload, confirm);
+  complete(q, e, p.merge_commit_sha, api, payload, p, confirm);
   return p.merge_commit_sha;
 }
 
