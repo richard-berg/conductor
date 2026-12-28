@@ -686,6 +686,26 @@ test("selected CLI and paused children survive restart and hand off to the next 
   assert.ok(!existsSync(missing));
 });
 
+test("installed Linux scheduler rejects missing or invalid HOME before opening the queue", (t) => {
+  const { active, data, run } = fixture(t, true);
+  const before = readdirSync(data);
+  const script = `
+    import { Server } from "node:http";
+    Server.prototype.listen = () => { throw Error("Unexpected dashboard"); };
+    Object.defineProperty(process, "platform", { value: "linux" });
+    if (process.argv[1]) process.env.HOME = process.argv[1];
+    else delete process.env.HOME;
+    await import("./src/scheduler.ts");
+  `;
+  for (const home of ["", "/", "relative", "/home/private/../other"]) {
+    const result = run(active, "--input-type=module", "-e", script, home);
+    assert.notEqual(result.status, 0);
+    assert.deepEqual(readdirSync(data), before);
+    assert.match(result.stderr, /Missing Linux service home/);
+    assert.doesNotMatch(result.stderr, /\/home\/private/);
+  }
+});
+
 test("paused supervisor starts only on the selected version and drains on replacement", (t) => {
   const { checkout, active, data, install, pointer, run, refused } = fixture(t);
   const replacement = install(next);

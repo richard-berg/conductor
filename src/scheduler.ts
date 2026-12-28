@@ -19,6 +19,9 @@ import {
   selectedRelease,
 } from "./writer.ts";
 import { DatabaseSync } from "node:sqlite";
+// Validate the installed service environment before any writable queue open,
+// including during a paused start that won't launch children immediately.
+const serviceEnv = installed && process.platform === "linux" ? env() : undefined;
 const q = new Queue(join(data, "conductor.sqlite"));
 const trackPause = trackSupervisorPause(q);
 const children = new Map<string, ReturnType<typeof spawn>>();
@@ -112,7 +115,7 @@ function launch(key: string, command: string, period: number, minutes: number) {
       ? ["src/new-work-runner.ts"]
       : ["src/main.ts", command],
     {
-      env: env(),
+      env: serviceEnv ?? env(),
       cwd: root,
       windowsHide: true,
       stdio: "ignore",

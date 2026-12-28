@@ -43,6 +43,19 @@ export const codex = linux
       process.env.LOCALAPPDATA ?? "",
       "Programs/OpenAI/Codex/bin/codex.exe",
     );
+// Linux validates the lane's auth.json. Override keyring or auto selection
+// on every invocation, including commands that read the profile config.
+export function codexCommand(
+  command: "login" | "status" | "app-server" | "exec",
+  platform = process.platform,
+) {
+  const store =
+    platform === "linux" ? ["-c", 'cli_auth_credentials_store="file"'] : [];
+  if (command === "exec") return ["exec", ...store];
+  if (command === "app-server")
+    return [...store, "app-server", "--forced-login-method", "chatgpt"];
+  return [...store, "login", ...(command === "status" ? ["status"] : [])];
+}
 export function env() {
   const environment = sanitizedEnv();
   if (linux) {
@@ -164,7 +177,7 @@ export function probe(
   display?: (email: string, workspace: string) => void,
 ): Promise<Meter> {
   return new Promise((ok, fail) => {
-    const p = spawn(codex, ["app-server", "--forced-login-method", "chatgpt"], {
+    const p = spawn(codex, codexCommand("app-server"), {
       cwd: root,
       env: signedInEnv(profile),
       windowsHide: true,
@@ -584,7 +597,7 @@ export function codexArgs(
   if (worker !== undefined && (kind !== "build" || !worker))
     throw Error("Only a build can use a Linux worker");
   return [
-    "exec",
+    ...codexCommand("exec"),
     "--ignore-user-config",
     "--skip-git-repo-check",
     ...(worker ? ["-c", linuxConfig(worker)] : []),

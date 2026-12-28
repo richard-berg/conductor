@@ -422,6 +422,13 @@ export function sanitizedEnv(
     if (home) out.HOME = home;
     if (source.LANG) out.LANG = source.LANG;
     if (source.TMPDIR?.startsWith("/")) out.TMPDIR = source.TMPDIR;
+    // Preserve offline verification restrictions through nested launches.
+    if (source.GIT_CONFIG_NOSYSTEM === "1") out.GIT_CONFIG_NOSYSTEM = "1";
+    if (source.GIT_ALLOW_PROTOCOL === "file") out.GIT_ALLOW_PROTOCOL = "file";
+    if (source.POWERSHELL_TELEMETRY_OPTOUT === "1")
+      out.POWERSHELL_TELEMETRY_OPTOUT = "1";
+    if (source.POWERSHELL_UPDATECHECK === "Off")
+      out.POWERSHELL_UPDATECHECK = "Off";
     return out;
   }
   for (const [k, v] of Object.entries(source)) {

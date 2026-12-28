@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { createInterface } from "node:readline/promises";
 import { join } from "node:path";
 import { linuxCredentialDirectory, privateFile } from "./host-paths.ts";
-import { codex, nativeEnv, probe, stopFile } from "./host.ts";
+import { codex, codexCommand, nativeEnv, probe, stopFile } from "./host.ts";
 import {
   budgetStatus,
   validReading,
@@ -207,12 +207,12 @@ export async function connect(
   } else mkdirSync(home, { recursive: true });
   if (!lstatSync(home).isDirectory())
     throw Error("Unexpected profile directory");
-  const cli = (args: string[]) =>
-    spawnSync(codex, args, {
+  const cli = (command: "login" | "status") =>
+    spawnSync(codex, codexCommand(command), {
       env: e,
       cwd: home,
       stdio:
-        process.platform === "linux" && args[1] === "status"
+        process.platform === "linux" && command === "status"
           ? "ignore"
           : "inherit",
       windowsHide: true,
@@ -232,10 +232,10 @@ export async function connect(
       lane +
       ". Choose this profile's ChatGPT Business account in your browser.",
   );
-  let login = cli(["login", "status"]) !== 0;
+  let login = cli("status") !== 0;
   for (;;) {
     checkPause();
-    if (login && cli(["login"]) !== 0)
+    if (login && cli("login") !== 0)
       throw Error("Codex sign-in failed. Rerun enrollment to continue.");
     let m: Meter,
       selected = lane;

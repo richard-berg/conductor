@@ -14,7 +14,15 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import test, { type TestContext } from "node:test";
-import { codex, env, nativeEnv, node, probe } from "../src/host.ts";
+import {
+  codex,
+  codexArgs,
+  codexCommand,
+  env,
+  nativeEnv,
+  node,
+  probe,
+} from "../src/host.ts";
 import { conductorHome, linuxCredentialDirectory } from "../src/host-paths.ts";
 import { publisherApp, publisherEnvironment } from "../src/identity.ts";
 import { collectWorkspace, readWorkspace } from "../src/openrouter.ts";
@@ -56,6 +64,52 @@ test("Linux tool lookup excludes inherited search paths, home overrides and toke
   assert.equal(sanitizedEnv({ Path: "C:\\tools" }, "win32").Path, "C:\\tools");
 });
 
+test("Linux forwards only exact offline Git and PowerShell restrictions", () => {
+  const restricted = {
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_ALLOW_PROTOCOL: "file",
+    POWERSHELL_TELEMETRY_OPTOUT: "1",
+    POWERSHELL_UPDATECHECK: "Off",
+  };
+  const base = { TMPDIR: "/tmp/private" };
+  const clean = sanitizedEnv(base, "linux");
+  const offline = sanitizedEnv({ ...base, ...restricted }, "linux");
+  assert.deepEqual(offline, { ...clean, ...restricted });
+  assert.deepEqual(sanitizedEnv(offline, "linux"), offline);
+  for (const [key, value] of Object.entries(restricted)) {
+    for (const bad of ["", "0", "off", "file:https", value + " ", "private"])
+      assert.deepEqual(sanitizedEnv({ ...base, [key]: bad }, "linux"), clean);
+    assert.equal(sanitizedEnv(restricted, "win32")[key], undefined);
+  }
+});
+
+const fileStore = ["-c", 'cli_auth_credentials_store="file"'];
+test("Codex enrollment, status, probe and exec agree on Linux credential storage", () => {
+  for (const platform of ["linux", "win32"] as const) {
+    const config = platform === "linux" ? fileStore : [];
+    assert.deepEqual(codexCommand("login", platform), [...config, "login"]);
+    assert.deepEqual(codexCommand("status", platform), [
+      ...config,
+      "login",
+      "status",
+    ]);
+    assert.deepEqual(codexCommand("app-server", platform), [
+      ...config,
+      "app-server",
+      "--forced-login-method",
+      "chatgpt",
+    ]);
+    assert.deepEqual(codexCommand("exec", platform), ["exec", ...config]);
+  }
+  const args = codexArgs("review", "out", undefined, Date.now());
+  assert(args.includes("--ignore-user-config"));
+  assert(args.includes('forced_login_method="chatgpt"'));
+  assert.equal(
+    args.filter((arg) => arg.includes("cli_auth_credentials_store")).length,
+    process.platform === "linux" ? 1 : 0,
+  );
+});
+
 function fixture(t: TestContext) {
   const home = mkdtempSync(join(tmpdir(), "service-"));
   const original = process.env;
@@ -92,7 +146,12 @@ test("meter uses only the selected login and keeps account and failure details p
     "spawn",
     (file: string, args: string[], options: { env: NodeJS.ProcessEnv }) => {
       assert.equal(file, codex);
-      assert.deepEqual(args, ["app-server", "--forced-login-method", "chatgpt"]);
+      assert.deepEqual(args, [
+        ...(linux ? fileStore : []),
+        "app-server",
+        "--forced-login-method",
+        "chatgpt",
+      ]);
       assert.equal(options.env.CODEX_HOME, lane);
       assert.equal(options.env.GH_TOKEN, undefined);
       assert.equal(options.env.OPENAI_API_KEY, undefined);
@@ -131,6 +190,10 @@ test("meter uses only the selected login and keeps account and failure details p
     await assert.rejects(probe("premium-1"), /Sign-in required/);
     assert.equal(stub.mock.callCount(), 0);
     writeFileSync(join(lane, "auth.json"), "{}", { mode: 0o600 });
+    writeFileSync(
+      join(lane, "config.toml"),
+      'cli_auth_credentials_store="keyring"',
+    );
   }
   const meter = await probe("premium-1");
   assert.deepEqual(meter.windows, [quota]);

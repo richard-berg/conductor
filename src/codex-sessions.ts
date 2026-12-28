@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   hash,
+  localProject,
   sessionFiles,
   valid,
   type Entry,
@@ -50,10 +51,16 @@ function clientOf(meta: Usage) {
 }
 
 function projectOf(cwd: unknown, aliases: Record<string, string>) {
-  const folder =
-    typeof cwd === "string" && /^c:[\\/]code[\\/]([^\\/]+)/i.exec(cwd)?.[1];
-  const name = folder && folder.toLowerCase().replace(/-[0-9a-f]{32}$/, "");
-  return name && Object.hasOwn(aliases, name) ? aliases[name]! : "Other local";
+  if (typeof cwd !== "string") return "Other local";
+  const windows = /^c:[\\/]code[\\/]([^\\/]+)/i.exec(cwd)?.[1];
+  if (windows) return localProject(windows, aliases);
+  if (/(?:^|\/)\.\.?(?:\/|$)/.test(cwd)) return "Other local";
+  const posix =
+    /^\/(?:home\/\w[\w.-]{0,31}\/|root\/)?[Cc]ode\/([\w.-]+)(?:\/|$)/.exec(
+      cwd,
+    )?.[1];
+  const session = /^\/home\/\w[\w.-]{0,31}\/\.conductor-sessions\/([a-f0-9]{32})\/([\w.-]+)-\1(?:\/|$)/.exec(cwd);
+  return localProject(posix ?? session?.[2], aliases);
 }
 
 function collectFile(
@@ -134,7 +141,7 @@ export function scanCodex(
   const files = sessionFiles(join(home, "sessions"), since);
   const archive = join(home, "archived_sessions");
   if (existsSync(archive)) files.push(...sessionFiles(archive, since));
-  const fingerprint = hash(JSON.stringify([files, aliases]));
+  const fingerprint = hash(JSON.stringify(["posix", files, aliases]));
   if (fingerprint === prior) return { fingerprint, entries: null };
 
   // Merge copies and resumes before differencing, including any baseline
