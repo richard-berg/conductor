@@ -9,6 +9,7 @@ import {
   checkRepair,
   checkRepairTip,
   managedRepair,
+  repairVerification,
   requireLiveRepair,
   requireRepairAuthority,
 } from "./main-repair.ts";
@@ -183,9 +184,10 @@ const replayIO = {
       snapshot?: import("./candidates.ts").SnapshotExport,
     ) => void,
     q: Queue,
+    live?: () => void,
   ) {
     materialize();
-    return verifyBuild(t, engineImages(q, t), undefined, undefined, record);
+    return verifyBuild(t, engineImages(q, t), undefined, undefined, record, live);
   },
 };
 
@@ -581,12 +583,14 @@ export async function reconcile(
     if (managed) requireLiveRepair(q, t, f.root, runtime.trustedTip);
     if (clean) {
       let actual = "";
+      const live = repairVerification(q, t, f.root, active, runtime.trustedTip);
+      if (!!live !== managed) throw Error("Main repair assignment changed");
       await q.reverify(
         t.id,
         async () => {
           id = t.id;
           checkCurrent(q, t);
-          if (managed) requireLiveRepair(q, t, f.root, runtime.trustedTip);
+          live?.();
           const exported = (
             bytes: string,
             snapshot?: import("./candidates.ts").SnapshotExport,
@@ -602,12 +606,12 @@ export async function reconcile(
             materialize();
             actual = await host.verify(t, exported);
           } else {
-            actual = await io.verify(t, materialize, exported, q);
+            actual = await io.verify(t, materialize, exported, q, live);
           }
           if (pinned && actual !== original)
             throw Error("Replayed patch changed. Inspect the original export.");
           checkCurrent(q, t);
-          if (managed) requireLiveRepair(q, t, f.root, runtime.trustedTip);
+          live?.();
         },
         () => {
           checkRepairOwner(t, t.id);

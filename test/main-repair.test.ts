@@ -7,13 +7,18 @@ import { scenario } from "./scenario.ts";
 import { refreshBrief } from "../src/intake.ts";
 import { reverifySaved } from "../src/recovery.ts";
 import { recheckHeld } from "../src/backfill.ts";
-import { deferInfrastructure, wakeRetries } from "../src/preflight.ts";
+import {
+  deferInfrastructure,
+  resumeUnstarted,
+  wakeRetries,
+} from "../src/preflight.ts";
 import { guestUnavailable } from "../src/linux.ts";
 import { digest } from "../src/publisher.ts";
 import { flow, onOutcome, repair, nextPublished } from "../src/delivery.ts";
 import { regressionPair, schedulePanel } from "../src/quality.ts";
 import type { Run as GuestRun } from "../src/harness.ts";
 import {
+  bindOutput,
   interruptedExport,
   recordExport,
   rememberBuild,
@@ -33,6 +38,7 @@ import {
   settleRecovery,
   blocked,
   effort,
+  managedRepair,
   recoveryRoot,
   type Authority,
 } from "../src/main-repair.ts";
@@ -155,6 +161,8 @@ async function isolatedRepair(folder: string, policy: Authority) {
   const repair = source("main-repair");
   const quality = source("quality");
   const replay = source("reconcile");
+  const recovery = source("recovery");
+  const projects = source("projects");
   const stub = "data:text/javascript," + encodeURIComponent(`
     export const live = { folder: ${JSON.stringify(folder)} };
     export const installedRecovery = () => live.policy;
@@ -167,6 +175,19 @@ async function isolatedRepair(folder: string, policy: Authority) {
     export const inWorker = (_, ready) => live.run(ready);
     export const execFileSync = () => { throw Error("Unexpected guest command") };
     export const engineImages = () => undefined;
+    export const dispatchImages = () => { live.images(); return {}; };
+    export const current = () => {};
+    export const data = live.folder, root = data, env = () => ({});
+    export function run(command, args) {
+      if (command === "docker" && args.includes("restore")) return live.restore();
+      if (command !== "git") throw Error("Unexpected command");
+      if (args[0] === "rev-parse") return live.tip;
+      if (args.includes("--name-status")) return live.paths.map(p => "M\\t" + p).join("\\n");
+      return "";
+    }
+    export const spawnSync = () => ({ status: 0, stdout: live.patch });
+    export const execFile = () => { live.executed = true; throw Error("Unexpected suite"); };
+    export const copyCandidate = () => {};
     export const prepare = () => { throw Error("Unexpected preflight") };
     export const archiveInterrupted = () => { throw Error("Unexpected archive") };
   `);
@@ -175,6 +196,10 @@ async function isolatedRepair(folder: string, policy: Authority) {
       policy: Authority | undefined;
       tip: string;
       patch: string;
+      paths: string[];
+      images: () => void;
+      restore: () => void;
+      executed?: boolean;
       run: (
         ready: (id: string) => Promise<GuestRun>,
       ) => GuestRun | Promise<GuestRun>;
@@ -186,11 +211,30 @@ async function isolatedRepair(folder: string, policy: Authority) {
     resolve(name, context, resolve) {
       const parent = context.parentURL;
       if (
-        (parent === quality || parent === replay) &&
+        (parent === quality || parent === replay || parent === recovery) &&
         name === "./main-repair.ts"
       )
         return { url: repair, shortCircuit: true };
+      if (parent === recovery && name === "./projects.ts")
+        return { url: projects, shortCircuit: true };
       if (
+        (parent === recovery && name === "./delivery.ts") ||
+        (parent === projects && name === "./linux.ts")
+      ) {
+        const real = resolve(name, context);
+        const code = `export * from "${real.url}"; export {
+          ${parent === recovery ? "current" : "copyCandidate,inWorker"}
+        } from "${stub}";`;
+        return {
+          url: "data:text/javascript," + encodeURIComponent(code),
+          shortCircuit: true,
+        };
+      }
+      if (
+        (parent === recovery &&
+          ["./intake.ts", "./candidates.ts"].includes(name)) ||
+        (parent === projects &&
+          ["./host.ts", "node:child_process"].includes(name)) ||
         (parent === repair &&
           ["./recovery-policy.ts", "./intake.ts"].includes(name)) ||
         (parent === quality &&
@@ -212,7 +256,20 @@ async function isolatedRepair(folder: string, policy: Authority) {
       await import(quality);
     const { reconcile }: typeof import("../src/reconcile.ts") =
       await import(replay);
-    return { live, challenge, reconcile };
+    const { reverifySaved }: typeof import("../src/recovery.ts") =
+      await import(recovery);
+    const { verifyBuild }: typeof import("../src/projects.ts") =
+      await import(projects);
+    const { repairVerification }: typeof import("../src/main-repair.ts") =
+      await import(repair);
+    return {
+      live,
+      challenge,
+      reconcile,
+      reverifySaved,
+      verifyBuild,
+      repairVerification,
+    };
   } finally {
     hooks.deregister();
   }
@@ -241,6 +298,103 @@ test("an ordinary challenge needs no repair grant during an unrelated incident",
   });
   assert.equal(s.effects.length, 1);
   assert.equal(flow(s.q, ordinary)?.stage, "review");
+});
+
+for (const warm of [false, true]) {
+  test("baseline withdrawal before execution stops both checks, warm=" + warm, async (t) => {
+    const s = scenario(t);
+    const { live, verifyBuild } = await isolatedRepair(s.root, permission);
+    const build: Task = {
+      id: "synthetic",
+      project: "tactus",
+      kind: "build",
+      base: next,
+      priority: 1,
+      objective: "Exercise regression checks",
+      paths: [
+        "packages/synthetic/src/validate.ts",
+        "packages/synthetic/src/validate.test.ts",
+      ],
+      regression: true,
+    };
+    live.paths = build.paths;
+    live.patch = "patch";
+    live.restore = () => {
+      s.effect("restore", build.id);
+      live.policy = undefined;
+    };
+    live.run = (ready) => {
+      s.effect("launch", build.id);
+      return ready("synthetic");
+    };
+    const images = {
+      id: "sha256:" + "1".repeat(64),
+      engine: "sha256:" + "2".repeat(64),
+    };
+    await assert.rejects(
+      verifyBuild(
+        build,
+        images,
+        live.patch,
+        warm ? { use: (fn) => fn("warm"), dispose: async () => {} } : undefined,
+        undefined,
+        () => {
+          if (!live.policy) throw Error("Withdrawn");
+        },
+      ),
+      /Withdrawn/,
+    );
+    assert.deepEqual(
+      s.effects.map((e) => e.kind),
+      warm ? ["restore"] : ["launch", "restore"],
+    );
+    assert.ok(!live.executed);
+  });
+}
+
+test("ordinary detached retries retain their original scope through binding and restart", async (t) => {
+  const s = scenario(t);
+  let build: Task = { ...ordinary, paths: [] };
+  s.q.add(build);
+  for (let count = 0; count < 2; count++) {
+    s.q.db
+      .prepare("UPDATE jobs SET status='held',reason=? WHERE id=?")
+      .run(guestUnavailable, build.id);
+    assert.ok(s.q.tx(() => deferInfrastructure(s.q, build, guestUnavailable)));
+    s.advance(300000);
+    wakeRetries(s.q, s.now);
+    const row = s.q.db
+      .prepare("SELECT task FROM jobs WHERE status='queued'")
+      .get()!;
+    build = JSON.parse(String(row.task));
+  }
+  s.q.db
+    .prepare("UPDATE jobs SET status='held',reason=? WHERE id=?")
+    .run("needs reviewed validation image", build.id);
+  rememberBuild(s.q, build);
+  resumeUnstarted(s.q, build.id, {
+    trustedTip: () => fixed,
+    repin: (_q, task, base) => ({ ...task, base }),
+  });
+  s.restart();
+  assert.equal(managedRepair(s.q, project, build.id), false);
+  build = { ...build, base: fixed };
+  s.q.db.exec("UPDATE jobs SET status='running' WHERE status='queued'");
+  rememberBuild(s.q, build);
+  const path = ordinary.paths[0]!;
+  const bound = bindOutput(
+    s.q,
+    build,
+    [{ path, before: "", after: "" }],
+    "100644 blob " + good + "\t" + path + "\0",
+  );
+  recordExport(s.q, bound, "change");
+  s.q.db.exec("UPDATE jobs SET status='held' WHERE status='running'");
+  s.restart();
+  assert.equal(managedRepair(s.q, project, bound.id), false);
+  await reverifySaved(s.q, bound.id, () => true, async () => "change");
+  assert.equal(flow(s.q, bound)?.digest, digest("change"));
+  assert.equal(managedRepair(s.q, project, bound.id), false);
 });
 
 for (const source of ["commissioned", "selected"]) {
@@ -381,7 +535,7 @@ for (const source of ["commissioned", "selected"]) {
     assert.equal(f?.root, root);
   });
 
-  for (const phase of ["prepare", "replay", "verify", "unchanged"]) {
+  for (const phase of ["prepare", "replay", "images", "verify", "unchanged"]) {
     test(source + " same-tip replay checks authority through " + phase, async (t) => {
       const { s, root, task, policy } = assigned(t);
       const { live, reconcile } = await isolatedRepair(s.root, policy);
@@ -427,7 +581,10 @@ for (const source of ["commissioned", "selected"]) {
           if (phase === "replay") live.policy = undefined;
           return { patch, files: [] };
         },
-        async verify(build, _materialize, record) {
+        async verify(build, _materialize, record, _q, check) {
+          calls.push("images");
+          if (phase === "images") live.policy = undefined;
+          check?.();
           calls.push("verify");
           assert.equal(build.base, next);
           record(patch);
@@ -435,19 +592,74 @@ for (const source of ["commissioned", "selected"]) {
           return patch;
         },
       });
-      const steps = ["prepare", "replay", "verify"];
+      const steps = ["prepare", "replay", "images", "verify"];
       assert.deepEqual(
         calls,
         phase === "unchanged" ? steps : steps.slice(0, steps.indexOf(phase) + 1),
       );
       const delivery = s.q.db.prepare("SELECT * FROM deliveries").get()!;
       assert.equal(delivery.root, root);
-      assert.equal(delivery.job === root, !calls.includes("verify"));
+      assert.equal(delivery.job === root, !calls.includes("images"));
       assert.equal(delivery.stage, phase === "unchanged" ? "review" : "held");
       assert.equal(
         !!s.q.db.prepare("SELECT 1 FROM jobs WHERE status='queued'").get(),
         phase === "unchanged",
       );
+    });
+  }
+
+  for (const phase of ["meter", "images", "provisioning", "result"] as const) {
+    test(source + " verification loses authority during " + phase, async (t) => {
+      const { s, task, root, policy } = assigned(t);
+      const { live, reverifySaved, verifyBuild, repairVerification } =
+        await isolatedRepair(s.root, policy);
+      live.paths = task.paths;
+      live.patch = "repair";
+      live.images = () => {
+        s.effect("images", root);
+        if (phase === "images") live.policy = undefined;
+      };
+      live.run = (ready) => {
+        s.effect("launch", root);
+        live.policy = undefined;
+        return ready("synthetic");
+      };
+      s.q.db.exec("UPDATE jobs SET status='held'");
+      if (phase === "meter") {
+        const check = repairVerification(s.q, task, root, () => true);
+        assert.ok(check);
+        live.policy = undefined;
+        await assert.rejects(
+          verifyBuild(task, undefined, live.patch, undefined, undefined, check),
+          /permission/,
+        );
+      } else {
+        await assert.rejects(
+          reverifySaved(
+            s.q,
+            root,
+            () => true,
+            phase === "result"
+              ? async () => {
+                  s.effect("verify", root);
+                  live.policy = undefined;
+                  return live.patch;
+                }
+              : undefined,
+          ),
+          /permission/,
+        );
+      }
+      const expected = {
+        meter: [],
+        images: ["images"],
+        provisioning: ["images", "launch"],
+        result: ["verify"],
+      };
+      assert.deepEqual(s.effects.map((e) => e.kind), expected[phase]);
+      assert.ok(!live.executed);
+      assert.equal(s.q.status()[0]?.status, "held");
+      assert.equal(flow(s.q, task), undefined);
     });
   }
 
@@ -620,7 +832,79 @@ for (const source of ["commissioned", "selected"]) {
     );
     s.restart();
     assert.equal(blocked(s.q, project, root, undefined, s.now), true);
-    return { s, id };
+    return { s, id, root, task: { ...task, id }, policy };
+  }
+  for (const chain of ["intact", "missing", "forged"]) {
+    test(source + " detached export stays held after restart with " + chain + " ancestry", async (t) => {
+      const { s, id, task, root, policy } = inherited(t);
+      s.q.db.prepare("UPDATE jobs SET status='running' WHERE id=?").run(id);
+      rememberBuild(s.q, task);
+      recordExport(s.q, task, "repair");
+      s.q.db
+        .prepare("UPDATE jobs SET status='held',reason=? WHERE id=?")
+        .run("Interrupted. Inspect checkout before requeue.", id);
+      if (chain === "missing")
+        s.q.db
+          .prepare("DELETE FROM controls WHERE name=?")
+          .run("preflight:" + id);
+      if (chain === "forged") {
+        s.q.add({ ...task, id: "decoy" });
+        s.q.db
+          .prepare("UPDATE jobs SET status='held',reason=? WHERE id='decoy'")
+          .run(guestUnavailable);
+        s.q.db
+          .prepare(
+            "UPDATE events SET job='decoy' WHERE job=? AND detail LIKE 'Infrastructure retry %'",
+          )
+          .run(root);
+      }
+      // The live effort may have been retired before the upgrade.
+      s.q.db
+        .prepare("DELETE FROM controls WHERE name=?")
+        .run("main-effort:" + project);
+      s.restart();
+      const unexpected = () => {
+        s.effect("unexpected", id);
+        throw Error("Unexpected recovery");
+      };
+      assert.equal(staleBuild(s.q, task, "repair"), false);
+      interruptedExport(s.q, unexpected);
+      const marker = s.q.db.prepare("SELECT value FROM controls WHERE name=?");
+      assert.equal(marker.get("interrupted:" + id)?.value, "inspect");
+      s.restart();
+      await assert.rejects(
+        reverifySaved(s.q, id, () => true, unexpected),
+        /permission|authorized/,
+      );
+      assert.equal(flow(s.q, task), undefined);
+      // The previous release may already have converted it to a delivery.
+      onOutcome(s.q, task, "review", "repair", undefined, true);
+      s.q.db.exec("UPDATE deliveries SET stage='refresh'");
+      s.restart();
+      const { reconcile } = await isolatedRepair(s.root, policy);
+      await reconcile(s.q, () => true, {
+        trustedTip: unexpected,
+        assertCurrent: unexpected,
+        assertBoardCurrent: unexpected,
+        inspect: unexpected,
+        github: unexpected,
+        sealedPatch: unexpected,
+        prepare: unexpected,
+        replayPatch: unexpected,
+        verify: unexpected,
+      });
+      assert.deepEqual(s.effects, []);
+      assert.equal(flow(s.q, task)?.stage, "held");
+      assert.equal(flow(s.q, task)?.digest, digest("repair"));
+      assert.equal(
+        s.q.db.prepare("SELECT 1 FROM refresh_budget").get(),
+        undefined,
+      );
+      assert.equal(
+        s.q.db.prepare("SELECT 1 FROM jobs WHERE status='queued'").get(),
+        undefined,
+      );
+    });
   }
   test(source + " repair stays held when authority is withdrawn", (t) => {
     const { s, id } = inherited(t, true);

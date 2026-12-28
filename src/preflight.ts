@@ -11,8 +11,8 @@ import { reports, work } from "./projects.ts";
 import { directedBuild } from "./pilot-scope.ts";
 import { CommandDeclined, InterruptedTurn } from "./host.ts";
 import { guestUnavailable, type prewarm } from "./linux.ts";
-import { managedRepair } from "./main-repair.ts";
-import { checkIntent } from "./inflight.ts";
+import { managedRepair, pinnedRepair } from "./main-repair.ts";
+import { checkIntent, dispatchIntent } from "./inflight.ts";
 import { ceiling } from "./repair-budget.ts";
 import { repin, trustedTip } from "./intake.ts";
 
@@ -196,7 +196,7 @@ function losesBinding(q: Queue, project: string, id: string, root?: string) {
     return true;
   }
   return (
-    managedRepair(q, project, id) ||
+    pinnedRepair(q, project, id) ||
     assignmentBlocked(q, id) ||
     !!q.db
       .prepare("SELECT 1 FROM controls WHERE name IN (?,?,?,?)")
@@ -382,6 +382,32 @@ function intactReservation(q: Queue, t: Task, root?: string) {
     id = prior.id;
   }
   return intactBoard(q, t, id, root);
+}
+
+// An older supervisor could export a detached retry and even make it the
+// delivery root. Recheck its original reservation, independent of the current
+// delivery stage or job. Never infer a new grant from a hashed successor.
+export function unprovenRetryRoot(q: Queue, project: string, root: string) {
+  if (!retryJob.test(root)) return false;
+  const row = q.db
+    .prepare(
+      `SELECT task, EXISTS(SELECT 1 FROM controls WHERE name IN
+        ('export:'||jobs.id,'binding:'||jobs.id)) AS bound
+       FROM jobs WHERE project=? AND id=?`,
+    )
+    .get(project, root);
+  if (!row) return true;
+  try {
+    const build: Task = JSON.parse(String(row.task));
+    if (build.id !== root || build.project !== project || build.kind !== "build")
+      return true;
+    // Until binding, resumeUnstarted can still repin the same assignment.
+    const intent = row.bound ? dispatchIntent(q, build) : undefined;
+    if (intent && intent.pin.root !== root) return true;
+    return !intactReservation(q, intent?.task ?? build);
+  } catch {
+    return true;
+  }
 }
 
 // Check the same durable evidence at wake and inside the claim transaction.

@@ -21,6 +21,7 @@ import {
   effort,
   authority,
   managedRepair,
+  repairVerification,
   checkRepairTip,
   checkRepairPaths,
   checkRepair,
@@ -256,6 +257,10 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
     launched = false;
   const conflicts = conflictFiles(db, t.id);
   const recovery = flow(db, t)?.root ?? t.id;
+  const verifyRepair =
+    t.kind === "build"
+      ? repairVerification(db, t, recovery, () => !cancel() && deliveryEnabled())
+      : undefined;
   const requireRecovery = () => {
     if (
       managedRepair(db, t.project, recovery) &&
@@ -332,8 +337,10 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
         taskBlocked(db, t)
       )
         throw Error("Stopped or reading expired before dispatch");
-      if (worker && t.regression && !pythonProject(t.project))
+      if (worker && t.regression && !pythonProject(t.project)) {
+        verifyRepair?.();
         warm = prewarm(t, images);
+      }
       requireRecovery();
       launched = true;
       db.record(t.id, "model");
@@ -414,8 +421,13 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
     let outcome: "complete" | "review" | "ready" | "held" = "complete";
     if (t.kind === "build") {
       patch = await measureAsync(db.db, t.id, "offline", () =>
-        verifyBuild(t, images, undefined, warm, (bytes, snapshot) =>
-          recordExport(db, t, bytes, snapshot),
+        verifyBuild(
+          t,
+          images,
+          undefined,
+          warm,
+          (bytes, snapshot) => recordExport(db, t, bytes, snapshot),
+          verifyRepair,
         ),
       );
       outcome = "review";
@@ -439,9 +451,8 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
     )
       throw Error("Specialist evidence changed");
     current(db, t);
+    verifyRepair?.();
     requireRecovery();
-    if (t.kind === "build")
-      checkRepair(db, t.project, recovery, t.paths, patch);
     db.finish(
       t,
       lane,
@@ -452,6 +463,11 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
       after,
       Date.now(),
       () => {
+        if (t.kind === "build") {
+          if (!!verifyRepair !== managedRepair(db, t.project, recovery))
+            throw Error("Main repair assignment changed");
+          checkRepair(db, t.project, recovery, t.paths, patch);
+        }
         const pending =
           conflicts &&
           db.db

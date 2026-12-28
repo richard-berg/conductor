@@ -2,7 +2,7 @@ import { snapshots } from "./candidates.ts";
 import {
   checkRepair,
   managedRepair,
-  requireLiveRepair,
+  repairVerification,
 } from "./main-repair.ts";
 import { candidate, digest } from "./publisher.ts";
 import { current, flow, onOutcome, registerBuildReview } from "./delivery.ts";
@@ -13,7 +13,7 @@ import { checkTask, type Task } from "./policy.ts";
 
 import type { Queue } from "./state.ts";
 
-async function verifySaved(q: Queue, t: Task) {
+async function verifySaved(q: Queue, t: Task, live?: () => void) {
   const patch = snapshots(t).read();
   let images;
   try {
@@ -27,6 +27,9 @@ async function verifySaved(q: Queue, t: Task) {
     t,
     isolatedEngine(t.project) ? images : undefined,
     patch,
+    undefined,
+    undefined,
+    live,
   );
   current(q, t);
   return verified;
@@ -69,13 +72,11 @@ export async function reverifySaved(
     id,
     async (t) => {
       if (q.paused(t.project)) throw Error("Project paused");
-      managed = managedRepair(q, t.project, id);
-      if (managed) {
-        if (!enabled || !active()) throw Error("Main repair paused");
-        requireLiveRepair(q, t, id);
-      }
-      patch = await check(q, t);
-      if (managed) requireLiveRepair(q, t, id);
+      const live = repairVerification(q, t, id, () => enabled && active());
+      managed = !!live;
+      live?.();
+      patch = await check(q, t, live);
+      live?.();
     },
     (t) => {
       untracked();

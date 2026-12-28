@@ -89,7 +89,9 @@ export function bindOutput(q: Queue, t: Task, edits: unknown, tree: string) {
     return bound;
   });
 }
-export function checkIntent(q: Queue, t: Task) {
+// The reservation precedes the writer's file binding. An ancestry check
+// needs that original task even after the delivery has advanced.
+export function dispatchIntent(q: Queue, t: Task) {
   const entry = control(q, "intent:" + t.id);
   if (!entry) throw Error("Missing dispatch intent. Reassess the assignment.");
   const { task, ...pin } = JSON.parse(entry);
@@ -105,9 +107,16 @@ export function checkIntent(q: Queue, t: Task) {
       : task;
   if (
     (binding && binding !== digest(JSON.stringify(t))) ||
-    JSON.stringify(bound) !== JSON.stringify(t) ||
-    JSON.stringify(authority(q, t)) !== JSON.stringify(pin)
+    JSON.stringify(bound) !== JSON.stringify(t)
   )
+    throw Error(
+      "Dispatch scope or permission changed. Reassess before replay.",
+    );
+  return { task: task as Task, pin };
+}
+export function checkIntent(q: Queue, t: Task) {
+  const { pin } = dispatchIntent(q, t);
+  if (JSON.stringify(authority(q, t)) !== JSON.stringify(pin))
     throw Error(
       "Dispatch scope or permission changed. Reassess before replay.",
     );

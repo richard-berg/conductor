@@ -127,6 +127,37 @@ for (const project of ["monday-to-azure", "cantori-attendance"]) {
   });
 }
 
+for (const platform of ["linux", "win32"] as const) {
+  test(platform + " checks authority at Python launch and completion", (t) => {
+    const { checkout, baseline } = fixture(t);
+    for (const source of [checkout, baseline]) {
+      for (const duringRun of [false, true]) {
+        let allowed = duringRun || platform === "linux";
+        let launches = 0;
+        const host = {
+          platform,
+          tracked() {
+            allowed = duringRun;
+            return Buffer.from(row("app.py"));
+          },
+          docker() {
+            launches++;
+            allowed = false;
+            return pass;
+          },
+        };
+        assert.throws(
+          () => runTests(task, checkout, images, source, host, () => {
+            if (!allowed) throw Error("Withdrawn");
+          }),
+          /Withdrawn/,
+        );
+        assert.equal(launches, Number(duringRun));
+      }
+    }
+  });
+}
+
 test("unsafe index entries never reach Docker", (t) => {
   const { checkout, baseline } = fixture(t);
   linkSync(join(checkout, "app.py"), join(checkout, "alias"));

@@ -22,6 +22,7 @@ import type { Queue } from "./state.ts";
 import { github, type Endpoint } from "./publisher.ts";
 import { trustedTip, prepare } from "./intake.ts";
 import { operator } from "./discussion.ts";
+import { unprovenRetryRoot } from "./preflight.ts";
 
 import {
   installedRecovery,
@@ -88,14 +89,19 @@ function assignmentPin(q: Queue, project: string, root: string) {
     .get("main-assignment:" + project + ":" + root)?.value;
 }
 // Keep the proof requirement even after a successor replaces the live effort.
-export function managedRepair(q: Queue, project: string, root: string) {
+export function pinnedRepair(q: Queue, project: string, root: string) {
   return (
     root.startsWith("main-fix-") ||
     assignmentPin(q, project, root) !== undefined
   );
 }
+// The reservation walk checks each predecessor's persistent pin directly.
+// An unprovable detached root inherits restrictions, never permission.
+export function managedRepair(q: Queue, project: string, root: string) {
+  return pinnedRepair(q, project, root) || unprovenRetryRoot(q, project, root);
+}
 function ownsRepair(q: Queue, project: string, e: Effort) {
-  if (!e.root) return false;
+  if (!e.root || unprovenRetryRoot(q, project, e.root)) return false;
   return e.root.startsWith("main-fix-")
     ? e.root === "main-fix-" + e.incident.slice(0, 24)
     : !!e.operatorRoots?.includes(e.root) &&
@@ -161,6 +167,27 @@ export function requireLiveRepair(
   requireRepairAuthority(q, t, root);
   checkRepairTip(q, t, root, readTip);
   requireRepairAuthority(q, t, root);
+}
+
+// Capture the managed role before any slow work. A disappearing pin must
+// revoke this verification, even if the delivery now owns another job.
+export function repairVerification(
+  q: Queue,
+  t: Task,
+  root: string,
+  active: () => boolean,
+  readTip = trustedTip,
+) {
+  if (!managedRepair(q, t.project, root)) return;
+  return () => {
+    if (!active() || q.paused(t.project)) throw Error("Main repair paused");
+    requireLiveRepair(q, t, root, readTip);
+    const owner = q.db
+      .prepare("SELECT job FROM deliveries WHERE project=? AND root=?")
+      .get(t.project, root);
+    if (!active() || q.paused(t.project) || (owner?.job ?? root) !== t.id)
+      throw Error("Main repair reservation changed");
+  };
 }
 
 export function blocked(
