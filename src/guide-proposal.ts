@@ -73,10 +73,10 @@ export function requireDrained(db: DatabaseSync, project: string) {
     db
       .prepare(
         `SELECT 1 FROM deliveries WHERE project=?
-      AND stage NOT IN ('merged','closed','superseded')
+      AND (stage IS NULL OR stage NOT IN ('merged','closed','superseded'))
       UNION ALL SELECT 1 FROM jobs j WHERE j.project=?
-      AND j.status NOT IN ('complete','cancelled')
-      AND NOT (j.status IN ('ready','held') AND EXISTS (
+      AND (j.status IS NULL OR j.status NOT IN ('complete','cancelled'))
+      AND NOT (coalesce(j.status,'') IN ('ready','held') AND EXISTS (
         SELECT 1 FROM deliveries d WHERE d.project=j.project
         AND d.stage IN ('merged','closed','superseded')
         AND (d.job=j.id OR d.job||'-review'=j.id))) LIMIT 1`,
@@ -144,16 +144,28 @@ export function proposeGuides(
   const current = tip();
   if (!db && pull.base.sha !== current)
     throw Error("Review against the current base");
-  const base = db
-    ? oid(
-        api<{ parents: { sha: string }[] }>(
-          "git/commits/" + oid(pull.merge_commit_sha),
-        ).parents[0]!.sha,
-      )
-    : current;
+  let base = current;
+  if (db) {
+    const merged = api<{ sha: string; parents: { sha: string }[] }>(
+      "git/commits/" + oid(pull.merge_commit_sha),
+    );
+    if (merged.sha !== pull.merge_commit_sha || merged.parents.length !== 1)
+      throw Error("Expected a squash merge");
+    base = oid(merged.parents[0]!.sha);
+  } else {
+    const compare = api<{ merge_base_commit: { sha: string } }>(
+      "compare/" + current + "..." + reviewed + "?per_page=1",
+    );
+    if (compare.merge_base_commit.sha !== current)
+      throw Error("Refresh and review the combined tree");
+  }
   const before = readGuides(api, config, base);
   const after = readGuides(api, config, reviewed);
   const live = db ? readGuides(api, config, current) : before;
+  const landed =
+    db && current !== pull.merge_commit_sha
+      ? readGuides(api, config, pull.merge_commit_sha)
+      : live;
   const proposal = structuredClone(config);
   const evidence = proposal.guidance.map((guide, i) => {
     const old = before[i]!,
@@ -162,7 +174,8 @@ export function proposeGuides(
     const hash = guideHash(next.text);
     if (db) {
       checkedGuide(guide, live[i]!.text);
-      if (live[i]!.sha !== next.sha) throw Error("Upstream guidance moved");
+      if (live[i]!.sha !== next.sha || landed[i]!.sha !== next.sha)
+        throw Error("Upstream guidance moved");
       if (prior !== hash)
         guide.sha256 = guide.sha256.filter((h) => h !== prior);
     } else if (!guide.sha256.includes(hash)) guide.sha256.push(hash);
@@ -173,6 +186,12 @@ export function proposeGuides(
   const latest = getPull();
   if (
     tip() !== current ||
+    latest.number !== number ||
+    (db && latest.merge_commit_sha !== pull.merge_commit_sha) ||
+    ![latest.head, latest.base].every(
+      (side) =>
+        side.repo.id === id && side.repo.full_name === config.repository,
+    ) ||
     latest.head.sha !== reviewed ||
     latest.base.sha !== pull.base.sha ||
     latest.base.ref !== config.branch ||

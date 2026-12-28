@@ -31,6 +31,8 @@ function fixture() {
     ["pulls/12", pull],
     ["git/ref/heads/main", tip],
   ]);
+  const compare = { merge_base_commit: { sha: base } };
+  values.set("compare/" + base + "..." + head + "?per_page=1", compare);
   const add = (revision: string, text: string) => {
     const sha = createHash("sha1")
       .update("blob " + Buffer.byteLength(text) + "\0" + text)
@@ -43,14 +45,15 @@ function fixture() {
       size: Buffer.byteLength(text),
       content: Buffer.from(text).toString("base64"),
     };
-    values.set("git/commits/" + revision, {
+    const commit = {
       sha: revision,
       tree: { sha: revision },
       parents: [{ sha: base }],
-    });
+    };
+    values.set("git/commits/" + revision, commit);
     values.set("git/trees/" + revision + "?recursive=1", tree);
     values.set("git/blobs/" + sha, blob);
-    return { entry, tree, blob };
+    return { entry, tree, blob, commit };
   };
   add(base, old);
   add(merge, next);
@@ -63,7 +66,7 @@ function fixture() {
   };
   const propose = (db?: DatabaseSync) =>
     proposeGuides(project, 12, head, db, api, config);
-  return { config, pull, tip, change, propose, add };
+  return { config, pull, tip, change, propose, add, compare };
 }
 
 test("a reviewed guide can overlap dispatch and retire only its predecessor after drain", () => {
@@ -133,5 +136,30 @@ test("stale review, unknown bases, forks, links and changed bytes never supply a
     const f = fixture();
     mutate(f);
     assert.throws(() => f.propose());
+  }
+});
+test("require the reviewed head to include the current base and the same guides to land", () => {
+  const f = fixture();
+  f.compare.merge_base_commit.sha = merge;
+  assert.throws(() => f.propose(), /combined tree/);
+  f.compare.merge_base_commit.sha = base;
+  f.config.guidance = f.propose().registration.guidance;
+  f.pull.state = "closed";
+  f.pull.merged = true;
+  f.tip.object.sha = "d".repeat(40);
+  f.add(f.tip.object.sha, next);
+  f.add(merge, "different");
+  const db = new DatabaseSync(":memory:");
+  try {
+    assert.throws(() => f.propose(db), /Upstream guidance moved/);
+    f.add(merge, next).commit.parents.push({ sha: head });
+    assert.throws(() => f.propose(db), /squash merge/);
+    f.add(merge, next);
+    db.exec(
+      "CREATE TABLE jobs(id,project,status);CREATE TABLE deliveries(job,project,stage);INSERT INTO jobs VALUES('a','cantori-attendance',NULL)",
+    );
+    assert.throws(() => f.propose(db), /outstanding/);
+  } finally {
+    db.close();
   }
 });

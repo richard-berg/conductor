@@ -30,7 +30,9 @@ has landed and older work has drained. Release selection remains separate.
 For a squash merge, append `--retire QUEUE_SNAPSHOT` with a fresh private
 SQLite backup of the authoritative queue. The proposal removes only the
 predecessor hashes when the registered guides on main match the PR and
-the snapshot shows no outstanding work. A stale or unrelated snapshot
+the snapshot shows no outstanding work. Older attempts without a direct
+terminal delivery record also prevent automatic retirement, even when a
+successor has landed. A stale or unrelated snapshot
 cannot establish this. Check again before accepting the retirement PR.
 Keep the pins if the queue, review, or deployment state is uncertain.
 
