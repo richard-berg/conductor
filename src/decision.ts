@@ -430,7 +430,7 @@ export function projectDecision(
       block(
         "integration-protection",
         "operator",
-        `The ${input.protectionHold} queue cannot enforce feedback at merge time. No admission was submitted. Inspect current feedback, checks and permissions on PR #${target.pr} before any manual integration.`,
+        `The ${input.protectionHold} queue cannot verify required review thread resolution through merge. No admission was submitted. Inspect current feedback, checks and permissions on PR #${target.pr} before any manual integration.`,
         ["merge"],
       );
     if (input.directed) {
