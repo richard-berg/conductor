@@ -11,7 +11,7 @@ import type { Meter, Task } from "../src/policy.ts";
 const now = Date.parse("2026-12-24T17:00:00Z");
 const then = new Date(now - 10000).toISOString();
 const login = "test-bot";
-const repo = { full_name: "richard-berg/tactus" };
+const repo = { full_name: "tactus-project/tactus" };
 const branch = "conductor/" + "a".repeat(24);
 const head = "b".repeat(40);
 const open = {
@@ -52,7 +52,7 @@ function setup(manual = true) {
   if (manual)
     q.notice(
       task.id,
-      "Green PR requires operator approval and merge https://github.com/richard-berg/tactus/pull/99",
+      "Green PR requires operator approval and merge https://github.com/tactus-project/tactus/pull/99",
     );
   else q.notice(task.id, "Interrupted GitHub write. Inspect branch");
   return q;

@@ -122,7 +122,7 @@ const target: Target = {
   base,
   issue: 1,
 };
-const repo = { full_name: "richard-berg/tactus" };
+const repo = { full_name: "tactus-project/tactus" };
 const pr: Pull = {
   number: 73,
   ...description(target),
@@ -839,7 +839,7 @@ test("only Tactus's exact scheduled rescan gap with a successful Actions image i
     annotations_count: 0,
     text: null,
     summary:
-      "**Warning**: Code scanning cannot determine the alerts introduced by this pull request, because 1 configuration present on `refs/heads/main` was not found:\n\n### Actions workflow (`image-rescan.yml`)\n\n* :question:&nbsp;&nbsp;`image-rescan`\n\n\n[View all branch alerts](/richard-berg/tactus/security/code-scanning?query=pr%3A73+tool%3Agrype+is%3Aopen).",
+      "**Warning**: Code scanning cannot determine the alerts introduced by this pull request, because 1 configuration present on `refs/heads/main` was not found:\n\n### Actions workflow (`image-rescan.yml`)\n\n* :question:&nbsp;&nbsp;`image-rescan`\n\n\n[View all branch alerts](/tactus-project/tactus/security/code-scanning?query=pr%3A73+tool%3Agrype+is%3Aopen).",
   };
   const scan = {
     ...image,

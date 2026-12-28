@@ -747,7 +747,7 @@ test("real CLI and private GET agree, require the dashboard credential and never
     [
       resolve("src/main.ts"),
       "decision",
-      "https://github.com/richard-berg/tactus/issues/71",
+      "https://github.com/tactus-project/tactus/issues/71",
       "--port",
       String(addr.port),
     ],

@@ -773,7 +773,7 @@ test("resolved product questions cannot classify a continuing worker hold", asyn
 
 test("standalone wait observations survive restart, expire on absence and respect read-only scans", async (t) => {
   const s = scenario(t);
-  const key = "richard-berg/tactus#71";
+  const key = "tactus-project/tactus#71";
   const first = s.now - 3 * 86400000;
   const initial = dependencyTimes(s.q, s.now);
   assert.equal(initial.since(key, first), first);

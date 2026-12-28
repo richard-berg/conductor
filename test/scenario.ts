@@ -11,14 +11,19 @@ import { projects, spec, validateConfig } from "../src/registry.ts";
 // Replay the managed queue incidents from before the ownership change.
 // Keep this fixture independent of the organization's native queue.
 export function personalOnions(t: TestContext) {
-  const name = "honest-onions";
+  replayPersonal(t, "honest-onions");
+}
+export function personalTactus(t: TestContext) {
+  replayPersonal(t, "tactus");
+}
+function replayPersonal(t: TestContext, name: "honest-onions" | "tactus") {
   const original = spec(name);
   t.after(() => {
     projects[name] = original;
   });
   projects[name] = validateConfig(name, {
     ...original,
-    repository: "richard-berg/honest-onions",
+    repository: "richard-berg/" + name,
   });
 }
 

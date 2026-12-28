@@ -12,7 +12,7 @@ import type { Task } from "../src/policy.ts";
 import test from "node:test";
 import { managedCandidate, managedIncident } from "./managed-incident.ts";
 import assert from "node:assert/strict";
-import { personalOnions, scenario } from "./scenario.ts";
+import { personalOnions, personalTactus, scenario } from "./scenario.ts";
 import {
   description,
   MergeConflict,
@@ -58,6 +58,7 @@ for (const outcome of [
   test(
     "native queue " + outcome + " across restart without managed fallback",
     (t) => {
+      personalTactus(t);
       const s = scenario(t),
         project = "tactus",
         config = spec(project);
@@ -658,6 +659,7 @@ for (const outcome of [
 
 test("native peers survive migration, fail together and require a newly reviewed revision", (t) => {
   const s = scenario(t);
+  personalTactus(t);
   // This fixture proves both heads pass separately and their combined tree fails.
   personalOnions(t);
   const pair = managedCandidate(s);

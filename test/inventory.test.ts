@@ -46,7 +46,7 @@ function fixture(ctx: test.TestContext) {
   assert.equal(rows.length, 1);
   return { ...rows[0]!, savedTree: tree, artifact: "sealed" };
 }
-const repository = { nameWithOwner: "richard-berg/tactus" };
+const repository = { nameWithOwner: "tactus-project/tactus" };
 const branch = "conductor/" + "a".repeat(24);
 const p = {
   number: 33,

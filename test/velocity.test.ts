@@ -210,7 +210,7 @@ test("a branch refresh requires the previous PR head, new parent and approved tr
     tree: "t",
     head: "old",
   };
-  const repo = { full_name: "richard-berg/tactus" };
+  const repo = { full_name: "tactus-project/tactus" };
   let head = "old",
     tree = "t",
     expected = "";

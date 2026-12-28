@@ -3,8 +3,10 @@ import assert from "node:assert/strict";
 import { queueProblem } from "../src/queue-policy.ts";
 import { configuredRoute } from "../src/native-queue.ts";
 import { spec } from "../src/registry.ts";
+import { personalTactus } from "./scenario.ts";
 
-test("queue audit flags non-strict managed projects even when the required checks exist", () => {
+test("queue audit flags non-strict managed projects even when the required checks exist", (t) => {
+  personalTactus(t);
   const project = "tactus",
     required = spec(project).checks;
   const checks = required.map((context) => ({

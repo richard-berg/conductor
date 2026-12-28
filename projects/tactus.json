@@ -1,5 +1,5 @@
 {
-  "repository": "richard-berg/tactus",
+  "repository": "tactus-project/tactus",
   "branch": "main",
   "adapter": "typescript",
   "verification": "workspace-changed",

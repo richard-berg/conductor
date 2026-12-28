@@ -48,6 +48,7 @@ import {
 import { decision } from "../src/decision.ts";
 import { inbox } from "../src/inbox.ts";
 import { spec } from "../src/registry.ts";
+import { personalTactus } from "./scenario.ts";
 import type { Task } from "../src/policy.ts";
 
 const head = "a".repeat(40),
@@ -59,8 +60,12 @@ const project = "tactus",
   path = "packages/synthetic/src/generate.ts";
 const user = { id: operator, login: "richard-berg", type: "User" };
 const actor = { __typename: "User", login: user.login, databaseId: operator };
-const repo = { id: 1413816771, full_name: spec(project).repository };
-const url = "https://api.github.com/repos/" + repo.full_name;
+const repo = {
+  id: 1413816771,
+  get full_name() {
+    return spec(project).repository;
+  },
+};
 const origin = Date.parse("2026-01-01T00:00:00Z");
 const at = (s: number) => new Date(origin + s * 1000).toISOString();
 const task: Task = {
@@ -75,6 +80,7 @@ const task: Task = {
 };
 type Comment = Activity["c"];
 function fixture(t: TestContext) {
+  const url = "https://api.github.com/repos/" + repo.full_name;
   const dir = mkdtempSync(join(tmpdir(), "feedback-test-"));
   const open = () => new Queue(join(dir, "queue.db"));
   let q = open();
@@ -548,6 +554,7 @@ for (const mode of ["native", "managed"] as const) {
     mode +
       " requires enforced protection and checks for feedback at the last read",
     async (t) => {
+      personalTactus(t);
       const s = fixture(t);
       const checks = spec(project).checks;
       const route =
@@ -1153,7 +1160,8 @@ function rulesFixture(mode: "managed" | "native") {
   return { rule, thread, api };
 }
 
-test("review resolution must be effective on this branch and enforced without bypass", () => {
+test("review resolution must be effective on this branch and enforced without bypass", (t) => {
+  personalTactus(t);
   const target = {
     project,
     branch: "main",
@@ -1195,6 +1203,7 @@ for (const mode of ["managed", "native"] as const) {
     mode +
       " uses the final read for ordinary comments and keeps reviews blocking",
     (t) => {
+      personalTactus(t);
       const s = fixture(t);
       const current = configuredRoute(project)!;
       const original = structuredClone(current);
