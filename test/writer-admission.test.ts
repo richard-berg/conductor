@@ -8,6 +8,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { Duplex } from "node:stream";
 import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import {
+  chmodSync,
   cpSync,
   existsSync,
   linkSync,
@@ -30,6 +31,9 @@ import threads, { type WorkerOptions } from "node:worker_threads";
 import { runInNewContext } from "node:vm";
 import type { Check, Reply } from "../src/reverify-host.ts";
 import { decisionCli } from "../src/decision-cli.ts";
+import { gates } from "../src/protected-integration.ts";
+import { operator } from "../src/identity.ts";
+import { targetFor } from "../src/watch-main.ts";
 
 const first = "20261227-120000-11111111";
 const next = "20261227-120100-22222222";
@@ -44,6 +48,14 @@ function fixture(t: test.TestContext, installedOnly = false) {
       ? "/tmp"
       : temp;
   const dir = mkdtempSync(join(parent, "writer admission-"));
+  // The offline suite runs with HOME=/tmp. Each installed fixture needs
+  // a private home even for direct in-process scheduler imports.
+  const previousHome = process.env.HOME;
+  process.env.HOME = dir;
+  t.after(() => {
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+  });
   t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
   const source = join(import.meta.dirname, "..");
   const checkout = join(dir, "checkout");
@@ -88,21 +100,22 @@ function fixture(t: test.TestContext, installedOnly = false) {
   writeFileSync(join(data, "supervisor-home.txt"), home + "\r\n");
   const active = install(first);
   writeFileSync(pointer, first + "\n");
+  const env = {
+    SystemRoot: process.env.SystemRoot,
+    HOME: dir,
+    USERPROFILE: dir,
+    LOCALAPPDATA: dir,
+    TMP: dir,
+    TEMP: dir,
+    TMPDIR: dir,
+  };
   function run(cwd: string, ...args: string[]) {
     const result = spawnSync(process.execPath, args, {
       cwd,
       encoding: "utf8",
       windowsHide: true,
       timeout: 30000,
-      env: {
-        SystemRoot: process.env.SystemRoot,
-        HOME: dir,
-        USERPROFILE: dir,
-        LOCALAPPDATA: dir,
-        TMP: dir,
-        TEMP: dir,
-        TMPDIR: dir,
-      },
+      env,
     });
     assert.ifError(result.error);
     return result;
@@ -123,6 +136,7 @@ function fixture(t: test.TestContext, installedOnly = false) {
   }
   return {
     dir,
+    env,
     checkout,
     data,
     file,
@@ -685,6 +699,628 @@ test("selected CLI and paused children survive restart and hand off to the next 
   refused(replacement, "src/main.ts", "stop");
   assert.ok(!existsSync(missing));
 });
+
+test("release switches during enrollment, resume and once block stale work and preserve STOP", (t) => {
+  const { active, data, file, pointer, run } = fixture(t, true);
+  const stop = join(data, "STOP");
+  writeFileSync(stop, "paused");
+  // Exercise the installed CLI and router. Substitute the terminal, login
+  // status and probe in the child, with no external client or real account.
+  const script = `
+    import processes from "node:child_process";
+    import readline from "node:readline/promises";
+    import { registerHooks, syncBuiltinESMExports } from "node:module";
+    import { writeFileSync } from "node:fs";
+    import { Queue } from "./src/state.ts";
+    import { lanes } from "./src/policy.ts";
+    const [, mode, command] = process.argv;
+    const now = Date.UTC(2026, 11, 27);
+    Date.now = () => now;
+    const reading = (lane, usedPercent = 5) => ({
+      owner: lane, at: now,
+      windows: (lane.startsWith("standard") ? [10080, 300] : [10080])
+        .map(windowDurationMins => ({
+          windowDurationMins, usedPercent, resetsAt: now / 1000 + 600
+        }))
+    });
+    const q = new Queue(${JSON.stringify(file)});
+    if (command !== "connect" && !q.routes()) {
+      for (const lane of lanes) q.connect(lane, reading(lane), now);
+      q.add({
+        id: "one", project: "monday-to-azure", kind: "audit", priority: 2,
+        base: "1".repeat(40), objective: "audit", paths: []
+      });
+    }
+    q.db.close();
+    const switchRelease = () => writeFileSync(${JSON.stringify(pointer)}, "${next}");
+    for (const stream of [process.stdin, process.stdout])
+      Object.defineProperty(stream, "isTTY", { value: true });
+    processes.spawnSync = () => ({ status: 0 });
+    processes.execFileSync = processes.spawn = () => { throw Error("Unexpected external client"); };
+    readline.createInterface = () => ({ question: async () => "premium-1", close() {} });
+    syncBuiltinESMExports();
+    let probes = 0;
+    globalThis.testProbe = async lane => {
+      probes++;
+      if (mode === "failure") {
+        if (probes === 1) switchRelease();
+        throw Error("Sign-in required");
+      }
+      if (mode === "probe" && probes === (command === "connect" ? 2 : 1))
+        switchRelease();
+      return reading(lane, mode === "probe" ? 90 : 5);
+    };
+    globalThis.testCheckout = () => {
+      console.log("checkout started");
+      if (mode === "checkout") switchRelease();
+    };
+    globalThis.testWorker = () => {
+      console.log("worker started");
+      throw Error("Unexpected worker");
+    };
+    registerHooks({
+      resolve(specifier, context, next) {
+        const real = next(specifier, context);
+        const main = context.parentURL?.endsWith("/main.ts");
+        let source = 'export * from "' + real.url + '";';
+        if (specifier === "./host.ts" && (main || context.parentURL?.endsWith("/router.ts")))
+          source += 'export const probe = globalThis.testProbe, runCodex = globalThis.testWorker;';
+        else if (main && specifier === "./projects.ts")
+          source += 'export const assertCurrent = () => {}, checkout = globalThis.testCheckout;';
+        else return real;
+        return { url: "data:text/javascript," + encodeURIComponent(source), shortCircuit: true };
+      }
+    });
+    if (mode === "report") console.table = switchRelease;
+    if (mode === "ready") {
+      const placement = Queue.prototype.placement;
+      Queue.prototype.placement = function(lane, ...args) {
+        const result = placement.call(this, lane, ...args);
+        if (lane === lanes.at(-1)) switchRelease();
+        return result;
+      };
+    }
+    await import("./src/main.ts");
+    console.log("probes=" + probes);
+  `;
+  function attempt(mode: string, probes: number, ...args: string[]) {
+    writeFileSync(pointer, first);
+    const result = run(
+      active,
+      "--input-type=module",
+      "-e",
+      script,
+      mode,
+      ...args,
+    );
+    assert.match(
+      result.stdout,
+      new RegExp("probes=" + probes + "\\b"),
+      result.stderr,
+    );
+    if (mode === "stable") {
+      assert.equal(result.status, 0, result.stderr);
+      return;
+    }
+    assert.equal(result.status, 1);
+    assert.doesNotMatch(result.stdout, /worker started/);
+    if (mode === "checkout") {
+      assert.match(result.stdout, /checkout started/);
+      assert.match(result.stderr, /Stopped or reading expired before dispatch/);
+    } else {
+      assert.doesNotMatch(result.stdout, /checkout started/);
+      assert.match(result.stderr, refusal);
+    }
+    assert.equal(readFileSync(stop, "utf8"), "paused");
+    const db = new DatabaseSync(file, { readOnly: true });
+    try {
+      assert.equal(
+        db.prepare("SELECT 1 FROM events WHERE job IN ('error','scheduler')")
+          .get(),
+        undefined,
+      );
+      assert.equal(
+        db.prepare(
+          "SELECT 1 FROM workers WHERE json_extract(reading,'$[0].usedPercent')<>5",
+        ).get(),
+        undefined,
+      );
+      assert.equal(
+        db.prepare("SELECT 1 FROM meter_status WHERE problem IS NOT NULL").get(),
+        undefined,
+      );
+      if (args[0] === "connect") {
+        assert.equal(db.prepare("SELECT 1 FROM workers").get(), undefined);
+        assert.equal(db.prepare("SELECT 1 FROM native_routes").get(), undefined);
+      }
+      return db.prepare("SELECT * FROM jobs WHERE id='one'").get();
+    } finally {
+      db.close();
+    }
+  }
+  attempt("probe", 2, "connect", "premium-1");
+  attempt("report", 12, "connect-all", "--resume");
+  attempt("probe", 6, "resume");
+  attempt("failure", 6, "resume");
+  const queued = attempt("ready", 6, "resume");
+  assert.equal(queued?.status, "queued");
+  assert.deepEqual(attempt("ready", 1, "once", "standard-2", "one"), queued);
+  const claimed = attempt("checkout", 1, "once", "standard-2", "one");
+  assert.equal(claimed?.status, "held");
+  attempt("stable", 12, "connect-all", "--resume");
+  assert.ok(!existsSync(stop));
+});
+
+test("cycle failure reporting and alert scans stop writing on release replacement", (t) => {
+  // Fail before any external polling. Seed an expired observation so that
+  // the inbox scan itself has a pending write before it records the summary.
+  const script = `
+    import { registerHooks } from "node:module";
+    import { writeFileSync } from "node:fs";
+    Date.now = () => Date.UTC(2026, 11, 27);
+    const [, mode, , pointer] = process.argv;
+    globalThis.switchRelease = () => writeFileSync(pointer, "${next}");
+    globalThis.fail = q => {
+      q.db.prepare("INSERT OR REPLACE INTO controls VALUES(?,?)")
+        .run("inbox-dependency-times:v1", JSON.stringify([["old", Date.now()]]));
+      if (mode === "failure") globalThis.switchRelease();
+      if (mode === "notice") {
+        const event = q.event.bind(q);
+        q.event = (job, detail) => {
+          event(job, detail);
+          if (job === "error") globalThis.switchRelease();
+        };
+      }
+      throw Error("Synthetic cycle failure");
+    };
+    registerHooks({
+      resolve(specifier, context, next) {
+        const real = next(specifier, context);
+        let source;
+        if (specifier === "./watch-main.ts" && context.parentURL?.endsWith("/main.ts"))
+          source = "export const mainReport = globalThis.fail;";
+        else if (mode === "scan" && specifier === "./inbox.ts" && context.parentURL?.endsWith("/notify.ts"))
+          source = 'export * from "' + real.url + '"; import { inbox as scan } from "' + real.url + '";' +
+            'export function inbox(...args) { const result = scan(...args); globalThis.switchRelease(); return result; }';
+        else return real;
+        return { url: "data:text/javascript," + encodeURIComponent(source), shortCircuit: true };
+      }
+    });
+    await import("./src/main.ts");
+  `;
+  for (const mode of ["failure", "notice", "scan", "stable"]) {
+    const { active, data, file, pointer, run } = fixture(t, true);
+    mkdirSync(join(data, "manifests"));
+    writeFileSync(
+      join(data, "manifests", "notifications.json"),
+      JSON.stringify({ windows: "silent", summaryHour: 0 }),
+    );
+    const result = run(
+      active,
+      "--input-type=module",
+      "-e",
+      script,
+      mode,
+      "cycle",
+      pointer,
+    );
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /Synthetic cycle failure/);
+    assert.equal(
+      readFileSync(pointer, "utf8").trim(),
+      mode === "stable" ? first : next,
+    );
+    const db = new DatabaseSync(file, { readOnly: true });
+    try {
+      const count = (table: string, filter = "1") =>
+        db.prepare("SELECT count(*) n FROM " + table + " WHERE " + filter)
+          .get()?.n;
+      const notice = Number(mode === "scan" || mode === "stable");
+      assert.equal(count("events", "job='error'"), Number(mode !== "failure"));
+      assert.equal(count("events", "job='cycle'"), notice);
+      assert.equal(count("notices", "job='cycle'"), notice);
+      assert.equal(count("inbox_alerts"), Number(mode === "stable"));
+      assert.equal(
+        count("controls", "name='inbox-dependency-times:v1' AND value='[]'"),
+        Number(mode === "stable"),
+      );
+    } finally {
+      db.close();
+    }
+  }
+});
+
+test("installed Linux scheduler rejects missing or invalid HOME before opening the queue", (t) => {
+  const { active, data, dir, run } = fixture(t, true);
+  const before = readdirSync(data);
+  const script = `
+    import { Server } from "node:http";
+    Server.prototype.listen = () => { throw Error("Unexpected dashboard"); };
+    Object.defineProperty(process, "platform", { value: "linux" });
+    if (process.argv[1]) process.env.HOME = process.argv[1];
+    else delete process.env.HOME;
+    await import("./src/scheduler.ts");
+  `;
+  for (const home of ["", "/", "relative", "/home/private/../other"]) {
+    const result = run(active, "--input-type=module", "-e", script, home);
+    assert.notEqual(result.status, 0);
+    assert.deepEqual(readdirSync(data), before);
+    assert.match(result.stderr, /Missing Linux service home/);
+    assert.doesNotMatch(result.stderr, /\/home\/private/);
+  }
+  if (process.platform === "linux") {
+    const link = join(dir, "link");
+    symlinkSync(join(dir, "Conductor"), link);
+    const writable = join(dir, "writable");
+    mkdirSync(writable);
+    chmodSync(writable, 0o777);
+    for (const home of [link, join(link, "releases"), writable]) {
+      const result = run(active, "--input-type=module", "-e", script, home);
+      assert.notEqual(result.status, 0);
+      assert.deepEqual(readdirSync(data), before);
+      assert.match(result.stderr, /Unsafe Linux service home/);
+    }
+  }
+});
+
+// Keep Windows path, credential and service-home checks native while
+// exercising the same Linux lease implementation on both CI platforms.
+const leasePlatform = `
+  import { registerHooks as leaseHooks } from "node:module";
+  if (process.platform !== "linux") leaseHooks({
+    load(url, context, next) {
+      const result = next(url, context);
+      if (!url.endsWith("/src/supervisor-lease.ts")) return result;
+      return { ...result, source: 'const process = { platform: "linux" };' + result.source };
+    },
+  });
+`;
+
+test(
+  "Linux installed schedulers fence competing ports before queue open and recover after crash and handoff",
+  { timeout: 60000 },
+  async (t) => {
+    const { dir, env, active, data, file, pointer, install, refused, run } =
+      fixture(t, true);
+    const replacement = install(next);
+    writeFileSync(join(data, "STOP"), "paused");
+    // Exercise the Linux gate on Windows too. Give each disposable scheduler
+    // an independent listener that always succeeds, without opening sockets.
+    const preload = join(dir, "listener.mjs");
+    writeFileSync(
+      preload,
+      `
+      import processes from "node:child_process";
+      import { EventEmitter } from "node:events";
+      import { Server } from "node:http";
+      import { syncBuiltinESMExports } from "node:module";
+      import { mock } from "node:test";
+      ${leasePlatform}
+      Date.now = () => Date.UTC(2026, 11, 27);
+      mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+      // Stub external work. Leave meters running under its real watchdog.
+      processes.spawn = (_, args) => {
+        const child = new EventEmitter();
+        if (args[1] !== "meters") queueMicrotask(() => child.emit("close", 0));
+        return Object.assign(child, {
+          pid: 123, exitCode: null,
+          kill() {
+            child.emit("close", null);
+            process.send(args[1]);
+          },
+        });
+      };
+      syncBuiltinESMExports();
+      Server.prototype.listen = function () {
+        if (!process.send) throw Error("Unexpected listener");
+        const port = Number(process.argv[2]);
+        this.address = () => ({ port, address: "127.0.0.1" });
+        setImmediate(() => {
+          this.emit("listening");
+          // Finish first-step child callbacks before changing selection.
+          setImmediate(() => process.send(this.address().port));
+        });
+        return this;
+      };
+      process.on("message", (action) => {
+        if (action === "cutoff") Date.now = () => Date.UTC(2027, 2, 1);
+        mock.timers.tick(action === "timeout" ? 60000 : 3000);
+        if (action === "cutoff") setImmediate(() => process.send("drained"));
+      });
+    `,
+    );
+    const args = ["--import", pathToFileURL(preload).href, "src/scheduler.ts"];
+    refused(replacement, ...args);
+    const lease = join(data, "supervisor.sqlite");
+    assert.ok(!existsSync(lease));
+    const busy = /Another scheduler owns this Conductor installation/;
+    const held = new DatabaseSync(lease);
+    try {
+      held.exec("BEGIN IMMEDIATE");
+      const attempt = run(active, ...args);
+      assert.equal(attempt.status, 1);
+      assert.match(attempt.stderr, busy);
+      assert.ok(!existsSync(file), "contender initialized the queue");
+    } finally {
+      held.close();
+    }
+    const children = new Set<ReturnType<typeof spawn>>();
+    function start(cwd: string, port: number) {
+      const child = spawn(process.execPath, [...args, String(port)], {
+        cwd,
+        env,
+        windowsHide: true,
+        timeout: 50000,
+        killSignal: "SIGKILL",
+        stdio: ["ignore", "ignore", "pipe", "ipc"],
+      });
+      children.add(child);
+      let errors = "";
+      child.stderr!.on("data", (chunk) => (errors += chunk));
+      const exited = once(child, "close").then(([code]) => {
+        children.delete(child);
+        return code;
+      });
+      const message = () =>
+        Promise.race([once(child, "message").then(([value]) => value), exited]);
+      return { child, port, exited, message, errors: () => errors };
+    }
+    try {
+      // Race two real processes against the file left by the previous owner.
+      const a = start(active, 41001);
+      const b = start(active, 41002);
+      const [left, right] = await Promise.all([a.message(), b.message()]);
+      const owner = left === a.port ? a : b;
+      const loser = owner === a ? b : a;
+      assert.deepEqual(
+        [left, right],
+        owner === a ? [a.port, 1] : [1, b.port],
+        a.errors() + b.errors(),
+      );
+      assert.match(loser.errors(), busy);
+      const pulse = () => {
+        const db = new DatabaseSync(file, { readOnly: true });
+        try {
+          return db
+            .prepare("SELECT phase,pid FROM pulses WHERE id='@supervisor'")
+            .get()!;
+        } finally {
+          db.close();
+        }
+      };
+      assert.equal(pulse().phase, "paused");
+      assert.equal(pulse().pid, owner.child.pid);
+      owner.child.kill("SIGKILL");
+      await owner.exited;
+      assert.ok(existsSync(lease));
+      rmSync(join(data, "STOP"));
+      const restarted = start(active, 41003);
+      assert.equal(
+        await restarted.message(),
+        restarted.port,
+        restarted.errors(),
+      );
+      assert.equal(pulse().pid, restarted.child.pid);
+      assert.equal(pulse().phase, "online");
+      writeFileSync(join(data, "STOP"), "paused");
+      writeFileSync(pointer, next);
+      const early = run(replacement, ...args);
+      assert.equal(early.status, 1);
+      assert.match(early.stderr, busy);
+      assert.equal(pulse().pid, restarted.child.pid);
+      restarted.child.send("tick");
+      assert.equal(await restarted.message(), "released");
+      const current = start(replacement, 41004);
+      assert.equal(await current.message(), current.port, current.errors());
+      assert.equal(restarted.child.exitCode, null);
+      assert.equal(pulse().phase, "paused");
+      restarted.child.send("timeout");
+      assert.equal(await restarted.message(), "meters");
+      assert.equal(pulse().pid, current.child.pid);
+      current.child.send("cutoff");
+      assert.equal(await current.message(), "drained");
+      assert.equal(pulse().phase, "draining");
+      const probe = new DatabaseSync(lease);
+      try {
+        probe.exec("BEGIN IMMEDIATE");
+      } finally {
+        probe.close();
+      }
+    } finally {
+      await Promise.all(
+        [...children].map(async (child) => {
+          const closed = once(child, "close");
+          child.kill("SIGKILL");
+          await closed;
+        }),
+      );
+    }
+  },
+);
+
+for (const admitted of [false, true]) {
+  test(
+    "Linux handoff fences a protected decision " +
+      (admitted ? "inside its transaction" : "before admission") +
+      " across selection restoration",
+    (t) => {
+      const { dir, active, data, file, pointer, run } = fixture(t, true);
+      const stop = join(data, "STOP");
+      writeFileSync(stop, "paused");
+      const folder = join(dir, "Conductor", "protected-operator");
+      mkdirSync(folder);
+      const { repositoryId: repository, branch } = targetFor("conductor")!;
+      const release = "a".repeat(40);
+      const operatorKey = "b".repeat(64);
+      const evidence = Object.fromEntries(
+        gates.map((gate) => {
+          const record = JSON.stringify({
+            gate,
+            operator,
+            repository,
+            release,
+            passed: true,
+            record: "fixture",
+          });
+          writeFileSync(join(folder, gate + ".json"), record);
+          return [gate, createHash("sha256").update(record).digest("hex")];
+        }),
+      );
+      writeFileSync(
+        join(folder, "qualification.json"),
+        JSON.stringify({
+          protocol: 1,
+          purpose: "manual-protected-handoffs",
+          version: first,
+          operatorKey,
+          policy: {
+            operator,
+            repository,
+            branch,
+            release,
+            mode: "managed",
+            automaticApproval: false,
+            expires: Date.UTC(2027, 0, 1),
+            evidence,
+          },
+        }),
+      );
+      // Keep the installed dashboard, authentication, worker lifecycle and
+      // shared decision fence. Substitute a gated SQLite write for remote
+      // observations and the receipt, on the worker's own queue connection.
+      writeFileSync(
+        join(active, "decision.mjs"),
+        `
+        import assert from "node:assert/strict";
+        import { once } from "node:events";
+        import { parentPort, workerData } from "node:worker_threads";
+        import { protectedFence } from "./src/protected-control.ts";
+        import { Queue } from "./src/state.ts";
+        import { selectedRelease } from "./src/writer.ts";
+        const fence = protectedFence(workerData.fence);
+        const q = new Queue(${JSON.stringify(file)});
+        const write = () => {
+          q.db.exec("BEGIN IMMEDIATE");
+          fence.enter();
+          q.db.exec("INSERT INTO controls VALUES('test-decision','committed')");
+        };
+        if (${admitted}) write();
+        parentPort.postMessage("waiting");
+        await once(parentPort, "message");
+        assert.equal(selectedRelease(), "${first}");
+        if (!${admitted}) assert.throws(write, /Protected control unavailable/);
+        q.db.exec(${admitted} ? "COMMIT" : "ROLLBACK");
+        q.db.close();
+      `,
+      );
+      const preload = join(active, "handoff.mjs");
+      writeFileSync(
+        preload,
+        `
+        import assert from "node:assert/strict";
+        import processes from "node:child_process";
+        import { createHmac } from "node:crypto";
+        import { rmSync, writeFileSync } from "node:fs";
+        import { Server } from "node:http";
+        import { syncBuiltinESMExports } from "node:module";
+        import { DatabaseSync } from "node:sqlite";
+        import { mock } from "node:test";
+        import { setImmediate as turn } from "node:timers/promises";
+        import threads from "node:worker_threads";
+        import { protectedFence } from "./src/protected-control.ts";
+        ${leasePlatform}
+        Date.now = () => Date.UTC(2026, 11, 27);
+        mock.timers.enable({ apis: ["setInterval"] });
+        const pointer = ${JSON.stringify(pointer)};
+        const ready = Promise.withResolvers();
+        let worker, fence, releases = 0;
+        processes.spawn = () => assert.fail("Unexpected dispatch");
+        threads.Worker = class extends threads.Worker {
+          constructor(url, { workerData }) {
+            assert.equal(workerData.kind, "protected-operator-v1");
+            super(new URL("./decision.mjs", import.meta.url), {
+              execArgv: [], workerData: { fence: workerData.fence },
+            });
+            worker = this;
+            fence = protectedFence(workerData.fence);
+            this.once("message", ready.resolve);
+            this.once("error", error => { throw error; });
+          }
+        };
+        syncBuiltinESMExports();
+        function acquire() {
+          const db = new DatabaseSync(${JSON.stringify(join(data, "supervisor.sqlite"))});
+          try { db.exec("BEGIN IMMEDIATE"); } finally { db.close(); }
+        }
+        Object.defineProperty(process, "connected", { value: true });
+        process.send = message => {
+          assert.equal(message, "released");
+          acquire(); // The launcher may replace us synchronously.
+          releases++;
+        };
+        Server.prototype.listen = function () {
+          setImmediate(async () => {
+            this.emit("listening");
+            rmSync(${JSON.stringify(stop)});
+            const host = "127.0.0.1:43127";
+            const request = (url, method, headers = {}) => new Promise(resolve => {
+              this.emit("request", {
+                url, method, headers: { host, origin: "http://" + host, ...headers },
+              }, {
+                setHeader() {}, writeHead() {}, end: resolve,
+              });
+            });
+            const page = await request("/protected", "GET");
+            const nonce = page.match(/nonce="(\\w+)"/)[1];
+            const path = "/api/v1/protected/richard-berg/conductor/pull/33";
+            const proof = createHmac("sha256", Buffer.from("${operatorKey}", "hex"))
+              .update([nonce, "POST", path, "dashboard", "fixture"].join("\\n")).digest("hex");
+            const result = request(path, "POST", {
+              "x-control": nonce, "x-protocol": "1", "x-source": "dashboard",
+              "x-selection": "fixture", "x-operator-proof": proof,
+            });
+            assert.equal(await Promise.race([ready.promise, result]), "waiting");
+            writeFileSync(pointer, "${next}");
+            mock.timers.tick(3000);
+            assert.ok(fence.stopping);
+            writeFileSync(pointer, "${first}");
+            await turn();
+            assert.equal(fence.draining, ${!admitted});
+            assert.equal(releases, ${admitted ? 0 : 1});
+            if (${admitted}) assert.throws(acquire, /locked/);
+            worker.postMessage("finish");
+            await result;
+            await turn();
+            assert.ok(fence.draining);
+            assert.throws(() => fence.enter());
+            assert.equal(releases, 1);
+            console.log("handoff complete");
+          });
+          return this;
+        };
+      `,
+      );
+      const result = run(
+        active,
+        "--import",
+        pathToFileURL(preload).href,
+        "src/scheduler.ts",
+      );
+      assert.equal(result.status, 0, result.stderr);
+      assert.match(result.stdout, /handoff complete/);
+      const db = new DatabaseSync(file, { readOnly: true });
+      try {
+        assert.equal(
+          db.prepare("SELECT value FROM controls WHERE name='test-decision'")
+            .get()?.value,
+          admitted ? "committed" : undefined,
+        );
+      } finally {
+        db.close();
+      }
+    },
+  );
+}
 
 test("paused supervisor starts only on the selected version and drains on replacement", (t) => {
   const { checkout, active, data, install, pointer, run, refused } = fixture(t);

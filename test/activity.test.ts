@@ -142,6 +142,52 @@ test("Claude counts cache creation and reads once, drops duplicate fragments and
   );
 });
 
+test("Claude and Pi recognize bounded POSIX project folders without exposing unknown paths", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "session-folders-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const now = Date.now();
+  const folders = [
+    ["-home-PRIVATE--conductor-sessions-" + "a".repeat(32) + "-tactus-" + "a".repeat(32), "tactus"],
+    ["-home-PRIVATE-Code-MondaySync", "monday-to-azure"],
+    ["--home-PRIVATE-code-tactus-" + "a".repeat(32) + "--", "tactus"],
+    ["-code-cantori-attendance", "cantori-attendance"],
+    ["--root-Code-conductor--", "conductor"],
+    ["--C--Code-tactus--", "tactus"],
+    ["-home-PRIVATE-code-tactus-backup", "Other local"],
+    ["--tmp-PRIVATE-code-tactus--", "Other local"],
+    ["-home-PRIVATE-code-constructor", "Other local"],
+    ["-home-PRIVATE-code-tactus-" + "b".repeat(31), "Other local"],
+  ] as const;
+  for (const [i, [folder]] of folders.entries()) {
+    mkdirSync(join(dir, folder));
+    writeFileSync(
+      join(dir, folder, "PRIVATE.jsonl"),
+      JSON.stringify({
+        timestamp: new Date(now).toISOString(),
+        message: {
+          role: "assistant",
+          id: String(i),
+          responseId: String(i),
+          model: "test",
+          usage: {
+            input: i + 1,
+            output: 1,
+            input_tokens: i + 1,
+            output_tokens: 1,
+          },
+        },
+      }),
+    );
+  }
+  for (const source of ["Claude Code", "Pi"] as const) {
+    const result = scan(dir, source, "", "", now, sessionAliases);
+    assert.equal(result.entries?.length, folders.length);
+    for (const e of result.entries!)
+      assert.equal(e.project, folders[e.point[1] - 1]![1]);
+    assert(!JSON.stringify(result).includes("PRIVATE"));
+  }
+});
+
 test("Pi, OpenRouter and DeepSeek refer to one response even if a session was copied", () => {
   const at = Date.now();
   const row = {
