@@ -24,6 +24,21 @@ const routes: Record<string, Route> = {
   },
   "richard-berg/monday-to-azure:main": { mode: "managed" },
   "richard-berg/tactus:main": { mode: "managed" },
+  "tactus-project/tactus:main": {
+    mode: "native",
+    groupChecks: [
+      "typecheck",
+      "lint",
+      "test",
+      "format",
+      "action-pins",
+      "migrations",
+      "e2e",
+      "codeql (javascript-typescript)",
+      "codeql (actions)",
+      "dependency-review",
+    ],
+  },
 };
 export function configuredRoute(project: string) {
   const p = spec(project);

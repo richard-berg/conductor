@@ -13,15 +13,15 @@ Beancount Household, Cantori Attendance and Monday to Azure use managed
 integration.
 Conductor is directed and its dashboard pilot has no PR publication route.
 
-Tactus is registered as `tactus-project/tactus` with its original repository
-and workflow IDs and Richard's personal board 1. Its [GitHub queue](https://github.com/tactus-project/tactus/rules/30678497)
-requires separate live qualification before Conductor can submit to it.
-Verify the working branch restrictions and Forking Renovate. Keep thread resolution,
-the six registered CI checks, E2E, both CodeQL jobs, dependency review and
-the separate `license/cla` status. Verify all four shards behind the aggregate
-test job. A passing push alone does not exercise dependency review. Confirm
-the CLA on a live group before admitting normal work. Changing the registration
-leaves the new target without a route until separately qualified.
+Conductor selects the [native queue](https://github.com/tactus-project/tactus/rules/30678497)
+for `tactus-project/tactus:main` after the [paired rehearsal and cleanup](https://github.com/richard-berg/conductor/issues/1#issuecomment-8153581532).
+Tactus keeps its original repository and workflow IDs and Richard's personal
+board 1. The ten group jobs are typecheck, lint, test, format, action-pins,
+migrations, E2E, both CodeQL jobs and dependency review. Keep the separate
+`license/cla` status, review thread resolution and working branch restrictions.
+Verify all four shards behind the aggregate test job. A passing push alone
+does not exercise dependency review. Reconcile held work before activating
+the route in a separate deployment.
 
 [GitHub eligibility and setup](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue)
 require organization ownership. Treat a transfer as a separate operator
