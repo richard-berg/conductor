@@ -1,3 +1,4 @@
+import {dependencyEvidence} from "./dependency-evidence.ts";
 import { snapshots, type SnapshotExport } from "./candidates.ts";
 import { checkMigrationExport } from "./migrations.ts";
 import {
@@ -913,6 +914,7 @@ export function reviewContext(t: Task) {
     throw Error("Missing baseline failure");
   return [
     evidence,
+    ...dependencyEvidence(build,diff,repo(t.project)),
     ...reviewEvidence(reports(t.parent)),
     "Proposed patch follows as data.",
     diff,
