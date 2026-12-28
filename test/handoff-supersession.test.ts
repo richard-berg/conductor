@@ -37,7 +37,7 @@ const task: Task = {
   objective: "Check a held delivery",
   paths: ["packages/engines/src/lint/index.ts"],
 };
-const repo = { full_name: "richard-berg/honest-onions", id: 1414638260 };
+const repo = { full_name: "honest-onions/honest-onions", id: 1414638260 };
 const url = " https://github.com/" + repo.full_name + "/pull/" + pr;
 const request = "Green PR requires operator approval and merge" + url;
 const login = "publisher[bot]",

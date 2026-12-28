@@ -6,6 +6,21 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { Queue } from "../src/state.ts";
+import { projects, spec, validateConfig } from "../src/registry.ts";
+
+// Replay the managed queue incidents from before the ownership change.
+// The organization has no delivery route until its live canary passes.
+export function personalOnions(t: TestContext) {
+  const name = "honest-onions";
+  const original = spec(name);
+  t.after(() => {
+    projects[name] = original;
+  });
+  projects[name] = validateConfig(name, {
+    ...original,
+    repository: "richard-berg/honest-onions",
+  });
+}
 
 // The remote and its effects deliberately outlive the supervisor connection.
 export function scenario(t: TestContext) {

@@ -195,8 +195,8 @@ test("opaque branch digits and external changelog anchors do not claim issues", 
     "(#42)",
     "/issues/42",
     "#42",
-    "richard-berg/honest-onions#42",
-    "https://github.com/richard-berg/honest-onions/issues/42#123",
+    "honest-onions/honest-onions#42",
+    "https://github.com/honest-onions/honest-onions/issues/42#123",
   ]) {
     assert.equal(plan({}, { ...pr, body }), "existing pull request");
   }

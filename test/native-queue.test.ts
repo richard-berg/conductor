@@ -12,7 +12,7 @@ import type { Task } from "../src/policy.ts";
 import test from "node:test";
 import { managedCandidate, managedIncident } from "./managed-incident.ts";
 import assert from "node:assert/strict";
-import { scenario } from "./scenario.ts";
+import { personalOnions, scenario } from "./scenario.ts";
 import {
   description,
   MergeConflict,
@@ -336,6 +336,7 @@ for (const outcome of ["ejected", "merged", "changed", "incident"])
         );
       }
       if (outcome === "merged") {
+        personalOnions(t);
         managedIncident(s);
         assert.equal(reconcileEntry(s.q, project, api), "waiting");
       }
@@ -507,6 +508,7 @@ for (const outcome of ["ejected", "merged", "changed", "incident"])
 test("native peers survive migration, fail together and require a newly reviewed revision", (t) => {
   const s = scenario(t);
   // This fixture proves both heads pass separately and their combined tree fails.
+  personalOnions(t);
   const pair = managedCandidate(s);
   const project = "tactus",
     config = spec(project);
