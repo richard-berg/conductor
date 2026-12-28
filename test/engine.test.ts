@@ -50,7 +50,7 @@ const setup = (path: string) =>
 test("the combined tag binds both strict digest files in order", () => {
   assert.equal(
     pins.tag,
-    "conductor-engine:pg-garage-85c680ba615288db243200dc01f9d352262e18f5fc75558ab4fc4b9ce02993c2",
+    "conductor-engine:pg-garage-stream-85c680ba615288db243200dc01f9d352262e18f5fc75558ab4fc4b9ce02993c2",
   );
   assert.notEqual(pins.tag, "conductor-engine:" + pins.postgres);
   for (const key of ["postgres", "garage"] as const) {

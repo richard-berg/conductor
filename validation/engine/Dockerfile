@@ -51,6 +51,8 @@ FROM launcher
 COPY --from=guest /boot/vmlinuz-virt /kernel
 COPY --from=pack /guest.cpio.zst /
 COPY launch.sh /
-RUN sed -i 's/\r$//' /launch.sh
+# The private Linux build context can supply a root-only script.
+RUN sed -i 's/\r$//' /launch.sh && chmod 0555 /launch.sh
 USER nobody
+RUN --network=none test -r /launch.sh
 ENTRYPOINT ["timeout","-k","5","3000","/bin/sh","/launch.sh"]

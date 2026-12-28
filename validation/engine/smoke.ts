@@ -80,7 +80,25 @@ async function exercise(id: string) {
     docker("info", "--format", "{{.ID}}"),
   );
   assert.equal(inside("docker", "ps", "-aq"), "");
-  const { garageRef } = enginePins();
+  const { garageRef, postgresRef } = enginePins();
+  // A closed stdin must not cut off delayed output from a successful exec.
+  const probe = inside(
+    "docker", "run", "--rm", "--pull=never", "--network=none", "--read-only",
+    "--user=nobody", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+    "--entrypoint=sleep", "-d", postgresRef, "60",
+  );
+  assert.match(probe, /^[0-9a-f]{64}$/);
+  try {
+    const bytes = inside(
+      "docker", "exec", probe, "sh", "-ec",
+      "sleep 2; head -c 131072 /dev/zero",
+    );
+    assert.equal(bytes.length, 131072, "Truncated delayed Docker exec output");
+    assert(bytes === "\0".repeat(131072));
+  } finally {
+    inside("docker", "stop", "--timeout", "1", probe);
+  }
+  console.log("Delayed Docker exec output verified");
   const version = inside(
     "docker",
     "run",

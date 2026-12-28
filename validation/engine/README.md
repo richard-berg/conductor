@@ -40,7 +40,7 @@ cannot hide another reference on the same line.
 Review any upstream change before updating a pin. `node adapters/engine.ts`
 prints both references and the launcher tag. Its suffix is the SHA-256 of
 the lowercase PostgreSQL and Garage hex digests joined by a colon, in that
-order, without a newline. The `conductor-engine:pg-garage-<hash>` tag leaves
+order, without a newline. The `conductor-engine:pg-garage-stream-<hash>` tag leaves
 the PostgreSQL-only launcher available to earlier releases.
 
 The guest carries the original registry manifests and Linux amd64 layers.
@@ -66,6 +66,14 @@ forwards the engine API on port 2375 and fixture ports 52000–52063 on
 the job's loopback interface. These ports have no host publication. Never
 attach this launcher to a shared network. The Docker API is unauthenticated
 within that one job.
+
+The guest's socat relay waits up to the launcher lifetime for a reply
+after the client closes its input. A shorter half-close timeout can
+silently truncate Docker exec output, including a PostgreSQL dump.
+The smoke test requires all 128 KiB from a delayed command in the guest.
+Rebuild and independently approve the new launcher before running Tactus.
+Keep the previous tag and image for older releases. Existing approvals
+do not authorize a different image ID.
 
 [Testcontainers configuration](https://node.testcontainers.org/configuration/)
 points to that private engine and disables Ryuk. Conductor destroys the whole
