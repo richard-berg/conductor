@@ -569,28 +569,27 @@ test("python projects require a ready label and complete unblocked dependencies"
     "string",
   );
 });
-test("Tactus image reuse also requires the same regular database setup blob", () => {
+test("Tactus image reuse requires both regular fixture blobs unchanged", () => {
   const tree = ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"]
     .map((n) => "100644 blob " + base + "\t" + n)
     .join("\0");
-  const setup = (sha: string) =>
-    tree +
-    "\0" +
-    "100644 blob " +
-    sha +
-    "\tpackages/test-db/src/global-setup.ts";
-  assert.throws(() => dependencyInputs(tree, "tactus"));
-  assert.notEqual(
-    dependencyInputs(setup(base), "tactus"),
-    dependencyInputs(setup("b".repeat(40)), "tactus"),
-  );
-  assert.throws(() =>
-    dependencyInputs(
-      setup(base).replace(
-        "\0" + "100644 blob " + base + "\tpackages/",
-        "\0" + "120000 blob " + base + "\tpackages/",
-      ),
-      "tactus",
-    ),
-  );
+  const paths = [
+    "packages/test-db/src/global-setup.ts",
+    "packages/object-store/src/fixtures/garage.ts",
+  ];
+  const entry = (path: string) => "\0" + "100644 blob " + base + "\t" + path;
+  const setup = tree + paths.map(entry).join("");
+  const inputs = (value: string) => dependencyInputs(value, "tactus");
+  for (const path of paths) {
+    const original = entry(path);
+    assert.throws(() => inputs(setup.replace(original, "")));
+    assert.throws(() =>
+      inputs(setup.replace(original, original.replace("100644", "120000"))),
+    );
+    assert.notEqual(
+      inputs(setup.replace(original, original.replace(base, "b".repeat(40)))),
+      inputs(setup),
+    );
+  }
+  assert.equal(dependencyInputs(setup), dependencyInputs(tree));
 });

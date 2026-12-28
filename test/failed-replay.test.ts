@@ -49,6 +49,7 @@ const files = (tip: string) =>
   entry("pnpm-workspace.yaml") +
   entry("pnpm-lock.yaml", tip) +
   entry("packages/test-db/src/global-setup.ts") +
+  entry("packages/object-store/src/fixtures/garage.ts") +
   entry("packages/unrelated/package.json", tip);
 const fingerprint = (project: string, _: string, value: string) =>
   "image:" + project + ":" + digest(dependencyInputs(value, project));

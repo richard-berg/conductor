@@ -1,4 +1,5 @@
 import { isolatedEngine } from "./registry.ts";
+import { enginePins } from "../adapters/engine.ts";
 import { join } from "node:path";
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
@@ -14,15 +15,10 @@ export function imageReady(task: Task) {
   if (task.kind !== "build") return false;
   try {
     if (isolatedEngine(task.project)) {
-      const pg = readFileSync(
-        join(root, "validation/engine/postgres.sha256"),
-        "utf8",
-      ).trim();
       if (
-        !/^[a-f0-9]{64}$/.test(pg) ||
         run(
           "docker",
-          ["image", "inspect", "--format", "{{.Os}}", "conductor-engine:" + pg],
+          ["image", "inspect", "--format", "{{.Os}}", enginePins().tag],
           root,
           10000,
         ) !== "linux"
@@ -142,7 +138,7 @@ function stopWorker(task: Task, id: string) {
         "label=conductor.engine=" + id,
       ]);
       if (!/^[a-f0-9]{64}$/.test(vm))
-        throw Error("Missing dedicated database engine");
+        throw Error("Missing dedicated test engine");
       run("docker", ["stop", "--timeout", "2", vm]);
     }
   } finally {

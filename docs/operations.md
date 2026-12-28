@@ -1180,7 +1180,11 @@ After verifying the image, run
 `node src/main.ts approve-image <project> <sha>` from the reviewed workspace.
 This records the immutable local image ID and a fingerprint of the install
 inputs, build script, Dockerfile and applicable engine files. Tactus also
-pins the local database engine and its PostgreSQL digest. TypeScript uses
+pins the [disposable launcher](../validation/engine/README.md) by image ID
+and fingerprints both PostgreSQL and Garage fixture sources and digests.
+The shared `validation/build.ps1` contributes to every legacy project's
+fingerprint. After a script change, review and approve each affected image
+before relying on it for dispatch. TypeScript uses
 the actual Git install archive at a fixed timestamp. Changes to unrelated
 fixture attributes leave the install fingerprint intact. An altered tag,
 recipe or dependency package requires investigation. Dispatch never builds
@@ -1374,7 +1378,7 @@ An older failed verification may have left a held draft with no current digest. 
 
 For an authorized offline check, run `node src/main.ts check-replay JOB PR_HEAD PATCH_SHA256 MAIN_SHA`. Use the preview's job, delivery head, replayDigest and remote tip. The host checks the current draft, scope, policy, inputs and image, and tests the same bytes in fresh isolation. It records a private diagnostic and preserves the original hold, findings, repair count and refresh window.
 
-If an unrelated dependency update changed the installation fingerprint, a manual or board issue draft can use a reviewed image for the current fingerprint. The check pins the worker and any database engine by immutable ID. Verify the image approval and prerequisites before retrying a blocked preflight. Changes to scoped files, registered guidance, workflows or protected configuration still stop the check. Legacy regression runs require unchanged installation inputs.
+If an unrelated dependency update changed the installation fingerprint, a manual or board issue draft can use a reviewed image for the current fingerprint. The check pins the worker and any disposable engine by immutable ID. Verify the image approval and prerequisites before retrying a blocked preflight. Changes to scoped files, registered guidance, workflows or protected configuration still stop the check. Legacy regression runs require unchanged installation inputs.
 
 A repeat returns the prior pass only if its recorded inputs still match the current checks. Inspect the diagnostic job's `tests.log` if the inputs changed, the earlier result lacks an input record or the run failed or was interrupted. The command grants no PR update or delivery approval. Review remains a separate decision.
 

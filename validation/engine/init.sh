@@ -32,6 +32,7 @@ echo 1 > /proc/sys/net/ipv4/ip_forward
 containerd --log-level error &
 until ctr version >/dev/null 2>&1; do sleep 0.1; done
 ctr -n moby images import --local --snapshotter overlayfs --digests --base-name docker.io/library/postgres --platform linux/amd64 /postgres.tar
+ctr -n moby images import --local --snapshotter overlayfs --digests --base-name docker.io/dxflrs/garage --platform linux/amd64 /garage.tar
 dockerd --containerd=/run/containerd/containerd.sock --storage-driver=overlayfs --log-level warn &
 until docker info >/dev/null 2>&1; do sleep 0.2; done
 docker image ls --digests

@@ -1,6 +1,7 @@
 // Real Testcontainers run, without a model session or production queue entry.
 import { strict as assert } from "node:assert";
 import { join } from "node:path";
+import { enginePins } from "../../adapters/engine.ts";
 import { data, root, run } from "../../src/host.ts";
 import { imageReady, inWorker } from "../../src/linux.ts";
 import type { Task } from "../../src/policy.ts";
@@ -60,6 +61,19 @@ const worker = await inWorker(task, async (id) => {
     docker("info", "--format", "{{.ID}}"),
   );
   assert.equal(inside("docker", "ps", "-aq"), "");
+  const { garageRef } = enginePins();
+  const version = inside(
+    "docker",
+    "run",
+    "--rm",
+    "--pull=never",
+    "--network=none",
+    garageRef,
+    "/garage",
+    "--version",
+  );
+  assert.match(version, /\bgarage v?2\.6\.0\b/i);
+  console.log("Offline Garage executable verified", garageRef);
   const result = inside(
     "timeout",
     "180",
@@ -84,4 +98,4 @@ const worker = await inWorker(task, async (id) => {
 });
 assert.equal(findVM(worker), "");
 assert.equal(docker("ps", "-q", "--filter", "id=" + worker), "");
-console.log("Worker and database VM stopped");
+console.log("Worker and test VM stopped");

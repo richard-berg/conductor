@@ -7,9 +7,8 @@ param(
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 . "$PSScriptRoot/../source.ps1"
-$digest = Get-Content -LiteralPath "$PSScriptRoot/postgres.sha256"
-if ($digest -cnotmatch '\A[a-f0-9]{64}\z') { throw 'Invalid PostgreSQL digest' }
-$image = "conductor-engine:$digest"
+$pins = node "$PSScriptRoot/../../adapters/engine.ts" | ConvertFrom-Json
+$image = $pins.tag
 $info = docker inspect $Worker | ConvertFrom-Json
 $identity = $info.Config.Image
 if ($EngineId) {
@@ -40,8 +39,8 @@ if ($vm -cnotmatch '^[a-f0-9]{64}$') { throw 'Invalid VM launcher ID' }
 try {
   docker exec $Worker timeout 60 sh -ec '
     until docker info >/dev/null 2>&1; do sleep 0.5; done
-    docker image inspect "$1" >/dev/null
-  ' sh "postgres:17-alpine@sha256:$digest"
+    docker image inspect "$1" "$2" >/dev/null
+  ' sh $pins.postgresRef $pins.garageRef
   Write-Output $vm
 } catch {
   docker logs --tail 12 $vm | Out-Host

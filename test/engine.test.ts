@@ -1,0 +1,161 @@
+import assert from "node:assert/strict";
+import child from "node:child_process";
+import { readFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { join } from "node:path";
+import test from "node:test";
+import { enginePins, fixtureError, fixtures } from "../adapters/engine.ts";
+import {
+  approveImage,
+  checkSavedImage,
+  dispatchImageReady,
+} from "../src/intake.ts";
+import { imageReady } from "../src/linux.ts";
+import type { Task } from "../src/policy.ts";
+import { Queue } from "../src/state.ts";
+
+const pins = enginePins();
+const base = "a".repeat(40);
+const tree = [
+  "package.json",
+  "pnpm-lock.yaml",
+  "pnpm-workspace.yaml",
+  ...Object.values(fixtures),
+]
+  .map((path) => "100644 blob " + base + "\t" + path)
+  .join("\0");
+const setup = (path: string) =>
+  path === fixtures.postgres
+    ? 'new PostgreSqlContainer("' + pins.postgresRef + '")'
+    : "const IMAGE =\n  '" + pins.garageRef + "';";
+
+test("the combined tag binds both strict digest files in order", () => {
+  assert.equal(
+    pins.tag,
+    "conductor-engine:pg-garage-85c680ba615288db243200dc01f9d352262e18f5fc75558ab4fc4b9ce02993c2",
+  );
+  assert.notEqual(pins.tag, "conductor-engine:" + pins.postgres);
+  for (const key of ["postgres", "garage"] as const) {
+    const change = (value: string) =>
+      enginePins((name) => {
+        if (name === key + ".sha256") return value;
+        return key === "postgres" ? pins.garage : pins.postgres;
+      });
+    assert.notEqual(change("b".repeat(64)).tag, pins.tag);
+    for (const bad of [
+      "",
+      "G".repeat(64),
+      pins[key] + "\nextra",
+      pins[key] + "0",
+    ])
+      assert.throws(() => change(bad), /Invalid/);
+  }
+});
+
+test("both fixture files need an unambiguous exact image reference", () => {
+  assert.equal(fixtureError(tree, setup), undefined);
+  for (const path of Object.values(fixtures)) {
+    const good = setup(path);
+    for (const bad of [
+      "/* " + good + " */",
+      good.replace("@sha256:", "@sha256:f"),
+      good.replace("@sha256:", "-other@sha256:"),
+      good + "\n" + good.replace(/@sha256:\w+/, ""),
+    ]) {
+      const read = (p: string) => (p === path ? bad : setup(p));
+      assert.match(fixtureError(tree, read)!, /pin review/);
+    }
+    assert.match(
+      fixtureError(tree.replace(path, "missing"), setup)!,
+      /pin review/,
+    );
+  }
+});
+
+test("the guest packages both pinned repositories for local digest imports", () => {
+  const dir = join(import.meta.dirname, "../validation/engine");
+  const recipe = readFileSync(join(dir, "Dockerfile"), "utf8");
+  const init = readFileSync(join(dir, "init.sh"), "utf8").split(/\r?\n/);
+  for (const [name, repo, tag] of [
+    ["postgres", "docker.io/library/postgres", "17-alpine"],
+    ["garage", "docker.io/dxflrs/garage", "v2.6.0"],
+  ] as const) {
+    const arg = name.toUpperCase();
+    assert.ok(recipe.includes("ARG " + arg + "=" + pins[name]));
+    assert.ok(recipe.includes("docker://" + repo + "@sha256:$" + arg));
+    assert.ok(recipe.includes(repo + ":" + tag));
+    assert.ok(recipe.includes("/" + name + ".tar /guest/"));
+    const line = init.find((s) => s.endsWith(" /" + name + ".tar"));
+    assert.ok(line);
+    assert.ok(line.startsWith("ctr -n moby images import --local "));
+    assert.ok(line.includes("--digests --base-name " + repo + " "));
+    assert.ok(line.includes("--platform linux/amd64"));
+  }
+});
+
+test("approval, dispatch and saved verification require the combined engine identity", (ctx) => {
+  const q = new Queue(":memory:");
+  const task: Task = {
+    project: "tactus",
+    id: "offline",
+    kind: "build",
+    work: "goal",
+    base,
+    priority: 1,
+    objective: "Exercise both fixtures",
+    paths: [],
+  };
+  const id = "sha256:" + "1".repeat(64);
+  const engine = "sha256:" + "2".repeat(64);
+  let current = engine;
+  let garage = setup(fixtures.garage);
+  const archive = Buffer.alloc(2048);
+  archive.write("pax_global_header");
+  archive[156] = 103;
+  archive.write("52 comment=" + base + "\n", 512);
+  ctx.mock.method(child, "execFileSync", (cmd: string, args: string[]) => {
+    if (cmd === "git") {
+      if (args[1] === "ls-tree") return tree;
+      if (args[1] === "archive") return archive;
+      assert.equal(args[1], "show");
+      return args[2] === base + ":" + fixtures.garage
+        ? garage
+        : setup(fixtures.postgres);
+    }
+    assert.equal(cmd, "docker");
+    assert.deepEqual(args.slice(0, 3), ["image", "inspect", "--format"]);
+    const name = args.at(-1);
+    if (name === pins.tag) {
+      if (!current) throw Error("missing combined tag");
+      return args[3] === "{{.Os}}" ? "linux" : "linux " + current;
+    }
+    assert.ok(name === id || name === "conductor-tactus:" + base);
+    return args[3] === "{{.Os}}" ? "linux" : "linux " + id;
+  });
+  syncBuiltinESMExports();
+  try {
+    const approve = () => approveImage(q, task.project, base);
+    const key = approve();
+    const receipt = String(
+      q.db.prepare("SELECT value FROM controls WHERE name=?").get(key)?.value,
+    );
+    const saved = () => checkSavedImage(task, new Map([[key, receipt]]));
+    assert.deepEqual(JSON.parse(receipt), { id, engine, base });
+    assert.deepEqual(saved(), { id, engine });
+    assert.equal(dispatchImageReady(q, task), true);
+    current = "sha256:" + "3".repeat(64);
+    assert.throws(saved, /identity changed/);
+    assert.equal(dispatchImageReady(q, task), false);
+    current = "";
+    assert.equal(imageReady(task), false);
+    current = engine;
+    garage = "const IMAGE = 'dxflrs/garage:latest';";
+    assert.throws(approve, /Garage pin review/);
+    assert.throws(saved, /Garage pin review/);
+    assert.equal(dispatchImageReady(q, task), false);
+  } finally {
+    ctx.mock.restoreAll();
+    syncBuiltinESMExports();
+    q.db.close();
+  }
+});

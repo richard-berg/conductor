@@ -10,6 +10,7 @@ test("fixture attributes do not invalidate the workspace install, ancestor attri
     "pnpm-workspace.yaml",
     "packages/import/package.json",
     "packages/test-db/src/global-setup.ts",
+    "packages/object-store/src/fixtures/garage.ts",
   ]
     .map((x) => "100644 blob " + "a".repeat(40) + "\t" + x)
     .join("\0");

@@ -3,7 +3,8 @@ import { checkIntent, rememberBuild } from "./inflight.ts";
 import { observeFinding, verifyFinding } from "./commission.ts";
 import { observation, updateImpact } from "./issues.ts";
 import { intakeOrder, intakeReservations } from "./ranking.ts";
-import { pgSetup, dependencyInputs } from "../adapters/legacy-images.ts";
+import { enginePins, fixtureError } from "../adapters/engine.ts";
+import { dependencyInputs } from "../adapters/legacy-images.ts";
 export { dependencyInputs } from "../adapters/legacy-images.ts";
 import { isolatedEngine, spec, pythonProject } from "./registry.ts";
 import { imageKey } from "../adapters/images.ts";
@@ -444,7 +445,7 @@ export function refreshBrief(q: Queue, t: Task) {
   t.base = base;
 }
 // Only reuse a reviewed build's image for identical frozen install inputs.
-// The isolated engine also requires an unchanged Testcontainers setup and local database pin.
+// The isolated engine also requires unchanged fixtures and both local pins.
 export function prepare(
   q: Queue,
   t: Task,
@@ -466,25 +467,22 @@ export function scopeError(t: Task, tree: string) {
     if (creates(t, path) ? !!entry : !entry?.startsWith("100644 blob "))
       return "scope does not match pinned files";
   }
-  if (isolatedEngine(t.project)) {
-    const pg = readFileSync(
-      join(root, "validation/engine/postgres.sha256"),
-      "utf8",
-    ).trim();
-    if (
-      !/^[a-f0-9]{64}$/.test(pg) ||
-      !git(t.project, "show", t.base + ":" + pgSetup).includes(
-        "postgres:17-alpine@sha256:" + pg,
-      )
-    )
-      return "needs PostgreSQL pin review";
-  }
+  return pinError(t.project, t.base, tree);
 }
-// After a completed merge, reuse
-// the reviewed Linux image only if both install inputs are byte-identical.
+function pinError(project: Project, base: string, tree: string) {
+  if (isolatedEngine(project))
+    return fixtureError(tree, (path) =>
+      git(project, "show", base + ":" + path),
+    );
+}
+// Reuse a reviewed Linux image after a merge only for identical inputs.
 export function dispatchImageReady(q: Queue, t: Task) {
   try {
-    return prepareImage(q, t, treeAt(t.project, t.base), true) === "eligible";
+    const tree = treeAt(t.project, t.base);
+    return (
+      !pinError(t.project, t.base, tree) &&
+      prepareImage(q, t, tree, true) === "eligible"
+    );
   } catch {
     return false;
   }
@@ -513,10 +511,13 @@ export function fingerprint(project: Project, base: string, tree: string) {
   ];
   if (isolatedEngine(project))
     files.push(
+      "../adapters/engine.ts",
       "engine/Dockerfile",
       "engine/postgres.sha256",
+      "engine/garage.sha256",
       "engine/init.sh",
       "engine/launch.sh",
+      "engine/start.ps1",
     );
   for (const file of files)
     hash.update(file).update(
@@ -565,18 +566,15 @@ function imageId(name: string) {
   return value.slice(6);
 }
 function engine(project: Project) {
-  if (!isolatedEngine(project)) return "";
-  const pin = readFileSync(
-    join(root, "validation/engine/postgres.sha256"),
-    "utf8",
-  ).trim();
-  if (!/^[a-f0-9]{64}$/.test(pin)) throw Error("Invalid PostgreSQL pin");
-  return imageId("conductor-engine:" + pin);
+  return isolatedEngine(project) ? imageId(enginePins().tag) : "";
 }
 export function approveImage(q: Queue, project: Project, base: string) {
   if (!Object.hasOwn(projects, project) || !/^[0-9a-f]{40}$/.test(base))
     throw Error("Expected project and full reviewed commit");
-  const key = fingerprint(project, base, treeAt(project, base));
+  const tree = treeAt(project, base);
+  const invalid = pinError(project, base, tree);
+  if (invalid) throw Error(invalid);
+  const key = fingerprint(project, base, tree);
   const id = imageId("conductor-" + project + ":" + base);
   q.db
     .prepare("INSERT OR REPLACE INTO controls VALUES(?,?)")

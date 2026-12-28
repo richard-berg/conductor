@@ -3,7 +3,7 @@ import {
   pythonProject,
   type Project,
 } from "../src/registry.ts";
-export const pgSetup = "packages/test-db/src/global-setup.ts";
+import { fixtures } from "./engine.ts";
 export function dependencyInputs(
   tree: string,
   project: Project = "honest-onions",
@@ -19,11 +19,12 @@ export function dependencyInputs(
       })
       .join("\0");
   }
+  const setup = isolatedEngine(project) ? Object.values(fixtures) : [];
   const inputs = tree
     .split("\0")
     .filter(
       (line) =>
-        (isolatedEngine(project) && line.endsWith("\t" + pgSetup)) ||
+        setup.some((path) => line.endsWith("\t" + path)) ||
         /\t(?:(?:apps|packages|tooling)\/[^/]+\/package\.json|package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|(?:(?:apps|packages|tooling)\/(?:[^/]+\/)?)?\.gitattributes)$/.test(
           line,
         ),
@@ -32,7 +33,7 @@ export function dependencyInputs(
     "package.json",
     "pnpm-lock.yaml",
     "pnpm-workspace.yaml",
-    ...(isolatedEngine(project) ? [pgSetup] : []),
+    ...setup,
   ])
     if (!inputs.some((l) => l.endsWith("\t" + name)))
       throw Error("Incomplete workspace");
