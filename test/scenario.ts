@@ -9,7 +9,7 @@ import { Queue } from "../src/state.ts";
 import { projects, spec, validateConfig } from "../src/registry.ts";
 
 // Replay the managed queue incidents from before the ownership change.
-// The organization has no delivery route until its live canary passes.
+// Keep this fixture independent of the organization's native queue.
 export function personalOnions(t: TestContext) {
   const name = "honest-onions";
   const original = spec(name);
