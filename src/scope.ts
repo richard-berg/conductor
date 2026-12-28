@@ -286,11 +286,23 @@ export function bindFiles(t: Task, edits: unknown, tree: string): Task {
   validateFiles(paths);
   const removalKeys = new Set(remove.map((p) => p.toLowerCase()));
   const tactus = t.project === "tactus";
+  const move = testRename(t.project, paths, remove);
   const entries = new Map<string, string>();
   for (const line of tree.split("\0")) {
     const path = line.split("\t")[1];
     if (path) {
       const key = path.toLowerCase();
+      // The recursive Git listing omits directory entries. Check each raw
+      // path before case-folding can hide a file/directory alias.
+      if (
+        move &&
+        (key === "tests" ||
+          (key.startsWith("tests/") && !path.startsWith("tests/")) ||
+          key === move.to ||
+          key.startsWith(move.to + "/") ||
+          key.startsWith(move.from + "/"))
+      )
+        throw Error("Ambiguous test rename");
       if (
         ((tactus && key === journal && paths.includes(journal)) ||
           removalKeys.has(key)) &&
@@ -304,17 +316,6 @@ export function bindFiles(t: Task, edits: unknown, tree: string): Task {
       entries.set(key, line);
     }
   }
-  const move = testRename(t.project, paths, remove);
-  if (
-    move &&
-    (entries.has(move.to.toLowerCase()) ||
-      [...entries.values()].some(
-        (v) =>
-          /^tests\//i.test(v.split("\t")[1]!) &&
-          !v.split("\t")[1]!.startsWith("tests/"),
-      ))
-  )
-    throw Error("Ambiguous test rename");
   const create: string[] = [];
   for (const p of paths) {
     const line = entries.get(p.toLowerCase());

@@ -586,6 +586,22 @@ test("a standalone Beancount test rename preserves exact bytes and rejects upstr
     bindFiles(t, [removal(from), write(to)], tree() + entry(to.toUpperCase())),
   );
   unlinkSync(join(cwd, from));
+  for (const alias of [
+    "TESTS",
+    "tests/TEST_TAGS.PY/fixture",
+    "tests/TEST_LABELS.PY/fixture",
+    "Tests/helper.py",
+  ]) {
+    assert.throws(
+      () =>
+        bindFiles(
+          t,
+          [removal(from), write(to)],
+          entry(alias) + tree() + entry("tests/helper.py"),
+        ),
+      /Ambiguous test rename/,
+    );
+  }
   put(to, "# empty\n");
   assert.throws(() => assertScope(bound, cwd), /test rename/);
   put(to, bytes);
