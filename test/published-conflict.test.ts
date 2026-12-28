@@ -126,6 +126,8 @@ function setup() {
     if (url === "git/commits/" + head) return { tree: { sha: tree } } as T;
     if (url === "commits/" + head + "/check-runs?per_page=100")
       return { total_count: 0, check_runs: [] } as T;
+    if (url === "commits/" + head + "/status?per_page=100")
+      return { sha: head, state: "pending", total_count: 0, statuses: [] } as T;
     if (url.endsWith("?per_page=100")) return [] as T;
     throw Error("unexpected " + url);
   };
@@ -554,4 +556,114 @@ test("a ready PR stays untouched until the private resolution has independent ap
   assert.equal(control(approved.q, "draft:" + task.id), "yes");
   assert.equal(flow(approved.q, approved.next)?.head, head);
   approved.q.db.close();
+});
+test("commit statuses and non-green checks must not disappear behind a fresh head", async () => {
+  for (const fault of [
+    "failure",
+    "pending",
+    "error",
+    "truncated",
+    "foreign",
+    "skipped",
+    "neutral",
+  ]) {
+    const { q, run, next, writes, remote } = await verified();
+    run(<T>(url: string, method?: string, body?: unknown) => {
+      if (["skipped", "neutral"].includes(fault)) {
+        if (url.endsWith("check-runs?per_page=100"))
+          return {
+            total_count: 1,
+            check_runs: [
+              {
+                name: "unit",
+                app: { id: 15368 },
+                head_sha: head,
+                status: "completed",
+                conclusion: fault,
+              },
+            ],
+          } as T;
+      } else if (url.endsWith("/status?per_page=100"))
+        return {
+          sha: fault === "foreign" ? main : head,
+          total_count: fault === "truncated" ? 2 : 1,
+          state: ["foreign", "truncated"].includes(fault) ? "success" : fault,
+          statuses: [
+            {
+              context: "license/cla",
+              state: ["foreign", "truncated"].includes(fault)
+                ? "success"
+                : fault,
+            },
+          ],
+        } as T;
+      return remote<T>(url, method, body);
+    });
+    assert.equal(flow(q, next)?.stage, "held", fault);
+    assert.deepEqual(writes, [], fault);
+    q.db.close();
+  }
+});
+test("a clean ready PR on a stale base still uses the normal draft conversion and replay", async () => {
+  const { q, io, api, pull } = setup();
+  pull.mergeable = true;
+  pull.mergeable_state = "clean";
+  pull.draft = false;
+  q.db.exec("UPDATE deliveries SET stage='ci'");
+  save(q, "draft:" + task.id, "no");
+  const writes: string[] = [];
+  const remote: Endpoint = <T>(
+    url: string,
+    method?: string,
+    body?: unknown,
+  ) => {
+    if (url === "graphql") {
+      assert.equal(method, "POST");
+      assert.match(
+        (body as { query: string }).query,
+        /convertPullRequestToDraft/,
+      );
+      writes.push(url);
+      pull.draft = true;
+      return {
+        data: {
+          convertPullRequestToDraft: {
+            pullRequest: { isDraft: true, headRefOid: head },
+          },
+        },
+      } as T;
+    }
+    return api<T>(url, method, body);
+  };
+  advance(q, () => true, Infinity, false, {
+    ...io,
+    poll: (queue, t, f, active) => poll(queue, t, f, active, remote),
+    discussion: () => {},
+    github: () => remote,
+    authenticate: () => {},
+    change: () => change,
+    tree: () => resolved,
+    confirmSync,
+    sync() {
+      throw Error("no sync during redraft");
+    },
+  });
+  assert.deepEqual(writes, ["graphql"]);
+  assert.equal(flow(q, task)?.stage, "refresh");
+  assert.equal(control(q, "draft:" + task.id), "yes");
+  await reconcile(q, () => true, {
+    ...io,
+    github: () => remote,
+    replayPatch: () => ({ patch: "original", files: [] }),
+    verify: async (_job, _, record) => {
+      record("original");
+      return "original";
+    },
+  });
+  const next = refreshed(task, main);
+  assert.equal(flow(q, next)?.stage, "draft");
+  assert.equal(conflictFiles(q, next.id), undefined);
+  assert.equal(flow(q, next)?.pr, 73);
+  assert.deepEqual(writes, ["graphql"]);
+  q.db.close();
 });

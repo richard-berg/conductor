@@ -1,4 +1,5 @@
-import type { Candidate, Endpoint, Target } from "./publisher.ts";
+import { ciExceptions } from "../adapters/review.ts";
+import type { Candidate, Check, Endpoint, Target } from "./publisher.ts";
 import { inspect } from "./publisher.ts";
 import { branch } from "./registry.ts";
 import { identities } from "./repository-identity.ts";
@@ -27,22 +28,32 @@ export function inspectResolution(
   // disappear behind a fresh revision.
   const page = api<{
     total_count: number;
-    check_runs: {
-      head_sha: string;
-      status: string;
-      conclusion: string | null;
-    }[];
+    check_runs: Check[];
   }>("commits/" + t.head + "/check-runs?per_page=100");
   if (
     page.total_count !== page.check_runs.length ||
     page.check_runs.some(
-      (run) =>
-        run.head_sha !== t.head ||
-        run.status !== "completed" ||
-        !["success", "skipped", "neutral"].includes(run.conclusion ?? ""),
-    )
+      (run) => run.head_sha !== t.head || run.status !== "completed",
+    ) ||
+    ciExceptions(t.project, pull, page.check_runs).red.length
   )
     throw Error("Check failed or incomplete on the published head");
+  // Commit statuses (including CLA) are separate from Actions checks.
+  // GitHub returns pending with zero contexts when no status was posted.
+  const combined = api<{
+    sha: string;
+    total_count: number;
+    state: string;
+    statuses: { state: string }[];
+  }>("commits/" + t.head + "/status?per_page=100");
+  if (
+    combined.sha !== t.head ||
+    combined.total_count !== combined.statuses.length ||
+    (combined.state !== "success" &&
+      !(combined.total_count === 0 && combined.state === "pending")) ||
+    combined.statuses.some((s) => s.state !== "success")
+  )
+    throw Error("Commit status failed or incomplete on the published head");
   const tip = api<{ sha: string }>(
     "commits/" + encodeURIComponent(branch(t.project)),
   );
