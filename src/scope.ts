@@ -92,8 +92,8 @@ export function maintenanceBlock(t: Task, root?: string) {
   }
 }
 
-// Publication itself can run workflows. Keep changes to CI execution, install
-// inputs and governance local until safe execution has been established.
+// Posting even a draft can execute repository code. Keep these inputs offline
+// through final review. Only reviewedEngineering can clear the routine subset.
 export function localProposal(path: string) {
   return (
     /(^|\/)(?:\.github|\.agents|\.claude|\.pi|\.codex|\.devcontainer|\.gitmodules|\.gitattributes|AGENTS\.md|CLAUDE\.md|CODEOWNERS|scripts|tooling|\.husky|\.circleci|\.gitlab-ci\.yml|renovate\.json|package\.json|(?:pnpm-lock|pnpm-workspace|yarn\.lock|package-lock|requirements|pyproject|pipfile|uv\.lock|poetry\.lock)[^/]*|Dockerfile[^/]*|\.dockerignore|infra|deploy|compose[^/]*\.ya?ml|[^/]+\.config\.[^/]+)(\/|$)/i.test(
@@ -101,13 +101,83 @@ export function localProposal(path: string) {
     ) || /\.(?:tf|tofu|tfvars|hcl)$/i.test(path)
   );
 }
-export function sensitiveFile(project: Project, p: string, created: boolean) {
+// A changed package description or a same-package Python patch update is
+// distinguishable from a new install source or hook. Accept only complete,
+// canonical lines. Escapes, multiline fields and new files need separate review.
+function routineManifest(path: string, section: string) {
+  if (!/^index [a-f0-9]+\.\.[a-f0-9]+ 100644$/m.test(section)) return false;
+  const hunk = section.indexOf("\n@@ ");
+  if (hunk < 0) return false;
+  const rows = section
+    .slice(hunk)
+    .split("\n")
+    .filter((row) => /^[+-]/.test(row));
+  if (!rows.length) return false;
+  if (/(^|\/)package\.json$/.test(path)) {
+    return rows.every((row) =>
+      /^[+-]  "(?:description|homepage)": "[^"\\]*",?$/.test(row),
+    );
+  }
+  if (!/^requirements(?:-dev)?\.txt$/.test(path)) return false;
+  const old = new Set<string>();
+  for (const row of rows) {
+    const m = /^[+-]([a-zA-Z0-9][a-zA-Z0-9_.-]*==\d+\.\d+\.)(\d+)$/.exec(row);
+    if (!m) return false;
+    if (row[0] === "-") {
+      if (old.has(m[1]!)) return false;
+      old.add(m[1]!);
+    } else if (!old.delete(m[1]!)) return false;
+  }
+  return !old.size;
+}
+
+// Only canonical Git diffs from the host's sealed, verified export enter
+// here. A single unrecognized input keeps the entire proposal local.
+export function reviewedEngineering(t: Task, patch: string) {
+  if (!t.work || t.manual || t.project === "conductor") return false;
+  const remaining = new Set(t.paths.filter(localProposal));
+  if (!remaining.size) return false;
+  const sections = patch.split(/^diff --git /m);
+  if (sections.shift() !== "") return false;
+  for (const section of sections) {
+    const path = /^a\/(\S+) b\/\1\n/.exec(section)?.[1];
+    if (!path || !t.paths.includes(path)) return false;
+    if (!localProposal(path)) continue;
+    if (
+      !remaining.delete(path) ||
+      !/^@@ /m.test(section) ||
+      /^(?:deleted file|old|new) mode /m.test(section)
+    )
+      return false;
+    if (
+      /^\.github\/(?:ISSUE_TEMPLATE\/[\w.-]+\.(?:md|ya?ml)|pull_request_template\.md)$/.test(
+        path,
+      )
+    )
+      continue;
+    // Verification code needs independent evidence, including changes to
+    // the checks themselves. Never include workflows, release or policy files.
+    if (
+      /^(?:scripts|tooling)\/[\w/-]+\.(?:test\.)?(?:[cm]?[jt]s|py)$/.test(
+        path,
+      ) &&
+      !/(?:deploy|release|publish|secret|auth|permission|install|credential|bootstrap|policy|guard|workflow|action|security)/i.test(
+        path,
+      )
+    )
+      continue;
+    if (/^(?:eslint|vitest|prettier)\.config\.[cm]?[jt]s$/.test(path)) continue;
+    if (!routineManifest(path, section)) return false;
+  }
+  return !remaining.size;
+}
+export function sensitiveFile(project: Project, p: string) {
   return (
     localProposal(p) ||
     /(?:^|[\/_.-])(?:auth\w*|security|permission\w*|access[-_]?control|identity|sessions?|credentials?|secrets?|privacy|tenant\w*|migrations?|sensitive|billing|payments?|roles?|password\w*|oauth\w*|tokens?|webhooks?|schema)(?:[\/_.-]|$)/i.test(
       p,
     ) ||
-    productSensitive(project, p, created)
+    productSensitive(project, p)
   );
 }
 

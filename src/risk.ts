@@ -1,5 +1,5 @@
 import { elevatedPaths } from "../adapters/review.ts";
-import { localProposal, sensitiveFile } from "./scope.ts";
+import { localProposal, reviewedEngineering, sensitiveFile } from "./scope.ts";
 import type { Task } from "./policy.ts";
 export type Risk = "R0" | "R1" | "R2" | "R3" | "R4";
 export const roles = [
@@ -22,10 +22,7 @@ export function risk(t: Task): Risk {
   if (
     t.manual ||
     (cantoriWork(t) && personalData.test(t.objective)) ||
-    (t.work &&
-      t.paths.some((p) =>
-        sensitiveFile(t.project, p, !!t.create?.includes(p)),
-      )) ||
+    (t.work && t.paths.some((p) => sensitiveFile(t.project, p))) ||
     (t.work &&
       /\b(?:sensitive[- ]data|security|auth|credentials?|secrets?|permissions?|authorization|authentication|privacy|PII|personal data|access control|tenant|billing|migration|infrastructure|deployment|dependency|dependencies|contract-change)\b/i.test(
         t.objective,
@@ -250,7 +247,12 @@ export function qualifiesCantoriReview(
 export function operatorBoundary(t: Task, patch: string): boolean {
   if (t.manual || risk(t) === "R4") return true;
   if (!t.work) return risk(t) === "R3";
-  if (!t.paths.length || t.paths.some(localProposal)) return true;
+  if (
+    !t.paths.length ||
+    !patch ||
+    (t.paths.some(localProposal) && !reviewedEngineering(t, patch))
+  )
+    return true;
   if (cantoriWork(t)) {
     const observed = cantoriExport(t, patch);
     if (!observed || observed.exposure) return true;
@@ -266,17 +268,28 @@ export function operatorBoundary(t: Task, patch: string): boolean {
       /(?:^|\/)(?:LICENSE(?:\.\w+)?|THIRD_PARTY\.md|migrations?)(?:\/|$)/i.test(
         p,
       ),
+    )
+  )
+    return true;
+  // A security-sensitive location requires specialists. Never clear one on
+  // a summary or an incomplete diff. Review the actual changed behavior.
+  if (
+    executable.some(
+      (p) =>
+        sensitiveFile(t.project, p) &&
+        !patch.includes("diff --git a/" + p + " b/" + p + "\n"),
     ) ||
-    executable.some((p) =>
-      /(?:^|[\/_.-])(?:auth\w*|security|permission\w*|access[-_]?control|identity|sessions?|credentials?|secrets?|privacy|tenants?|billing|payments?|roles?|password\w*|oauth\w*|tokens?|schema)(?:[\/_.-]|$)|^packages\/audience\/|\/go-live-gates\.ts$/i.test(
+    (executable.some((p) =>
+      /(?:^|[\/_.-])(?:auth\w*|security|permissions?|identity|sessions?|credentials?|secrets?|privacy|tenant\w*|billing|payments?|roles?|password\w*|oauth\w*|tokens?|schema)(?:[\/_.-]|$)|^packages\/audience\/|\/go-live-gates\.ts$/i.test(
         p,
       ),
-    )
+    ) &&
+      !/^@@ /m.test(patch))
   )
     return true;
   if (!executable.length) return false;
   if (
-    /\b(?:access control|tenant isolation|authorization|authentication|secret rotation|credential handling|security boundary|schema change|data retention|consent policy|billing policy|contract-change|mass[- ](?:send|update|delete)|live (?:writes?|notifications?))\b/i.test(
+    /\b(?:(?:change|expand|grant|relax|disable|remove) (?:access control|tenant isolation|authorization|authentication|security boundary|data retention|consent policy|billing policy)|secret rotation|breaking schema change|contract-change|mass[- ](?:send|update|delete)|live (?:writes?|notifications?))\b/i.test(
       t.objective,
     )
   )
@@ -287,7 +300,7 @@ export function operatorBoundary(t: Task, patch: string): boolean {
   return changes.some((section) => {
     const file = /^a\/\S+ b\/(\S+)/.exec(section)?.[1];
     if (file && !executable.includes(file)) return false;
-    return /^[+-](?![+-]).*(?:authoriz|authenticat|permission|isAdmin|hasRole|access[_-]?control|canAccess|tenantId\s*[!=]=|credentials?|password|secret|access[_-]?token|private[_-]?key|opt[_-]?out|consent|sendMail|send_email|deleteMany|updateMany|\b(?:grant|revoke|drop table|alter table)\b)/im.test(
+    return /^[+-](?![+-]).*(?:authoriz|authenticat|permission|isAdmin|hasRole|canRead|canWrite|canEdit|isAllowed|canView|requireRole|allowAccess|access[_-]?control|canAccess|tenantId\s*[!=]=|credentials?|password|secret|access[_-]?token|private[_-]?key|opt[_-]?out|consent|sendMail|send_email|deleteMany|updateMany|(?:process\.env|os\.environ)|(?:\b(?:eval|execSync|spawnSync|fetch)\s*\()|\b(?:grant|revoke|drop table|alter table)\b)/im.test(
       section,
     );
   });
