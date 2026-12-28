@@ -32,10 +32,12 @@ node src/linux-reconcile.ts /srv/private/state-01 /srv/private/repos-01 \
 | 1 | Invalid, unsafe or unsupported evidence or invocation. Treat interruptions and absent results as failures too. |
 
 Keep the JSON with the migration records outside both stages. `holds` counts
-findings, including overlapping reasons. Only the first 100 appear in
-`findings`. `omitted` counts the rest. Inspect the original reports for
-details. Preserve failures and repeat staging from verified backups in new
-directories if evidence is missing or inconsistent.
+findings, including overlapping reasons. `holdsByReason` gives counts for
+every observed reason across the full comparison. Its values sum to `holds`.
+It contains only fixed reason codes and counts, with no targets or payloads.
+Only the first 100 findings appear in `findings`. `omitted` counts the rest.
+Inspect the original reports for details. Preserve failures and repeat staging
+from verified backups in new directories if evidence is missing or inconsistent.
 
 ## Repository and job evidence
 
@@ -49,6 +51,44 @@ refs contribute to `expectedSnapshots` and produce holds. For builds
 in `ready` or `review`, a legacy partial alone yields `missing-candidate-record`
 even when its patch matches the local delivery digest. The command still
 compares the partial ref separately. Empty receipts expect no partial ref.
+
+Legacy integrations with mode `revised` retain their predecessor links,
+digest checks and any ambiguity. Every such record produces a
+`legacy-revised-integration` hold. Review it independently. The mode
+cannot prove a replay, authorize a retry or retire a checkout.
+
+A structured build receipt in state `partial` can include `remove`. When
+present, it must be a nonempty array of unique, nonempty path strings, each
+listed exactly in `paths`. Empty and failed receipts cannot include it.
+Every valid removal inventory yields `partial-removal` for the job, even
+when the patch matches or the job is closed. No receipt clears this hold.
+Review the original deletion list against the saved patch and assignment
+privately. The companion digest alone cannot establish which files were
+deleted. The report omits the paths.
+
+Two historical conditions always hold the comparison. No clearance receipt
+can remove either finding. Preserve the original evidence for private review.
+
+- `legacy-audit-delivery` identifies a held audit job that is both the root
+  and current job of a held delivery in its project. The delivery must have
+  a digest and a published PR. The revision must match the root, job, base,
+  head, tree and PR. The comparison still checks feedback and restrictions.
+  The audit supplies no build pins and cannot claim a candidate ref.
+  An optional `partial:<job>` control must contain exactly the delivery
+  digest as 64 lowercase hexadecimal characters. A structured receipt or
+  different digest fails validation. This control requires a checkout and
+  a `refs/conductor/partial/<job>` snapshot in the same project. The ref
+  must name the snapshot commit. The PR head identifies the revision and
+  may differ from that local commit. The comparison independently checks
+  the snapshot's parent against the job base, its patch against the digest
+  and its tree against the revision. Missing evidence and discrepancies
+  add holds. A match leaves the audit held and does not count as `digestOnly`.
+- `missing-revision-job` identifies an absent job on a revision whose head
+  differs from the recorded head of a held delivery for that root. The
+  comparison checks the revision fields and counts the row. Ambiguity still
+  propagates to the current job. The missing job's base and tree cannot be
+  verified against a build. A missing job on the recorded head, a delivery
+  without a head or a malformed job ID fails validation in this case.
 
 A private pilot can record an operator merge as `merged` with a null
 `deliveries.pr` and no published revision. This produces `missing-publication`.

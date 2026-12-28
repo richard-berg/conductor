@@ -175,6 +175,7 @@ test("matches only pinned staged evidence, leaves all bytes and timestamps alone
   assert.equal(result.authority, "none");
   assert.equal(result.paused, true);
   assert.equal(result.holds, 0);
+  assert.deepEqual(result.holdsByReason, {});
   assert.equal(result.counts.expectedSnapshots, 1);
   assert.equal(result.counts.digestOnly, 0);
   assert.deepEqual(before(), initial);
@@ -347,6 +348,73 @@ test("partial receipts bind the exact task, paths, state and distinct ref namesp
   f.held("failed-partial");
 });
 
+test("structured partial removals require private review even on a closed job", (t) => {
+  const f = fixture(t);
+  const draft = candidate("one", "partial");
+  f.repo.refs = { [draft.ref]: commit };
+  f.repo.snapshots = [draft];
+  const identity = {
+    project,
+    job: "one",
+    root: "one",
+    attempt: 0,
+    base,
+    assignment: sha(task("one")),
+  };
+  const removed = "src/private-old.ts";
+  const receipt = {
+    ...identity,
+    state: "partial",
+    paths: [removed, "src/new.ts"],
+    digest: patch,
+  };
+  f.sql(`DELETE FROM controls;
+    DELETE FROM deliveries;
+    UPDATE jobs SET status='closed';
+    INSERT INTO controls VALUES('partial:one','${JSON.stringify(receipt)}')`);
+  assert.equal(f.run().status, "matched");
+  const update = (value: object) =>
+    f.sql(`UPDATE controls SET value='${JSON.stringify(value)}'`);
+  for (const remove of [[removed], [...receipt.paths].reverse()]) {
+    update({ ...receipt, remove });
+    const result = f.held("partial-removal");
+    assert.deepEqual(result.findings, [
+      { reason: "partial-removal", target: "one" },
+    ]);
+    assert.equal(result.counts.partials, 1);
+    assert.equal(result.counts.digestOnly, 1);
+    assert.doesNotMatch(JSON.stringify(result), /private-old|new\.ts/);
+  }
+  draft.patchSha256 = sha("other");
+  f.held("partial-removal", "snapshot-patch");
+  f.repo.snapshots = [];
+  f.repo.refs = {};
+  f.held("partial-removal", "missing-partial");
+
+  for (const remove of [
+    null,
+    removed,
+    [],
+    [""],
+    [123],
+    [removed, removed],
+    [removed, "src/other.ts"],
+  ]) {
+    update({ ...receipt, remove });
+    assert.throws(f.run, /Invalid or unsupported offline evidence/);
+  }
+  for (const invalid of [
+    { ...identity, state: "empty" },
+    { ...identity, state: "failed", reason: "storage" },
+    { ...receipt, paths: [removed, removed] },
+    { ...receipt, assignment: sha("wrong") },
+    { ...receipt, extra: true },
+  ]) {
+    update({ ...invalid, remove: [removed] });
+    assert.throws(f.run, /Invalid or unsupported offline evidence/);
+  }
+});
+
 test("a pilot operator merge observation still requires inspection when the delivery has no PR", (t) => {
   const f = fixture(t);
   const observation = {
@@ -388,6 +456,169 @@ test("published history belongs to the earlier job, not the repair or its local 
   f.held("missing-revision");
 });
 
+function heldHistory(t: TestContext) {
+  const f = fixture(t);
+  f.sql(`
+    CREATE TABLE revisions(root TEXT, job TEXT, head TEXT, base TEXT, tree TEXT, pr INTEGER);
+    INSERT INTO jobs VALUES
+      ('audit','demo',json_set('${task("audit")}','$.kind','audit'),'held');
+    INSERT INTO deliveries VALUES ('audit','audit','demo','held',0,'${patch}',12,'${head}','${tree}');
+    INSERT INTO revisions VALUES ('audit','audit','${head}','${base}','${tree}',12);
+    UPDATE deliveries SET stage='held',pr=7,head='${head}',tree='${tree}' WHERE root='one';
+    INSERT INTO revisions VALUES
+      ('one','gone','${commit}','${base}','${tree}',7),
+      ('one','one','${head}','${base}','${tree}',7);
+  `);
+  return f;
+}
+
+test("held audit and missing historical job stay visible alongside build evidence and controls", (t) => {
+  const f = heldHistory(t);
+  const result = f.held("legacy-audit-delivery", "missing-revision-job");
+  assert.deepEqual(result.holdsByReason, {
+    "held-job": 1,
+    "held-delivery": 2,
+    "legacy-audit-delivery": 1,
+    "missing-revision-job": 1,
+  });
+  assert.equal(result.counts.jobs, 2);
+  assert.equal(result.counts.deliveries, 2);
+  assert.equal(result.counts.revisions, 3);
+  assert.equal(result.counts.expectedSnapshots, 1);
+  assert.equal(result.counts.historicalWithoutCheckout, 0);
+  const extra = candidate("audit");
+  f.repo.refs[extra.ref] = commit;
+  f.repo.snapshots.push(extra);
+  f.sql(`
+    INSERT INTO controls VALUES ('feedback:audit','${head}'),('freeze:one','PRIVATE'),
+      ('ambiguous:gone','PRIVATE');
+    CREATE TABLE discussion(root TEXT,kind TEXT,actor INTEGER,outcome TEXT);
+    INSERT INTO discussion VALUES ('audit','review',1,'feedback');
+    UPDATE deliveries SET digest='${sha("different")}' WHERE root='one';
+    UPDATE revisions SET tree='${commit}' WHERE job='one';
+  `);
+  const held = f.held(
+    "legacy-audit-delivery",
+    "missing-revision-job",
+    "feedback",
+    "discussion-feedback",
+    "freeze",
+    "ambiguous",
+    "unconfirmed-predecessor",
+    "conflicting-patch",
+    "snapshot-patch",
+    "conflicting-tree",
+    "snapshot-tree",
+    "published-revision",
+    "surplus-ref",
+  );
+  assert.equal(held.counts.unconfirmedJobs, 2);
+  assert.doesNotMatch(JSON.stringify(held), /PRIVATE/);
+});
+
+test("a held audit partial binds its ref, base, patch and revision tree independently", (t) => {
+  const f = heldHistory(t);
+  f.sql(`INSERT INTO controls VALUES ('partial:audit','${patch}')`);
+  const missing = f.held(
+    "legacy-audit-delivery",
+    "missing-revision-job",
+    "missing-partial",
+    "missing-worktree",
+  );
+  assert.equal(missing.counts.partials, 1);
+  assert.equal(missing.counts.expectedSnapshots, 2);
+  f.report.worktrees.push(checkout("audit"));
+  const draft = candidate("audit", "partial");
+  f.repo.refs[draft.ref] = commit;
+  f.repo.snapshots.push(draft);
+  const result = f.held("legacy-audit-delivery", "missing-revision-job");
+  assert.deepEqual(result.holdsByReason, {
+    "held-job": 1,
+    "held-delivery": 2,
+    "legacy-audit-delivery": 1,
+    "missing-revision-job": 1,
+  });
+  assert.equal(result.counts.snapshots, 2);
+  assert.equal(result.counts.digestOnly, 0);
+
+  // The publication head cannot substitute for the local ref's commit.
+  f.repo.refs[draft.ref] = head;
+  assert.throws(f.run, /Invalid or unsupported offline evidence/);
+  f.repo.refs[draft.ref] = commit;
+  draft.base = tree;
+  draft.tree = base;
+  draft.patchSha256 = sha("different");
+  const changed = f.held(
+    "legacy-audit-delivery",
+    "snapshot-base",
+    "snapshot-patch",
+    "snapshot-tree",
+  );
+  for (const finding of changed.findings)
+    if (finding.reason.startsWith("snapshot-"))
+      assert.equal(finding.target, "audit");
+  delete f.repo.refs[draft.ref];
+  draft.ref = candidate("audit").ref;
+  f.repo.refs[draft.ref] = commit;
+  f.held("legacy-audit-delivery", "missing-partial", "surplus-ref");
+});
+
+test("legacy holds require exact audit publication and a distinct older head under a held delivery", (t) => {
+  const f = heldHistory(t);
+  f.sql(`INSERT INTO controls VALUES ('partial:audit','${patch}')`);
+  const original = readFileSync(f.file);
+  for (const change of [
+    "UPDATE jobs SET status='complete' WHERE id='audit'",
+    "UPDATE jobs SET task=json_set(task,'$.kind','review') WHERE id='audit'",
+    "UPDATE deliveries SET stage='ci' WHERE root='audit'",
+    "UPDATE deliveries SET root='other' WHERE job='audit'",
+    "UPDATE deliveries SET project='other' WHERE job='audit'",
+    "UPDATE deliveries SET digest=NULL WHERE job='audit'",
+    "UPDATE deliveries SET digest='bad' WHERE job='audit'",
+    "UPDATE deliveries SET pr=NULL,tree=NULL,head=NULL WHERE job='audit'",
+    "DELETE FROM revisions WHERE job='audit'",
+    "UPDATE revisions SET pr=13 WHERE job='audit'",
+    `UPDATE revisions SET tree='${commit}' WHERE job='audit'`,
+    `UPDATE revisions SET base='${commit}' WHERE job='audit'`,
+    "UPDATE revisions SET job='one' WHERE root='audit'",
+    "UPDATE controls SET name='partial:other' WHERE name='partial:audit'",
+    "UPDATE controls SET name='partial:audit:one' WHERE name='partial:audit'",
+    "UPDATE controls SET name='export:audit' WHERE name='partial:audit'",
+    "UPDATE controls SET name='review-snapshot:audit' WHERE name='partial:audit'",
+    ...[
+      sha("other"),
+      patch.toUpperCase(),
+      patch.slice(1),
+      patch + "0",
+      patch + "\n",
+      JSON.stringify(patch),
+      JSON.stringify({ state: "partial", digest: patch, paths: ["old.ts"] }),
+    ].map(
+      (value) => `UPDATE controls SET value='${value}' WHERE name='partial:audit'`,
+    ),
+    "DELETE FROM deliveries WHERE job='audit'; DELETE FROM revisions WHERE job='audit'",
+    "UPDATE deliveries SET stage='image-wait' WHERE root='one'",
+    "UPDATE deliveries SET head=NULL,tree=NULL,pr=NULL WHERE root='one'",
+    `UPDATE deliveries SET head='${commit}' WHERE root='one'`,
+    "UPDATE revisions SET root='unknown' WHERE job='gone'",
+    "UPDATE revisions SET job='bad/id' WHERE job='gone'",
+    "UPDATE revisions SET job=NULL WHERE job='gone'",
+    `UPDATE revisions SET job='${"x".repeat(91)}' WHERE job='gone'`,
+    "UPDATE revisions SET job='gone'||char(0)||'suffix' WHERE job='gone'",
+    "UPDATE revisions SET job='audit' WHERE job='gone'",
+    "UPDATE revisions SET base='bad' WHERE job='gone'",
+    "UPDATE revisions SET head='bad' WHERE job='gone'",
+    "UPDATE revisions SET tree='bad' WHERE job='gone'",
+    "UPDATE revisions SET pr=0 WHERE job='gone'",
+    "INSERT INTO revisions SELECT * FROM revisions WHERE job='gone'",
+    "UPDATE controls SET value='{}' WHERE name='export:one'",
+  ]) {
+    f.sql(change);
+    assert.throws(f.run, /Invalid or unsupported offline evidence/, change);
+    writeFileSync(f.file, original);
+  }
+});
+
 test("traces effects through old revisions, integrations and superseded predecessors", (t) => {
   const f = fixture(t);
   f.sql(`
@@ -406,6 +637,13 @@ test("traces effects through old revisions, integrations and superseded predeces
   `);
   const result = f.held("ambiguous", "unconfirmed-predecessor");
   assert.equal(result.counts.unconfirmedJobs, 4);
+  f.sql("UPDATE integrations SET mode='revised'");
+  const legacy = f.held("legacy-revised-integration", "unconfirmed-predecessor");
+  assert.equal(legacy.counts.unconfirmedJobs, 4);
+  assert.equal(legacy.counts.expectedSnapshots, result.counts.expectedSnapshots);
+  f.sql("UPDATE integrations SET mode='unknown'");
+  assert.throws(f.run);
+  f.sql("UPDATE integrations SET mode='replay'");
   assert.ok(
     result.findings.some(
       (f) => f.reason === "unconfirmed-predecessor" && f.target === "one",
@@ -686,6 +924,38 @@ function denial(
   };
   return `INSERT INTO controls VALUES ('denial-event:${root}:${id}','${JSON.stringify(event)}');`;
 }
+
+test("a denial clearance leaves both legacy holds on the same root", (t) => {
+  const f = publishedFixture(t);
+  f.repo.snapshots = [];
+  delete f.repo.refs[candidate("one").ref];
+  const incident = sha("refusal");
+  f.sql(
+    `DELETE FROM controls;
+    UPDATE jobs SET status='held',task=json_set(task,'$.kind','audit');
+    UPDATE deliveries SET stage='held';
+    INSERT INTO revisions VALUES ('one','gone','${commit}','${base}','${tree}',42,1);` +
+      denial(incident, "merge"),
+  );
+  f.held("external-denial", "legacy-audit-delivery", "missing-revision-job");
+  f.sql(denial(sha("checked"), "merge", incident));
+  const result = f.held("legacy-audit-delivery", "missing-revision-job");
+  assert.deepEqual(result.holdsByReason, {
+    "held-job": 1,
+    "held-delivery": 1,
+    "legacy-audit-delivery": 1,
+    "missing-revision-job": 1,
+  });
+  assert.equal(result.counts.expectedSnapshots, 0);
+  const draft = candidate("one", "partial");
+  f.repo.refs[draft.ref] = commit;
+  f.repo.snapshots.push(draft);
+  f.sql(`INSERT INTO controls VALUES ('partial:one','${patch}')`);
+  const saved = f.held("legacy-audit-delivery", "missing-revision-job");
+  assert.deepEqual(saved.holdsByReason, result.holdsByReason);
+  assert.equal(saved.counts.expectedSnapshots, 1);
+  assert.equal(saved.counts.digestOnly, 0);
+});
 
 test("external denials survive a head change, with ordered incident-specific clearance and no decision table", (t) => {
   const f = publishedFixture(t);
@@ -975,14 +1245,28 @@ test("does not accept cyclic ancestry, missing exports or unresolved filing", (t
   assert.throws(f.run);
 });
 
-test("bounded findings retain total holds, invalid digests do not become missing pins", (t) => {
-  const f = fixture(t);
+test("bounded findings count every fixed reason even when all its targets are omitted", (t) => {
+  const f = heldHistory(t);
+  f.report.status = "held";
+  f.report.holds = Array.from({ length: 105 }, (_, i) => ({
+    target: "PRIVATE-" + i,
+    reason: "PRIVATE-REASON-" + i,
+  }));
   f.sql(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<105)
-    INSERT INTO controls SELECT 'ambiguous:prior-'||i, 'yes' FROM n`);
-  const result = f.held("ambiguous");
-  assert.equal(result.holds, 105);
-  assert.equal(result.omitted, 5);
+    INSERT INTO controls SELECT 'ambiguous:prior-'||i, 'PRIVATE' FROM n`);
+  const result = f.held("companion-hold");
+  assert.equal(result.holds, 215);
+  assert.equal(result.omitted, 115);
   assert.equal(result.findings.length, 100);
+  assert.deepEqual(result.holdsByReason, {
+    "companion-hold": 105,
+    "held-job": 1,
+    "held-delivery": 2,
+    "legacy-audit-delivery": 1,
+    "missing-revision-job": 1,
+    ambiguous: 105,
+  });
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE|prior-|gone|audit"/);
   f.sql("UPDATE deliveries SET digest=''");
   assert.throws(f.run);
 });

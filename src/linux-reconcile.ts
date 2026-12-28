@@ -40,6 +40,16 @@ function list(v: unknown): unknown[] {
   check(Array.isArray(v));
   return v;
 }
+function partialPaths(v: unknown) {
+  const paths = new Set<string>();
+  for (const entry of list(v)) {
+    const path = string(entry);
+    check(!paths.has(path));
+    paths.add(path);
+  }
+  check(paths.size);
+  return paths;
+}
 function object(v: unknown, keys?: string) {
   check(v && typeof v === "object" && !Array.isArray(v));
   if (keys) {
@@ -383,7 +393,12 @@ type Job = {
   revision: string | undefined;
 };
 type Pin = Partial<Pick<Snapshot, "patch" | "commit" | "tree">>;
-type Delivery = { root: string; attempt: number; digest: string | null };
+type Delivery = {
+  root: string;
+  attempt: number;
+  digest: string | null;
+  heldHead: string | null;
+};
 const stagesKnown = new Set([
   "held",
   "merged",
@@ -621,11 +636,17 @@ function compare(
   }
   const pins = new Map<string, Pin & { id: string; kind: string }>();
   const partial = new Set<string>(),
-    legacyPartial = new Set<string>();
+    legacyPartial = new Set<string>(),
+    legacyAudits = new Set<string>();
+  function snapshotOwner(id: string, kind: string) {
+    if (kind === "partial" && legacyAudits.has(id) && legacyPartial.has(id))
+      return jobs.get(id)!;
+    return build(id);
+  }
   // Reconcile all available pins, including historical, independent sources.
   // Never let a later control silently replace a different earlier claim.
   function expect(id: string, kind: "partial" | "builds", pin: Pin) {
-    const t = build(id);
+    const t = snapshotOwner(id, kind);
     const ref = t.project + "/refs/conductor/" + kind + "/" + id;
     const prior: Pin & { id: string; kind: string } = pins.get(ref) ?? {
       id,
@@ -643,12 +664,15 @@ function compare(
 
   const effects = new Set<string>();
   const successors = new Map<string, Set<string>>();
-  function connect(previous: string, next: string) {
-    check(build(previous).project === build(next).project);
+  function linkEffects(previous: string, next: string) {
     if (previous === next) return;
     const edges = successors.get(previous) ?? new Set<string>();
     edges.add(next);
     successors.set(previous, edges);
+  }
+  function connect(previous: string, next: string) {
+    check(build(previous).project === build(next).project);
+    linkEffects(previous, next);
   }
   const deliveries = new Map<string, Delivery>(),
     current = new Map<string, string>();
@@ -696,18 +720,32 @@ function compare(
     const id = string(r.job, job),
       root = string(r.root, job);
     const stage = string(r.stage);
+    const owner = jobs.get(id);
     check(
       stagesKnown.has(stage) &&
-        build(id).project === r.project &&
+        owner &&
+        owner.project === r.project &&
         !current.has(root) &&
         !deliveries.has(id),
     );
-    connect(root, id);
     const digest = r.digest === null ? null : string(r.digest, hex);
+    if (owner.kind === "audit") {
+      // Only an exact legacy partial can bind this publication to a local ref.
+      check(
+        id === root &&
+          owner.status === "held" &&
+          stage === "held" &&
+          digest &&
+          r.pr !== null,
+      );
+      legacyAudits.add(id);
+      hold("legacy-audit-delivery", id);
+    } else connect(root, id);
     deliveries.set(id, {
       root,
       attempt: count(Number(string(r.attempt))),
       digest,
+      heldHead: stage === "held" ? r.head : null,
     });
     current.set(root, id);
     if (stage === "held" || stage === "image-wait") hold("held-delivery", id);
@@ -784,13 +822,14 @@ function compare(
       historical.add(id);
       continue;
     }
-    const t = build(id);
     if (type === "partial" && hex.test(raw)) {
+      if (legacyAudits.has(id)) check(raw === deliveries.get(id)?.digest);
       partial.add(id);
       legacyPartial.add(id);
       expect(id, "partial", { patch: raw });
       continue;
     }
+    const t = build(id);
     const v = object(parse(raw));
     if (type === "export" || type === "review-snapshot") {
       const pin: Pin = { patch: string(v.patch, hex) };
@@ -843,14 +882,15 @@ function compare(
       string(v.reason, /^(scope|export|storage)$/);
       hold("failed-partial", id);
     } else {
-      object(v, keys + " digest paths");
-      const paths = list(v.paths).map((p) => string(p));
-      check(
-        v.state === "partial" &&
-          paths.length &&
-          new Set(paths).size === paths.length,
-      );
+      check(v.state === "partial");
+      const removal = Object.hasOwn(v, "remove");
+      object(v, keys + " digest paths" + (removal ? " remove" : ""));
+      const paths = partialPaths(v.paths);
       const patch = string(v.digest, hex);
+      if (removal) {
+        for (const path of partialPaths(v.remove)) check(paths.has(path));
+        hold("partial-removal", id);
+      }
       partial.add(id);
       expect(id, "partial", { patch });
     }
@@ -878,7 +918,7 @@ function compare(
     expect(id, legacyPartial.has(id) ? "partial" : "builds", pin);
   }
   for (const [id, d] of deliveries)
-    if (d.digest) saved(id, { patch: d.digest });
+    if (d.digest && !legacyAudits.has(id)) saved(id, { patch: d.digest });
   // A PR head is a publication commit. It can still name a previous
   // attempt during repair. Only its recorded revision owns that tree.
   const revisions = new Set<string>();
@@ -894,30 +934,48 @@ function compare(
     const root = string(r.root, job),
       id = string(r.job, job);
     const next = current.get(root);
-    const key = root + ":" + string(r.head, oid);
+    const head = string(r.head, oid);
+    const key = root + ":" + head;
     const pr = count(Number(string(r.pr))),
-      tree = string(r.tree, oid);
-    check(
-      pr > 0 &&
-        !revisions.has(key) &&
-        build(id).base === r.base &&
-        build(root).project === build(id).project,
-    );
+      tree = string(r.tree, oid),
+      base = string(r.base, oid);
+    check(pr > 0 && !revisions.has(key));
     revisions.add(key);
+    const live = published.get(key);
+    const owner = jobs.get(id);
+    if (!owner) {
+      // Only a different head under a held publication can lack its job.
+      // Propagate ambiguity without inventing a build or binding its tree.
+      const heldHead = next && deliveries.get(next)?.heldHead;
+      check(next && heldHead && head !== heldHead);
+      hold("missing-revision-job", id);
+      linkEffects(id, next);
+      continue;
+    }
+    check(owner.base === base);
+    if (legacyAudits.has(id)) {
+      check(root === id && live?.pr === pr && live.tree === tree);
+      if (legacyPartial.has(id)) expect(id, "partial", { tree });
+      published.delete(key);
+      continue;
+    }
+    check(build(root).project === build(id).project);
     if (!next) hold("orphan-revision", id);
     else if (next !== id) {
       connect(id, next);
       historical.add(id);
     }
     saved(id, { tree });
-    const live = published.get(key);
     if (live) {
       if (live.pr !== pr || live.tree !== tree)
         hold("published-revision", live.id);
       published.delete(key);
     }
   }
-  for (const { id } of published.values()) hold("missing-revision", id);
+  for (const { id } of published.values()) {
+    check(!legacyAudits.has(id));
+    hold("missing-revision", id);
+  }
 
   const links = new Set<string>();
   for (const r of rows("integrations", "job", "previous", "digest", "mode")) {
@@ -926,8 +984,10 @@ function compare(
     check(id !== previous && !links.has(id));
     links.add(id);
     connect(previous, id);
-    const mode = string(r.mode, /^(conflict|replay|diagnostic)$/);
-    if (mode !== "diagnostic") historical.add(previous);
+    const mode = string(r.mode, /^(conflict|replay|diagnostic|revised)$/);
+    // Preserve legacy lineage without assuming replay or retirement authority.
+    if (mode === "revised") hold("legacy-revised-integration", id);
+    else if (mode !== "diagnostic") historical.add(previous);
     saved(previous, { patch: string(r.digest, hex) });
   }
   const predecessors = new Set<string>();
@@ -961,7 +1021,7 @@ function compare(
     if (!snap)
       hold(kind === "partial" ? "missing-partial" : "missing-candidate", id);
     else {
-      if (snap.base !== build(id).base) hold("snapshot-base", id);
+      if (snap.base !== snapshotOwner(id, kind).base) hold("snapshot-base", id);
       for (const field of ["tree", "commit", "patch"] as const)
         if (pin[field] && pin[field] !== snap[field])
           hold("snapshot-" + field, id);
@@ -1030,9 +1090,11 @@ export function reconcileLinux(
   const file = join(state, "conductor.sqlite");
   const report = join(companion, "repositories.json");
   const findings: { reason: string; target: string }[] = [];
+  const holdsByReason = new Map<string, number>();
   let holds = 0;
   const hold: Hold = (reason, target = "") => {
     holds++;
+    holdsByReason.set(reason, (holdsByReason.get(reason) ?? 0) + 1);
     if (findings.length < 100) findings.push({ reason, target });
   };
   if (archives.quota) hold("quota-archives");
@@ -1066,6 +1128,7 @@ export function reconcileLinux(
     counts,
     archives,
     holds,
+    holdsByReason: Object.fromEntries(holdsByReason),
     findings,
     omitted: holds - findings.length,
   };
