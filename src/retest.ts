@@ -1,5 +1,5 @@
 import { assignmentBlocked, inspectionRequired } from "./assignment-gates.ts";
-import { route, nativeState, type Route } from "./native-queue.ts";
+import { route, nativeState, clearRemovalHistory, type Route } from "./native-queue.ts";
 import type { Queue } from "./state.ts";
 import { health, targetKey, type Incident } from "./main-health.ts";
 import { targetFor } from "./watch-main.ts";
@@ -561,11 +561,9 @@ export function retest(
         save("queued");
         return false;
       }
-      const removal = node.timelineItems.nodes[0];
       if (
         pending?.status === "queued" ||
-        (removal &&
-          (!removal.beforeCommit || removal.beforeCommit.oid === head))
+        !clearRemovalHistory(q, node, t.repositoryId, pr)
       ) {
         save("Inspect prior ejection before refreshing", true);
         return false;

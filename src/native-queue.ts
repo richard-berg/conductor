@@ -1,6 +1,7 @@
 import { spec } from "./registry.ts";
 import type { Endpoint } from "./publisher.ts";
 import type { Entry } from "./integration.ts";
+import type { Queue } from "./state.ts";
 
 export type Route =
   { mode: "managed" } | { mode: "native"; groupChecks: string[] };
@@ -23,19 +24,181 @@ export function route(project: string): Route {
   return policy;
 }
 
-const query =
-  "query($owner:String!,$name:String!,$pr:Int!){repository(owner:$owner,name:$name){databaseId nameWithOwner owner{__typename} pullRequest(number:$pr){id headRefOid baseRefName isMergeQueueEnabled isInMergeQueue mergeQueueEntry{id state} timelineItems(last:1,itemTypes:[REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{... on RemovedFromMergeQueueEvent{id reason beforeCommit{oid}}}}}}}";
+const receiptFields = "id enqueuedAt enqueuer{... on Node{id}} mergeQueue{id}";
+const query = `query($owner:String!,$name:String!,$pr:Int!){
+  repository(owner:$owner,name:$name){
+    databaseId nameWithOwner owner{__typename}
+    pullRequest(number:$pr){
+      id headRefOid baseRefName isMergeQueueEnabled isInMergeQueue
+      mergeQueueEntry{state ${receiptFields}}
+      timelineItems(last:3,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){
+        pageInfo{hasPreviousPage}
+        nodes{
+          __typename
+          ... on AddedToMergeQueueEvent{id createdAt enqueuer{id login} mergeQueue{id}}
+          ... on RemovedFromMergeQueueEvent{id createdAt reason beforeCommit{oid} mergeQueue{id}}
+        }
+      }
+    }
+  }
+}`;
+type QueueEntry = {
+  id: string;
+  enqueuedAt: string;
+  enqueuer: { id: string };
+  mergeQueue: { id: string } | null;
+};
+type Event = {
+  id: string;
+  createdAt: string;
+  mergeQueue: { id: string } | null;
+} & (
+  | {
+      __typename: "AddedToMergeQueueEvent";
+      enqueuer: { id: string; login: string } | null;
+    }
+  | {
+      __typename: "RemovedFromMergeQueueEvent";
+      reason: string | null;
+      beforeCommit: { oid: string } | null;
+    }
+);
 type Node = {
   id: string;
   headRefOid: string;
   baseRefName: string;
   isMergeQueueEnabled: boolean;
   isInMergeQueue: boolean;
-  mergeQueueEntry: null | { id: string; state: string };
+  mergeQueueEntry: null | (QueueEntry & { state: string });
   timelineItems: {
-    nodes: { id: string; reason: string; beforeCommit?: { oid: string } }[];
+    pageInfo: { hasPreviousPage: boolean };
+    nodes: Event[];
   };
 };
+export type NativeReceipt = {
+  pr: string;
+  entry: string;
+  actor: string;
+  queue: string;
+  enqueuedAt: string;
+};
+function receipt(pr: string, entry: QueueEntry): NativeReceipt | undefined {
+  if (
+    !entry.id ||
+    !entry.enqueuer?.id ||
+    !entry.mergeQueue?.id ||
+    !Number.isFinite(Date.parse(entry.enqueuedAt))
+  )
+    return;
+  return {
+    pr,
+    entry: entry.id,
+    actor: entry.enqueuer.id,
+    queue: entry.mergeQueue.id,
+    enqueuedAt: entry.enqueuedAt,
+  };
+}
+
+// GitHub reports the merge-group commit (or null) on removal. It exposes no
+// entry ID there. Match the server's admission to the first add after the
+// preflight watermark. A second attempt must not stand in for this one.
+function matchingAdd(node: Node, prior: string | undefined, r: NativeReceipt) {
+  const { nodes, pageInfo } = node.timelineItems;
+  const i = nodes.length - (node.mergeQueueEntry ? 1 : 2);
+  const added = nodes[i];
+  const previous = nodes[i - 1];
+  if (
+    prior
+      ? previous?.__typename !== "RemovedFromMergeQueueEvent" ||
+        previous.id !== prior
+      : i !== 0 || pageInfo?.hasPreviousPage !== false
+  )
+    return;
+  if (
+    added?.__typename === "AddedToMergeQueueEvent" &&
+    added.id &&
+    r.pr === node.id &&
+    r.queue &&
+    r.actor &&
+    r.entry &&
+    added.mergeQueue?.id === r.queue &&
+    added.enqueuer?.id === r.actor &&
+    Date.parse(added.createdAt) === Date.parse(r.enqueuedAt)
+  )
+    return added;
+}
+
+// A lost mutation response can be recovered by observing the still-live
+// entry for this exact reviewed head. Never infer admission after it vanished.
+export function observeReceipt(node: Node, e: Entry, publisher: string) {
+  if (!node.mergeQueueEntry) return;
+  const r = receipt(node.id, node.mergeQueueEntry);
+  if (
+    r &&
+    Date.parse(r.enqueuedAt) >= Math.floor(e.at / 1000) * 1000 &&
+    matchingAdd(node, e.priorRemoval, r)?.enqueuer?.login === publisher
+  )
+    return r;
+}
+
+// A group SHA different from this PR head does not prove the PR changed.
+// Only a locally attributed removal of another revision does. Check the
+// current head separately in case the remote history hasn't caught up.
+export function clearRemovalHistory(
+  q: Queue,
+  node: Node,
+  repository: number,
+  pr: number,
+) {
+  const prefix = "native-ejected:" + repository + ":" + pr + ":";
+  if (
+    q.db
+      .prepare("SELECT 1 FROM controls WHERE name=?")
+      .get(prefix + node.headRefOid)
+  )
+    return false;
+  const prior = node.timelineItems.nodes.at(-1);
+  if (!prior) return !node.timelineItems.pageInfo?.hasPreviousPage;
+  return (
+    prior.__typename === "RemovedFromMergeQueueEvent" &&
+    prior.beforeCommit?.oid !== node.headRefOid &&
+    !!q.db
+      .prepare("SELECT 1 FROM controls WHERE name GLOB ? AND value=?")
+      .get(prefix + "*", prior.id)
+  );
+}
+
+export function confirmedRemoval(node: Node, e: Entry) {
+  const removed = node.timelineItems.nodes.at(-1);
+  if (
+    node.mergeQueueEntry ||
+    !removed?.id ||
+    removed.id === e.priorRemoval ||
+    removed.__typename !== "RemovedFromMergeQueueEvent" ||
+    !removed.reason ||
+    removed.reason.toLowerCase() === "merged"
+  )
+    return;
+  // A replacement head alone cannot prove which revision left the queue.
+  // Legacy reservations still require an exact SHA. When a receipt exists
+  // even an exact SHA must not override a different admission.
+  const exact = removed.beforeCommit?.oid === e.head;
+  const r = e.receipt;
+  if (!r) return exact ? removed : undefined;
+  if (!exact && node.headRefOid !== e.head) return;
+  if (
+    removed.beforeCommit === null
+      ? removed.reason !== "branch_protection_failure"
+      : !/^[0-9a-f]{40}$/.test(removed.beforeCommit?.oid ?? "")
+  )
+    return;
+  if (
+    removed.mergeQueue?.id === r.queue &&
+    Date.parse(removed.createdAt) >= Date.parse(r.enqueuedAt) &&
+    matchingAdd(node, e.priorRemoval, r)
+  )
+    return removed;
+}
 type Response = {
   errors?: unknown[];
   data: {
@@ -75,6 +238,9 @@ export function nativeState(
     p.baseRefName !== e.branch ||
     p.headRefOid !== e.head ||
     !p.isMergeQueueEnabled ||
+    !Array.isArray(p.timelineItems?.nodes) ||
+    p.timelineItems.nodes.some((event) => !event?.id) ||
+    (p.mergeQueueEntry !== null && !p.mergeQueueEntry?.id) ||
     p.isInMergeQueue !== !!p.mergeQueueEntry
   )
     throw Error("Native queue capability or reviewed revision changed");
@@ -83,10 +249,12 @@ export function nativeState(
 export function enqueue(api: Endpoint, e: Entry, id: string) {
   const result = api<{
     errors?: unknown[];
-    data?: { enqueuePullRequest?: { mergeQueueEntry?: { id: string } } };
+    data?: { enqueuePullRequest?: { mergeQueueEntry?: QueueEntry } };
   }>("graphql", "POST", {
     query:
-      "mutation($input:EnqueuePullRequestInput!){enqueuePullRequest(input:$input){mergeQueueEntry{id}}}",
+      "mutation($input:EnqueuePullRequestInput!){enqueuePullRequest(input:$input){mergeQueueEntry{" +
+      receiptFields +
+      "}}}",
     variables: {
       input: {
         pullRequestId: id,
@@ -101,4 +269,7 @@ export function enqueue(api: Endpoint, e: Entry, id: string) {
     !result.data?.enqueuePullRequest?.mergeQueueEntry?.id
   )
     throw Error("Unconfirmed queue submission. Inspect GitHub");
+  const accepted = receipt(id, result.data.enqueuePullRequest.mergeQueueEntry);
+  if (!accepted) throw Error("Incomplete queue receipt. Inspect GitHub");
+  return accepted;
 }

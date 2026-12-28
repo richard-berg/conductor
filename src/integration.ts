@@ -2,7 +2,17 @@ import { assignmentBlocked, inspectionRequired } from "./assignment-gates.ts";
 import { requireClear } from "./denials.ts";
 import { recordOutcome } from "./outcomes.ts";
 import { queueProblem, type QueueRule } from "./queue-policy.ts";
-import { route, type Route, nativeState, enqueue } from "./native-queue.ts";
+import { author } from "./identity.ts";
+import {
+  route,
+  type Route,
+  nativeState,
+  enqueue,
+  confirmedRemoval,
+  clearRemovalHistory,
+  observeReceipt,
+  type NativeReceipt,
+} from "./native-queue.ts";
 import { operator, refreshDiscussion } from "./discussion.ts";
 import { productFeedback } from "./product-feedback.ts";
 import {
@@ -32,6 +42,7 @@ export type Entry = {
   repository: number;
   branch: string;
   priorRemoval?: string;
+  receipt?: NativeReceipt;
   mode: "managed" | "native";
   feedbackEnforced?: true;
   job: string;
@@ -163,6 +174,24 @@ function release(
         "UPDATE deliveries SET stage=?,updated=? WHERE job=? AND stage='merging'",
       )
       .run(stage, Date.now(), e.job).changes
+  )
+    throw Error("Merge reservation changed");
+}
+// Persist acceptance only on the exact reservation that issued the mutation.
+// A delayed response or poll cannot relabel a replacement delivery.
+function saveReceipt(
+  q: Queue,
+  e: Entry,
+  payload: string,
+  receipt: NativeReceipt,
+) {
+  if (
+    !owns(q, e, payload) ||
+    !q.db
+      .prepare(
+        "UPDATE merge_entries SET payload=? WHERE project=? AND job=? AND payload=?",
+      )
+      .run(JSON.stringify({ ...e, receipt }), e.project, e.job, payload).changes
   )
     throw Error("Merge reservation changed");
 }
@@ -534,21 +563,21 @@ export function integrate(
     const node = nativeState(api, e);
     if (node.id !== live.node_id || node.isInMergeQueue)
       throw Error("Reconcile existing native queue entry");
-    const prior = node.timelineItems.nodes[0];
-    if (prior?.beforeCommit?.oid === e.head || ejected(q, e))
+    if (ejected(q, e))
       throw Error("Queue ejected this revision. Inspect before a new review");
-    if (prior) {
-      if (!prior.id || !prior.beforeCommit?.oid)
-        throw Error("Inspect incomplete native queue removal evidence");
-      e.priorRemoval = prior.id;
-    }
+    if (!clearRemovalHistory(q, node, e.repository, e.pr))
+      throw Error("Inspect incomplete native queue removal evidence");
+    const prior = node.timelineItems.nodes.at(-1);
+    if (prior) e.priorRemoval = prior.id;
     if (
       api<{ sha: string }>("commits/" + encodeURIComponent(e.branch)).sha !==
       e.base
     )
       throw Error("Main advanced");
     reserveSubmission(node.id);
-    enqueue(api, e, node.id);
+    const payload = JSON.stringify(e);
+    const ack = enqueue(api, e, node.id);
+    q.tx(() => saveReceipt(q, e, payload, ack));
     return;
   }
   // Only reserve immediately before the one mutation, after publisher.inspect
@@ -676,16 +705,19 @@ export function reconcileEntry(
     const node = nativeState(api, observedEntry);
     if (!p.node_id || node.id !== p.node_id)
       throw Error("Native PR identity changed");
-    const removed = node.timelineItems.nodes[0];
-    const confirmed =
-      !!removed?.id &&
-      removed.id !== e.priorRemoval &&
-      removed.beforeCommit?.oid === e.head;
-    if (changed && (node.mergeQueueEntry || !confirmed))
+    const removed = confirmedRemoval(node, e);
+    if (changed && !removed)
       throw Error(
         "Reviewed head changed. Inspect the original queue reservation",
       );
     if (node.mergeQueueEntry) {
+      if (
+        e.receipt &&
+        (node.mergeQueueEntry.id !== e.receipt.entry ||
+          node.id !== e.receipt.pr)
+      )
+        throw Error("Inspect conflicting native queue entry");
+      const ack = e.receipt ? undefined : observeReceipt(node, e, author());
       const status = node.mergeQueueEntry.state;
       const hold = blocked(q, e.project, e.root);
       const observed = conflicting(p)
@@ -695,6 +727,7 @@ export function reconcileEntry(
           : "waiting";
       q.tx(() => {
         if (!owns(q, e, payload)) return;
+        if (ack) saveReceipt(q, e, payload, ack);
         q.db
           .prepare(
             `INSERT INTO controls VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value WHERE controls.value IS NOT excluded.value`,
@@ -726,7 +759,7 @@ export function reconcileEntry(
       });
       return "waiting";
     }
-    if (p.state === "closed" || confirmed) {
+    if (p.state === "closed" || removed) {
       q.tx(() => {
         release(q, e, payload, "held");
         q.db
@@ -734,20 +767,18 @@ export function reconcileEntry(
           .run("approved:" + e.root);
         q.db
           .prepare("INSERT OR REPLACE INTO controls VALUES(?,?)")
-          .run(
-            "ejected:" + e.root + ":" + e.head,
-            confirmed ? removed!.id : "closed",
-          );
+          .run("ejected:" + e.root + ":" + e.head, removed?.id ?? "closed");
         q.db
           .prepare("INSERT OR REPLACE INTO controls VALUES(?,?)")
           .run(
             "native-ejected:" + e.repository + ":" + e.pr + ":" + e.head,
-            confirmed ? removed!.id : "closed",
+            removed?.id ?? "closed",
           );
         q.notice(
           e.job,
           "Native queue ejected or closed PR #" +
             e.pr +
+            (removed ? " (" + removed.reason + ")" : "") +
             ". Inspect checks and conflicts before a new review",
         );
       });

@@ -74,6 +74,31 @@ for (const outcome of ["ejected", "merged", "changed", "incident"])
         mergeable_state: "clean",
         merge_commit_sha: "landed",
       };
+      const queuedAt = new Date(s.now).toISOString();
+      const mergeQueue = { id: "queue" };
+      const enqueuer = { id: "publisher", login: author() };
+      const added = {
+        __typename: "AddedToMergeQueueEvent",
+        id: "added",
+        createdAt: queuedAt,
+        mergeQueue,
+        enqueuer,
+      };
+      const groupEntry = {
+        id: "group",
+        state: "AWAITING_CHECKS",
+        enqueuedAt: queuedAt,
+        mergeQueue,
+        enqueuer,
+      };
+      const removed = {
+        __typename: "RemovedFromMergeQueueEvent",
+        id: "event",
+        reason: "branch_protection_failure",
+        beforeCommit: null,
+        createdAt: queuedAt,
+        mergeQueue,
+      };
       const pr = {
         id: "node",
         headRefOid: head,
@@ -81,7 +106,10 @@ for (const outcome of ["ejected", "merged", "changed", "incident"])
         isMergeQueueEnabled: true,
         isInMergeQueue: false,
         mergeQueueEntry: null as null | { id: string; state: string },
-        timelineItems: { nodes: [] as unknown[] },
+        timelineItems: {
+          pageInfo: { hasPreviousPage: false },
+          nodes: [] as unknown[],
+        },
       };
       const remote = {
         databaseId: repo.id,
@@ -269,7 +297,34 @@ for (const outcome of ["ejected", "merged", "changed", "incident"])
       }
       assert.throws(send, /timeout/);
       s.restart();
+      if (outcome === "ejected") {
+        // A lost reply and an unobserved disappearance are ambiguous.
+        pr.isInMergeQueue = false;
+        pr.mergeQueueEntry = null;
+        pr.timelineItems.nodes = [added, removed];
+        assert.equal(reconcileEntry(s.q, project, api), undefined);
+        assert.ok(entry(s.q, project));
+        pr.isInMergeQueue = true;
+        pr.mergeQueueEntry = groupEntry;
+        pr.timelineItems.nodes = [
+          { ...added, enqueuer: { ...enqueuer, login: "someone-else" } },
+        ];
+        assert.equal(reconcileEntry(s.q, project, api), "waiting");
+        assert.equal(entry(s.q, project)?.receipt, undefined);
+        pr.timelineItems.nodes = [added];
+      }
       assert.equal(reconcileEntry(s.q, project, api), "waiting");
+      if (outcome === "ejected") {
+        s.restart();
+        assert.equal(entry(s.q, project)?.receipt?.entry, "group");
+        pr.mergeQueueEntry = { ...groupEntry, id: "another" };
+        assert.throws(
+          () => reconcileEntry(s.q, project, api),
+          /conflicting native queue entry/,
+        );
+        assert.ok(entry(s.q, project));
+        pr.mergeQueueEntry = groupEntry;
+      }
       assert.throws(send);
       if (outcome === "ejected") {
         pr.mergeQueueEntry = { id: "group", state: "UNMERGEABLE" };
@@ -295,7 +350,12 @@ for (const outcome of ["ejected", "merged", "changed", "incident"])
         assert.equal(control(s.q, "approved:review"), undefined);
         pr.headRefOid = base;
         pr.timelineItems.nodes = [
-          { id: "other", reason: "HEAD_CHANGED", beforeCommit: { oid: base } },
+          {
+            __typename: "RemovedFromMergeQueueEvent",
+            id: "other",
+            reason: "HEAD_CHANGED",
+            beforeCommit: { oid: base },
+          },
         ];
         assert.throws(
           () => reconcileEntry(s.q, project, api, "job"),
@@ -303,7 +363,12 @@ for (const outcome of ["ejected", "merged", "changed", "incident"])
         );
         assert.equal(entry(s.q, project, "job")?.head, head);
         pr.timelineItems.nodes = [
-          { id: "old", reason: "HEAD_CHANGED", beforeCommit: { oid: head } },
+          {
+            __typename: "RemovedFromMergeQueueEvent",
+            id: "old",
+            reason: "HEAD_CHANGED",
+            beforeCommit: { oid: head },
+          },
         ];
         s.restart();
         assert.equal(reconcileEntry(s.q, project, api, "job"), "ejected");
@@ -319,12 +384,7 @@ for (const outcome of ["ejected", "merged", "changed", "incident"])
         if (outcome === "merged") {
           p.merged = true;
           p.state = "closed";
-        } else
-          pr.timelineItems.nodes.push({
-            id: "event",
-            reason: "CHECKS_FAILED",
-            beforeCommit: { oid: head },
-          });
+        } else pr.timelineItems.nodes.push(removed);
         assert.equal(
           reconcileEntry(s.q, project, api),
           outcome === "merged" ? "landed" : "ejected",
@@ -479,6 +539,24 @@ test("native peers survive migration, fail together and require a newly reviewed
       head: { ref: d.branch, sha: head, repo },
       base: { ref: "main", sha: d.base, repo },
     };
+    const mergeQueue = { id: "queue" };
+    const actor = { id: "BOT_kgDOFjaHwA", login: "devcontainer-agent[bot]" };
+    const enqueuedAt = "2026-12-28T00:41:00Z";
+    const added = {
+      __typename: "AddedToMergeQueueEvent",
+      id: "added-" + pr,
+      createdAt: enqueuedAt,
+      mergeQueue,
+      enqueuer: actor,
+    };
+    const removed = {
+      __typename: "RemovedFromMergeQueueEvent",
+      id: "removed-" + pr,
+      reason: "failed_checks",
+      beforeCommit: { oid: "17a5b7639211c1033578132f23676d949ace9f3a" },
+      createdAt: "2026-12-28T00:45:42Z",
+      mergeQueue,
+    };
     const node = {
       id: root,
       headRefOid: head,
@@ -487,13 +565,11 @@ test("native peers survive migration, fail together and require a newly reviewed
       isInMergeQueue: false,
       mergeQueueEntry: null as null | { id: string; state: string },
       timelineItems: {
-        nodes: [] as {
-          id: string;
-          reason: string;
-          beforeCommit: { oid: string };
-        }[],
+        pageInfo: { hasPreviousPage: false },
+        nodes: [] as unknown[],
       },
     };
+    let beforeAck: (() => void) | undefined;
     const api: Endpoint = <T>(path: string, method?: string, body?: any): T => {
       if (path === "graphql") {
         if (body.query.startsWith("mutation")) {
@@ -501,7 +577,17 @@ test("native peers survive migration, fail together and require a newly reviewed
           assert.equal(body.variables.input.pullRequestId, root);
           writes.push(job);
           node.isInMergeQueue = true;
-          node.mergeQueueEntry = { id: root, state: "AWAITING_CHECKS" };
+          assert.match(body.query, /enqueuedAt/);
+          const accepted = {
+            id: job,
+            state: "AWAITING_CHECKS",
+            mergeQueue,
+            enqueuedAt,
+            enqueuer: actor,
+          };
+          node.mergeQueueEntry = accepted;
+          node.timelineItems.nodes.push(added);
+          beforeAck?.();
           return {
             data: {
               enqueuePullRequest: { mergeQueueEntry: node.mergeQueueEntry },
@@ -587,16 +673,15 @@ test("native peers survive migration, fail together and require a newly reviewed
       poll: () => reconcileEntry(s.q, project, api, job),
       wait: (mode: "native" | "managed") =>
         integrationWait(s.q, { project, job, pr }, mode),
+      added,
+      removed,
+      delay(fn: () => void) {
+        beforeAck = fn;
+      },
       remove() {
         node.isInMergeQueue = false;
         node.mergeQueueEntry = null;
-        node.timelineItems.nodes = [
-          {
-            id: "removed-" + job,
-            reason: "CHECKS_FAILED",
-            beforeCommit: { oid: d.head! },
-          },
-        ];
+        node.timelineItems.nodes.push(removed);
       },
       reviewed(next: string) {
         const previous = job;
@@ -644,7 +729,7 @@ test("native peers survive migration, fail together and require a newly reviewed
       return [
         {
           id: 42,
-          user: {id: 8123001, type: "User", login: "independent-reviewer"},
+          user: { id: 8123001, type: "User", login: "independent-reviewer" },
           body: "Check the mapping",
           created_at: new Date(s.now).toISOString(),
         },
@@ -662,7 +747,18 @@ test("native peers survive migration, fail together and require a newly reviewed
   assert.deepEqual(writes, [a.root]);
   assert.deepEqual(entry(s.q, project, a.root), original);
   assert.equal(entry(s.q, project, b.root), undefined);
+  const prior = {
+    ...b.removed,
+    id: "prior",
+    beforeCommit: null,
+    reason: "branch_protection_failure",
+    createdAt: "2026-12-27T23:46:35Z",
+  };
+  b.node.timelineItems.nodes = [prior];
+  assert.throws(b.send, /incomplete native/);
+  save(s.q, "native-ejected:" + repo.id + ":12:" + pair.good, prior.id);
   b.send();
+  assert.equal(entry(s.q, project, b.root)?.priorRemoval, prior.id);
   assert.deepEqual(
     entries(s.q, project).map((e) => e.pr),
     [11, 12],
@@ -699,7 +795,55 @@ test("native peers survive migration, fail together and require a newly reviewed
       .get()?.n,
     2,
   );
+  // Match #749's group SHA only after verifying the exact admission.
+  s.restart();
+  const { added, removed } = b;
+  for (const events of [
+    [prior],
+    [prior, added],
+    [prior, removed],
+    [added, removed],
+    [{ ...prior, id: "another" }, added, removed],
+    [prior, { ...added, enqueuer: { id: "other" } }, removed],
+    [prior, { ...added, createdAt: prior.createdAt }, removed],
+    [prior, added, { ...removed, mergeQueue: { id: "other" } }],
+    [prior, added, { ...removed, id: "prior" }],
+    [prior, added, { ...removed, beforeCommit: undefined }],
+    [prior, added, { ...removed, beforeCommit: null }],
+    [prior, added, { ...removed, beforeCommit: { oid: "malformed" } }],
+    [
+      prior,
+      { ...added, mergeQueue: null },
+      { ...removed, beforeCommit: { oid: pair.second } },
+    ],
+    [prior, added, { ...removed, reason: "merged" }],
+    [prior, added, { ...removed, createdAt: prior.createdAt }],
+  ]) {
+    b.node.timelineItems.nodes = events;
+    assert.equal(b.poll(), undefined);
+    assert.ok(entry(s.q, project, b.root));
+  }
+  a.node.timelineItems.pageInfo.hasPreviousPage = true;
+  assert.equal(a.poll(), undefined);
+  a.node.timelineItems.pageInfo.hasPreviousPage = false;
+  b.node.timelineItems.nodes = [prior, added, removed];
+  b.p.head.sha = b.node.headRefOid = pair.fixed;
+  assert.throws(b.poll, /changed/);
+  assert.equal(control(s.q, "approved:" + b.root), undefined);
+  b.p.head.sha = b.node.headRefOid = pair.second;
   assert.equal(b.poll(), "ejected");
+  assert.equal(
+    control(s.q, "native-ejected:" + repo.id + ":12:" + pair.second),
+    removed.id,
+  );
+  assert.equal(
+    s.q.db
+      .prepare(
+        "SELECT count(*) n FROM notices WHERE detail LIKE '%failed_checks%'",
+      )
+      .get()?.n,
+    1,
+  );
   const remaining = integrationObservations(s.q);
   assert.equal(remaining.has(b.root), false);
   assert.match(remaining.get(a.root)!, /PR #11.*failing or conflicting/);
@@ -720,12 +864,30 @@ test("native peers survive migration, fail together and require a newly reviewed
   assert.deepEqual(writes, [a.root, b.root]);
   // A separately reviewed successor still passes every ordinary admission gate.
   b.reviewed(pair.fixed);
+  b.node.timelineItems.nodes = [{ ...removed, id: "unknown" }];
+  assert.throws(b.send, /incomplete native/);
+  b.node.timelineItems.nodes = [prior, added, removed];
   b.send();
   b.p.merged = true;
   b.p.state = "closed";
   assert.equal(b.poll(), pair.landed);
   assert.equal(b.poll(), undefined);
   assert.deepEqual(writes, [a.root, b.root, b.root + "-reviewed"]);
+  // An acknowledgement arriving after a local reservation change cannot
+  // attach to the newer payload, even under the same job and PR.
+  const c = fixture(14, pair.first);
+  c.p.state = "open";
+  c.p.merged = false;
+  c.delay(() => {
+    s.q.db
+      .prepare(
+        "UPDATE merge_entries SET payload=json_set(payload,'$.at',0) WHERE job=?",
+      )
+      .run(c.root);
+  });
+  assert.throws(c.send, /reservation changed/);
+  assert.equal(entry(s.q, project, c.root)?.at, 0);
+  assert.equal(entry(s.q, project, c.root)?.receipt, undefined);
   pair.advance();
   assert.equal(
     reconcileEntry(s.q, pair.project, pair.api, "managed-job"),
