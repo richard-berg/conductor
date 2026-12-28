@@ -30,6 +30,9 @@ import threads, { type WorkerOptions } from "node:worker_threads";
 import { runInNewContext } from "node:vm";
 import type { Check, Reply } from "../src/reverify-host.ts";
 import { decisionCli } from "../src/decision-cli.ts";
+import { gates } from "../src/protected-integration.ts";
+import { operator } from "../src/identity.ts";
+import { targetFor } from "../src/watch-main.ts";
 
 const first = "20261227-120000-11111111";
 const next = "20261227-120100-22222222";
@@ -850,6 +853,190 @@ test(
     }
   },
 );
+
+for (const admitted of [false, true]) {
+  test(
+    "Linux handoff fences a protected decision " +
+      (admitted ? "inside its transaction" : "before admission") +
+      " across selection restoration",
+    (t) => {
+      const { dir, active, data, file, pointer, run } = fixture(t, true);
+      const stop = join(data, "STOP");
+      writeFileSync(stop, "paused");
+      const folder = join(dir, "Conductor", "protected-operator");
+      mkdirSync(folder);
+      const { repositoryId: repository, branch } = targetFor("conductor")!;
+      const release = "a".repeat(40);
+      const operatorKey = "b".repeat(64);
+      const evidence = Object.fromEntries(
+        gates.map((gate) => {
+          const record = JSON.stringify({
+            gate,
+            operator,
+            repository,
+            release,
+            passed: true,
+            record: "fixture",
+          });
+          writeFileSync(join(folder, gate + ".json"), record);
+          return [gate, createHash("sha256").update(record).digest("hex")];
+        }),
+      );
+      writeFileSync(
+        join(folder, "qualification.json"),
+        JSON.stringify({
+          protocol: 1,
+          purpose: "manual-protected-handoffs",
+          version: first,
+          operatorKey,
+          policy: {
+            operator,
+            repository,
+            branch,
+            release,
+            mode: "managed",
+            automaticApproval: false,
+            expires: Date.UTC(2027, 0, 1),
+            evidence,
+          },
+        }),
+      );
+      // Keep the installed dashboard, authentication, worker lifecycle and
+      // shared decision fence. Substitute a gated SQLite write for remote
+      // observations and the receipt, on the worker's own queue connection.
+      writeFileSync(
+        join(active, "decision.mjs"),
+        `
+        import assert from "node:assert/strict";
+        import { once } from "node:events";
+        import { parentPort, workerData } from "node:worker_threads";
+        import { protectedFence } from "./src/protected-control.ts";
+        import { Queue } from "./src/state.ts";
+        import { selectedRelease } from "./src/writer.ts";
+        const fence = protectedFence(workerData.fence);
+        const q = new Queue(${JSON.stringify(file)});
+        const write = () => {
+          q.db.exec("BEGIN IMMEDIATE");
+          fence.enter();
+          q.db.exec("INSERT INTO controls VALUES('test-decision','committed')");
+        };
+        if (${admitted}) write();
+        parentPort.postMessage("waiting");
+        await once(parentPort, "message");
+        assert.equal(selectedRelease(), "${first}");
+        if (!${admitted}) assert.throws(write, /Protected control unavailable/);
+        q.db.exec(${admitted} ? "COMMIT" : "ROLLBACK");
+        q.db.close();
+      `,
+      );
+      const preload = join(active, "handoff.mjs");
+      writeFileSync(
+        preload,
+        `
+        import assert from "node:assert/strict";
+        import processes from "node:child_process";
+        import { createHmac } from "node:crypto";
+        import { rmSync, writeFileSync } from "node:fs";
+        import { Server } from "node:http";
+        import { syncBuiltinESMExports } from "node:module";
+        import { DatabaseSync } from "node:sqlite";
+        import { mock } from "node:test";
+        import { setImmediate as turn } from "node:timers/promises";
+        import threads from "node:worker_threads";
+        import { protectedFence } from "./src/protected-control.ts";
+        Object.defineProperty(process, "platform", { value: "linux" });
+        Date.now = () => Date.UTC(2026, 11, 27);
+        mock.timers.enable({ apis: ["setInterval"] });
+        const pointer = ${JSON.stringify(pointer)};
+        const ready = Promise.withResolvers();
+        let worker, fence, releases = 0;
+        processes.spawn = () => assert.fail("Unexpected dispatch");
+        threads.Worker = class extends threads.Worker {
+          constructor(url, { workerData }) {
+            assert.equal(workerData.kind, "protected-operator-v1");
+            super(new URL("./decision.mjs", import.meta.url), {
+              execArgv: [], workerData: { fence: workerData.fence },
+            });
+            worker = this;
+            fence = protectedFence(workerData.fence);
+            this.once("message", ready.resolve);
+            this.once("error", error => { throw error; });
+          }
+        };
+        syncBuiltinESMExports();
+        function acquire() {
+          const db = new DatabaseSync(${JSON.stringify(join(data, "supervisor.sqlite"))});
+          try { db.exec("BEGIN IMMEDIATE"); } finally { db.close(); }
+        }
+        Object.defineProperty(process, "connected", { value: true });
+        process.send = message => {
+          assert.equal(message, "released");
+          acquire(); // The launcher may replace us synchronously.
+          releases++;
+        };
+        Server.prototype.listen = function () {
+          setImmediate(async () => {
+            this.emit("listening");
+            rmSync(${JSON.stringify(stop)});
+            const host = "127.0.0.1:43127";
+            const request = (url, method, headers = {}) => new Promise(resolve => {
+              this.emit("request", {
+                url, method, headers: { host, origin: "http://" + host, ...headers },
+              }, {
+                setHeader() {}, writeHead() {}, end: resolve,
+              });
+            });
+            const page = await request("/protected", "GET");
+            const nonce = page.match(/nonce="(\\w+)"/)[1];
+            const path = "/api/v1/protected/richard-berg/conductor/pull/33";
+            const proof = createHmac("sha256", Buffer.from("${operatorKey}", "hex"))
+              .update([nonce, "POST", path, "dashboard", "fixture"].join("\\n")).digest("hex");
+            const result = request(path, "POST", {
+              "x-control": nonce, "x-protocol": "1", "x-source": "dashboard",
+              "x-selection": "fixture", "x-operator-proof": proof,
+            });
+            assert.equal(await Promise.race([ready.promise, result]), "waiting");
+            writeFileSync(pointer, "${next}");
+            mock.timers.tick(3000);
+            assert.ok(fence.stopping);
+            writeFileSync(pointer, "${first}");
+            await turn();
+            assert.equal(fence.draining, ${!admitted});
+            assert.equal(releases, ${admitted ? 0 : 1});
+            if (${admitted}) assert.throws(acquire, /locked/);
+            worker.postMessage("finish");
+            await result;
+            await turn();
+            assert.ok(fence.draining);
+            assert.throws(() => fence.enter());
+            assert.equal(releases, 1);
+            console.log("handoff complete");
+          });
+          return this;
+        };
+      `,
+      );
+      const result = run(
+        active,
+        "--import",
+        pathToFileURL(preload).href,
+        "src/scheduler.ts",
+      );
+      assert.equal(result.status, 0, result.stderr);
+      assert.match(result.stdout, /handoff complete/);
+      const db = new DatabaseSync(file, { readOnly: true });
+      try {
+        assert.equal(
+          db.prepare("SELECT value FROM controls WHERE name='test-decision'")
+            .get()?.value,
+          admitted ? "committed" : undefined,
+        );
+      } finally {
+        db.close();
+      }
+    },
+  );
+}
 
 test("paused supervisor starts only on the selected version and drains on replacement", (t) => {
   const { checkout, active, data, install, pointer, run, refused } = fixture(t);

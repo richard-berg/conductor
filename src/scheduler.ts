@@ -42,18 +42,26 @@ const supervisor = installed
   : undefined;
 const server = supervisor?.server ?? dashboard(q, undefined, currentRelease);
 const pulse = q.db.prepare("INSERT OR REPLACE INTO pulses VALUES(?,?,?,?)");
+let handoff: Promise<void> | undefined;
+async function releaseLease() {
+  if (!lease) return;
+  if (!fence.draining) await fence.drained;
+  lease.close();
+}
 function closeQueue() {
   q.db.close();
-  if (!disconnected) lease?.close();
+  if (!disconnected) void releaseLease();
 }
 function closeDashboard() {
   if (closing) return;
   closing = true;
+  fence.stop();
   clearInterval(interval);
   const settled = supervisor?.drain();
-  server.close(() => {
-    // Yield the port and the launcher immediately on selection loss. Old
-    // callbacks retain only a read-only handle until heartbeat teardown.
+  server.close(async () => {
+    // The launcher starts the replacement on this message. It must be
+    // able to acquire both the port and the lease on its first attempt.
+    if (handoff) await handoff;
     if (disconnected && import.meta.main && process.connected)
       process.send?.("released");
     if (settled) void settled.then(closeQueue);
@@ -68,14 +76,15 @@ function currentRelease() {
   if (version) return version;
   if (!installed && !boundState(data)) return "development";
 
-  // Selection loss is terminal, even if the pointer subsequently moves back.
-  // With a waiting launcher we can yield the port now. A standalone
-  // scheduler retains the read-only dashboard until its children finish.
+  // A protected worker has its own writable connection. Close admission
+  // before yielding ownership, even if selection is restored while it runs.
+  fence.stop();
   disconnected = true;
   clearInterval(interval);
   q.db.exec("PRAGMA query_only=ON");
-  // The replacement can own dispatch while our child watchdogs finish.
-  lease?.close();
+  // Child watchdogs keep their independent reservations across handoff.
+  // Only a standalone scheduler keeps serving reads until its children exit.
+  if (lease) handoff = releaseLease();
   if (!children.size || (import.meta.main && process.connected))
     closeDashboard();
 }
