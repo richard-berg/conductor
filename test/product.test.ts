@@ -463,6 +463,14 @@ test("execution input screening rejects mixed workflow, governance, hook and ins
       '  "description": "two",',
     ).replace("@@ -1 +1 @@", '@@ -1,4 +1,4 @@\n {\n   "name": "test",') +
     '   "private": true\n';
+  const publicRead = "apps/web/src/read.ts";
+  assert.equal(
+    operatorBoundary(
+      exportPaths([publicRead]),
+      changed(publicRead, 'fetch("/news")', 'fetch("/news?page=1")'),
+    ),
+    false,
+  );
   const missingHunk =
     "diff --git a/apps/api/src/user.ts b/apps/api/src/user.ts\n";
   assert.equal(

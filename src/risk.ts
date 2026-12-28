@@ -300,7 +300,15 @@ export function operatorBoundary(t: Task, patch: string): boolean {
     if (file && !executable.includes(file)) return false;
     const hunk = section.indexOf("\n@@ ");
     const edits = hunk < 0 ? section : section.slice(hunk);
-    return /^[+-].*(?:authoriz|authenticat|permission|isAdmin|hasRole|canRead|canWrite|canEdit|isAllowed|canView|requireRole|allowAccess|access[_-]?control|canAccess|tenantId\s*[!=]=|credentials?|password|secret|access[_-]?token|private[_-]?key|opt[_-]?out|consent|sendMail|send_email|deleteMany|updateMany|(?:process\.env|os\.environ)|(?:\b(?:eval|execSync|spawnSync|fetch)\s*\()|\b(?:grant|revoke|drop table|alter table)\b)/im.test(
+    if (
+      file &&
+      localProposal(file) &&
+      /^[+-].*(?:process\.env|os\.environ|\b(?:eval|execSync|spawnSync|fetch)\s*\()/im.test(
+        edits,
+      )
+    )
+      return true;
+    return /^[+-].*(?:authoriz|authenticat|permission|isAdmin|hasRole|canRead|canWrite|canEdit|isAllowed|canView|requireRole|allowAccess|access[_-]?control|canAccess|tenantId\s*[!=]=|credentials?|password|secret|access[_-]?token|private[_-]?key|opt[_-]?out|consent|sendMail|send_email|deleteMany|updateMany|\b(?:grant|revoke|drop table|alter table)\b)/im.test(
       edits,
     );
   });
