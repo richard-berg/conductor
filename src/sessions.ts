@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { env, root, data } from "./host.ts";
+import { serviceHome } from "./host-paths.ts";
 import { scan, type Source, type Point } from "./session-reader.ts";
 import { scanCodex } from "./codex-sessions.ts";
 import type { Workspace } from "./openrouter.ts";
@@ -11,15 +12,22 @@ import type { Workspace } from "./openrouter.ts";
 const image =
   "sha256:98f9bb5782a822b7a796239bc6f7d3d649566e92eaa07bdd0ba0abbd7539b634";
 const cache = join(data, "session-usage.json");
+const local = process.platform === "linux" ? "Linux" : "Windows";
+function sessionHome() {
+  if (local === "Windows") return homedir();
+  const home = serviceHome(process.env);
+  if (!home) throw Error("Missing Linux service home");
+  return home;
+}
 const inputs: { location: string; source: Source | "Local Codex" }[] = [
-  "Windows",
+  local,
   ...projectNames.filter((p) =>
     ["synthetic", "engines"].includes(spec(p).legacy ?? ""),
   ),
 ].flatMap((location) =>
   (["Claude Code", "Pi"] as const).map((source) => ({ location, source })),
 );
-inputs.push({ location: "Windows", source: "Local Codex" });
+inputs.push({ location: local, source: "Local Codex" });
 type Input = (typeof inputs)[number];
 type Snapshot = Record<
   string,
@@ -43,16 +51,16 @@ function collect(
 ): ReturnType<typeof scan> {
   if (source === "Local Codex")
     return scanCodex(
-      join(homedir(), ".codex"),
+      join(sessionHome(), ".codex"),
       prior,
       Date.now(),
       sessionAliases,
     );
   const claude = source === "Claude Code",
     path = claude ? "projects" : "agent/sessions";
-  if (location === "Windows")
+  if (location === local)
     return scan(
-      join(homedir(), claude ? ".claude" : ".pi", path),
+      join(sessionHome(), claude ? ".claude" : ".pi", path),
       source,
       "",
       prior,
@@ -174,7 +182,17 @@ export function sessionReport(
       points: (Point | [...Point, number])[];
     }
   >();
-  const checks = inputs.map(({ source, location }) => {
+  // Keep historical Windows counters distinct after migration. Only current
+  // host inputs are collected or counted as current collection checks.
+  const history =
+    local === "Linux"
+      ? inputs
+          .filter(
+            (i) => i.location === local && snapshot["Windows · " + i.source],
+          )
+          .map(({ source }) => ({ source, location: "Windows" }))
+      : [];
+  const checks = [...inputs, ...history].map(({ source, location }) => {
     const name = location + " · " + source,
       result = snapshot[name];
     for (const e of result?.entries ?? []) {
@@ -190,7 +208,8 @@ export function sessionReport(
       const match = e.provider === "OpenRouter" ? remote.get(e.key) : undefined;
       if (match) remote.delete(e.key);
       const model = match?.model ?? e.model;
-      const environment = location === "Windows" ? "Windows" : "Devcontainer";
+      const environment =
+        location === local || location === "Windows" ? location : "Devcontainer";
       const client = e.client ?? source;
       const key = [name, client, e.job, e.provider, model, e.project].join("|");
       if (!runs.has(key))
@@ -219,7 +238,7 @@ export function sessionReport(
     });
   }
   return {
-    checks,
+    checks: checks.slice(0, inputs.length),
     runs: [...runs.values()],
     workspace: workspace
       ? {

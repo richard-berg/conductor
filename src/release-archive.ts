@@ -16,7 +16,6 @@ const paths = [
   "adapters",
   "validation",
   "test",
-  "instructions/README.md",
   "result.schema.json",
   "AGENTS.md",
 ];

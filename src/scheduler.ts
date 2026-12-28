@@ -6,9 +6,11 @@ import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { data, root, node, stopFile, env } from "./host.ts";
+import { linuxServiceHome } from "./host-paths.ts";
 import { jobLimit } from "./risk.ts";
 import { cutoff } from "./policy.ts";
 import { Queue } from "./state.ts";
+import { acquireSupervisorLease } from "./supervisor-lease.ts";
 import { dashboard, supervisorDashboard } from "./dashboard.ts";
 import { pendingWork, workLimitMinutes } from "./new-work.ts";
 import { installedControl, protectedFence } from "./protected-control.ts";
@@ -19,6 +21,11 @@ import {
   selectedRelease,
 } from "./writer.ts";
 import { DatabaseSync } from "node:sqlite";
+// Validate the installed service environment before any writable queue open,
+// including during a paused start that won't launch children immediately.
+const serviceEnv = installed && process.platform === "linux" ? env() : undefined;
+if (serviceEnv) linuxServiceHome(serviceEnv);
+const lease = acquireSupervisorLease();
 const q = new Queue(join(data, "conductor.sqlite"));
 const trackPause = trackSupervisorPause(q);
 const children = new Map<string, ReturnType<typeof spawn>>();
@@ -40,18 +47,30 @@ const supervisor = installed
   : undefined;
 const server = supervisor?.server ?? dashboard(q, undefined, currentRelease);
 const pulse = q.db.prepare("INSERT OR REPLACE INTO pulses VALUES(?,?,?,?)");
+let handoff: Promise<void> | undefined;
+async function releaseLease() {
+  if (!lease) return;
+  if (!fence.draining) await fence.drained;
+  lease.close();
+}
+function closeQueue() {
+  q.db.close();
+  if (!disconnected) void releaseLease();
+}
 function closeDashboard() {
   if (closing) return;
   closing = true;
+  fence.stop();
   clearInterval(interval);
   const settled = supervisor?.drain();
-  server.close(() => {
-    // Yield the port and the launcher immediately on selection loss. Old
-    // callbacks retain only a read-only handle until heartbeat teardown.
+  server.close(async () => {
+    // The launcher starts the replacement on this message. It must be
+    // able to acquire both the port and the lease on its first attempt.
+    if (handoff) await handoff;
     if (disconnected && import.meta.main && process.connected)
       process.send?.("released");
-    if (settled) void settled.then(() => q.db.close());
-    else q.db.close();
+    if (settled) void settled.then(closeQueue);
+    else closeQueue();
   });
   // A partial HTTP request must not hold the launcher during handoff.
   setImmediate(() => server.closeAllConnections());
@@ -62,12 +81,15 @@ function currentRelease() {
   if (version) return version;
   if (!installed && !boundState(data)) return "development";
 
-  // Selection loss is terminal, even if the pointer subsequently moves back.
-  // With a waiting launcher we can yield the port now. A standalone
-  // scheduler retains the read-only dashboard until its children finish.
+  // A protected worker has its own writable connection. Close admission
+  // before yielding ownership, even if selection is restored while it runs.
+  fence.stop();
   disconnected = true;
   clearInterval(interval);
   q.db.exec("PRAGMA query_only=ON");
+  // Child watchdogs keep their independent reservations across handoff.
+  // Only a standalone scheduler keeps serving reads until its children exit.
+  if (lease) handoff = releaseLease();
   if (!children.size || (import.meta.main && process.connected))
     closeDashboard();
 }
@@ -112,7 +134,7 @@ function launch(key: string, command: string, period: number, minutes: number) {
       ? ["src/new-work-runner.ts"]
       : ["src/main.ts", command],
     {
-      env: env(),
+      env: serviceEnv ?? env(),
       cwd: root,
       windowsHide: true,
       stdio: "ignore",
@@ -218,7 +240,8 @@ function step() {
     launch("recovery", "observe-upgrade", 300000, 8);
   launch("meters", "meters", 60000, 1);
   launch("sessions", "sessions", 300000, 3);
-  launch("openrouter", "openrouter", 300000, 3);
+  if (process.platform !== "linux")
+    launch("openrouter", "openrouter", 300000, 3);
   if (
     q.db
       .prepare(

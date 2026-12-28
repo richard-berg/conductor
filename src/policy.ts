@@ -1,4 +1,5 @@
 import { spec } from "./registry.ts";
+import { serviceHome } from "./host-paths.ts";
 import { dashboardScope, pilotProject } from "./pilot-scope.ts";
 import {
   newTestFile,
@@ -425,12 +426,34 @@ export function placement(m: Meter, now: number, ratio = initialRatio) {
   };
 }
 
-export function sanitizedEnv(source: NodeJS.ProcessEnv = process.env) {
+export function sanitizedEnv(
+  source: NodeJS.ProcessEnv = process.env,
+  platform = process.platform,
+) {
   const out: NodeJS.ProcessEnv = {
     GIT_TERMINAL_PROMPT: "0",
     GH_PROMPT_DISABLED: "1",
     PYTHONDONTWRITEBYTECODE: "1",
   };
+  if (platform === "linux") {
+    // Git, gh, Docker and pwsh also run with a candidate-controlled cwd.
+    // Never search that directory or inherit shell / package-manager shims.
+    out.PATH = "/usr/local/bin:/usr/bin:/bin";
+    const home = serviceHome(source);
+    if (home) out.HOME = home;
+    if (source.LANG) out.LANG = source.LANG;
+    if (source.TMPDIR?.startsWith("/")) out.TMPDIR = source.TMPDIR;
+    // Preserve offline verification restrictions through nested launches.
+    if (source.GIT_CONFIG_NOSYSTEM === "1") out.GIT_CONFIG_NOSYSTEM = "1";
+    // An explicitly empty allowlist denies every protocol.
+    if (source.GIT_ALLOW_PROTOCOL === "file" || source.GIT_ALLOW_PROTOCOL === "")
+      out.GIT_ALLOW_PROTOCOL = source.GIT_ALLOW_PROTOCOL;
+    if (source.POWERSHELL_TELEMETRY_OPTOUT === "1")
+      out.POWERSHELL_TELEMETRY_OPTOUT = "1";
+    if (source.POWERSHELL_UPDATECHECK === "Off")
+      out.POWERSHELL_UPDATECHECK = "Off";
+    return out;
+  }
   for (const [k, v] of Object.entries(source)) {
     if (
       /^(systemroot|windir|programfiles(?:\(x86\))?|programdata|temp|tmp|path|pathext|comspec|userprofile|username|userdomain|home|appdata|localappdata|homedrive|homepath|psmodulepath|lang|os|processor_architecture|number_of_processors)$/i.test(

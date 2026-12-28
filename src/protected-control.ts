@@ -218,10 +218,15 @@ const receiptView = (
 export function protectedFence(
   state = new Int32Array(new SharedArrayBuffer(4)),
 ) {
+  // Only the parent calls leave(), after the worker has exited. Wake its
+  // handoff even if the scheduler's dispatch interval has already stopped.
+  const drained = Promise.withResolvers<void>();
   return {
     state,
+    drained: drained.promise,
     stop() {
       Atomics.or(state, 0, 2);
+      if (this.draining) drained.resolve();
     },
     get stopping() {
       return (Atomics.load(state, 0) & 2) !== 0;
@@ -234,6 +239,7 @@ export function protectedFence(
     },
     leave() {
       Atomics.and(state, 0, ~1);
+      if (this.draining) drained.resolve();
     },
   };
 }

@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -21,6 +22,7 @@ import {
   saveDraft,
 } from "../src/projects.ts";
 import { candidate } from "../src/publisher.ts";
+import { runTests } from "../src/python-verification.ts";
 import { snapshots } from "../src/candidates.ts";
 import { replayPatch } from "../src/replay.ts";
 import { reusableFiles } from "../src/replacement.ts";
@@ -410,6 +412,59 @@ test("Cantori screens both halves of renames but requires review evidence on an 
     review(next, patch.replace("+++ /dev/null", "+++ b/" + old)),
     false,
   );
+});
+test("the isolated Linux Python stream excludes only approved, absent index entries", (ctx) => {
+  const { cwd, original, tree, git, put } = workspace(ctx);
+  const bound = bindFiles(
+    { ...original, project: "monday-to-azure" },
+    [removal(old), write(next)],
+    tree(),
+  );
+  put(next, "print(1)\n");
+  git("add", "-N", "--", next);
+  const index = git("ls-files", "--stage", "-z");
+  let launched = 0;
+  const run = (rows: string, task = bound) =>
+    runTests(task, cwd, undefined, cwd, {
+      platform: "linux",
+      tracked: () => Buffer.from(rows),
+      docker(_args, bytes) {
+        launched++;
+        assert.deepEqual(
+          JSON.parse(bytes!.toString().split("\n")[0]!).map(
+            (r: string[]) => r[0],
+          ),
+          ["keep.py", next],
+        );
+        return { status: 0, stdout: "", stderr: "" };
+      },
+    });
+  assert.throws(() => run(index), /Unexpected Python deletion target/);
+  unlinkSync(join(cwd, old));
+  const row = index.split("\0").find((s) => s.endsWith("\t" + old))!;
+  assert.throws(
+    () => run(index.replace(row + "\0", "")),
+    /Missing Python deletion entry/,
+  );
+  assert.throws(
+    () => run(index.replace(row, row.replace("100644", "100755"))),
+    /Unexpected Python deletion target/,
+  );
+  mkdirSync(join(cwd, "empty"));
+  symlinkSync(join(cwd, "empty"), join(cwd, "src/link"), "junction");
+  const alias = "src/link/old.py";
+  assert.throws(
+    () =>
+      run(index.replace(old, alias), {
+        ...bound,
+        paths: [alias, next],
+        remove: [alias],
+      }),
+    /Unexpected Python deletion target/,
+  );
+  assert.equal(launched, 0);
+  assert.equal(run(index).status, 0);
+  assert.equal(launched, 1);
 });
 test("binary deletion cannot become a published candidate", (ctx) => {
   const { cwd, git, original, tree } = workspace(ctx, Buffer.from([0, 42]));

@@ -30,7 +30,10 @@ reinstallation in the temporary home after copying the prebuilt tree.
 [Product work](../../docs/operations.md#project-autonomy) selects related files inside
 the worker. Conductor exports named files and verifies the exact patch in
 a fresh worker with `pnpm verify --all`. All seven checks must pass. Missing
-steps, cached summaries, changed golden files or a nonzero exit hold the job.
+steps, cached summaries or a nonzero exit hold the job. Match the current
+golden-file notice against the host export, including existing tests, fixtures
+and reference data. Review changes against the product contract. A missing
+or inconsistent notice holds the job.
 Fixed paths and baseline regression tests apply to legacy work orders.
 
 The isolation test checks new test export and rejection of a linked
