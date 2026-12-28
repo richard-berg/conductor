@@ -14,7 +14,11 @@ const spawn = child.spawnSync;
 child.spawnSync = ((cmd: string, args: string[], options: object) => {
   if (cmd === "git" && args[0] === "diff") return spawn(cmd, args, options);
   if (cmd !== "docker" || args[0] !== "run") throw Error("Unexpected command");
-  if (args.at(-1) === image) Atomics.store(gate, 3, 1);
+  const pin =
+    process.platform === "linux"
+      ? args[args.indexOf("--entrypoint=python") + 1]
+      : args.at(-1);
+  if (pin === image) Atomics.store(gate, 3, 1);
   return {
     status: change === "timeout" ? null : 0,
     stdout: "Ran 42 tests in 1s\nOK\n",
