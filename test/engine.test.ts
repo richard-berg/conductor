@@ -379,9 +379,17 @@ test("managed Tactus challenge launches the clean specialist then the modified b
     id: "sha256:" + "1".repeat(64),
     engine: "sha256:" + "2".repeat(64),
   };
-  // Substitute saved evidence and image admission only for this challenge.
+  // This launch fixture has no installed incident policy. Keep its synthetic
+  // permission limited to this build and the isolated challenge module.
   const url = new URL("../src/quality.ts?managed", import.meta.url).href;
   const hooks = overrideImports([url], {
+    "./delivery.ts": "export const enabled = () => true;",
+    "./main-repair.ts": `
+      export function requireRepairAuthority(q, b, owner) {
+        if (b.project !== "tactus" || owner !== "${build.id}" || b.base !== "${base}" ||
+            b.paths.length !== 1 || b.paths[0] !== "${path}") throw Error("Wrong repair");
+      }
+      export const requireLiveRepair = requireRepairAuthority;`,
     "./projects.ts": `export const reports = () => ${JSON.stringify(root)}, reviewContext = () => {};`,
     "./candidates.ts": `export const snapshots = () => ({read: () => ${JSON.stringify(patch)}});`,
     "./intake.ts": `export function engineImages(q, t) {

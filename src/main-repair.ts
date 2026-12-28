@@ -138,6 +138,31 @@ export function checkRepairTip(
     throw Error("Main repair requires the authorized base");
 }
 
+// Call only for a known managed assignment. Losing its operator pin must
+// never turn an in-progress repair into ordinary work.
+export function requireRepairAuthority(q: Queue, t: Task, root: string) {
+  if (
+    !managedRepair(q, t.project, root) ||
+    t.create?.length ||
+    t.remove?.length
+  )
+    throw Error("Main repair no longer authorized. Reassess the incident");
+  checkRepairPaths(q, t.project, root, t.paths, t.base);
+}
+
+// A remote tip lookup can outlast the grant. Keep the lookup outside
+// SQLite transactions and check local authority again at commit.
+export function requireLiveRepair(
+  q: Queue,
+  t: Task,
+  root: string,
+  readTip = trustedTip,
+) {
+  requireRepairAuthority(q, t, root);
+  checkRepairTip(q, t, root, readTip);
+  requireRepairAuthority(q, t, root);
+}
+
 export function blocked(
   q: Queue,
   project: string,

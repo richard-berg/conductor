@@ -2,6 +2,7 @@ import { requireClear, guardedWrites } from "./denials.ts";
 import { execFileSync } from "node:child_process";
 import { mkdirSync } from "node:fs";
 import { replayPatch } from "./replay.ts";
+import { managedRepair } from "./main-repair.ts";
 import { engineImages, prepare, trustedTip } from "./intake.ts";
 import { env } from "./host.ts";
 import { work, checkout, verifyBuild, reports } from "./projects.ts";
@@ -46,6 +47,7 @@ export async function recheckHeld(q: Queue, id: string, active: () => boolean) {
   if (
     !active() ||
     q.paused(old.project) ||
+    managedRepair(q, old.project, f.root) ||
     !eligible(q, old, f) ||
     control(q, "ambiguous:" + id) ||
     q.db
@@ -142,6 +144,7 @@ export function openHeld(
     f = flow(q, t);
   if (
     !f ||
+    managedRepair(q, t.project, f.root) ||
     f.stage !== "held" ||
     f.head ||
     f.pr ||

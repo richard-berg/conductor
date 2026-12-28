@@ -106,6 +106,14 @@ function fixture(ctx: test.TestContext) {
     checkReplay(s.q, failed.id, head, hash, base, () => true, deps);
   return { s, deps, run, host };
 }
+test("a saved diagnostic cannot replay an incident assignment on a new tip", async (ctx) => {
+  const { s, run } = fixture(ctx);
+  save(s.q, "main-assignment:" + old.project + ":" + old.id, "incident");
+  s.restart();
+  await assert.rejects(run(), /Replay no longer eligible/);
+  assert.deepEqual(s.effects, []);
+  assert.equal(s.q.status().length, 2);
+});
 test("Tactus #159 draft #249 checks a newly reviewed install once without reviving the draft or spending repair budget", async (ctx) => {
   const { s, run, host } = fixture(ctx);
   assert.throws(

@@ -12,6 +12,13 @@ import {
 } from "../src/assignment-gates.ts";
 import { rememberBuild } from "../src/inflight.ts";
 import {
+  buildContext,
+  flow,
+  modelEffort,
+  onOutcome,
+  repair,
+} from "../src/delivery.ts";
+import {
   assignmentPreview,
   submitAssignment,
 } from "../src/assignment-control.ts";
@@ -206,6 +213,85 @@ const live = {
   trustedTip: () => "b".repeat(40),
   repin: (_q: Queue, task: Task, base: string) => ({ ...task, base }),
 };
+
+test("an exhausted precheckout hold retains the correction through resume and dispatch", async (t) => {
+  const s = scenario(t);
+  const build: Task = {
+    ...engine,
+    id: "board-tactus-71",
+    work: "issue",
+    issue: 71,
+    boardDigest: "d".repeat(64),
+    paths: ["packages/core/src/index.ts"],
+    create: [],
+  };
+  const owner = () =>
+    JSON.parse(
+      String(
+        s.q.db
+          .prepare("SELECT task FROM jobs JOIN deliveries ON job=id")
+          .get()!.task,
+      ),
+    ) as Task;
+  const correct = (task: Task, patch: string) => {
+    onOutcome(s.q, task, "review", patch, undefined, true);
+    s.q.db.exec("UPDATE deliveries SET stage='repair'");
+    repair(s.q, task, flow(s.q, task)!, "Fix the heading", patch);
+    return owner();
+  };
+  s.q.add(build);
+  s.q.db.exec("UPDATE jobs SET status='held'");
+  let job = correct(build, "original");
+  assert.match(job.id, /-fix-.*-1$/);
+  for (let count = 0; count <= 2; count++) {
+    assert.equal(modelEffort(s.q, job), "xhigh");
+    s.q.db
+      .prepare("UPDATE jobs SET status='held',reason=?,tokens=0 WHERE id=?")
+      .run(stale, job.id);
+    rememberBuild(s.q, job);
+    const deferred = s.q.tx(() => deferInfrastructure(s.q, job, stale));
+    assert.equal(deferred, count < 2);
+    if (!deferred) onOutcome(s.q, job, "held", "", undefined, true);
+    s.advance(300000);
+    s.restart();
+    wakeRetries(s.q, s.now);
+    job = owner();
+  }
+  assert.equal(flow(s.q, job)?.stage, "held");
+  assert.equal(s.q.status().length, 4);
+  resumeUnstarted(s.q, job.id, live);
+  assert.throws(() => resumeUnstarted(s.q, job.id, live), /unstarted/);
+  s.restart();
+  job = owner();
+  assert.equal(flow(s.q, job)?.attempt, 1);
+  assert.equal(modelEffort(s.q, job), "xhigh");
+  assert.match(buildContext(s.q, job), /^Repair attempt 1 /);
+  // A repeated image hold after manual recovery cannot reset the two
+  // automatic retries or consume a second correction.
+  s.q.db
+    .prepare("UPDATE jobs SET status='held',reason=? WHERE id=?")
+    .run(stale, job.id);
+  rememberBuild(s.q, job);
+  assert.equal(s.q.tx(() => deferInfrastructure(s.q, job, stale)), false);
+  onOutcome(s.q, job, "held", "", undefined, true);
+  resumeUnstarted(s.q, job.id, live);
+  assert.equal(flow(s.q, job)?.attempt, 1);
+  assert.equal(s.q.status().length, 4);
+  s.reply(job.id, "held");
+  await s.workers(1);
+  assert.equal(s.effects.length, 1);
+  assert.deepEqual(s.effects[0]?.value, {
+    id: job.id,
+    lane: "premium-1",
+    base: live.trustedTip(),
+  });
+  const second = correct(job, "first correction");
+  assert.match(second.id, /-fix-.*-2$/);
+  assert.equal(modelEffort(s.q, second), "max");
+  assert.equal(correct(second, "second correction").id, second.id);
+  assert.equal(flow(s.q, second)?.stage, "held");
+  assert.equal(s.q.status().length, 5);
+});
 
 function unstarted(t: test.TestContext) {
   const s = scenario(t);
@@ -476,6 +562,30 @@ function retries(
   }
   return { s, jobs, job: jobs[count]! };
 }
+
+test("a refunded legacy correction resumes only at its original recorded effort", (t) => {
+  const { s, job } = retries(t, engine, 2, true);
+  s.q.db
+    .prepare("UPDATE jobs SET status='held',reason=? WHERE id=?")
+    .run(stale, job.id);
+  s.q.db.exec(
+    "UPDATE deliveries SET attempt=2,feedback='Correct the heading'",
+  );
+  rememberBuild(s.q, job);
+  s.q.db.exec("UPDATE deliveries SET stage='held',attempt=1,root='unrelated'");
+  s.restart();
+  assert.throws(
+    () => resumeUnstarted(s.q, job.id, live),
+    /scope or permission/,
+  );
+  assert.equal(flow(s.q, job)?.attempt, 1);
+  assert.equal(flow(s.q, job)?.stage, "held");
+  s.q.db.prepare("UPDATE deliveries SET root=?").run(engine.id);
+  resumeUnstarted(s.q, job.id, live);
+  assert.equal(flow(s.q, job)?.attempt, 2);
+  assert.equal(modelEffort(s.q, job), "max");
+  assert.equal(s.q.status().length, 3);
+});
 
 const launcher = "Command failed: pwsh -File C:\\host\\validation\\start.ps1";
 const onions = { ...engine, id: "onions-goal", project: "honest-onions" };

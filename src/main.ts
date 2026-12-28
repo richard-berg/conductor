@@ -544,6 +544,10 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
           return;
         }
         if (t.planning && t.id.startsWith("scope-")) finishExtension(db, t, "");
+        // A legacy conflict job cannot hand the incident back to an older
+        // replay or reserve a new resolution on a different revision.
+        if (conflicts && managedRepair(db, t.project, recovery))
+          return onOutcome(db, t, "held", "");
         if (
           conflicts &&
           phase === "verification" &&

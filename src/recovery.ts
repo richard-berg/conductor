@@ -1,4 +1,9 @@
 import { snapshots } from "./candidates.ts";
+import {
+  checkRepair,
+  managedRepair,
+  requireLiveRepair,
+} from "./main-repair.ts";
 import { candidate, digest } from "./publisher.ts";
 import { current, flow, onOutcome, registerBuildReview } from "./delivery.ts";
 import { dispatchImages } from "./intake.ts";
@@ -51,6 +56,7 @@ export async function reverifySaved(
   if (id.startsWith("draft-dashboard-"))
     throw Error("Directed drafts require their original draft review path");
   const enabled = active();
+  let managed = false;
   let patch = "";
   let draft = false;
   const untracked = () => {
@@ -63,12 +69,21 @@ export async function reverifySaved(
     id,
     async (t) => {
       if (q.paused(t.project)) throw Error("Project paused");
+      managed = managedRepair(q, t.project, id);
+      if (managed) {
+        if (!enabled || !active()) throw Error("Main repair paused");
+        requireLiveRepair(q, t, id);
+      }
       patch = await check(q, t);
+      if (managed) requireLiveRepair(q, t, id);
     },
     (t) => {
       untracked();
       if (q.paused(t.project) || (enabled && !active()))
         throw Error("Delivery paused during verification");
+      if (managed !== managedRepair(q, t.project, id))
+        throw Error("Main repair assignment changed");
+      if (managed) checkRepair(q, t.project, id, t.paths, patch);
       registerBuildReview(q, t, patch, enabled);
       draft = flow(q, t)?.stage === "draft";
       if (request && draft && !request.draft)

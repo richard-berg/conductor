@@ -12,6 +12,8 @@ import { directedBuild } from "./pilot-scope.ts";
 import { CommandDeclined, InterruptedTurn } from "./host.ts";
 import { guestUnavailable, type prewarm } from "./linux.ts";
 import { managedRepair } from "./main-repair.ts";
+import { checkIntent } from "./inflight.ts";
+import { ceiling } from "./repair-budget.ts";
 import { repin, trustedTip } from "./intake.ts";
 
 // An unpublished successor can own the assignment without a delivery.
@@ -27,6 +29,12 @@ function superseded(q: Queue, id: string) {
   );
 }
 
+const recoverable = new Set([
+  "Approved scope or inputs changed before checkout",
+  "Base changed. Reassess against latest main.",
+  "needs reviewed validation image",
+]);
+
 export function resumeUnstarted(
   q: Queue,
   id: string,
@@ -37,14 +45,7 @@ export function resumeUnstarted(
       "SELECT task,reason FROM jobs WHERE id=? AND status='held' AND coalesce(tokens,0)=0",
     )
     .get(id);
-  if (
-    !row ||
-    ![
-      "Approved scope or inputs changed before checkout",
-      "Base changed. Reassess against latest main.",
-      "needs reviewed validation image",
-    ].includes(String(row.reason))
-  )
+  if (!row || !recoverable.has(String(row.reason)))
     throw Error("Expected an unstarted stale build");
   const t: Task = JSON.parse(String(row.task));
   if (
@@ -59,7 +60,30 @@ export function resumeUnstarted(
   const next = live.repin(q, t, live.trustedTip(t.project));
   q.tx(() => {
     if (superseded(q, id)) throw Error("Build already superseded");
-    const d = q.db.prepare("SELECT * FROM deliveries WHERE job=?").get(id);
+    const d = q.db
+      .prepare(
+        "SELECT d.attempt,c.value AS intent FROM deliveries d LEFT JOIN controls c ON c.name='intent:'||d.job WHERE d.job=?",
+      )
+      .get(id);
+    // Older supervisors refunded one attempt even on resumable holds.
+    // Restore only that exact reservation and validate the entire intent
+    // against the original task before committing the repin.
+    if (d && d.intent !== null) {
+      const reserved = JSON.parse(String(d.intent)).attempt;
+      if (reserved !== d.attempt) {
+        if (
+          !Number.isSafeInteger(reserved) ||
+          reserved < 1 ||
+          reserved > ceiling ||
+          reserved !== Number(d.attempt) + 1
+        )
+          throw Error("Repair reservation changed");
+        q.db
+          .prepare("UPDATE deliveries SET attempt=? WHERE job=?")
+          .run(reserved, id);
+        checkIntent(q, t);
+      }
+    }
     if (
       d &&
       !q.db
@@ -122,7 +146,7 @@ const boardResume = /^board-.+-[0-9]+-resume$/;
 
 function retryBinding(q: Queue, project: string, id: string) {
   const flow = q.db.prepare("SELECT * FROM deliveries WHERE job=?").get(id);
-  if (!flow) return { root: undefined, attempt: 0 };
+  if (!flow) return { root: undefined, attempt: 0, correction: false };
   if (
     flow.project !== project ||
     typeof flow.root !== "string" ||
@@ -134,7 +158,11 @@ function retryBinding(q: Queue, project: string, id: string) {
     flow.digest !== null
   )
     return;
-  return { root: flow.root, attempt: Number(flow.attempt) };
+  return {
+    root: flow.root,
+    attempt: Number(flow.attempt),
+    correction: flow.feedback !== null,
+  };
 }
 
 function jobRestricted(q: Queue, id: string) {
@@ -210,6 +238,8 @@ export function deferInfrastructure(q: Queue, t: Task, message: string) {
   const binding = retryBinding(q, t.project, t.id);
   if (
     !binding ||
+    (message === "Base changed. Reassess against latest main." &&
+      managedRepair(q, t.project, binding.root ?? t.id)) ||
     losesBinding(q, t.project, t.id, binding.root) ||
     !intactReservation(q, t, binding.root)
   )
@@ -224,7 +254,15 @@ export function deferInfrastructure(q: Queue, t: Task, message: string) {
     count >= 2 ||
     (!binding.root && t.boardDigest)
   ) {
-    if (binding.attempt > 0)
+    // resumeUnstarted reuses this exact job and its effort. Only release
+    // a correction that cannot return through that precheckout path.
+    if (
+      binding.attempt > 0 &&
+      (!binding.correction ||
+        !recoverable.has(message) ||
+        existsSync(work(t.id)) ||
+        existsSync(reports(t.id)))
+    )
       q.db
         .prepare("UPDATE deliveries SET attempt=attempt-1 WHERE job=?")
         .run(t.id);

@@ -20,6 +20,7 @@ import {
   checkPrivateMaterial,
 } from "./delivery.ts";
 import { refreshed } from "./reconcile.ts";
+import { managedRepair } from "./main-repair.ts";
 import {
   trustedTip,
   compatibleBase,
@@ -226,6 +227,7 @@ export async function checkReplay(
       !active() ||
       id !== t.id ||
       t.project === "conductor" ||
+      managedRepair(q, t.project, f.root) ||
       pin.head !== head ||
       pin.hash !== hash ||
       !/^[a-f0-9]{40}$/.test(head) ||

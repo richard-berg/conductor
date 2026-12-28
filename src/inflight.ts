@@ -166,6 +166,9 @@ export function staleBuild(q: Queue, t: Task, patch: string) {
     String(q.db.prepare("SELECT task FROM jobs WHERE id=?").get(job)?.task),
   );
   const f = flow(q, build);
+  // An incident grant cannot follow main. Let the ordinary failure path
+  // hold the job and its delivery, including stale specialist results.
+  if (managedRepair(q, build.project, f?.root ?? job)) return false;
   if (
     (directedBuild(build) || directedBuild(t)) &&
     !permitsDraftReplay(q, build)
@@ -241,21 +244,47 @@ export function interruptedDraftPin(
 // A killed supervisor may have saved the immutable export before recording
 // the test result. Never treat that export as having passed verification.
 export function interruptedExport(q: Queue, load = sealedPatch) {
+  const holdRepair = (project: string, root: string, job: string) => {
+    if (!managedRepair(q, project, root)) return false;
+    if (
+      !q.db
+        .prepare(
+          "INSERT OR IGNORE INTO controls SELECT ?,'inspect' FROM jobs WHERE id=? AND status='held' AND reason='Interrupted. Inspect checkout before requeue.'",
+        )
+        .run("interrupted:" + job, job).changes
+    )
+      return true;
+    q.db
+      .prepare(
+        "UPDATE deliveries SET stage='held',updated=? WHERE root=? AND job=? AND stage='repairing'",
+      )
+      .run(Date.now(), root, job);
+    q.notice(job, "Interrupted main repair. Reassess the incident.");
+    return true;
+  };
   // Before the new export exists, only the last sealed predecessor
   // can be retried. Its original branch and budget remain unchanged.
   const abandoned = q.db
     .prepare(
-      `SELECT d.job,d.root,i.previous,i.digest FROM deliveries d
+      `SELECT d.project,d.job,d.root,i.previous,i.digest FROM deliveries d
     JOIN jobs j ON j.id=d.job JOIN integrations i ON i.job=j.id AND i.mode='replay'
     JOIN controls c ON c.name='intent:'||i.previous
     WHERE d.pr IS NULL AND d.head IS NULL AND d.digest IS NULL AND d.stage IN ('repairing','held')
     AND j.status='held' AND j.reason='Interrupted. Inspect checkout before requeue.'
-    AND NOT EXISTS(SELECT 1 FROM controls WHERE name IN ('single:'||i.previous,'freeze:'||d.root,'export:'||j.id,'ambiguous:'||j.id))
+    AND NOT EXISTS(SELECT 1 FROM controls WHERE name IN ('single:'||i.previous,'freeze:'||d.root,'export:'||j.id,'ambiguous:'||j.id,'interrupted:'||j.id))
     AND d.project NOT IN (SELECT project FROM paused_projects) LIMIT 1`,
     )
     .get();
   if (abandoned)
     q.tx(() => {
+      if (
+        holdRepair(
+          String(abandoned.project),
+          String(abandoned.root),
+          String(abandoned.job),
+        )
+      )
+        return;
       if (
         q.db
           .prepare(
@@ -288,6 +317,8 @@ export function interruptedExport(q: Queue, load = sealedPatch) {
   if (!row) return;
   const t: Task = JSON.parse(String(row.task));
   try {
+    if (q.tx(() => holdRepair(t.project, flow(q, t)?.root ?? t.id, t.id)))
+      return;
     const saved = JSON.parse(String(row.value));
     checkIntent(q, t);
     const patch = load(t, saved.patch);
