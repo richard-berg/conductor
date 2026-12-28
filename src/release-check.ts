@@ -117,6 +117,8 @@ export function guestArguments(image: string) {
     "-ec",
     `test "$(node -v)" = v24.21.0
      mkdir /tmp/data
+     mkdir -m 700 ./candidate
+     cd ./candidate
      tar -xf - --no-same-owner
      cmp package.json /deps/package.json
      cmp pnpm-lock.yaml /deps/pnpm-lock.yaml
