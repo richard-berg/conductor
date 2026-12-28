@@ -12,7 +12,6 @@ import { directedBuild } from "./pilot-scope.ts";
 import { CommandDeclined, InterruptedTurn } from "./host.ts";
 import { guestUnavailable, type prewarm } from "./linux.ts";
 import { managedRepair } from "./main-repair.ts";
-import { isolatedEngine } from "./registry.ts";
 import { repin, trustedTip } from "./intake.ts";
 
 // An unpublished successor can own the assignment without a delivery.
@@ -183,21 +182,18 @@ function losesBinding(q: Queue, project: string, id: string, root?: string) {
 }
 
 // Only the host's explicit pre-launch result or a known preflight operation
-// is evidence for an engine retry. In particular, older supervisors also
+// is evidence for a retry. In particular, older supervisors also
 // retried generic launcher exits and Docker teardown failures.
-function transientFailure(project: string, message: string) {
-  if (message === guestUnavailable) return true;
-  if (isolatedEngine(project))
-    return (
-      message === "Stopped or reading expired before dispatch" ||
-      message === "needs reviewed validation image" ||
-      message === "Base changed. Reassess against latest main." ||
+function transientFailure(message: unknown) {
+  return (
+    message === guestUnavailable ||
+    message === "Stopped or reading expired before dispatch" ||
+    message === "needs reviewed validation image" ||
+    message === "Base changed. Reassess against latest main." ||
+    (typeof message === "string" &&
       /^Command failed: (?:docker (?:image (?:inspect|tag)|inspect|info)|gh api|git (?:(?:--git-dir=|-C ).+ )?fetch)(?: |$)/.test(
         message,
-      )
-    );
-  return /^(?:Command failed: (?:.*?\\)?(?:pwsh(?:\.exe)? .*validation[\\/]start\.ps1|docker |gh |git .*fetch )|Stopped or reading expired before dispatch|needs reviewed validation image|Base changed\. Reassess)/i.test(
-    message,
+      ))
   );
 }
 
@@ -224,7 +220,7 @@ export function deferInfrastructure(q: Queue, t: Task, message: string) {
       .get("preflight:" + t.id)?.value ?? 0,
   );
   if (
-    !transientFailure(t.project, message) ||
+    !transientFailure(message) ||
     count >= 2 ||
     (!binding.root && t.boardDigest)
   ) {
@@ -342,9 +338,7 @@ function intactReservation(q: Queue, t: Task, root?: string) {
       !assignment ||
       q.maintenanceHold(assignment) ||
       losesBinding(q, t.project, prior.id, root) ||
-      (isolatedEngine(t.project) &&
-        (typeof prior.reason !== "string" ||
-          !transientFailure(t.project, prior.reason)))
+      !transientFailure(prior.reason)
     )
       return false;
     id = prior.id;

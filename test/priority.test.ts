@@ -1270,8 +1270,20 @@ async function incidentClaims(t: test.TestContext, impact: boolean) {
     assert.equal(before[0]?.task.id, root);
     assert.match(before[0]!.reason, /Confirmed main repair/);
     assert.match(before[1]!.reason, /Urgent operator/);
+    // A previous supervisor repinned this job without a new incident grant.
+    q.db
+      .prepare("UPDATE jobs SET task=json_set(task,'$.base',?) WHERE id=?")
+      .run("4".repeat(40), root);
     q.db.close();
     q = new Trial(path);
+    const moved = q.preview(s.now).find((r) => r.task.id === root)!;
+    assert.match(moved.wait!, /incident authority/);
+    assert.equal(moved.proposed, null);
+    assert.equal(q.route([profile(s.now)], s.now, root), undefined);
+    assert.equal(q.db.prepare("SELECT 1 FROM usage_turns").get(), undefined);
+    q.db
+      .prepare("UPDATE jobs SET task=? WHERE id=?")
+      .run(JSON.stringify(before[0]!.task), root);
     assert.deepEqual(q.preview(s.now), before);
     assert.equal(q.preview(s.now + 1000)[0]?.task.id, "explicit-request");
     assert.equal(q.route([profile(s.now)], s.now)?.task.id, root);

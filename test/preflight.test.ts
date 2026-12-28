@@ -103,7 +103,7 @@ test("a retry keeps the planned deletion and the delivery's inspection stop", as
   const repair = { ...planned, id: "repair-helper" };
   s.q.add(planned);
   s.q.add(repair);
-  s.q.db.exec("UPDATE jobs SET status='held'");
+  s.q.db.prepare("UPDATE jobs SET status='held',reason=?").run(guestUnavailable);
   s.q.db
     .prepare(
       "INSERT INTO deliveries(root,project,job,stage,attempt,branch,updated) VALUES(?,?,?,'repairing',1,'branch',?)",
@@ -165,7 +165,9 @@ test("restart checks both predecessors before waking a saved infrastructure retr
   s.q.add(planned);
   let job = planned;
   for (let attempt = 0; attempt < 2; attempt++) {
-    s.q.db.exec("UPDATE jobs SET status='held'");
+    s.q.db
+      .prepare("UPDATE jobs SET status='held',reason=? WHERE id=?")
+      .run(guestUnavailable, job.id);
     assert.ok(s.q.tx(() => deferInfrastructure(s.q, job, guestUnavailable)));
     s.advance(300000);
     if (attempt === 0) {
@@ -431,7 +433,7 @@ for (const impact of [false, true]) {
 }
 
 test("a retry retaining the delivery root preserves its external denial", async (t) => {
-  const { s, job } = engineRetries(t, 1, false);
+  const { s, job } = retries(t, engine, 1, false);
   draftDenial(s.q, engine);
   s.restart();
   wakeRetries(s.q, s.now);
@@ -445,15 +447,20 @@ test("a retry retaining the delivery root preserves its external denial", async 
   );
 });
 
-function engineRetries(t: test.TestContext, count: number, queued: boolean) {
+function retries(
+  t: test.TestContext,
+  task: Task,
+  count: number,
+  queued: boolean,
+) {
   const s = scenario(t);
-  s.q.add(engine);
+  s.q.add(task);
   s.q.db
     .prepare(
       "INSERT INTO deliveries(root,project,job,stage,attempt,branch,updated) VALUES(?,?,?,'repairing',1,'branch',?)",
     )
-    .run(engine.id, engine.project, engine.id, s.now);
-  const jobs = [engine];
+    .run(task.id, task.project, task.id, s.now);
+  const jobs = [task];
   for (let n = 0; n < count; n++) {
     const prior = jobs[n]!;
     const reason = n ? "Command failed: docker image inspect" : guestUnavailable;
@@ -471,107 +478,128 @@ function engineRetries(t: test.TestContext, count: number, queued: boolean) {
 }
 
 const launcher = "Command failed: pwsh -File C:\\host\\validation\\start.ps1";
-for (const [mode, count, generation, failure] of [
-  ["waiting", 1, 0, launcher],
-  ["waiting", 2, 0, launcher],
-  ["scheduled", 2, 1, launcher],
-  ["once", 2, 0, launcher],
-  ["once", 1, 0, null],
-  ["scheduled", 2, 0, "Command failed: docker stop --timeout 2 guest"],
-  ["waiting", 2, 1, "Command failed: docker ps -q --no-trunc"],
-  ["waiting", 1, 0, "Guest cleanup unconfirmed"],
-  ["scheduled", 1, 0, "Guest launch unconfirmed"],
-  ["waiting", 1, 0, guestUnavailable + " (cleanup failed)"],
-] as const) {
-  const label = `retry ${count} checks predecessor ${generation} on ${mode}`;
-  test(label + " for " + failure, async (t) => {
-    const { s, jobs, job } = engineRetries(t, count, mode !== "waiting");
-    const predecessor = jobs[generation]!;
-    s.q.db
-      .prepare("UPDATE jobs SET reason=? WHERE id=?")
-      .run(failure, predecessor.id);
-    s.restart();
-    if (mode === "waiting") wakeRetries(s.q, s.now);
-    else {
-      s.q.db.exec("PRAGMA query_only=ON");
-      const row = s.q.preview(s.now)[0]!;
-      assert.match(row.wait!, /preflight safety/);
-      assert.equal(row.proposed, null);
-      s.q.db.exec("PRAGMA query_only=OFF");
-      assert.equal(s.q.status()[0]?.status, "queued");
-      if (mode === "once") {
-        const lane = "premium-1";
-        const m = {
-          owner: lane,
-          at: s.now,
-          windows: [
-            {
-              windowDurationMins: 10080,
-              usedPercent: 5,
-              resetsAt: s.now / 1000 + 86400,
-            },
-          ],
-        };
-        s.q.connect(lane, m, s.now);
-        assert.equal(s.q.route([{ lane, m }], s.now, job.id), undefined);
-      } else {
-        s.q.setImpactScheduling(true);
-        await s.workers(1);
-      }
-    }
-    assert.deepEqual(s.effects, []);
-    assert.equal(s.q.db.prepare("SELECT 1 FROM usage_turns").get(), undefined);
-    assert.equal(s.q.status()[0]?.status, "held");
-    assert.equal(
-      s.q.status().find((r) => r.id === predecessor.id)?.reason,
-      failure,
-    );
-    const flow = s.q.db.prepare("SELECT * FROM deliveries").get()!;
-    assert.equal(flow.stage, "held");
-    assert.equal(flow.attempt, 1);
-    assert.equal(flow.job, job.id);
-    s.restart();
-    wakeRetries(s.q, s.now);
-    assert.equal(s.q.db.prepare("SELECT count(*) n FROM notices").get()?.n, 1);
+const onions = { ...engine, id: "onions-goal", project: "honest-onions" };
+for (const failure of [
+  launcher,
+  "Command failed: docker stop --timeout 2 guest",
+  "Command failed: docker ps -q --no-trunc",
+  "Command failed: docker run",
+  "Command failed: gh auth status",
+  "Guest launch unconfirmed",
+  "unknown",
+]) {
+  test("Honest Onions rejects a new reservation for " + failure, (t) => {
+    const { q } = scenario(t);
+    q.add(onions);
+    q.db.prepare("UPDATE jobs SET status='held',reason=?").run(failure);
+    assert.equal(q.tx(() => deferInfrastructure(q, onions, failure)), false);
+    assert.equal(q.status().length, 1);
   });
 }
 
-test("confirmed engine preflight failures survive both generations and restart", async (t) => {
-  const { s, job } = engineRetries(t, 2, false);
-  s.restart();
-  wakeRetries(s.q, s.now);
-  s.restart();
-  s.reply(job.id, "held");
-  await s.workers(1);
-  assert.equal(s.effects.length, 1);
-  assert.equal(
-    s.q.db.prepare("SELECT attempt FROM deliveries").get()?.attempt,
-    1,
-  );
-});
+for (const task of [engine, onions]) {
+  for (const [mode, count, generation, failure] of [
+    ["waiting", 1, 0, launcher],
+    ["waiting", 2, 0, launcher],
+    ["scheduled", 2, 1, launcher],
+    ["once", 2, 0, launcher],
+    ["once", 1, 0, null],
+    ["scheduled", 2, 0, "Command failed: docker stop --timeout 2 guest"],
+    ["waiting", 2, 1, "Command failed: docker ps -q --no-trunc"],
+    ["waiting", 1, 0, "Guest cleanup unconfirmed"],
+    ["scheduled", 1, 0, "Guest launch unconfirmed"],
+    ["waiting", 1, 0, guestUnavailable + " (cleanup failed)"],
+  ] as const) {
+    const label = `${task.project} retry ${count} checks predecessor ${generation} on ${mode}`;
+    test(label + " for " + failure, async (t) => {
+      const { s, jobs, job } = retries(t, task, count, mode !== "waiting");
+      const predecessor = jobs[generation]!;
+      s.q.db
+        .prepare("UPDATE jobs SET reason=? WHERE id=?")
+        .run(failure, predecessor.id);
+      s.restart();
+      if (mode === "waiting") wakeRetries(s.q, s.now);
+      else {
+        s.q.db.exec("PRAGMA query_only=ON");
+        const row = s.q.preview(s.now)[0]!;
+        assert.match(row.wait!, /preflight safety/);
+        assert.equal(row.proposed, null);
+        s.q.db.exec("PRAGMA query_only=OFF");
+        assert.equal(s.q.status()[0]?.status, "queued");
+        if (mode === "once") {
+          const lane = "premium-1";
+          const m = {
+            owner: lane,
+            at: s.now,
+            windows: [
+              {
+                windowDurationMins: 10080,
+                usedPercent: 5,
+                resetsAt: s.now / 1000 + 86400,
+              },
+            ],
+          };
+          s.q.connect(lane, m, s.now);
+          assert.equal(s.q.route([{ lane, m }], s.now, job.id), undefined);
+        } else {
+          s.q.setImpactScheduling(true);
+          await s.workers(1);
+        }
+      }
+      assert.deepEqual(s.effects, []);
+      assert.equal(s.q.db.prepare("SELECT 1 FROM usage_turns").get(), undefined);
+      assert.equal(s.q.status()[0]?.status, "held");
+      assert.equal(
+        s.q.status().find((r) => r.id === predecessor.id)?.reason,
+        failure,
+      );
+      const flow = s.q.db.prepare("SELECT * FROM deliveries").get()!;
+      assert.equal(flow.stage, "held");
+      assert.equal(flow.attempt, 1);
+      assert.equal(flow.job, job.id);
+      s.restart();
+      wakeRetries(s.q, s.now);
+      assert.equal(s.q.db.prepare("SELECT count(*) n FROM notices").get()?.n, 1);
+    });
+  }
 
-test("a new reservation cannot extend an unsafe engine retry chain", (t) => {
-  const { s, job } = engineRetries(t, 1, true);
-  s.q.db.prepare("UPDATE jobs SET reason=? WHERE id=?").run(launcher, engine.id);
-  s.q.db
-    .prepare("UPDATE jobs SET status='held',reason=? WHERE id=?")
-    .run(guestUnavailable, job.id);
-  assert.equal(
-    s.q.tx(() => deferInfrastructure(s.q, job, guestUnavailable)),
-    false,
-  );
-  assert.equal(s.q.status().length, 2);
-});
+  test(task.project + " allows both safe retries after restart", async (t) => {
+    const { s, job } = retries(t, task, 2, false);
+    s.restart();
+    wakeRetries(s.q, s.now);
+    s.restart();
+    s.reply(job.id, "held");
+    await s.workers(1);
+    assert.equal(s.effects.length, 1);
+    assert.equal(
+      s.q.db.prepare("SELECT attempt FROM deliveries").get()?.attempt,
+      1,
+    );
+  });
+
+  test(task.project + " cannot extend an unsafe retry chain", (t) => {
+    const { s, job } = retries(t, task, 1, true);
+    s.q.db.prepare("UPDATE jobs SET reason=? WHERE id=?").run(launcher, task.id);
+    s.q.db
+      .prepare("UPDATE jobs SET status='held',reason=? WHERE id=?")
+      .run(guestUnavailable, job.id);
+    assert.equal(
+      s.q.tx(() => deferInfrastructure(s.q, job, guestUnavailable)),
+      false,
+    );
+    assert.equal(s.q.status().length, 2);
+  });
+}
 
 test("a preflight reason cannot override evidence of a model turn", (t) => {
-  const { s } = engineRetries(t, 1, false);
+  const { s } = retries(t, engine, 1, false);
   s.q.record(engine.id, "model");
   wakeRetries(s.q, s.now);
   assert.equal(s.q.status()[0]?.status, "held");
 });
 
 test("a delivery-bound retry cannot claim under a withdrawn incident grant", async (t) => {
-  const { s, job } = engineRetries(t, 1, true);
+  const { s, job } = retries(t, engine, 1, true);
   s.q.db
     .prepare("INSERT INTO controls VALUES(?,'incident')")
     .run("main-assignment:" + engine.project + ":" + engine.id);
@@ -586,7 +614,7 @@ test("a delivery-bound retry cannot claim under a withdrawn incident grant", asy
 });
 
 test("an inherited retry cannot move to a different assignment", (t) => {
-  const { s } = engineRetries(t, 2, false);
+  const { s } = retries(t, engine, 2, false);
   s.q.db.exec("UPDATE deliveries SET root='different'");
   s.restart();
   wakeRetries(s.q, s.now);

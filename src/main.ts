@@ -21,6 +21,7 @@ import {
   effort,
   authority,
   managedRepair,
+  checkRepairTip,
   checkRepairPaths,
   checkRepair,
 } from "./main-repair.ts";
@@ -302,7 +303,10 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
       requireRecovery();
     });
     const images = t.kind === "build" ? engineImages(db, t) : undefined;
-    measure(db.db, t.id, "checkout", () => checkout(t));
+    measure(db.db, t.id, "checkout", () => {
+      checkRepairTip(db, t, recovery);
+      checkout(t);
+    });
     const provisioned =
       t.kind === "build" ? timer(db.db, t.id, "provisioning") : undefined;
     const executeModel = async (worker?: string) => {
@@ -317,6 +321,7 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
       evidence = evidenceFor();
       phase = t.specialist ?? (t.planning ? "planning" : t.kind);
       beat();
+      checkRepairTip(db, t, recovery);
       if (
         !validReading(before, lane, Date.now()) ||
         !db.routes()?.includes(lane) ||

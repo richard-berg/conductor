@@ -1,5 +1,7 @@
 import { checkExportPin, pinPilot, directedBuild } from "./pilot-scope.ts";
 import { checkIntent, rememberBuild } from "./inflight.ts";
+import { flow } from "./delivery.ts";
+import { checkRepairTip } from "./main-repair.ts";
 import { observeFinding, verifyFinding } from "./commission.ts";
 import { observation, updateImpact } from "./issues.ts";
 import { intakeOrder, intakeReservations } from "./ranking.ts";
@@ -384,6 +386,7 @@ export function repin(q: Queue, t: Task, base: string) {
     throw Error("Invalid repin");
   if (directedBuild(t))
     throw Error("Directed draft requires the authorized base");
+  checkRepairTip(q, t, flow(q, t)?.root ?? t.id, () => base);
   if (
     q.db
       .prepare(
@@ -427,9 +430,9 @@ export function repin(q: Queue, t: Task, base: string) {
   if (ready !== "eligible") throw Error(ready);
   return next;
 }
-export function refreshBrief(q: Queue, t: Task) {
+export function refreshBrief(q: Queue, t: Task, readTip = trustedTip) {
   if (t.kind !== "build") return;
-  const base = trustedTip(t.project);
+  const base = readTip(t.project);
   if (base === t.base) return;
   const next = repin(q, t, base);
   q.tx(() => {

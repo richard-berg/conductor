@@ -1,6 +1,7 @@
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { scenario } from "./scenario.ts";
+import { refreshBrief } from "../src/intake.ts";
 import { deferInfrastructure, wakeRetries } from "../src/preflight.ts";
 import { guestUnavailable } from "../src/linux.ts";
 import { digest } from "../src/publisher.ts";
@@ -12,6 +13,7 @@ import { targetFor } from "../src/watch-main.ts";
 import type { Task } from "../src/policy.ts";
 import {
   coordinate,
+  checkRepairTip,
   changesCoverage,
   classify,
   recordIntegration,
@@ -130,32 +132,101 @@ const ordinary: Task = {
   objective: "Cover search pagination",
 };
 for (const source of ["commissioned", "selected"]) {
-  function inherited(t: TestContext, waiting = false) {
+  function assigned(t: TestContext) {
     const s = scenario(t);
-    const commission = confirmFailure(s);
-    const grant: Authority = {
+    confirmFailure(s);
+    const policy: Authority = {
       protect: true,
-      repair: { ...permission.repair!, assignment: ordinary.id },
+      repair: {
+        ...permission.repair!,
+        identity: "synthetic",
+        job: "test",
+        tip: next,
+        ...(source === "selected" ? { assignment: ordinary.id } : {}),
+      },
     };
-    if (source === "commissioned") commission();
-    else {
+    if (source === "selected") {
       s.q.add({
         ...ordinary,
-        paths: grant.repair!.paths,
+        paths: policy.repair!.paths,
         publish: true,
         proposal: "repair-draft",
         objective: `Repair https://github.com/${target.repo}/actions/runs/3`,
       });
-      coordinate(s.q, project, grant, s.now, () => undefined, () => true);
     }
+    coordinate(s.q, project, policy, s.now, () => undefined, () => true);
     const root = recoveryRoot(s.q, project)!;
     assert.ok(root);
     const task: Task = JSON.parse(
       String(s.q.db.prepare("SELECT task FROM jobs WHERE id=?").get(root)?.task),
     );
-    const policy = source === "commissioned" ? permission : grant;
     assert.equal(blocked(s.q, project, root, policy), false);
-    s.q.db.exec("UPDATE jobs SET status='held'");
+    return { s, root, task, policy };
+  }
+  for (const retry of [false, true]) {
+    const label = source + (retry ? " delivery retry" : " assignment");
+    test(label + " cannot follow main beyond the incident grant", (t) => {
+      const { s, root, task, policy } = assigned(t);
+      if (retry) {
+        s.q.db
+          .prepare("UPDATE jobs SET status='held',reason=?")
+          .run(guestUnavailable);
+        s.q.db
+          .prepare(
+            "INSERT INTO deliveries(root,project,job,stage,attempt,branch,updated) VALUES(?,?,?,'repairing',1,'branch',?)",
+          )
+          .run(root, project, root, s.now);
+        assert.ok(
+          s.q.tx(() => deferInfrastructure(s.q, task, guestUnavailable)),
+        );
+        wakeRetries(s.q, s.now + 120000);
+      }
+      s.restart();
+      const build: Task = JSON.parse(
+        String(
+          s.q.db.prepare("SELECT task FROM jobs WHERE status='queued'").get()!
+            .task,
+        ),
+      );
+      assert.equal(build.id !== root, retry);
+      assert.equal(flow(s.q, build)?.root ?? build.id, root);
+      s.q.db.exec("UPDATE jobs SET status='running' WHERE status='queued'");
+      let tip = next;
+      const readTip = () => tip;
+      refreshBrief(s.q, build, readTip);
+      checkRepairTip(s.q, build, root, readTip);
+      // Main advances during provisioning, without another health poll.
+      tip = fixed;
+      assert.equal(blocked(s.q, project, root, policy), false);
+      assert.throws(
+        () => checkRepairTip(s.q, build, root, readTip),
+        /authorized base/,
+      );
+      assert.throws(() => refreshBrief(s.q, build, readTip), /authorized base/);
+      assert.equal(build.base, next);
+      assert.equal(blocked(s.q, project, root, policy), false);
+
+      // A previous release could have already saved the new base. Even
+      // matching the live tip no longer suffices to claim that assignment.
+      const moved = { ...build, base: fixed };
+      s.q.db
+        .prepare("UPDATE jobs SET task=?,status='queued' WHERE id=?")
+        .run(JSON.stringify(moved), build.id);
+      s.restart();
+      assert.equal(effort(s.q, project)?.tip, next);
+      assert.equal(blocked(s.q, project, root, policy), true);
+      assert.throws(
+        () => checkRepairTip(s.q, moved, root, readTip),
+        /authorized base/,
+      );
+      assert.equal(s.q.db.prepare("SELECT 1 FROM usage_turns").get(), undefined);
+    });
+  }
+  function inherited(t: TestContext, waiting = false) {
+    const { s, root, task, policy } = assigned(t);
+    s.q.db
+      .prepare("UPDATE jobs SET status='held',reason=?")
+      .run(guestUnavailable);
     assert.equal(
       s.q.tx(() => deferInfrastructure(s.q, task, guestUnavailable)),
       false,
@@ -241,6 +312,9 @@ test("legacy scheduling skips a commissioned repair without its current grant af
   assert.equal(blocked(s.q, project, root, permission, s.now), false);
   // The grant used at commissioning isn't installed for the new supervisor.
   assert.equal(blocked(s.q, project, root, undefined, s.now), true);
+  checkRepairTip(s.q, ordinary, ordinary.id, () =>
+    assert.fail("Ordinary work must not probe the incident tip"),
+  );
   assert.match(
     s.q.preview(s.now).find((r) => r.task.id === root)!.wait!,
     /incident authority/,

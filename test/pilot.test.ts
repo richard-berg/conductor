@@ -303,8 +303,12 @@ test("a retry requires the matching recorded build, even with a plausible job na
   const retry = { ...task, id: "retry-" + "a".repeat(28) };
   assert.throws(() => q.add(retry), /assignment changed/);
   assert.throws(() => q.add(retry, "other"), /assignment changed/);
-  assert.ok(
+  assert.equal(
     q.tx(() => deferInfrastructure(q, task, "Command failed: docker run")),
+    false,
+  );
+  assert.ok(
+    q.tx(() => deferInfrastructure(q, task, "Command failed: docker image inspect")),
   );
   assert.equal(requestPilot(q, 7, "operator").status, "waiting");
 });

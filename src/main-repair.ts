@@ -111,10 +111,33 @@ export function recoveryRoot(q: Queue, project: string) {
     h.open.length === 1 &&
     classify(h).kind === "regression" &&
     e.before?.link === h.open[0]!.last.link &&
-    e.incident === incidentId(project, h.open[0]!)
+    e.incident === incidentId(project, h.open[0]!) &&
+    // A restored job may already have been repinned. Once a delivery
+    // exists its current build, including a retry, owns the assignment.
+    q.db
+      .prepare(
+        `SELECT 1 FROM jobs WHERE project=? AND json_extract(task,'$.base')=?
+         AND id=coalesce((SELECT job FROM deliveries WHERE root=?),?)`,
+      )
+      .get(project, h.tip, e.root, e.root)
   )
     return e.root;
 }
+
+// Cached incident health cannot establish that main is still at the
+// commissioned revision after checkout or guest provisioning.
+export function checkRepairTip(
+  q: Queue,
+  t: Task,
+  root: string,
+  readTip = trustedTip,
+) {
+  if (!managedRepair(q, t.project, root)) return;
+  const e = effort(q, t.project);
+  if (e?.root !== root || e.tip !== t.base || readTip(t.project) !== t.base)
+    throw Error("Main repair requires the authorized base");
+}
+
 export function blocked(
   q: Queue,
   project: string,
