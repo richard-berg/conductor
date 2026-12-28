@@ -1,3 +1,4 @@
+import type { Queue } from "./state.ts";
 import { elevatedPaths } from "../adapters/review.ts";
 import { localProposal, reviewedEngineering, sensitiveFile } from "./scope.ts";
 import type { Task } from "./policy.ts";
@@ -256,6 +257,53 @@ export function qualifiesCantoriReview(
   return review.rule === "unaffected" && after === "unaffected";
 }
 
+// Only an ordinary first-line TypeScript comment at byte zero has an
+// unambiguous lexical context in a hunk. Keep directives, template text,
+// installation inputs and any other edit subject to the full screen.
+function headerProse(t: Task, file: string, section: string) {
+  if (
+    !t.work ||
+    t.paths.length !== 1 ||
+    t.paths[0] !== file ||
+    !/\.tsx?$/.test(file) ||
+    localProposal(file) ||
+    !sensitiveFile(t.project, file) ||
+    !/^index [a-f0-9]+\.\.[a-f0-9]+ 100644$/m.test(section)
+  )
+    return false;
+  const hunk = section.slice(section.indexOf("\n@@ ") + 1).split("\n");
+  return (
+    /^@@ -1(?:,\d+)? \+1(?:,\d+)? @@/.test(hunk[0]!) &&
+    /^-\/\/ [A-Za-z][A-Za-z .,?!'-]*$/.test(hunk[1] ?? "") &&
+    /^\+\/\/ [A-Za-z][A-Za-z .,?!'-]*$/.test(hunk[2] ?? "") &&
+    !/(?:ignore|disable|enable|pragma|eslint|istanbul|prettier|coverage|licen[sc]e|copyright|generated|deno|oxlint|biome|TODO|FIXME)/i.test(
+      hunk.slice(1, 3).join(" "),
+    ) &&
+    hunk.slice(3).every((row) => !row || row.startsWith(" "))
+  );
+}
+
+// Inspect removals as well as additions. These are evidence of an
+// authorization check, disclosure control or outbound write even in an
+// otherwise ordinary file.
+function accessEffect(edits: string) {
+  return edits
+    .split("\n")
+    .some(
+      (row) =>
+        /^[+-]/.test(row) &&
+        (/\b(?:redact\w*|maskSensitive\w*|isOwner|requireOwner|checkAccess|requireAccess|enforcePolicy|assertTenant\w*|deny)\s*\(/i.test(
+          row,
+        ) ||
+          /(?:tenant|organi[sz]ation|org)[_-]?id\b\s*[!=]==?|[!=]==?\s*(?:\w+\.)*(?:tenant|organi[sz]ation|org)[_-]?id\b/i.test(
+            row,
+          ) ||
+          /(?:\b(?:requests|axios|httpx|client)\s*|\b(?:graph|graphClient)\.api\([^)]*\))\.(?:post|put|patch|delete)\s*\(|\bmethod["']?\s*:\s*["'](?:post|put|patch|delete)["']/i.test(
+            row,
+          )),
+    );
+}
+
 // R3 selects specialist scrutiny. Only the final independent reviewer can
 // clear routine product work, and these boundaries remain host-enforced.
 export function operatorBoundary(t: Task, patch: string): boolean {
@@ -314,6 +362,8 @@ export function operatorBoundary(t: Task, patch: string): boolean {
     if (file && !executable.includes(file)) return false;
     const hunk = section.indexOf("\n@@ ");
     const edits = hunk < 0 ? section : section.slice(hunk);
+    if (file && headerProse(t, file, section)) return false;
+    if (accessEffect(edits)) return true;
     if (
       file &&
       localProposal(file) &&
@@ -418,4 +468,21 @@ export function conflicts(a: Task, b: Task) {
   )
     return true;
   return false;
+}
+
+// A neutral path or objective can miss the need for a security specialist.
+// Consume the host finding consistently at scheduling, final review and repair.
+export function reviewPanel(q: Queue, t: Task, managed = false) {
+  const roles = panel(t, managed);
+  if (
+    t.kind === "build" &&
+    t.work &&
+    risk(t) !== "R4" &&
+    !roles.includes("security") &&
+    q.db
+      .prepare("SELECT 1 FROM controls WHERE name=? AND value='required'")
+      .get("security-review:" + t.id)
+  )
+    roles.push("security");
+  return roles;
 }

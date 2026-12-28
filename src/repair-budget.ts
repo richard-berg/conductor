@@ -1,6 +1,6 @@
 import type { Queue } from "./state.ts";
 import { localOnly, type Task } from "./policy.ts";
-import { panel, risk } from "./risk.ts";
+import { reviewPanel, risk } from "./risk.ts";
 import { digest, sealedPatch } from "./publisher.ts";
 import { publicFindings, type Finding } from "./discussion.ts";
 
@@ -118,7 +118,7 @@ export function assess(
       .get(id + "-review", id, t.base)
   )
     return false;
-  const roles = panel(t);
+  const roles = reviewPanel(q, t);
   const rows = q.db
     .prepare(
       "SELECT p.job,p.role,p.decision,j.task FROM panel_results p JOIN jobs j ON j.id=p.job WHERE p.subject=? AND j.status='complete'",

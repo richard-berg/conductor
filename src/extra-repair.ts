@@ -1,4 +1,4 @@
-import { panel } from "./risk.ts";
+import { reviewPanel } from "./risk.ts";
 import { isDeepStrictEqual } from "node:util";
 import { snapshots } from "./candidates.ts";
 import { recoveryRestrictions } from "./recovery-restrictions.ts";
@@ -62,7 +62,7 @@ export function authorizeRepair(
  ORDER BY p.role`,
       )
       .all(job, t.base, t.project);
-    const required = panel(t);
+    const required = reviewPanel(q, t);
     if (
       results.length !== required.length ||
       !required.every((role) =>

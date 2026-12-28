@@ -1,4 +1,4 @@
-import { panel } from "./risk.ts";
+import { reviewPanel } from "./risk.ts";
 import type { Queue } from "./state.ts";
 import type { Task } from "./policy.ts";
 import { snapshots } from "./candidates.ts";
@@ -383,7 +383,7 @@ export function finalPlan(q: Queue, t: Task, answer: Answer) {
   const pin = reviewPin(q, build);
   const entries = history(q, pin.root);
   const prior = entries.at(-1);
-  const required = panel(build);
+  const required = reviewPanel(q, build);
   if (required.length) {
     const completed = q.db
       .prepare(
