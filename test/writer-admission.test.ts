@@ -88,21 +88,22 @@ function fixture(t: test.TestContext, installedOnly = false) {
   writeFileSync(join(data, "supervisor-home.txt"), home + "\r\n");
   const active = install(first);
   writeFileSync(pointer, first + "\n");
+  const env = {
+    SystemRoot: process.env.SystemRoot,
+    HOME: dir,
+    USERPROFILE: dir,
+    LOCALAPPDATA: dir,
+    TMP: dir,
+    TEMP: dir,
+    TMPDIR: dir,
+  };
   function run(cwd: string, ...args: string[]) {
     const result = spawnSync(process.execPath, args, {
       cwd,
       encoding: "utf8",
       windowsHide: true,
       timeout: 30000,
-      env: {
-        SystemRoot: process.env.SystemRoot,
-        HOME: dir,
-        USERPROFILE: dir,
-        LOCALAPPDATA: dir,
-        TMP: dir,
-        TEMP: dir,
-        TMPDIR: dir,
-      },
+      env,
     });
     assert.ifError(result.error);
     return result;
@@ -123,6 +124,7 @@ function fixture(t: test.TestContext, installedOnly = false) {
   }
   return {
     dir,
+    env,
     checkout,
     data,
     file,
@@ -685,6 +687,169 @@ test("selected CLI and paused children survive restart and hand off to the next 
   refused(replacement, "src/main.ts", "stop");
   assert.ok(!existsSync(missing));
 });
+
+test(
+  "Linux installed schedulers fence competing ports before queue open and recover after crash and handoff",
+  { timeout: 60000 },
+  async (t) => {
+    const { dir, env, active, data, file, pointer, install, refused, run } =
+      fixture(t, true);
+    const replacement = install(next);
+    writeFileSync(join(data, "STOP"), "paused");
+    // Exercise the Linux gate on Windows too. Give each disposable scheduler
+    // an independent listener that always succeeds, without opening sockets.
+    const preload = join(dir, "listener.mjs");
+    writeFileSync(
+      preload,
+      `
+      import processes from "node:child_process";
+      import { EventEmitter } from "node:events";
+      import { Server } from "node:http";
+      import { syncBuiltinESMExports } from "node:module";
+      import { mock } from "node:test";
+      if (process.platform !== "linux")
+        Object.defineProperty(process, "platform", { value: "linux" });
+      Date.now = () => Date.UTC(2026, 11, 27);
+      mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+      // Stub external work. Leave meters running under its real watchdog.
+      processes.spawn = (_, args) => {
+        const child = new EventEmitter();
+        if (args[1] !== "meters") queueMicrotask(() => child.emit("close", 0));
+        return Object.assign(child, {
+          pid: 123, exitCode: null,
+          kill() {
+            child.emit("close", null);
+            process.send(args[1]);
+          },
+        });
+      };
+      syncBuiltinESMExports();
+      Server.prototype.listen = function () {
+        if (!process.send) throw Error("Unexpected listener");
+        const port = Number(process.argv[2]);
+        this.address = () => ({ port, address: "127.0.0.1" });
+        setImmediate(() => {
+          this.emit("listening");
+          // Finish first-step child callbacks before changing selection.
+          setImmediate(() => process.send(this.address().port));
+        });
+        return this;
+      };
+      process.on("message", (action) => {
+        if (action === "cutoff") Date.now = () => Date.UTC(2027, 2, 1);
+        mock.timers.tick(action === "timeout" ? 60000 : 3000);
+        if (action === "cutoff") setImmediate(() => process.send("drained"));
+      });
+    `,
+    );
+    const args = ["--import", pathToFileURL(preload).href, "src/scheduler.ts"];
+    refused(replacement, ...args);
+    const lease = join(data, "supervisor.sqlite");
+    assert.ok(!existsSync(lease));
+    const busy = /Another scheduler owns this Conductor installation/;
+    const held = new DatabaseSync(lease);
+    try {
+      held.exec("BEGIN IMMEDIATE");
+      const attempt = run(active, ...args);
+      assert.equal(attempt.status, 1);
+      assert.match(attempt.stderr, busy);
+      assert.ok(!existsSync(file), "contender initialized the queue");
+    } finally {
+      held.close();
+    }
+    const children = new Set<ReturnType<typeof spawn>>();
+    function start(cwd: string, port: number) {
+      const child = spawn(process.execPath, [...args, String(port)], {
+        cwd,
+        env,
+        windowsHide: true,
+        timeout: 50000,
+        killSignal: "SIGKILL",
+        stdio: ["ignore", "ignore", "pipe", "ipc"],
+      });
+      children.add(child);
+      let errors = "";
+      child.stderr!.on("data", (chunk) => (errors += chunk));
+      const exited = once(child, "close").then(([code]) => {
+        children.delete(child);
+        return code;
+      });
+      const message = () =>
+        Promise.race([once(child, "message").then(([value]) => value), exited]);
+      return { child, port, exited, message, errors: () => errors };
+    }
+    try {
+      // Race two real processes against the file left by the previous owner.
+      const a = start(active, 41001);
+      const b = start(active, 41002);
+      const [left, right] = await Promise.all([a.message(), b.message()]);
+      const owner = left === a.port ? a : b;
+      const loser = owner === a ? b : a;
+      assert.deepEqual(
+        [left, right],
+        owner === a ? [a.port, 1] : [1, b.port],
+        a.errors() + b.errors(),
+      );
+      assert.match(loser.errors(), busy);
+      const pulse = () => {
+        const db = new DatabaseSync(file, { readOnly: true });
+        try {
+          return db
+            .prepare("SELECT phase,pid FROM pulses WHERE id='@supervisor'")
+            .get()!;
+        } finally {
+          db.close();
+        }
+      };
+      assert.equal(pulse().phase, "paused");
+      assert.equal(pulse().pid, owner.child.pid);
+      owner.child.kill("SIGKILL");
+      await owner.exited;
+      assert.ok(existsSync(lease));
+      rmSync(join(data, "STOP"));
+      const restarted = start(active, 41003);
+      assert.equal(
+        await restarted.message(),
+        restarted.port,
+        restarted.errors(),
+      );
+      assert.equal(pulse().pid, restarted.child.pid);
+      assert.equal(pulse().phase, "online");
+      writeFileSync(join(data, "STOP"), "paused");
+      writeFileSync(pointer, next);
+      const early = run(replacement, ...args);
+      assert.equal(early.status, 1);
+      assert.match(early.stderr, busy);
+      assert.equal(pulse().pid, restarted.child.pid);
+      restarted.child.send("tick");
+      assert.equal(await restarted.message(), "released");
+      const current = start(replacement, 41004);
+      assert.equal(await current.message(), current.port, current.errors());
+      assert.equal(restarted.child.exitCode, null);
+      assert.equal(pulse().phase, "paused");
+      restarted.child.send("timeout");
+      assert.equal(await restarted.message(), "meters");
+      assert.equal(pulse().pid, current.child.pid);
+      current.child.send("cutoff");
+      assert.equal(await current.message(), "drained");
+      assert.equal(pulse().phase, "draining");
+      const probe = new DatabaseSync(lease);
+      try {
+        probe.exec("BEGIN IMMEDIATE");
+      } finally {
+        probe.close();
+      }
+    } finally {
+      await Promise.all(
+        [...children].map(async (child) => {
+          const closed = once(child, "close");
+          child.kill("SIGKILL");
+          await closed;
+        }),
+      );
+    }
+  },
+);
 
 test("paused supervisor starts only on the selected version and drains on replacement", (t) => {
   const { checkout, active, data, install, pointer, run, refused } = fixture(t);

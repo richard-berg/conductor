@@ -9,6 +9,7 @@ import { data, root, node, stopFile, env } from "./host.ts";
 import { jobLimit } from "./risk.ts";
 import { cutoff } from "./policy.ts";
 import { Queue } from "./state.ts";
+import { acquireSupervisorLease } from "./supervisor-lease.ts";
 import { dashboard, supervisorDashboard } from "./dashboard.ts";
 import { pendingWork, workLimitMinutes } from "./new-work.ts";
 import { installedControl, protectedFence } from "./protected-control.ts";
@@ -19,6 +20,7 @@ import {
   selectedRelease,
 } from "./writer.ts";
 import { DatabaseSync } from "node:sqlite";
+const lease = acquireSupervisorLease();
 const q = new Queue(join(data, "conductor.sqlite"));
 const trackPause = trackSupervisorPause(q);
 const children = new Map<string, ReturnType<typeof spawn>>();
@@ -40,6 +42,10 @@ const supervisor = installed
   : undefined;
 const server = supervisor?.server ?? dashboard(q, undefined, currentRelease);
 const pulse = q.db.prepare("INSERT OR REPLACE INTO pulses VALUES(?,?,?,?)");
+function closeQueue() {
+  q.db.close();
+  if (!disconnected) lease?.close();
+}
 function closeDashboard() {
   if (closing) return;
   closing = true;
@@ -50,8 +56,8 @@ function closeDashboard() {
     // callbacks retain only a read-only handle until heartbeat teardown.
     if (disconnected && import.meta.main && process.connected)
       process.send?.("released");
-    if (settled) void settled.then(() => q.db.close());
-    else q.db.close();
+    if (settled) void settled.then(closeQueue);
+    else closeQueue();
   });
   // A partial HTTP request must not hold the launcher during handoff.
   setImmediate(() => server.closeAllConnections());
@@ -68,6 +74,8 @@ function currentRelease() {
   disconnected = true;
   clearInterval(interval);
   q.db.exec("PRAGMA query_only=ON");
+  // The replacement can own dispatch while our child watchdogs finish.
+  lease?.close();
   if (!children.size || (import.meta.main && process.connected))
     closeDashboard();
 }
