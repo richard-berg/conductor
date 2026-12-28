@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
   chmodSync,
+  linkSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -272,6 +273,8 @@ test("retirement only reports on an inactive, clean, published workspace", (t) =
   f.state.status = "!! private.txt";
   assert.throws(check, /ignored/);
   f.state.status = "";
+  f.state.index = "160000 " + base + " 0\tdependency\0";
+  assert.throws(check, /Submodule state/);
   f.state.index = "h hidden\0";
   assert.throws(check, /Index flags/);
   f.state.index = "H visible\0";
@@ -354,6 +357,7 @@ test("Linux private Git checkout with a file-only synthetic remote", {
       assert.throws(() => run("--check-retirement", id), /Incomplete Git inspection/);
     } finally {
       chmodSync(hidden, 0o700);
+      rmSync(hidden, { recursive: true });
     }
   }
   for (const path of ["logs", "refs/heads", "objects/info"]) {
@@ -364,6 +368,10 @@ test("Linux private Git checkout with a file-only synthetic remote", {
     rmSync(here);
     renameSync(here + "-saved", here);
   }
+  const shared = join(dirname(tree), "second-log");
+  linkSync(join(tree, ".git", "logs", "HEAD"), shared);
+  assert.throws(() => run("--resume", id), /shared Git file/);
+  rmSync(shared);
   assert.equal(f.launches.length, 0);
   writeFileSync(join(tree, "file"), "retained");
   assert.equal(run("--resume", id, "--mode", "claude"), 7);
@@ -371,6 +379,22 @@ test("Linux private Git checkout with a file-only synthetic remote", {
   assert.equal(readFileSync(join(tree, "file"), "utf8"), "retained");
   assert.equal(readFileSync(join(source, "file"), "utf8"), "original");
   assert.throws(() => run("--check-retirement", id), /changes/);
+  invoke(tree, "restore", "file");
+  const nested = join(tree, "dependency");
+  mkdirSync(nested);
+  invoke(nested, "init", "--quiet", "--initial-branch=main");
+  writeFileSync(join(nested, "file"), "original");
+  invoke(nested, "add", "file");
+  const save = (dir: string, ...args: string[]) =>
+    invoke(dir, "-c", "user.name=test", "-c", "user.email=test@example.invalid", ...args);
+  save(nested, "commit", "-qm", "nested");
+  writeFileSync(join(nested, "file"), "unpublished");
+  save(nested, "stash", "push", "--quiet");
+  invoke(tree, "update-index", "--add", "--cacheinfo", "160000", invoke(nested, "rev-parse", "HEAD").trim(), "dependency");
+  save(tree, "commit", "-qm", "gitlink");
+  assert.equal(invoke(tree, "status", "--porcelain"), "");
+  assert.throws(() => run("--check-retirement", id), /Submodule state/);
+  assert.match(invoke(nested, "stash", "list"), /stash/);
   invoke(tree, "config", "url.https://wrong.invalid/.insteadOf", "https://github.com/");
   assert.throws(() => run("--resume", id), /origin/);
   renameSync(join(tree, ".git"), join(tree, ".saved"));

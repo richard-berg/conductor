@@ -214,6 +214,8 @@ function verifyTree(
     for (const entry of readdirSync(folder, { withFileTypes: true })) {
       if (entry.isDirectory()) pending.push(join(folder, entry.name));
       else if (!entry.isFile()) throw Error("Unexpected Git symlink or special file");
+      else if (lstatSync(join(folder, entry.name)).nlink !== 1)
+        throw Error("Unexpected shared Git file");
     }
   }
   for (const path of [
@@ -249,6 +251,11 @@ function clean(run: Git, tree: string) {
 }
 
 function retirement(run: Git, tree: string, branch: string, head: string) {
+  // A clean superproject can hide private submodule refs and stashes.
+  // Check before status can ask a nested repository about its worktree.
+  if (lstatSync(join(tree, ".git", "modules"), { throwIfNoEntry: false }) ||
+      run(tree, "ls-files", "--stage", "-z").split("\0").some(e => e.startsWith("160000 ")))
+    throw Error("Submodule state needs separate inspection");
   clean(run, tree);
   // Status can hide changes to assume-unchanged and skip-worktree entries.
   const entries = run(tree, "ls-files", "-v", "-z").split("\0");
