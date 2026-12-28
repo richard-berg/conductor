@@ -3,10 +3,35 @@ import { spec } from "./registry.ts";
 export type QueueRule = {
   type: string;
   parameters?: {
+    required_review_thread_resolution?: boolean;
     strict_required_status_checks_policy?: boolean;
     required_status_checks?: { context: string; integration_id: number }[];
   };
 };
+
+// Push health watches a single workflow. Admission must also retain
+// the E2E and scanning jobs protected on the transferred Tactus target.
+export function admissionChecks(project: string) {
+  const { repository, checks } = spec(project);
+  if (repository !== "tactus-project/tactus") return checks;
+  return [
+    ...new Set([
+      ...checks,
+      "e2e",
+      "codeql (javascript-typescript)",
+      "codeql (actions)",
+      "dependency-review",
+    ]),
+  ];
+}
+
+export function organizationQueue(project: string) {
+  const { repository } = spec(project);
+  return (
+    repository === "honest-onions/honest-onions" ||
+    repository === "tactus-project/tactus"
+  );
+}
 
 // Diagnose the same mode and required checks at rollout and at admission.
 // This is separate from publication eligibility and the live candidate checks.
@@ -27,7 +52,22 @@ export function queueProblem(
           r.parameters?.strict_required_status_checks_policy === true),
     )
     .flatMap((r) => r.parameters?.required_status_checks ?? []);
-  const missing = checks.filter(
+  if (organizationQueue(project)) {
+    if (mode !== "native")
+      return "Organization migration requires the verified native queue";
+    if (!enforced.some((c) => c.context === "license/cla"))
+      return "Require license/cla before native integration";
+    if (
+      spec(project).repository === "tactus-project/tactus" &&
+      !rules.some(
+        (r) =>
+          r.type === "pull_request" &&
+          r.parameters?.required_review_thread_resolution === true,
+      )
+    )
+      return "Keep required review thread resolution on Tactus";
+  }
+  const missing = admissionChecks(project).filter(
     (context) =>
       !enforced.some(
         (c) => c.context === context && c.integration_id === 15368,

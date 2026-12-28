@@ -25,6 +25,12 @@ The qualification object contains exactly `protocol` equal to 1, `purpose` equal
 
 A missing, changed, linked, expired or malformed file disables admission. Do not fabricate evidence to enable a trial. Use disposable fixtures before any live authorization.
 
+## Check the verification inputs
+
+Before authorizing a protected handoff, inspect the qualified release's `.github/workflows/check.yml`, `.node-version`, `package.json`, `pnpm-lock.yaml` and `tsconfig.json`. Confirm that the workflow runs the pinned verification suite. The supervisor compares each file's Git blob and mode in the exact candidate tree with that release. A changed input needs separate review and qualification. An incomplete tree cannot establish a match.
+
+Both jobs must report the GitHub Actions runner group, their expected platform label and one successfully completed `Run pnpm check` step on the pinned PR workflow attempt. Review the actual workflow and command if GitHub changes these fields. Squash confirmation repeats the checks against the originally qualified release even after a supervisor replacement.
+
 ## Operator requests
 
 Open the Conductor PR from the inbox or visit `http://127.0.0.1:43127/protected` and enter its number. Alternatively use `node src/main.ts decision https://github.com/richard-berg/conductor/pull/NUMBER --protected` from a trusted interactive terminal. Authenticate with the operator key. The client signs the exact loopback request and never sends the key. Inspect the release and `installedCommit` separately from `candidate.commit`. Verify the assignment, job, PR, node, base, head, tree, patch, review and CI evidence. Save the request UUID before confirming. A preview grants nothing. Each selection expires within five minutes and belongs to one supervisor process, source, action and revision.

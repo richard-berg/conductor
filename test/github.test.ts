@@ -1,3 +1,7 @@
+import { projects, spec, validateConfig } from "../src/registry.ts";
+import { queueProblem } from "../src/queue-policy.ts";
+import { configuredRoute } from "../src/native-queue.ts";
+import { verifyCandidate } from "../src/integration.ts";
 import { personalOnions } from "./scenario.ts";
 import { publisherApp } from "../src/identity.ts";
 import test from "node:test";
@@ -218,4 +222,98 @@ test("Honest Onions protects local Renovate refs and permits only the main queue
     mutate(changed);
     assert.ok(checkBranchRules(project, changed).length, String(mutate));
   }
+});
+
+test("Tactus transfer requires the organization lock, review threads, CLA and all eleven contexts before routing", (t) => {
+  const project = "tactus";
+  const original = spec(project);
+  t.after(() => {
+    projects[project] = original;
+  });
+  const repository = "tactus-project/tactus";
+  projects[project] = validateConfig(project, { ...original, repository });
+  assert.equal(configuredRoute(project), undefined);
+  const app = {
+    appId: 47,
+    slug: "publisher",
+    installationId: 100,
+    organizations: { "tactus-project": 101 },
+  };
+  const s = fixture();
+  const lock = s.sets.get(1)!;
+  lock.bypass_actors = [
+    lock.bypass_actors![0]!,
+    { actor_type: "Integration", actor_id: app.appId, bypass_mode: "exempt" },
+  ];
+  assert.ok(checkBranchRules(project, s, app).length);
+  lock.conditions.ref_name.exclude = [
+    "refs/heads/main",
+    "refs/heads/gh-readonly-queue/main/pr-*",
+  ];
+  s.renovate = [...s.work];
+  s.queueBranch = [];
+  s.main = s.main.filter((r) => r.ruleset_id !== 1);
+  s.main.push({ type: "merge_queue", ruleset_id: 4 });
+  s.sets.set(4, structuredClone(s.sets.get(2)!));
+  const pr = s.main.find((r) => r.type === "pull_request")!.parameters!;
+  const required = s.main.find((r) => r.type === "required_status_checks")!
+    .parameters!.required_status_checks!;
+  const audit = () => checkBranchRules(project, s, app);
+  const admission = () => queueProblem(project, "native", s.main);
+  const extra = [
+    "e2e",
+    "codeql (javascript-typescript)",
+    "codeql (actions)",
+    "dependency-review",
+  ];
+  required.push(
+    ...extra.map((context) => ({ context, integration_id: 15368 })),
+  );
+  assert.match(admission()!, /license/);
+  assert.ok(audit().some((m) => m.includes("license/cla")));
+  required.push({ context: "license/cla", integration_id: 0 });
+  assert.match(admission()!, /review thread/);
+  assert.ok(audit().some((m) => m.includes("review thread")));
+  pr.required_review_thread_resolution = true;
+  assert.deepEqual(audit(), []);
+  assert.equal(admission(), undefined);
+  assert.match(
+    queueProblem(
+      project,
+      "managed",
+      s.main.filter((r) => r.type !== "merge_queue"),
+    )!,
+    /native/,
+  );
+  for (const context of extra) {
+    const check = required.find((c) => c.context === context)!;
+    check.integration_id = 42;
+    assert.ok(audit().some((m) => m.includes(context)));
+    assert.ok(admission()?.includes(context));
+    check.integration_id = 15368;
+  }
+  const head = "b".repeat(40);
+  const runs = required
+    .filter((c) => c.integration_id === 15368)
+    .map(({ context }) => ({
+      name: context,
+      head_sha: head,
+      app: { id: 15368 },
+      status: "completed",
+      conclusion: "success",
+    }));
+  function verify() {
+    return verifyCandidate(
+      { project, mode: "native", branch: "main", base: "a".repeat(40), head },
+      <T>(path: string): T => {
+        if (path === "rules/branches/main") return s.main as T;
+        assert.equal(path, "commits/" + head + "/check-runs?per_page=100");
+        return { total_count: runs.length, check_runs: runs } as T;
+      },
+    );
+  }
+  assert.equal(verify().length, 10);
+  runs.find((c) => c.name === "dependency-review")!.conclusion = "skipped";
+  assert.throws(verify, /checks changed/);
+  assert.equal(configuredRoute(project), undefined);
 });
