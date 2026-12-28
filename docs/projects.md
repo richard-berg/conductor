@@ -4,6 +4,36 @@ The [project registrations](../projects/) list the enrolled projects, review foc
 autonomy, test floors and required checks. Review the
 [onboarding steps](operations.md#onboarding-a-project) before adding a project.
 
+## Updating registered guidance
+
+After independent review of a same-repository product PR, keep it open at
+the reviewed head. In a clean private Conductor worktree run the following
+with the full reviewed SHA. Save the proposal separately from the registration.
+
+```powershell
+node src/guide-proposal.ts PROJECT PR REVIEWED_HEAD > proposed.json
+```
+
+The command reads GitHub and prints a proposed project registration. It reports
+the base, head, Git blob IDs and normalized hashes on stderr. An explicit SHA
+binds the comparison. It does not prove approval. Compare the evidence with
+the independent review and inspect the upstream guide diff, including any
+changes in authority. Require an explicit owner decision for new authority.
+Never accept a hash from a worker or a stale review.
+
+Submit just the verified registration change in a separate reviewed Conductor
+PR. Re-run the command against the same head before merging. Confirm the
+selected release accepts both sets of guides before the product PR lands.
+A new head needs another review. Keep the overlap until the product change
+has landed and older work has drained. Release selection remains separate.
+
+For a squash merge, append `--retire QUEUE_SNAPSHOT` with a fresh private
+SQLite backup of the authoritative queue. The proposal removes only the
+predecessor hashes when the registered guides on main match the PR and
+the snapshot shows no outstanding work. A stale or unrelated snapshot
+cannot establish this. Check again before accepting the retirement PR.
+Keep the pins if the queue, review, or deployment state is uncertain.
+
 ## Standard adapters
 
 Each filename is a lowercase repository key with up to 36 letters, digits
