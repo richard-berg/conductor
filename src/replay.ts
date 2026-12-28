@@ -180,11 +180,25 @@ export function seedConflict(q: Queue, t: Task, files: string[]) {
   if (JSON.stringify(result.files) !== JSON.stringify(files))
     throw Error("Conflict set changed");
   if (!result.partial) return [];
+  return applyConflictSeed(t, result.partial, cwd, files);
+}
+
+export function applyConflictSeed(
+  t: Task,
+  partial: string,
+  cwd: string,
+  conflicts: string[],
+) {
+  // Git 2.43 stages deletions with apply --intent-to-add. Keep the index
+  // clean and record intent only for new paths in the validated partial.
+  const created = checkPartialReplay(t, partial, cwd, conflicts);
   const opts = { cwd, env: env(), windowsHide: true, stdio: "pipe" as const };
-  execFileSync("git", ["apply", "--intent-to-add", "--whitespace=error", "-"], {
+  execFileSync("git", ["apply", "--whitespace=error", "-"], {
     ...opts,
-    input: result.partial,
+    input: partial,
   });
+  if (created.length)
+    execFileSync("git", ["add", "-N", "--", ...created], opts);
   return execFileSync(
     "git",
     ["diff", "--name-only", "--no-renames", "-z", "HEAD", "--"],
