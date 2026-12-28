@@ -394,10 +394,20 @@ const blocked = new Set([
   "review-stop",
   "maintenance-hold",
   "ci-stop",
+  "feedback-stop",
+  "feedback-incomplete",
   "assignment-pause",
   "assignment-cancel",
   "assignment-pending",
   "inspection",
+]);
+// Mirror the outstanding set in retest.ts without loading the publisher.
+const outstandingRetests = new Set([
+  "submitted",
+  "pending",
+  "managed",
+  "queued",
+  "Inspect uncertain refresh or missing checks",
 ]);
 
 // Propagate uncertainty only forward. A cycle makes the recorded history
@@ -472,15 +482,23 @@ function compare(
     else if (t.status === "queued" || t.status === "waiting")
       hold("unexpected-worktree", id);
   }
+  const staleAt = Date.now() - 90_000;
   for (const r of rows("pulses", "id", "at")) {
-    const id = string(r.id, job);
-    if (count(Number(string(r.at))) > Date.now() - 90_000)
-      hold("recent-pulse", id);
+    const id = r.id === "@supervisor" ? r.id : string(r.id, job);
+    if (count(Number(string(r.at))) > staleAt) hold("recent-pulse", id);
   }
   for (const r of rows("paused_projects", "project"))
     hold("paused-project", string(r.project, project));
   for (const r of rows("proposals", "state"))
     if (r.state === "filing") hold("unconfirmed-issue");
+  // Operator updates reserve a receipt before PUT without a delivery.
+  // Expiry releases capacity but cannot establish whether the write landed.
+  for (const r of rows("retests", "project", "pr", "status")) {
+    if (!outstandingRetests.has(string(r.status))) continue;
+    const pr = count(Number(string(r.pr)));
+    check(pr > 0);
+    hold("outstanding-retest", string(r.project, project) + "#" + pr);
+  }
 
   function build(id: string) {
     const t = jobs.get(id);
@@ -687,8 +705,8 @@ function compare(
     }
   }
 
-  // Only legacy partial digests could appear on a delivery. A structured
-  // draft never satisfies a claim about a completed candidate.
+  // Legacy deliveries and revisions can describe a draft. Compare those
+  // pins independently of the complete candidate required by job status.
   function saved(id: string, pin: Pin) {
     expect(id, legacyPartial.has(id) ? "partial" : "builds", pin);
   }
@@ -794,8 +812,7 @@ function compare(
     if (
       t.kind === "build" &&
       ["review", "ready"].includes(t.status) &&
-      !candidate &&
-      !legacyPartial.has(id)
+      !candidate
     )
       hold("missing-candidate-record", id);
     if (

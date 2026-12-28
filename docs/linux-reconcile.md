@@ -40,17 +40,34 @@ of the candidate and partial ref inventory. Published PR heads identify
 revision records. A repair can retain a predecessor's published tree.
 Local commit and tree comparisons use the available export, review snapshot
 and revision pins. `digestOnly` counts snapshots with a patch pin but no
-independent SQLite tree or commit pin, including legacy partials. A partial
-cannot establish a complete candidate. Empty receipts expect no partial ref.
+independent SQLite tree or commit pin, including legacy partials. For builds
+in `ready` or `review`, a legacy partial alone yields `missing-candidate-record`
+even when its patch matches the local delivery digest. The command still
+compares the partial ref separately. Empty receipts expect no partial ref.
+
+A private pilot can record an operator merge as `merged` with a null
+`deliveries.pr` and no published revision. This produces `missing-publication`.
+Keep the hold and inspect the `pilot-merge:<job>` observation separately.
+Compare the operator PR, base, head, tree and merge commit on main with the
+saved candidate and independent merge evidence.
 
 Queued and waiting jobs need no checkout. Saved snapshots and completed or
 reviewed jobs normally do. Recorded predecessors and terminal deliveries
 can lack one (`historicalWithoutCheckout`). Historical refs still count.
 Inspect `archive/` separately. Quota archives hold the result because their
-checkouts are outside companion coverage. Active work, recent pulses, paused
-projects, recorded stops, ambiguous writes, merge reservations and unresolved
-delivery effects remain held, including effects inherited from predecessors.
-Review stop and inspection controls conservatively require manual review.
+checkouts are outside companion coverage. Job and `@supervisor` pulses newer
+than 90 seconds hold the result. Active work, paused projects, recorded stops,
+ambiguous writes, merge reservations and unresolved delivery effects remain
+held, including effects inherited from predecessors. Either `feedback-stop:`
+or `feedback-incomplete:` alone requires review, as do review stop and
+inspection controls.
+
+An `outstanding-retest` identifies a project and PR even without a delivery.
+Inspect `submitted`, `pending`, `managed`, `queued` and
+`Inspect uncertain refresh or missing checks` receipts. Conductor records
+`submitted` before requesting an operator branch update. Expiry releases
+capacity while the outcome can remain unknown. Verify the remote outcome
+separately before considering any retry.
 
 This is a bounded record comparison. It reads SQLite with `mode=ro&immutable=1`
 and checks both pins again afterward. It cannot prove shutdown, backup

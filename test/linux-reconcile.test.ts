@@ -18,6 +18,8 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { reconcileLinux } from "../src/linux-reconcile.ts";
+import type { Task } from "../src/policy.ts";
+import { Queue } from "../src/state.ts";
 
 const sha = (value: string | Buffer) =>
   createHash("sha256").update(value).digest("hex");
@@ -49,7 +51,7 @@ const checkout = (id: string) => ({
   },
 });
 
-function fixture(t: TestContext) {
+function fixture(t: TestContext, initialize?: (file: string) => void) {
   const root = mkdtempSync(join(process.cwd(), "offline #%-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const state = join(root, "state"),
@@ -70,7 +72,9 @@ function fixture(t: TestContext) {
       db.close();
     }
   }
-  sql(`
+  if (initialize) initialize(file);
+  else
+    sql(`
     CREATE TABLE jobs(id TEXT PRIMARY KEY, project TEXT, task TEXT, status TEXT);
     CREATE TABLE deliveries(root TEXT PRIMARY KEY, job TEXT UNIQUE, project TEXT,
       stage TEXT, attempt INTEGER, digest TEXT, pr INTEGER, head TEXT, tree TEXT);
@@ -260,6 +264,27 @@ test("worktree identities, project coverage, changes and companion holds", (t) =
   assert.doesNotMatch(JSON.stringify(held), /sensitive|private/);
 });
 
+test("legacy partials compare separately and cannot establish a ready or reviewed build", (t) => {
+  const f = fixture(t);
+  const draft = candidate("one", "partial");
+  f.repo.refs = { [draft.ref]: commit };
+  f.repo.snapshots = [draft];
+  f.sql(`DELETE FROM controls;
+    INSERT INTO controls VALUES('partial:one','${patch}')`);
+  for (const status of ["ready", "review"]) {
+    f.sql(`UPDATE jobs SET status='${status}'`);
+    const result = f.held("missing-candidate-record");
+    assert.equal(result.counts.partials, 1);
+    assert.equal(result.counts.digestOnly, 1);
+  }
+  f.sql("UPDATE jobs SET status='held'; UPDATE deliveries SET stage='held'");
+  assert.equal(f.held("held-job", "held-delivery").holds, 2);
+  draft.patchSha256 = sha("different draft");
+  f.held("snapshot-patch");
+  f.sql(`UPDATE deliveries SET digest='${draft.patchSha256}'`);
+  f.held("conflicting-patch");
+});
+
 test("partial receipts bind the exact task, paths, state and distinct ref namespace", (t) => {
   const f = fixture(t);
   const draft = candidate("one", "partial");
@@ -307,6 +332,21 @@ test("partial receipts bind the exact task, paths, state and distinct ref namesp
   assert.equal(f.run().holds, 2);
   receipt({ state: "failed", reason: "storage" });
   f.held("failed-partial");
+});
+
+test("a pilot operator merge observation still requires inspection when the delivery has no PR", (t) => {
+  const f = fixture(t);
+  const observation = {
+    checked: 2,
+    root: "one",
+    patch,
+    match: { pr: 42, head: commit, tree, sha: head, at: 1 },
+  };
+  f.sql(`UPDATE deliveries SET stage='merged';
+    INSERT INTO controls VALUES ('pilot-merge:one','${JSON.stringify(observation)}')`);
+  assert.deepEqual(f.held("missing-publication").findings, [
+    { reason: "missing-publication", target: "one" },
+  ]);
 });
 
 test("published history belongs to the earlier job, not the repair or its local commit", (t) => {
@@ -365,6 +405,107 @@ test("traces effects through old revisions, integrations and superseded predeces
     "assignment-pending",
     "unconfirmed-integration",
   );
+});
+
+test("fresh Queue schema accepts an aged supervisor pulse and holds a recent one", (t) => {
+  const now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const build: Task = {
+    id: "one",
+    project: "tactus",
+    kind: "build",
+    base,
+    objective: "Check the synthetic fixture",
+    priority: 1,
+    paths: ["src/example.ts"],
+    create: [],
+    work: "issue",
+    issue: 42,
+    boardDigest: sha("synthetic issue"),
+  };
+  const f = fixture(t, (file) => {
+    const q = new Queue(file);
+    try {
+      q.add(build);
+      q.db.exec(`
+        UPDATE jobs SET status='ready', ended=${now};
+        INSERT INTO deliveries(root,project,job,stage,branch,digest,updated,pr,head,tree)
+          VALUES ('one','tactus','one','ci','conductor/one','${patch}',${now},42,'${head}','${tree}');
+        INSERT INTO revisions VALUES ('one','one','${head}','${base}','${tree}',42,${now});
+        INSERT INTO controls VALUES
+          ('export:one','${JSON.stringify({ task: sha(JSON.stringify(build)), patch })}'),
+          ('review-snapshot:one','${JSON.stringify({ base, commit, tree, patch })}');
+        INSERT INTO pulses VALUES ('@supervisor',${now - 90_000},'draining',123);
+        PRAGMA journal_mode=DELETE;`);
+    } finally {
+      q.db.close();
+    }
+  });
+  f.repo.project = build.project;
+  f.report.worktrees[0]!.linked.project = build.project;
+  assert.equal(f.run().status, "matched");
+  f.sql("UPDATE pulses SET at=at+1");
+  assert.deepEqual(f.held("recent-pulse").findings, [
+    { reason: "recent-pulse", target: "@supervisor" },
+  ]);
+  for (const id of ["@supervisor2", "@Supervisor", "@other"]) {
+    f.sql(`UPDATE pulses SET id='${id}'`);
+    assert.throws(f.run);
+  }
+});
+
+test("each feedback control holds independently", (t) => {
+  const f = fixture(t);
+  for (const [type, value] of [
+    ["feedback-stop", head],
+    ["feedback-incomplete", "Check incomplete or changed GitHub discussion."],
+  ] as const) {
+    f.sql(`INSERT INTO controls VALUES ('${type}:one','${value}')`);
+    assert.deepEqual(f.held(type).findings, [{ reason: type, target: "one" }]);
+    f.sql(`DELETE FROM controls WHERE name='${type}:one'`);
+    assert.equal(f.run().status, "matched");
+  }
+});
+
+test("outstanding retests hold without a delivery, even after a submitted update expires", (t) => {
+  const f = fixture(t);
+  const proof = JSON.stringify({
+    branch: "private-operator-branch",
+    draft: false,
+    mode: "managed",
+    source: 10,
+    sourceAttempt: 1,
+    testedBase: base,
+    failures: ["test"],
+    tree,
+  });
+  f.sql(`DELETE FROM deliveries;
+    CREATE TABLE retests(project TEXT,pr INTEGER,incident INTEGER,head TEXT,tip TEXT,status TEXT,updated INTEGER,proof TEXT,
+      PRIMARY KEY(project,pr,incident,head,tip));
+    INSERT INTO retests VALUES ('demo',42,1,'${head}','${commit}','submitted',1,'${proof}')`);
+  for (const status of [
+    "submitted",
+    "Inspect uncertain refresh or missing checks",
+    "pending",
+    "managed",
+    "queued",
+  ]) {
+    f.sql(`UPDATE retests SET status='${status}'`);
+    const result = f.held("outstanding-retest");
+    assert.equal(result.counts.deliveries, 0);
+    assert.deepEqual(result.findings, [
+      { reason: "outstanding-retest", target: "demo#42" },
+    ]);
+    assert.doesNotMatch(JSON.stringify(result), /private-operator-branch/);
+  }
+  for (const status of ["verified", "Closed or retargeted"]) {
+    f.sql(`UPDATE retests SET status='${status}'`);
+    assert.equal(f.run().status, "matched");
+  }
+  f.sql(
+    "ALTER TABLE retests DROP COLUMN proof; UPDATE retests SET status='submitted'",
+  );
+  f.held("outstanding-retest");
 });
 
 test("active work, fresh pulses, effect stages, project pauses and archived quota attempts", (t) => {
