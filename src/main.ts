@@ -1242,7 +1242,7 @@ async function main() {
     mainReport(db, true, start + 20000);
     wakeRetries(db, start);
     db.event("cycle", "started");
-    const active = () => deliveryEnabled() && !stopped();
+    const active = () => writerAdmitted() && deliveryEnabled() && !stopped();
     if (command === "cycle") advance(db, active, start + 3 * 60000);
     const enabled = () =>
       !stopped() && existsSync(intakeFlag) && Date.now() - start < 5 * 60000;

@@ -1001,7 +1001,15 @@ for (const outcome of ["paused", "completion", "timeout"]) {
     { timeout: 60000 },
     async (t) => {
       // Exercise the installed release only. Avoid copying an unused checkout.
-      const { active, data, file, pointer } = fixture(t, true);
+      const { active, data, file, pointer, dir } = fixture(t, true);
+      // Offline validation uses HOME=/tmp. Installed services require a
+      // private identity even when scheduler children are simulated.
+      const previousHome = process.env.HOME;
+      process.env.HOME = dir;
+      t.after(() => {
+        if (previousHome === undefined) delete process.env.HOME;
+        else process.env.HOME = previousHome;
+      });
       const source = (name: string) =>
         pathToFileURL(join(active, "src", name)).href;
       const stop = join(data, "STOP");
