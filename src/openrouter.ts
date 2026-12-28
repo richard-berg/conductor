@@ -7,12 +7,15 @@ import type { Point } from "./session-reader.ts";
 
 const day = 86400000;
 const cache = join(data, "openrouter-usage.json");
-const secret = join(
-  process.env.LOCALAPPDATA ?? "",
-  "Conductor",
-  "secrets",
-  "openrouter-readonly.dpapi",
-);
+const secret =
+  process.platform === "linux"
+    ? undefined
+    : join(
+        process.env.LOCALAPPDATA ?? "",
+        "Conductor",
+        "secrets",
+        "openrouter-readonly.dpapi",
+      );
 export type Generation = {
   key: string;
   model: string;
@@ -47,6 +50,7 @@ const count = (n: unknown): n is number =>
   Number.isSafeInteger(n) && Number(n) >= 0;
 
 function query(from: number, to: number, summary = false): Page {
+  if (!secret) throw Error("OpenRouter collection requires Windows DPAPI");
   const output = execFileSync(
     join(
       process.env.ProgramFiles ?? "C:\\Program Files",
@@ -192,6 +196,7 @@ export function compareSummary(
 }
 
 function version() {
+  if (!secret) return;
   return statSync(secret, { throwIfNoEntry: false })?.mtimeMs;
 }
 export function readWorkspace(): Workspace | undefined {
@@ -207,6 +212,8 @@ export function readWorkspace(): Workspace | undefined {
   return { at: 0, full: 0, failed: true, entries: [] };
 }
 export function collectWorkspace() {
+  if (!secret)
+    return { configured: false, disabled: "Windows DPAPI unavailable" };
   const stamp = version(),
     prior = readWorkspace();
   if (!stamp || !prior) return { configured: false };

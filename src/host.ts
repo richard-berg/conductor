@@ -13,7 +13,12 @@ import {
   readFileSync,
   writeFileSync,
 } from "node:fs";
-import { resolve, dirname } from "node:path";
+import { resolve, dirname, join } from "node:path";
+import {
+  conductorHome,
+  linuxCredentialDirectory,
+  privateFile,
+} from "./host-paths.ts";
 import { createInterface } from "node:readline";
 import { createHash } from "node:crypto";
 import {
@@ -32,12 +37,36 @@ import { root, data } from "./writer.ts";
 export { root, data };
 export const stopFile = resolve(data, "STOP");
 export const node = realpathSync(process.execPath);
-export const codex = resolve(
-  process.env.LOCALAPPDATA ?? "",
-  "Programs/OpenAI/Codex/bin/codex.exe",
-);
+const linux = process.platform === "linux";
+export const codex = linux
+  ? "codex"
+  : resolve(
+      process.env.LOCALAPPDATA ?? "",
+      "Programs/OpenAI/Codex/bin/codex.exe",
+    );
+// Linux validates the lane's auth.json. Override keyring or auto selection
+// on every invocation, including commands that read the profile config.
+export function codexCommand(
+  command: "login" | "status" | "app-server" | "exec",
+  platform = process.platform,
+) {
+  const store =
+    platform === "linux" ? ["-c", 'cli_auth_credentials_store="file"'] : [];
+  if (command === "exec") return ["exec", ...store];
+  if (command === "app-server")
+    return [...store, "app-server", "--forced-login-method", "chatgpt"];
+  return [...store, "login", ...(command === "status" ? ["status"] : [])];
+}
 export function env() {
   const environment = sanitizedEnv();
+  if (linux) {
+    if (!environment.HOME) throw Error("Missing Linux service home");
+    const bin = dirname(node);
+    if (bin.includes(":")) throw Error("Invalid Node executable directory");
+    const paths = new Set([bin, ...environment.PATH!.split(":")]);
+    environment.PATH = [...paths].join(":");
+    return environment;
+  }
   const key =
     Object.keys(environment).find((k) => k.toLowerCase() === "path") ?? "Path";
   environment[key] = dirname(node) + ";" + environment[key];
@@ -47,14 +76,25 @@ export function env() {
 export function nativeEnv(lane?: Lane): NodeJS.ProcessEnv {
   const e = env();
   if (lane !== undefined) {
-    if (!lanes.includes(lane) || !process.env.LOCALAPPDATA)
+    const base = conductorHome();
+    if (!lanes.includes(lane) || !base)
       throw Error("Missing native profile location");
-    e.CODEX_HOME = resolve(
-      process.env.LOCALAPPDATA,
-      "Conductor",
-      "codex",
-      lane,
-    );
+    e.CODEX_HOME = resolve(base, "codex", lane);
+  }
+  return e;
+}
+// Enrollment may create a profile. Work and probes must never fall through
+// to a default login, an API key or an unrelated desktop credential store.
+function signedInEnv(profile?: Lane) {
+  const e = nativeEnv(profile);
+  if (linux) {
+    try {
+      if (!e.CODEX_HOME) throw Error();
+      linuxCredentialDirectory(e.CODEX_HOME);
+      if (!privateFile(join(e.CODEX_HOME, "auth.json"))) throw Error();
+    } catch {
+      throw Error("Sign-in required");
+    }
   }
   return e;
 }
@@ -85,7 +125,13 @@ export function parseMeter(
   now: number,
 ): Meter {
   if (account?.type !== "chatgpt") throw Error("Expected a ChatGPT login");
-  if (!account.email || !account.workspaceName)
+  if (
+    !account.email ||
+    !account.workspaceName ||
+    (linux &&
+      (typeof account.email !== "string" ||
+        typeof account.workspaceName !== "string"))
+  )
     throw Error("Missing account email or workspace name");
   if (
     !["business", "team", "self_serve_business_prolite"].includes(
@@ -103,9 +149,25 @@ export function parseMeter(
     (w): w is Window => !!w,
   );
   if (!windows.length) throw Error("No live quota");
+  if (
+    linux &&
+    windows.some(
+      (w) =>
+        !Number.isFinite(w.windowDurationMins) ||
+        !Number.isFinite(w.usedPercent) ||
+        !Number.isFinite(w.resetsAt),
+    )
+  )
+    throw Error("Invalid usage counters");
   return {
     owner,
-    windows,
+    windows: linux
+      ? windows.map(({ windowDurationMins, usedPercent, resetsAt }) => ({
+          windowDurationMins,
+          usedPercent,
+          resetsAt,
+        }))
+      : windows,
     at: now,
     ...(limits.rateLimitReachedType ? { limited: true } : {}),
   };
@@ -116,9 +178,9 @@ export function probe(
   display?: (email: string, workspace: string) => void,
 ): Promise<Meter> {
   return new Promise((ok, fail) => {
-    const p = spawn(codex, ["app-server", "--forced-login-method", "chatgpt"], {
+    const p = spawn(codex, codexCommand("app-server"), {
       cwd: root,
-      env: nativeEnv(profile),
+      env: signedInEnv(profile),
       windowsHide: true,
       stdio: ["pipe", "pipe", "ignore"],
     });
@@ -188,7 +250,12 @@ export function probe(
         }
       } catch (e) {
         p.kill();
-        fail(e);
+        // Parser and protocol type errors can quote the original message.
+        fail(
+          linux && (e instanceof SyntaxError || e instanceof TypeError)
+            ? Error("Usage read failed")
+            : e,
+        );
       }
     });
     send("initialize", 1, {
@@ -463,7 +530,7 @@ export function runCodex(
   return new Promise((ok, fail) => {
     const child = spawn(codex, args, {
       cwd: root,
-      env: nativeEnv(profile),
+      env: signedInEnv(profile),
       windowsHide: true,
       stdio: "pipe",
     });
@@ -475,9 +542,11 @@ export function runCodex(
     const timer = setTimeout(() => child.kill(), 40 * 60000);
     child.on("error", fail);
     child.stdin.on("error", fail);
-    child.stderr.on("data", (d) => {
-      errors = (errors + d.toString()).slice(-1800);
-    });
+    if (linux) child.stderr.resume();
+    else
+      child.stderr.on("data", (d) => {
+        errors = (errors + d.toString()).slice(-1800);
+      });
     createInterface({ input: child.stdout }).on("line", (s) => {
       bytes += s.length;
       try {
@@ -491,7 +560,8 @@ export function runCodex(
           completed = true;
           usage.add(event.usage);
         }
-        if (event.type === "error") errors = String(event.message).slice(-500);
+        if (!linux && event.type === "error")
+          errors = String(event.message).slice(-500);
       } catch {
         /* Ignore non-protocol messages. */
       }
@@ -519,7 +589,9 @@ export function runCodex(
       if (code !== 0 || !answered) {
         writeFileSync(
           resolve(dir, "failure.txt"),
-          errors.replace(/(?:sk-|ghp_|eyJ)[\w.-]+/g, "[redacted]"),
+          linux
+            ? "Codex did not return a successful answer."
+            : errors.replace(/(?:sk-|ghp_|eyJ)[\w.-]+/g, "[redacted]"),
         );
         const message = "Local Codex failed, inspect " + dir;
         fail(
@@ -550,7 +622,7 @@ export function codexArgs(
   if ((worker !== undefined || pin) && (kind !== "build" || !worker))
     throw Error("Only a build can use a Linux worker");
   return [
-    "exec",
+    ...codexCommand("exec"),
     "--ignore-user-config",
     "--skip-git-repo-check",
     ...(worker ? ["-c", linuxConfig(worker, pin)] : []),

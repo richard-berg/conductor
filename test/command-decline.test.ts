@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import processes, { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -52,8 +52,14 @@ const completed = {
 
 // Exercise the production stdout reader and exit handling without launching a CLI.
 function replay(ctx: TestContext, dir: string, events: unknown[], code = 0) {
-  const prior = process.env.LOCALAPPDATA;
-  process.env.LOCALAPPDATA = dir;
+  const key = process.platform === "linux" ? "HOME" : "LOCALAPPDATA";
+  const prior = process.env[key];
+  process.env[key] = dir;
+  if (process.platform === "linux") {
+    const lane = join(dir, ".local/share/Conductor/codex/premium-1");
+    mkdirSync(lane, { recursive: true, mode: 0o700 });
+    writeFileSync(join(lane, "auth.json"), "{}", { mode: 0o600 });
+  }
   const fake = ctx.mock.method(processes, "spawn", () => {
     const child = Object.assign(new EventEmitter(), {
       stdout: new PassThrough(),
@@ -84,8 +90,8 @@ function replay(ctx: TestContext, dir: string, events: unknown[], code = 0) {
   } finally {
     fake.mock.restore();
     syncBuiltinESMExports();
-    if (prior === undefined) delete process.env.LOCALAPPDATA;
-    else process.env.LOCALAPPDATA = prior;
+    if (prior === undefined) delete process.env[key];
+    else process.env[key] = prior;
   }
 }
 
@@ -364,7 +370,15 @@ test("text, failed tools and other protocols cannot establish a command decline"
 
 test("an ordinary interrupted turn remains eligible for the separate exhaustion check", async (ctx) => {
   const s = scenario(ctx);
-  await assert.rejects(replay(ctx, s.root, [], 1), InterruptedTurn);
+  await assert.rejects(
+    replay(ctx, s.root, [{ type: "error", message: "private-token" }], 1),
+    InterruptedTurn,
+  );
+  if (process.platform === "linux")
+    assert.doesNotMatch(
+      readFileSync(join(s.root, "failure.txt"), "utf8"),
+      /private/,
+    );
 });
 
 test("a scope decline produces one actionable private notice even after the scope reservation times out", (ctx) => {

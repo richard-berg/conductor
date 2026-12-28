@@ -210,11 +210,31 @@ const db =
 function stopped() {
   return existsSync(stopFile) || Date.now() >= cutoff;
 }
+// Cancellation and error reporting must fail closed without masking the
+// original failure when an open queue has lost writer admission.
+function writerAdmitted() {
+  try {
+    admitWriter(file);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function resumeScheduler(stamp: bigint, detail: string) {
+  admitWriter(file);
+  if (
+    Date.now() >= cutoff ||
+    statSync(stopFile, { bigint: true }).mtimeNs !== stamp
+  )
+    throw Error("Pause changed during resume");
+  unlinkSync(stopFile);
+  db.event("scheduler", detail);
+}
 function tick(limit = 1, start = Date.now()) {
   return dispatch(db, {
     // A probe can span a release switch. Leave new claims to the selected
     // scheduler, but let execute finish a turn it already owns.
-    stopped: () => stopped() || (installed && !selectedRelease()),
+    stopped: () => stopped() || !writerAdmitted(),
     read: probe,
     imageReady: (t) => dispatchImageReady(db, t),
     execute,
@@ -301,6 +321,7 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
         !validReading(before, lane, Date.now()) ||
         !db.routes()?.includes(lane) ||
         cancel() ||
+        !writerAdmitted() ||
         db.maintenanceHold(t) ||
         db.paused(t.project) ||
         taskBlocked(db, t)
@@ -567,10 +588,13 @@ function inboxContext() {
   };
 }
 async function sendAlerts() {
+  if (!writerAdmitted()) return;
   const context = inboxContext();
   await notify(db, context, {
     active: () =>
-      !stopped() && (!installed || selectedRelease() === context.release),
+      !stopped() &&
+      writerAdmitted() &&
+      (!installed || selectedRelease() === context.release),
   });
 }
 async function main() {
@@ -809,7 +833,11 @@ async function main() {
   }
   if (command === "connect-all") {
     if (!process.stdin.isTTY || !process.stdout.isTTY || Date.now() >= cutoff)
-      throw Error("Use an interactive PowerShell during the active campaign");
+      throw Error(
+        process.platform === "linux"
+          ? "Use an interactive terminal during the active campaign"
+          : "Use an interactive PowerShell during the active campaign",
+      );
     if (arg && arg !== "--resume") throw Error("Use connect-all [--resume]");
     if (!existsSync(stopFile)) {
       writeFileSync(stopFile, "Paused for native profile enrollment.", {
@@ -831,14 +859,14 @@ async function main() {
       connect(db, lane, paused, true),
     );
     console.table(report);
+    admitWriter(file);
     if (!report.every((r) => r.verified) || !paused())
       throw Error(
         "Six live identities could not be confirmed or the pause changed. No resume.",
       );
     db.event("scheduler", "all six native profiles verified");
     if (arg === "--resume" && report.some((r) => r.status === "ready")) {
-      unlinkSync(stopFile);
-      db.event("scheduler", "resumed after enrollment");
+      resumeScheduler(stamp, "resumed after enrollment");
       console.log("Six profiles verified. Recurring dispatch enabled.");
     } else
       console.log(
@@ -860,6 +888,7 @@ async function main() {
       !existsSync(stopFile) ||
       statSync(stopFile, { bigint: true }).mtimeNs !== stamp;
     const readings = await available(db, [lane]);
+    admitWriter(file);
     if (cancel()) throw Error("Pause changed");
     observeOperatorAction(db.db, id, "once");
     const selected = db.route(readings, Date.now(), id);
@@ -878,10 +907,7 @@ async function main() {
     const ready = await available(db, db.routes() ?? []);
     if (!ready.length || Date.now() >= cutoff)
       throw Error("No verified native profile with quota. Still paused.");
-    if (statSync(stopFile, { bigint: true }).mtimeNs !== stamp)
-      throw Error("Pause changed during resume");
-    unlinkSync(stopFile);
-    db.event("scheduler", "resumed for native profiles");
+    resumeScheduler(stamp, "resumed for native profiles");
     console.log("Recurring dispatch enabled.");
     return;
   }
@@ -1219,7 +1245,7 @@ async function main() {
     mainReport(db, true, start + 20000);
     wakeRetries(db, start);
     db.event("cycle", "started");
-    const active = () => deliveryEnabled() && !stopped();
+    const active = () => writerAdmitted() && deliveryEnabled() && !stopped();
     if (command === "cycle") advance(db, active, start + 3 * 60000);
     const enabled = () =>
       !stopped() && existsSync(intakeFlag) && Date.now() - start < 5 * 60000;
@@ -1255,6 +1281,7 @@ async function main() {
     }
     if (command === "discover") return;
     const value = await tick(jobLimit, start);
+    admitWriter(file);
     db.event("cycle", value);
     // Publish a newly reviewed change promptly. Poll CI once per cycle.
     advance(db, active, start + 65 * 60000, true);
@@ -1325,14 +1352,17 @@ try {
   await main();
 } catch (e) {
   const msg = e instanceof Error ? e.message.slice(0, 300) : "command failed";
-  if (!inspect && !marking) db.event("error", msg);
-  if (
-    ["cycle", "integrate", "strategize", "refresh", "discover"].includes(
-      command,
-    ) &&
-    !msg.startsWith("Worker failed.")
-  )
-    db.notice("cycle", "Scheduler failed. Check status.");
+  if (!inspect && !marking && writerAdmitted()) {
+    db.event("error", msg);
+    if (
+      ["cycle", "integrate", "strategize", "refresh", "discover"].includes(
+        command,
+      ) &&
+      !msg.startsWith("Worker failed.") &&
+      writerAdmitted()
+    )
+      db.notice("cycle", "Scheduler failed. Check status.");
+  }
   console.error(msg);
   process.exitCode = 1;
 } finally {
