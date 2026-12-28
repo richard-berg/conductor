@@ -27,7 +27,9 @@ Start in a trusted Conductor checkout at a reviewed GitHub main commit.
 For WSL2, first [confirm the distribution and version](#test-wsl2-residency).
 Use Bash, coreutils, util-linux, a patched Git 2.31+ at `/usr/bin/git` and
 the Linux Node version pinned in [`.node-version`](../.node-version). Verify the
-selected binaries and filesystem before proceeding.
+selected binaries and filesystem before proceeding. Git 2.31 is the
+operator launcher minimum. Connected TypeScript qualification also needs
+`git archive --mtime` support, as checked below.
 
 ```bash
 umask 077
@@ -295,6 +297,27 @@ node validation/python/linux-verification.ts "$MONDAY_IMAGE_ID" "$CANTORI_IMAGE_
 Require the intended baseline failures and candidate passes. This exercises
 the verifier only. It leaves the real suites, other projects, replay and
 image approval unproven.
+
+Before checking Honest Onions or Tactus or preparing their images, verify
+the archive capability in a trusted Conductor checkout. Use the service
+account and the search path from [host filtering](../src/host.ts) with
+the pinned `/usr/bin/node`. This checks the same timestamp used for
+[image fingerprints](../src/intake.ts).
+
+```bash
+(
+  set -e
+  export PATH=/usr/bin:/usr/local/bin:/bin
+  command -v git
+  git --version
+  git archive --format=tar --mtime=2000-01-01T00:00:00Z \
+    --output=/dev/null HEAD -- package.json
+)
+```
+
+Require exit code zero. If unsupported, provision a compatible Git before
+continuing. The [test fixture fallback](reverify-host.md) is unavailable
+for real approvals.
 
 For an authorized connected trial, use a separate trusted private checkout
 with fresh disposable data and a dedicated Docker engine. Set `project`
