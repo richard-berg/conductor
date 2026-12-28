@@ -1,7 +1,9 @@
 import { mkdirSync, existsSync, lstatSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { createInterface } from "node:readline/promises";
-import { codex, nativeEnv, probe, stopFile } from "./host.ts";
+import { join } from "node:path";
+import { linuxCredentialDirectory, privateFile } from "./host-paths.ts";
+import { codex, codexCommand, nativeEnv, probe, stopFile } from "./host.ts";
 import {
   budgetStatus,
   validReading,
@@ -10,6 +12,13 @@ import {
   type Meter,
 } from "./policy.ts";
 import type { Queue } from "./state.ts";
+import { admitWriter } from "./writer.ts";
+
+// An open SQLite handle survives a release switch during login or a probe.
+function recheckWriter(db: Queue) {
+  const file = db.db.location();
+  if (file) admitWriter(file);
+}
 
 async function readings(
   db: Queue,
@@ -21,12 +30,23 @@ async function readings(
   const result = await Promise.all(
     profiles.map(async (lane) => {
       const started = clock();
+      let m: Meter;
       try {
-        const m = await read(db.home(lane));
+        m = await read(db.home(lane));
+      } catch (error) {
+        return unavailable(error);
+      }
+      // Keep admission failures outside the profile error handling.
+      recheckWriter(db);
+      try {
         if (!validReading(m, lane, clock())) throw Error("Unexpected reading");
         if (!db.refresh(lane, m)) return undefined;
         return db.placement(lane, m, clock());
       } catch (error) {
+        return unavailable(error);
+      }
+      function unavailable(error: unknown) {
+        recheckWriter(db);
         const detail = error instanceof Error ? error.message : "";
         const reason =
           detail.includes("(sign-in required)") || detail === "Sign-in required"
@@ -138,6 +158,7 @@ export async function enrollMissing(
       (row.status === "inactive" && db.routes()?.includes(row.lane))
     )
       continue;
+    recheckWriter(db);
     await enroll(row.lane);
   }
   return routeReport(db, read, clock);
@@ -195,20 +216,8 @@ export async function connect(
 ): Promise<void> {
   if (!existsSync(stopFile) || !process.stdin.isTTY || !process.stdout.isTTY)
     throw Error("Connect in an interactive terminal while stopped");
-  const physical = db.home(lane);
-  const e = nativeEnv(physical);
-  const home = e.CODEX_HOME!;
-  mkdirSync(home, { recursive: true });
-  if (!lstatSync(home).isDirectory())
-    throw Error("Unexpected profile directory");
-  const cli = (args: string[]) =>
-    spawnSync(codex, args, {
-      env: e,
-      cwd: home,
-      stdio: "inherit",
-      windowsHide: true,
-    }).status;
   const checkPause = () => {
+    recheckWriter(db);
     if (
       !paused() ||
       db.db.prepare("SELECT 1 FROM jobs WHERE status='running'").get()
@@ -218,16 +227,39 @@ export async function connect(
       );
   };
   checkPause();
+  const physical = db.home(lane);
+  const e = nativeEnv(physical);
+  const home = e.CODEX_HOME!;
+  if (process.platform === "linux") {
+    linuxCredentialDirectory(home, true);
+    // A missing login can be enrolled. An unsafe existing login cannot.
+    privateFile(join(home, "auth.json"));
+  } else mkdirSync(home, { recursive: true });
+  if (!lstatSync(home).isDirectory())
+    throw Error("Unexpected profile directory");
+  const cli = (command: "login" | "status") =>
+    spawnSync(codex, codexCommand(command), {
+      env: e,
+      cwd: home,
+      stdio:
+        process.platform === "linux" && command === "status"
+          ? "ignore"
+          : "inherit",
+      windowsHide: true,
+    }).status;
   console.log(
     "\nConnecting " +
       lane +
       ". Choose this profile's ChatGPT Business account in your browser.",
   );
-  let login = cli(["login", "status"]) !== 0;
+  let login = cli("status") !== 0;
   for (;;) {
     checkPause();
-    if (login && cli(["login"]) !== 0)
-      throw Error("Codex sign-in failed. Rerun enrollment to continue.");
+    if (login) {
+      if (cli("login") !== 0)
+        throw Error("Codex sign-in failed. Rerun enrollment to continue.");
+      checkPause();
+    }
     let m: Meter,
       selected = lane;
     try {
@@ -246,6 +278,7 @@ export async function connect(
           "This login does not have the expected usage windows for " + lane,
         );
     } catch (error) {
+      checkPause();
       console.log(
         error instanceof Error ? error.message : "Unable to verify account",
       );
@@ -258,6 +291,7 @@ export async function connect(
       login = true;
       continue;
     }
+    checkPause();
     console.table(m.windows);
     if (selected !== lane)
       console.log(
@@ -286,10 +320,11 @@ export async function connect(
       login = false;
       continue;
     }
-    const fresh = await probe(physical);
     checkPause();
+    const fresh = await probe(physical);
     if (fresh.owner !== m.owner || db.home(lane) !== physical)
       throw Error("Identity changed. Rerun enrollment.");
+    checkPause();
     db.connect(selected, fresh, Date.now(), lane);
     console.log(selected, "connected. Scheduler still paused.");
     if (selected !== lane) return connect(db, lane, paused, match);

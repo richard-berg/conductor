@@ -149,6 +149,12 @@ async function installed(t: TestContext) {
     writeFileSync(join(folder, "release.json"), manifest);
     const files: Record<string, string> = { "supervisor.ts": code };
     if (scheduler) {
+      // Exercise the installed IPC relay with a synthetic scheduler and
+      // minimal child environment. Host filtering is covered in linux-host.
+      files["policy.ts"] =
+        'export const sanitizedEnv = () => ({ PATH: "/usr/bin:/bin", HOME: ' +
+        JSON.stringify(home) +
+        " });";
       files["scheduler.ts"] = code;
       for (const name of ["supervisor.ts", "writer.ts", "queue-file.ts"])
         files[name] = readFileSync(
