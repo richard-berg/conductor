@@ -479,6 +479,13 @@ function local(q: Queue, job: string, host: Host, reservation?: Entry) {
 
 // Context names alone can also occur in an unrelated Actions workflow.
 // Require those very check runs to be the jobs of the pinned PR workflow.
+type CheckEvidence = {
+  workflow: number;
+  run: number;
+  attempt: number;
+  jobs: number[];
+  checks: number[];
+};
 function checks(
   api: Endpoint,
   p:
@@ -488,7 +495,8 @@ function checks(
         head: { ref: string; sha: string };
         base: { sha: string };
       },
-) {
+  reserved?: CheckEvidence,
+): CheckEvidence {
   const head = p.head.sha;
   const runs = verifyCandidate(
     { project, branch: source.branch, mode: "managed", base: p.base.sha, head },
@@ -522,6 +530,19 @@ function checks(
   );
   const run = page.workflow_runs[0];
   const linked = run?.pull_requests?.[0];
+  // GitHub can remove a merged PR from the run's pull_requests list.
+  // Only the original squash reservation can supply that association.
+  // Recheck the entire CI receipt below and the actual merge in reconcileEntry.
+  const detached = reserved && run?.pull_requests?.length === 0;
+  const exactLink =
+    run?.pull_requests?.length === 1 &&
+    linked?.number === p.number &&
+    linked.head?.repo?.id === source.repositoryId &&
+    linked.head.ref === p.head.ref &&
+    linked.head.sha === head &&
+    linked.base?.repo?.id === source.repositoryId &&
+    linked.base.ref === source.branch &&
+    linked.base.sha === p.base.sha;
   if (
     page.total_count !== 1 ||
     page.workflow_runs.length !== 1 ||
@@ -533,15 +554,7 @@ function checks(
     run.head_sha !== head ||
     run.head_branch !== p.head.ref ||
     !Array.isArray(run.pull_requests) ||
-    run.pull_requests.length !== 1 ||
-    !linked ||
-    linked.number !== p.number ||
-    linked.head?.repo?.id !== source.repositoryId ||
-    linked.head.ref !== p.head.ref ||
-    linked.head.sha !== head ||
-    linked.base?.repo?.id !== source.repositoryId ||
-    linked.base.ref !== source.branch ||
-    linked.base.sha !== p.base.sha ||
+    (!exactLink && !detached) ||
     [run.repository, run.head_repository].some(
       (r) => r.id !== source.repositoryId || r.full_name !== source.repo,
     ) ||
@@ -597,13 +610,16 @@ function checks(
     return j.id;
   });
   if (new Set(jobs).size !== jobs.length) throw Error("Duplicate platform job");
-  return {
+  const evidence = {
     workflow: source.workflow,
     run: run.id,
     attempt: run.run_attempt,
     jobs,
     checks: source.jobs.map((name) => runs.find((r) => r.name === name)!.id),
   };
+  if (reserved && !isDeepStrictEqual(evidence, reserved))
+    throw Error("Squash checks changed");
+  return evidence;
 }
 
 // A submitted, text-free human approval on this head is evidence only.
@@ -1227,13 +1243,15 @@ export function advanceProtected(q: Queue, job: string, host: Host) {
     )
       throw Error("Squash identity or saved candidate changed");
     host.guards(project, true);
-    const evidence = checks(host.api, {
-      number: e.pr,
-      head: { ref: offer.topic, sha: e.head },
-      base: { sha: e.base },
-    });
-    if (!isDeepStrictEqual(evidence, offer.ci))
-      throw Error("Squash checks changed");
+    checks(
+      host.api,
+      {
+        number: e.pr,
+        head: { ref: offer.topic, sha: e.head },
+        base: { sha: e.base },
+      },
+      offer.ci,
+    );
     const result = reconcileEntry(q, project, host.api, e.job, (live, sha) => {
       if (!isDeepStrictEqual(live, e))
         throw Error("Squash reservation changed");

@@ -365,10 +365,11 @@ function fixture(ctx: TestContext) {
           ["actions/workflows/469590479/runs?event=pull_request&head_sha=" +
           head +
           "&per_page=100"]: { total_count: 1, workflow_runs: [run] },
-          ["actions/runs/123/attempts/" + run.run_attempt + "/jobs?per_page=100"]: {
-            total_count: jobs.length,
-            jobs,
-          },
+          [`actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100`]:
+            {
+              total_count: jobs.length,
+              jobs,
+            },
           ["git/commits/" + landed]: {
             tree: { sha: remote.resultTree },
             parents: [{ sha: remote.parent }],
@@ -1145,6 +1146,83 @@ function reserveManual(ctx: TestContext) {
   });
   return { ...f, squash };
 }
+
+test("only confirmation of a reserved squash can use a run whose PR association has disappeared", (ctx) => {
+  const f = installedFixture(ctx);
+  const { run, jobs, runs, p } = f.remote;
+  const linked = run.pull_requests[0]!;
+  const submit = () => f.send(f.input(f.preview().selection));
+  submit();
+  f.ready();
+  run.pull_requests = [];
+  assert.throws(submit, /workflow/);
+  run.pull_requests = [linked];
+  submit();
+  run.pull_requests = [];
+  assert.throws(submit, /workflow/);
+  run.pull_requests = [linked];
+  submit();
+  const reserved = entry(f.s.q, project);
+  assert.ok(reserved?.handoff?.manual);
+  f.s.restart();
+  run.pull_requests = [];
+  const confirmation = f.preview();
+  const confirm = () => f.send(f.input(confirmation.selection));
+  assert.throws(confirm, /timely/);
+  Object.assign(p, {
+    state: "closed",
+    merged: true,
+    merged_at: f.tick(),
+    auto_merge: null,
+  });
+
+  // Empty is distinct from missing, malformed, conflicting or ambiguous.
+  for (const links of [
+    undefined,
+    null,
+    { length: 0 },
+    [{ ...linked, number: 99 }],
+    [{ ...linked, base: { ...linked.base, sha: landed } }],
+    [linked, linked],
+  ]) {
+    Object.assign(run, { pull_requests: links });
+    assert.throws(confirm, /workflow/);
+  }
+  run.pull_requests = [];
+  run.run_attempt++;
+  for (const j of jobs) j.run_attempt++;
+  assert.throws(confirm, /checks changed/);
+  run.run_attempt--;
+  for (const j of jobs) j.run_attempt--;
+  run.id++;
+  for (const j of jobs) j.run_id++;
+  assert.throws(confirm, /checks changed/);
+  run.id--;
+  for (const j of jobs) j.run_id--;
+  runs[0]!.id += 100;
+  jobs[0]!.id += 100;
+  assert.throws(confirm, /checks changed/);
+  runs[0]!.id -= 100;
+  jobs[0]!.id -= 100;
+  p.node_id = "another-pr";
+  assert.throws(confirm, /timely/);
+  p.node_id = reserved.handoff.manual.node;
+  f.remote.parent = head;
+  assert.throws(confirm, /parent/);
+  f.remote.parent = base;
+  assert.deepEqual(entry(f.s.q, project), reserved);
+  assert.equal(
+    control(f.s.q, "protected-decision:" + confirmation.id),
+    undefined,
+  );
+
+  const result = confirm();
+  assert.ok("result" in result && result.result === "merged");
+  assert.ok("historical" in confirm());
+  assert.equal(flow(f.s.q, f.t)?.stage, "merged");
+  assert.equal(entry(f.s.q, project), undefined);
+  assert.equal(f.s.effects.length, 0);
+});
 
 test("manual squash reconciliation requires the sole exact reservation and preserves independent restrictions", (ctx) => {
   const f = reserveManual(ctx);
