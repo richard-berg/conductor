@@ -248,6 +248,22 @@ test("a replacement workspace and an existing owner lock are never adopted", (t)
   assert.equal(f.launches.length, 0);
 });
 
+test("an exiting client retains a replacement lock", (t) => {
+  const f = fake(t);
+  const { session, id } = f.prepare();
+  const lock = join(session, "active");
+  assert.throws(() => operator(["--resume", id], {
+    ...f,
+    launch() {
+      renameSync(lock, lock + ".old");
+      mkdirSync(lock, { mode: 0o700 });
+      return 0;
+    },
+  }), /lock displaced/);
+  assert.ok(existsSync(lock));
+  assert.throws(() => f.run("--resume", id), /EEXIST/);
+});
+
 test("a failed client holds the lock through launch and preserves work for resume", (t) => {
   const f = fake(t);
   const { id, session } = f.prepare();
@@ -352,6 +368,11 @@ test("Linux private Git checkout with a file-only synthetic remote", {
   assert.throws(() => run("--check-retirement", id), /query destination/);
   invoke(tree, "config", "--unset", "url.https://wrong.invalid/.insteadOf");
   invoke(tree, "remote", "set-url", "origin", "https://github.com/honest-onions/honest-onions.git");
+  const remoteHead = "refs/remotes/origin/HEAD";
+  invoke(tree, "symbolic-ref", remoteHead, "refs/heads/agent/" + id);
+  assert.throws(() => run("--check-retirement", id), /Additional refs/);
+  invoke(tree, "symbolic-ref", remoteHead, "refs/remotes/origin/main");
+  assert.equal(run("--check-retirement", id), 0);
   const broken = join(tree, ".git", "refs", "heads", "broken");
   writeFileSync(broken, "invalid ref");
   assert.throws(() => run("--check-retirement", id), /Incomplete Git inspection/);

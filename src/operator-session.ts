@@ -297,9 +297,13 @@ function retirement(run: Git, tree: string, branch: string, head: string, reposi
     "refs/remotes/origin/main",
     "refs/remotes/origin/" + branch,
   ]);
-  for (const ref of run(tree, "for-each-ref", "--format=%(refname)").split("\n"))
+  for (const ref of run(tree, "for-each-ref", "--format=%(refname)").split("\n")) {
+    if (ref === "refs/remotes/origin/HEAD" &&
+        run(tree, "symbolic-ref", "--no-recurse", ref) === "refs/remotes/origin/main\n")
+      continue;
     if (ref && !expected.has(ref))
       throw Error("Additional refs or stash need operator review");
+  }
   const remote = published(run, tree, branch, repository);
   if ((remote.topic ?? remote.main) !== head)
     throw Error("HEAD does not match the published topic or main");
@@ -350,6 +354,9 @@ export function operator(args: string[], host: Host) {
   // Exclusive across all clients, including retirement checks. Never reclaim
   // an existing lock on the basis of process age or a reusable PID.
   mkdirSync(lock, { mode: 0o700 });
+  const acquisition = owned(lock);
+  const token = join(lock, randomUUID());
+  mkdirSync(token, { mode: 0o700 });
   try {
     let base: string;
     let saved;
@@ -408,6 +415,10 @@ export function operator(args: string[], host: Host) {
     const { command, args: launchArgs } = client(mode, tree, policy);
     return host.launch(tree, command, launchArgs);
   } finally {
+    // A manually displaced owner must never release the replacement lock.
+    if (owned(lock) !== acquisition) throw Error("Session lock displaced");
+    rmdirSync(token);
+    if (owned(lock) !== acquisition) throw Error("Session lock displaced");
     rmdirSync(lock);
   }
 }
