@@ -6,6 +6,7 @@ import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { data, root, node, stopFile, env } from "./host.ts";
+import { linuxServiceHome } from "./host-paths.ts";
 import { jobLimit } from "./risk.ts";
 import { cutoff } from "./policy.ts";
 import { Queue } from "./state.ts";
@@ -22,6 +23,7 @@ import { DatabaseSync } from "node:sqlite";
 // Validate the installed service environment before any writable queue open,
 // including during a paused start that won't launch children immediately.
 const serviceEnv = installed && process.platform === "linux" ? env() : undefined;
+if (serviceEnv) linuxServiceHome(serviceEnv);
 const q = new Queue(join(data, "conductor.sqlite"));
 const trackPause = trackSupervisorPause(q);
 const children = new Map<string, ReturnType<typeof spawn>>();

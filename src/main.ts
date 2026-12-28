@@ -209,6 +209,16 @@ const db =
 function stopped() {
   return existsSync(stopFile) || Date.now() >= cutoff;
 }
+function resumeScheduler(stamp: bigint, detail: string) {
+  admitWriter(file);
+  if (
+    Date.now() >= cutoff ||
+    statSync(stopFile, { bigint: true }).mtimeNs !== stamp
+  )
+    throw Error("Pause changed during resume");
+  unlinkSync(stopFile);
+  db.event("scheduler", detail);
+}
 function tick(limit = 1, start = Date.now()) {
   return dispatch(db, {
     // A probe can span a release switch. Leave new claims to the selected
@@ -832,14 +842,14 @@ async function main() {
       connect(db, lane, paused, true),
     );
     console.table(report);
+    admitWriter(file);
     if (!report.every((r) => r.verified) || !paused())
       throw Error(
         "Six live identities could not be confirmed or the pause changed. No resume.",
       );
     db.event("scheduler", "all six native profiles verified");
     if (arg === "--resume" && report.some((r) => r.status === "ready")) {
-      unlinkSync(stopFile);
-      db.event("scheduler", "resumed after enrollment");
+      resumeScheduler(stamp, "resumed after enrollment");
       console.log("Six profiles verified. Recurring dispatch enabled.");
     } else
       console.log(
@@ -879,10 +889,7 @@ async function main() {
     const ready = await available(db, db.routes() ?? []);
     if (!ready.length || Date.now() >= cutoff)
       throw Error("No verified native profile with quota. Still paused.");
-    if (statSync(stopFile, { bigint: true }).mtimeNs !== stamp)
-      throw Error("Pause changed during resume");
-    unlinkSync(stopFile);
-    db.event("scheduler", "resumed for native profiles");
+    resumeScheduler(stamp, "resumed for native profiles");
     console.log("Recurring dispatch enabled.");
     return;
   }
@@ -1326,7 +1333,8 @@ try {
   await main();
 } catch (e) {
   const msg = e instanceof Error ? e.message.slice(0, 300) : "command failed";
-  if (!inspect && !marking) db.event("error", msg);
+  if (!inspect && !marking && (!installed || selectedRelease()))
+    db.event("error", msg);
   if (
     ["cycle", "integrate", "strategize", "refresh", "discover"].includes(
       command,

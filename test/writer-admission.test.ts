@@ -8,6 +8,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { Duplex } from "node:stream";
 import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import {
+  chmodSync,
   cpSync,
   existsSync,
   linkSync,
@@ -686,8 +687,130 @@ test("selected CLI and paused children survive restart and hand off to the next 
   assert.ok(!existsSync(missing));
 });
 
+test("release switches during enrollment and resume block stale writes and preserve STOP", (t) => {
+  const { active, data, file, pointer, run } = fixture(t, true);
+  const stop = join(data, "STOP");
+  writeFileSync(stop, "paused");
+  // Exercise the installed CLI and router. Substitute the terminal, login
+  // status and probe in the child, with no external client or real account.
+  const script = `
+    import processes from "node:child_process";
+    import readline from "node:readline/promises";
+    import { registerHooks, syncBuiltinESMExports } from "node:module";
+    import { writeFileSync } from "node:fs";
+    import { Queue } from "./src/state.ts";
+    import { lanes } from "./src/policy.ts";
+    const [, mode, command] = process.argv;
+    const now = Date.UTC(2026, 11, 27);
+    Date.now = () => now;
+    const reading = (lane, usedPercent = 5) => ({
+      owner: lane, at: now,
+      windows: (lane.startsWith("standard") ? [10080, 300] : [10080])
+        .map(windowDurationMins => ({
+          windowDurationMins, usedPercent, resetsAt: now / 1000 + 600
+        }))
+    });
+    const q = new Queue(${JSON.stringify(file)});
+    if (command !== "connect" && !q.routes())
+      for (const lane of lanes) q.connect(lane, reading(lane), now);
+    q.db.close();
+    const switchRelease = () => writeFileSync(${JSON.stringify(pointer)}, "${next}");
+    for (const stream of [process.stdin, process.stdout])
+      Object.defineProperty(stream, "isTTY", { value: true });
+    processes.spawnSync = () => ({ status: 0 });
+    processes.spawn = () => { throw Error("Unexpected external client"); };
+    readline.createInterface = () => ({ question: async () => "premium-1", close() {} });
+    syncBuiltinESMExports();
+    let probes = 0;
+    globalThis.testProbe = async lane => {
+      probes++;
+      if (mode === "failure") {
+        if (probes === 1) switchRelease();
+        throw Error("Sign-in required");
+      }
+      if (mode === "probe" && probes === (command === "connect" ? 2 : 1))
+        switchRelease();
+      return reading(lane, mode === "probe" ? 90 : 5);
+    };
+    registerHooks({
+      resolve(specifier, context, next) {
+        const real = next(specifier, context);
+        if (specifier !== "./host.ts" || !context.parentURL?.endsWith("/router.ts"))
+          return real;
+        const source = 'export * from "' + real.url + '"; export const probe = globalThis.testProbe;';
+        return { url: "data:text/javascript," + encodeURIComponent(source), shortCircuit: true };
+      }
+    });
+    if (mode === "report") console.table = switchRelease;
+    if (mode === "ready") {
+      const placement = Queue.prototype.placement;
+      Queue.prototype.placement = function(lane, ...args) {
+        const result = placement.call(this, lane, ...args);
+        if (lane === lanes.at(-1)) switchRelease();
+        return result;
+      };
+    }
+    await import("./src/main.ts");
+    console.log("probes=" + probes);
+  `;
+  function attempt(mode: string, probes: number, ...args: string[]) {
+    writeFileSync(pointer, first);
+    const result = run(
+      active,
+      "--input-type=module",
+      "-e",
+      script,
+      mode,
+      ...args,
+    );
+    assert.match(
+      result.stdout,
+      new RegExp("probes=" + probes + "\\b"),
+      result.stderr,
+    );
+    if (mode === "stable") {
+      assert.equal(result.status, 0, result.stderr);
+      return;
+    }
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, refusal);
+    assert.equal(readFileSync(stop, "utf8"), "paused");
+    const db = new DatabaseSync(file, { readOnly: true });
+    try {
+      assert.equal(
+        db.prepare("SELECT 1 FROM events WHERE job IN ('error','scheduler')")
+          .get(),
+        undefined,
+      );
+      assert.equal(
+        db.prepare(
+          "SELECT 1 FROM workers WHERE json_extract(reading,'$[0].usedPercent')<>5",
+        ).get(),
+        undefined,
+      );
+      assert.equal(
+        db.prepare("SELECT 1 FROM meter_status WHERE problem IS NOT NULL").get(),
+        undefined,
+      );
+      if (args[0] === "connect") {
+        assert.equal(db.prepare("SELECT 1 FROM workers").get(), undefined);
+        assert.equal(db.prepare("SELECT 1 FROM native_routes").get(), undefined);
+      }
+    } finally {
+      db.close();
+    }
+  }
+  attempt("probe", 2, "connect", "premium-1");
+  attempt("report", 12, "connect-all", "--resume");
+  attempt("probe", 6, "resume");
+  attempt("failure", 6, "resume");
+  attempt("ready", 6, "resume");
+  attempt("stable", 12, "connect-all", "--resume");
+  assert.ok(!existsSync(stop));
+});
+
 test("installed Linux scheduler rejects missing or invalid HOME before opening the queue", (t) => {
-  const { active, data, run } = fixture(t, true);
+  const { active, data, dir, run } = fixture(t, true);
   const before = readdirSync(data);
   const script = `
     import { Server } from "node:http";
@@ -703,6 +826,19 @@ test("installed Linux scheduler rejects missing or invalid HOME before opening t
     assert.deepEqual(readdirSync(data), before);
     assert.match(result.stderr, /Missing Linux service home/);
     assert.doesNotMatch(result.stderr, /\/home\/private/);
+  }
+  if (process.platform === "linux") {
+    const link = join(dir, "link");
+    symlinkSync(join(dir, "Conductor"), link);
+    const writable = join(dir, "writable");
+    mkdirSync(writable);
+    chmodSync(writable, 0o777);
+    for (const home of [link, join(link, "releases"), writable]) {
+      const result = run(active, "--input-type=module", "-e", script, home);
+      assert.notEqual(result.status, 0);
+      assert.deepEqual(readdirSync(data), before);
+      assert.match(result.stderr, /Unsafe Linux service home/);
+    }
   }
 });
 

@@ -424,7 +424,9 @@ export function sanitizedEnv(
     if (source.TMPDIR?.startsWith("/")) out.TMPDIR = source.TMPDIR;
     // Preserve offline verification restrictions through nested launches.
     if (source.GIT_CONFIG_NOSYSTEM === "1") out.GIT_CONFIG_NOSYSTEM = "1";
-    if (source.GIT_ALLOW_PROTOCOL === "file") out.GIT_ALLOW_PROTOCOL = "file";
+    // An explicitly empty allowlist denies every protocol.
+    if (source.GIT_ALLOW_PROTOCOL === "file" || source.GIT_ALLOW_PROTOCOL === "")
+      out.GIT_ALLOW_PROTOCOL = source.GIT_ALLOW_PROTOCOL;
     if (source.POWERSHELL_TELEMETRY_OPTOUT === "1")
       out.POWERSHELL_TELEMETRY_OPTOUT = "1";
     if (source.POWERSHELL_UPDATECHECK === "Off")

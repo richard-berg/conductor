@@ -23,7 +23,11 @@ import {
   node,
   probe,
 } from "../src/host.ts";
-import { conductorHome, linuxCredentialDirectory } from "../src/host-paths.ts";
+import {
+  conductorHome,
+  linuxCredentialDirectory,
+  linuxServiceHome,
+} from "../src/host-paths.ts";
 import { publisherApp, publisherEnvironment } from "../src/identity.ts";
 import { collectWorkspace, readWorkspace } from "../src/openrouter.ts";
 import { lanes, sanitizedEnv } from "../src/policy.ts";
@@ -73,12 +77,19 @@ test("Linux forwards only exact offline Git and PowerShell restrictions", () => 
   };
   const base = { TMPDIR: "/tmp/private" };
   const clean = sanitizedEnv(base, "linux");
-  const offline = sanitizedEnv({ ...base, ...restricted }, "linux");
-  assert.deepEqual(offline, { ...clean, ...restricted });
-  assert.deepEqual(sanitizedEnv(offline, "linux"), offline);
+  for (const GIT_ALLOW_PROTOCOL of ["", "file"]) {
+    const limits = { ...restricted, GIT_ALLOW_PROTOCOL };
+    const offline = sanitizedEnv({ ...base, ...limits }, "linux");
+    assert.deepEqual(offline, { ...clean, ...limits });
+    assert.deepEqual(sanitizedEnv(offline, "linux"), offline);
+    assert.equal(sanitizedEnv(limits, "win32").GIT_ALLOW_PROTOCOL, undefined);
+  }
+  assert.equal(clean.GIT_ALLOW_PROTOCOL, undefined);
   for (const [key, value] of Object.entries(restricted)) {
-    for (const bad of ["", "0", "off", "file:https", value + " ", "private"])
+    for (const bad of ["", "0", "off", "file:https", value + " ", "private"]) {
+      if (key === "GIT_ALLOW_PROTOCOL" && bad === "") continue;
       assert.deepEqual(sanitizedEnv({ ...base, [key]: bad }, "linux"), clean);
+    }
     assert.equal(sanitizedEnv(restricted, "win32")[key], undefined);
   }
 });
@@ -214,6 +225,28 @@ test("meter uses only the selected login and keeps account and failure details p
 });
 
 if (process.platform === "linux") {
+  test("Linux service home must be an owned directory without shared write access", (t) => {
+    const home = fixture(t);
+    const check = () => linuxServiceHome(process.env);
+    const file = join(home, "file");
+    writeFileSync(file, "", { mode: 0o600 });
+    assert.throws(
+      () => linuxServiceHome({ HOME: file }),
+      /Unsafe Linux service home/,
+    );
+    chmodSync(home, 0o770);
+    assert.throws(check, /Unsafe Linux service home/);
+    chmodSync(home, 0o755);
+    assert.equal(check().home, home);
+    const getuid = process.getuid!;
+    const uid = getuid();
+    t.after(() => {
+      process.getuid = getuid;
+    });
+    process.getuid = () => uid + 1;
+    assert.throws(check, /Unsafe Linux service home/);
+  });
+
   test("publisher refuses missing, malformed, linked and nonprivate credentials", (t) => {
     const home = fixture(t);
     const folder = join(home, ".local/share/Conductor/publisher");

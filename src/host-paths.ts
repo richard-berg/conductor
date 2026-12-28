@@ -10,6 +10,28 @@ export function serviceHome(source: NodeJS.ProcessEnv) {
   if (normalized && normalized === home.replace(/\/$/, "")) return normalized;
 }
 
+// Environment filtering is also used for synthetic, non-installed homes.
+// Check the filesystem only when the service or its credentials need it.
+export function linuxServiceHome(source: NodeJS.ProcessEnv) {
+  const home = serviceHome(source);
+  const uid = process.getuid?.();
+  if (home && uid !== undefined) {
+    try {
+      const stat = lstatSync(home);
+      if (
+        stat.isDirectory() &&
+        stat.uid === uid &&
+        (stat.mode & 0o022) === 0 &&
+        realpathSync.native(home) === home
+      )
+        return { home, uid };
+    } catch {
+      // Do not expose the configured path in startup diagnostics.
+    }
+  }
+  throw Error("Unsafe Linux service home");
+}
+
 export function conductorHome() {
   if (process.platform === "linux") {
     const home = serviceHome(process.env);
@@ -21,16 +43,13 @@ export function conductorHome() {
 // Walk before creating each component so enrollment cannot write through
 // a directory link. Never change permissions on an existing profile.
 export function linuxCredentialDirectory(directory: string, create = false) {
-  const home = serviceHome(process.env);
-  const uid = process.getuid?.();
-  if (!home || uid === undefined || realpathSync.native(home) !== home)
-    throw Error("Invalid service home");
+  const { home, uid } = linuxServiceHome(process.env);
   const parts = relative(home, directory).split(sep);
   if (!parts[0] || parts[0] === "..") throw Error("Invalid credential path");
   let current = home;
-  for (const part of ["", ...parts]) {
+  for (const part of parts) {
     current = join(current, part);
-    if (part && create && !lstatSync(current, { throwIfNoEntry: false }))
+    if (create && !lstatSync(current, { throwIfNoEntry: false }))
       mkdirSync(current, { mode: 0o700 });
     const stat = lstatSync(current);
     if (
