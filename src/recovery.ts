@@ -1,18 +1,36 @@
 import { snapshots } from "./candidates.ts";
+import {
+  checkRepair,
+  managedRepair,
+  repairVerification,
+} from "./main-repair.ts";
 import { candidate, digest } from "./publisher.ts";
 import { current, flow, onOutcome, registerBuildReview } from "./delivery.ts";
-import { dispatchImageReady } from "./intake.ts";
-import { verify } from "./projects.ts";
+import { dispatchImages } from "./intake.ts";
+import { isolatedEngine } from "./registry.ts";
+import { verifyBuild } from "./projects.ts";
 import { checkTask, type Task } from "./policy.ts";
 
 import type { Queue } from "./state.ts";
 
-async function verifySaved(q: Queue, t: Task) {
+async function verifySaved(q: Queue, t: Task, live?: () => void) {
   const patch = snapshots(t).read();
-  if (!patch || !dispatchImageReady(q, t))
-    throw Error("Missing patch or verification image");
+  let images;
+  try {
+    if (patch) images = dispatchImages(q, t);
+  } catch {
+    // Keep command output out of the saved verification result.
+  }
+  if (!patch || !images) throw Error("Missing patch or verification image");
   current(q, t);
-  const verified = await verify(t, patch);
+  const verified = await verifyBuild(
+    t,
+    isolatedEngine(t.project) ? images : undefined,
+    patch,
+    undefined,
+    undefined,
+    live,
+  );
   current(q, t);
   return verified;
 }
@@ -41,6 +59,7 @@ export async function reverifySaved(
   if (id.startsWith("draft-dashboard-"))
     throw Error("Directed drafts require their original draft review path");
   const enabled = active();
+  let managed = false;
   let patch = "";
   let draft = false;
   const untracked = () => {
@@ -53,12 +72,19 @@ export async function reverifySaved(
     id,
     async (t) => {
       if (q.paused(t.project)) throw Error("Project paused");
-      patch = await check(q, t);
+      const live = repairVerification(q, t, id, () => enabled && active());
+      managed = !!live;
+      live?.();
+      patch = await check(q, t, live);
+      live?.();
     },
     (t) => {
       untracked();
       if (q.paused(t.project) || (enabled && !active()))
         throw Error("Delivery paused during verification");
+      if (managed !== managedRepair(q, t.project, id))
+        throw Error("Main repair assignment changed");
+      if (managed) checkRepair(q, t.project, id, t.paths, patch);
       registerBuildReview(q, t, patch, enabled);
       draft = flow(q, t)?.stage === "draft";
       if (request && draft && !request.draft)

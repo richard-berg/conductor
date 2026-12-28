@@ -1,12 +1,13 @@
 import { snapshots } from "./candidates.ts";
 import { run } from "./host.ts";
-import { exportWorker } from "./linux.ts";
+import { exportWorker, type GuestImages } from "./linux.ts";
 import { checkTask, type Task } from "./policy.ts";
 import { saveDraft, work } from "./projects.ts";
 import { digest } from "./publisher.ts";
 import { WorkerBlocker } from "./response.ts";
 import { bindFiles } from "./scope.ts";
 import type { Queue } from "./state.ts";
+import { isDeepStrictEqual } from "node:util";
 
 const key = (id: string) => "partial:" + id;
 const messages = {
@@ -19,6 +20,36 @@ const messages = {
     "Draft storage interrupted. Inspect private evidence before rebuilding.",
 };
 
+function partialIdentity(t: Task, job: { root?: unknown; attempt?: unknown }) {
+  return {
+    project: t.project,
+    job: t.id,
+    root: job.root ?? t.id,
+    attempt: job.attempt ?? 0,
+    base: t.base,
+    revision: t.boardDigest ?? t.brief?.hash,
+    assignment: digest(JSON.stringify(t)),
+  };
+}
+
+// Legacy blockers can predate capture. If evidence exists, only the exact
+// empty receipt for the original, unbound board job permits manual resume.
+export function boardPartialAllowed(q: Queue, prior: Task, manual: boolean) {
+  const row = q.db
+    .prepare("SELECT value FROM controls WHERE name=?")
+    .get(key(prior.id));
+  if (!row) return true;
+  if (!manual) return false;
+  try {
+    return isDeepStrictEqual(JSON.parse(String(row.value)), {
+      ...partialIdentity(prior, {}),
+      state: "empty",
+    });
+  } catch {
+    return false;
+  }
+}
+
 // Reserve the attempt before touching the export. A crash between the Git
 // and SQLite writes leaves an explicit failure, never a reusable candidate.
 export function captureBlocked(
@@ -26,7 +57,10 @@ export function captureBlocked(
   t: Task,
   worker: string,
   error: unknown,
-  conflicts?: string[],
+  { conflicts, images }: {
+    conflicts?: string[] | undefined;
+    images?: GuestImages | undefined;
+  } = {},
   cwd = work(t.id),
   transfer = exportWorker,
 ) {
@@ -44,17 +78,8 @@ export function captureBlocked(
       WHERE j.id=? AND j.project=? AND j.status='running'`,
       )
       .get(t.id, t.project);
-    const assignment = JSON.stringify(t);
-    if (!job || job.task !== assignment) return;
-    const identity = {
-      project: t.project,
-      job: t.id,
-      root: job.root ?? t.id,
-      attempt: job.attempt ?? 0,
-      base: t.base,
-      revision: t.boardDigest ?? t.brief?.hash,
-      assignment: digest(assignment),
-    };
+    if (!job || job.task !== JSON.stringify(t)) return;
+    const identity = partialIdentity(t, job);
     const pending = JSON.stringify({
       ...identity,
       state: "failed",
@@ -92,7 +117,7 @@ export function captureBlocked(
         if (t.paths.length && bound.paths.some((p) => !t.paths.includes(p)))
           throw Error("Outside original scope");
         phase = "export";
-        transfer(bound, cwd, worker, conflicts);
+        transfer(bound, cwd, worker, conflicts, images);
         phase = "storage";
         const { paths, patch } = saveDraft(bound, cwd);
         result = {

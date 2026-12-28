@@ -12,6 +12,7 @@ import {
   replayInputs,
 } from "../src/failed-replay.ts";
 import { compatibleBase, dependencyInputs } from "../src/intake.ts";
+import { fixtures } from "../adapters/engine.ts";
 import { save } from "../src/delivery.ts";
 import { rememberBuild, recordExport } from "../src/inflight.ts";
 import type { GuestImages } from "../src/linux.ts";
@@ -49,6 +50,7 @@ const files = (tip: string) =>
   entry("pnpm-workspace.yaml") +
   entry("pnpm-lock.yaml", tip) +
   entry("packages/test-db/src/global-setup.ts") +
+  entry("packages/object-store/src/fixtures/garage.ts") +
   entry("packages/unrelated/package.json", tip);
 const fingerprint = (project: string, _: string, value: string) =>
   "image:" + project + ":" + digest(dependencyInputs(value, project));
@@ -104,6 +106,14 @@ function fixture(ctx: test.TestContext) {
     checkReplay(s.q, failed.id, head, hash, base, () => true, deps);
   return { s, deps, run, host };
 }
+test("a saved diagnostic cannot replay an incident assignment on a new tip", async (ctx) => {
+  const { s, run } = fixture(ctx);
+  save(s.q, "main-assignment:" + old.project + ":" + old.id, "incident");
+  s.restart();
+  await assert.rejects(run(), /Replay no longer eligible/);
+  assert.deepEqual(s.effects, []);
+  assert.equal(s.q.status().length, 2);
+});
 test("Tactus #159 draft #249 checks a newly reviewed install once without reviving the draft or spending repair budget", async (ctx) => {
   const { s, run, host } = fixture(ctx);
   assert.throws(
@@ -151,6 +161,49 @@ test("Tactus #159 draft #249 checks a newly reviewed install once without revivi
     /diagnostic/i,
   );
 });
+test("a pre-Garage Tactus replay can only run against approved current inputs", async (ctx) => {
+  const { s, host, run } = fixture(ctx);
+  const current = files(base);
+  const historical = current.replace(entry(fixtures.garage), "");
+  host.treeAt = (_, tip) => (tip === base ? current : historical);
+  assert.throws(
+    () => compatibleBase(failed, base, host.treeAt, host.fingerprint),
+    /Incomplete workspace/,
+  );
+  const regression = { ...failed, regression: true };
+  assert.throws(
+    () => replayInputs(s.q, regression, { ...regression, base }, false, host),
+    /Installation inputs changed/,
+  );
+  s.q.db.prepare("DELETE FROM controls WHERE name=?").run(key);
+  await assert.rejects(run, /reviewed validation image/);
+  save(s.q, key, approval);
+  const id = await run();
+  assert.equal(await run(), id);
+  assert.equal(s.effects.length, 1);
+});
+
+test("only the historical Garage fixture may be absent", async (ctx) => {
+  const { s, host, run } = fixture(ctx);
+  const current = files(base);
+  const historical = current.replace(entry(fixtures.garage), "");
+  for (const missing of [
+    entry(fixtures.postgres),
+    entry("package.json"),
+    entry("pnpm-lock.yaml", base),
+  ]) {
+    host.treeAt = (_, tip) =>
+      tip === base ? current : historical.replace(missing, "");
+    await assert.rejects(run, /Incomplete workspace/);
+  }
+  host.treeAt = () => historical;
+  await assert.rejects(run, /Incomplete workspace/);
+  const link = entry(fixtures.garage).replace("100644", "120000");
+  host.treeAt = (_, tip) => (tip === base ? current : historical + link);
+  await assert.rejects(run, /Unexpected dependency entry/);
+  assert.equal(s.effects.length, 0);
+});
+
 test("a former approval, missing engine or unmet prerequisite cannot authorize changed install inputs", async (ctx) => {
   const { s, host, run } = fixture(ctx);
   s.q.db.prepare("DELETE FROM controls WHERE name=?").run(key);
@@ -275,12 +328,12 @@ test("a regression baseline still requires identical install inputs", (ctx) => {
   };
   assert.throws(
     () => replayInputs(s.q, task, { ...task, base }, false, host),
-    /Cannot pin every verification guest/,
+    /Installation inputs changed/,
   );
   host.treeAt = () => files(base);
-  assert.equal(
+  assert.deepEqual(
     replayInputs(s.q, task, { ...task, base }, false, host).images,
-    undefined,
+    images,
   );
 });
 

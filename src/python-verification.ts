@@ -145,6 +145,7 @@ export function runTests(
       error?: Error | undefined;
     };
   } = { platform: process.platform, tracked, docker },
+  live?: () => void,
 ) {
   if (!pythonProject(t.project)) throw Error("No runner for this project");
   if (images) checkGuestImages(t, images);
@@ -197,12 +198,15 @@ export function runTests(
       image,
     );
   }
+  // Both platforms launch and execute in one call, after input preparation.
+  live?.();
   const result = host.docker(args, input);
   if (
     images &&
     (result.error || result.status === null || result.status >= 125)
   )
     throw new UncertainGuest("Docker run completion unconfirmed");
+  live?.();
   const log = String(result.stdout ?? "") + String(result.stderr ?? "");
   // Even a plausible summary cannot certify truncated output or a timeout.
   return { status: result.error ? null : result.status, log };

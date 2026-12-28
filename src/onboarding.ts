@@ -1,10 +1,10 @@
-import { treeAt, prepare, trustedTip } from "./intake.ts";
+import { engineImages, treeAt, prepare, trustedTip } from "./intake.ts";
 import {
   checkout,
   ensureMirror,
   work,
   reports,
-  verify,
+  verifyBuild,
   reviewContext,
   boardQueue,
 } from "./projects.ts";
@@ -116,11 +116,12 @@ export async function trial(q: Queue, project: string, base: string) {
   if (!t.create?.includes(file)) throw Error("Trial path already exists");
   const ready = prepare(q, t, true);
   if (ready !== "eligible") throw Error(ready);
+  const images = engineImages(q, t);
   mkdirSync(reports(id), { recursive: true });
   checkout(task);
   try {
     productGuidance(task, work(id));
-    await inWorker(task, async (worker) => {
+    const exercise = async (worker: string) => {
       run("docker", [
         "exec",
         "-w",
@@ -132,9 +133,10 @@ export async function trial(q: Queue, project: string, base: string) {
         "trial",
         file,
       ]);
-      exportWorker(t, work(id), worker);
-    });
-    const diff = await verify(t);
+      exportWorker(t, work(id), worker, undefined, images);
+    };
+    await inWorker(task, exercise, [], images);
+    const diff = await verifyBuild(t, images);
     const review = reviewContext({
       ...t,
       id: id + "-review",

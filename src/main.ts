@@ -21,6 +21,8 @@ import {
   effort,
   authority,
   managedRepair,
+  repairVerification,
+  checkRepairTip,
   checkRepairPaths,
   checkRepair,
 } from "./main-repair.ts";
@@ -54,6 +56,7 @@ import { finishExtension } from "./extension.ts";
 import {
   resumeUnstarted,
   deferInfrastructure,
+  settleFailedTurn,
   wakeRetries,
 } from "./preflight.ts";
 import { authorizeRepair, seedExtraRepair } from "./extra-repair.ts";
@@ -109,13 +112,12 @@ import {
   routeReport,
   pollMeters,
 } from "./router.ts";
-import { exportWorker, inWorker, prewarm } from "./linux.ts";
+import { exportWorker, inWorker, prewarm, UncertainGuest } from "./linux.ts";
 import {
   data,
   stopFile,
   probe,
   runCodex,
-  InterruptedTurn,
   CommandDeclined,
 } from "./host.ts";
 import { holdDeclinedCommand } from "./command-hold.ts";
@@ -126,7 +128,7 @@ import {
   archiveInterrupted,
   scan,
   work,
-  verify,
+  verifyBuild,
   reviewContext,
   reports,
 } from "./projects.ts";
@@ -137,6 +139,7 @@ import {
   approveImage,
   trustedTip,
   dispatchImageReady,
+  engineImages,
   intake,
   intakeFlag,
   refreshBrief,
@@ -254,6 +257,10 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
     launched = false;
   const conflicts = conflictFiles(db, t.id);
   const recovery = flow(db, t)?.root ?? t.id;
+  const verifyRepair =
+    t.kind === "build"
+      ? repairVerification(db, t, recovery, () => !cancel() && deliveryEnabled())
+      : undefined;
   const requireRecovery = () => {
     if (
       managedRepair(db, t.project, recovery) &&
@@ -300,7 +307,11 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
       if (!t.boardDigest) assertCurrent(t);
       requireRecovery();
     });
-    measure(db.db, t.id, "checkout", () => checkout(t));
+    const images = t.kind === "build" ? engineImages(db, t) : undefined;
+    measure(db.db, t.id, "checkout", () => {
+      checkRepairTip(db, t, recovery);
+      checkout(t);
+    });
     const provisioned =
       t.kind === "build" ? timer(db.db, t.id, "provisioning") : undefined;
     const executeModel = async (worker?: string) => {
@@ -315,6 +326,7 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
       evidence = evidenceFor();
       phase = t.specialist ?? (t.planning ? "planning" : t.kind);
       beat();
+      checkRepairTip(db, t, recovery);
       if (
         !validReading(before, lane, Date.now()) ||
         !db.routes()?.includes(lane) ||
@@ -325,8 +337,10 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
         taskBlocked(db, t)
       )
         throw Error("Stopped or reading expired before dispatch");
-      if (worker && t.regression && !pythonProject(t.project))
-        warm = prewarm(t);
+      if (worker && t.regression && !pythonProject(t.project)) {
+        verifyRepair?.();
+        warm = prewarm(t, images);
+      }
       requireRecovery();
       launched = true;
       db.record(t.id, "model");
@@ -341,13 +355,13 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
             reports(t.id),
             evidence,
             db.home(lane),
-            worker,
+            worker ? { id: worker, images } : undefined,
             effort,
             started,
           ),
         );
       } catch (e) {
-        if (worker) captureBlocked(db, t, worker, e, conflicts);
+        if (worker) captureBlocked(db, t, worker, e, { conflicts, images });
         throw e;
       }
       if (worker)
@@ -363,16 +377,14 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
           checkRepairPaths(db, t.project, recovery, t.paths, t.base);
           if (managedRepair(db, t.project, recovery) && t.create?.length)
             throw Error("Main repair cannot create files");
-          exportWorker(t, work(t.id), worker, conflicts);
+          exportWorker(t, work(t.id), worker, conflicts, images);
         });
     };
     if (t.kind === "build") {
       try {
-        await inWorker(
-          t,
-          executeModel,
-          conflicts ? seedConflict(db, t, conflicts) : [],
-        );
+        const seed = conflicts ? seedConflict(db, t, conflicts) : [];
+        verifyRepair?.();
+        await inWorker(t, executeModel, seed, images);
       } finally {
         provisioned?.(false);
       }
@@ -406,8 +418,13 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
     let outcome: "complete" | "review" | "ready" | "held" = "complete";
     if (t.kind === "build") {
       patch = await measureAsync(db.db, t.id, "offline", () =>
-        verify(t, undefined, warm, (bytes, snapshot) =>
-          recordExport(db, t, bytes, snapshot),
+        verifyBuild(
+          t,
+          images,
+          undefined,
+          warm,
+          (bytes, snapshot) => recordExport(db, t, bytes, snapshot),
+          verifyRepair,
         ),
       );
       outcome = "review";
@@ -431,9 +448,8 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
     )
       throw Error("Specialist evidence changed");
     current(db, t);
+    verifyRepair?.();
     requireRecovery();
-    if (t.kind === "build")
-      checkRepair(db, t.project, recovery, t.paths, patch);
     db.finish(
       t,
       lane,
@@ -444,6 +460,11 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
       after,
       Date.now(),
       () => {
+        if (t.kind === "build") {
+          if (!!verifyRepair !== managedRepair(db, t.project, recovery))
+            throw Error("Main repair assignment changed");
+          checkRepair(db, t.project, recovery, t.paths, patch);
+        }
         const pending =
           conflicts &&
           db.db
@@ -479,24 +500,25 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
       },
     );
     return t.id + " " + outcome;
-  } catch (e) {
+  } catch (error) {
+    const result = await settleFailedTurn(
+      db,
+      t.id,
+      error,
+      warm,
+      command === "once"
+        ? undefined
+        : async () => {
+            const reading = await probe(db.home(lane));
+            return db.retryExhausted(t, lane, reading, Date.now(), () =>
+              basename(archiveInterrupted(t)),
+            );
+          },
+    );
+    if (result.requeued) return null;
+    const e = result.error;
     if (e instanceof CommandDeclined)
       return holdDeclinedCommand(db, t, lane, before, e);
-    if (e instanceof InterruptedTurn && command !== "once") {
-      try {
-        await warm?.dispose();
-        const reading = await probe(db.home(lane));
-        if (
-          db.retryExhausted(t, lane, reading, Date.now(), () =>
-            basename(archiveInterrupted(t)),
-          )
-        )
-          return null;
-      } catch {
-        // A failed probe, ownership change or archival error requires inspection.
-        db.event(t.id, "Could not safely retry interrupted turn");
-      }
-    }
     const message =
       e instanceof Error
         ? (e.message.split("\n")[0]?.slice(0, 230) ?? "failed")
@@ -518,6 +540,9 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
       after,
       Date.now(),
       () => {
+        // Never classify a guest of unknown state by a retryable message.
+        if (t.kind === "build" && e instanceof UncertainGuest)
+          return onOutcome(db, t, "held", "");
         if (e instanceof WorkerBlocker && e.question)
           workerQuestion(db, t, e.question, {
             release: selectedRelease() ?? "development",
@@ -532,6 +557,10 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
           return;
         }
         if (t.planning && t.id.startsWith("scope-")) finishExtension(db, t, "");
+        // A legacy conflict job cannot hand the incident back to an older
+        // replay or reserve a new resolution on a different revision.
+        if (conflicts && managedRepair(db, t.project, recovery))
+          return onOutcome(db, t, "held", "");
         if (
           conflicts &&
           phase === "verification" &&
@@ -574,7 +603,6 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
     throw Error(t.id + " held: " + message);
   } finally {
     clearInterval(heartbeat);
-    await warm?.dispose();
   }
 }
 function inboxContext() {

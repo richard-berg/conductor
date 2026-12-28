@@ -283,9 +283,10 @@ Record each result separately. Keep untested or failed projects paused.
 | [tactus](../projects/tactus.json) | Ready board item with Agent executor | `pnpm verify`, changed workspace and [isolated database engine](../validation/engine/README.md) | typecheck, lint, test, format, action-pins, migrations |
 
 Require the Python floors without skips. For Tactus prove working KVM on
-the target, a disposable VM and Docker engine per worker, and the pinned
-PostgreSQL digest. Only the trusted launcher receives `/dev/kvm`. Hold
-Tactus if unavailable. Never substitute a shared daemon.
+the target, a disposable VM and Docker engine per worker, and both pinned
+image digests for PostgreSQL and Garage. Run the [engine smoke test](../validation/engine/README.md)
+and verify guest cleanup. Only the trusted launcher receives `/dev/kvm`.
+Hold Tactus if any check fails. Never substitute a shared daemon.
 
 With existing approved full `sha256:` image IDs, local Docker access and a
 private temporary directory, run the [synthetic Python trial](../validation/python/README.md#native-linux-verification-trial)

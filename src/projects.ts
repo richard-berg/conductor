@@ -39,6 +39,7 @@ import { createHash } from "node:crypto";
 import {
   inWorker,
   checkGuestImages,
+  UncertainGuest,
   type GuestImages,
   sourceDestination,
   copyCandidate,
@@ -538,8 +539,22 @@ export async function verify(
       (t.work !== "issue" && !diagnostic)
     )
       throw Error("Expected a saved board candidate or draft diagnostic");
-    checkGuestImages(t, images);
   }
+  return verifyBuild(t, images, expectedPatch, warm, saved);
+}
+
+export async function verifyBuild(
+  t: Task,
+  images: GuestImages | undefined,
+  expectedPatch?: string,
+  warm?: ReturnType<typeof prewarm>,
+  saved?: (patch: string, snapshot: SnapshotExport) => void,
+  live?: () => void,
+) {
+  // Metering, materialization and image selection can outlast the grant.
+  live?.();
+  checkTask(t);
+  if (images) checkGuestImages(t, images);
   const cwd = work(t.id);
   const paths = assertScope(t);
   if (t.kind !== "build") throw Error("No verification adapter");
@@ -556,17 +571,22 @@ export async function verify(
     // Separate one-use guests let the baseline and candidate run concurrently.
     // Always wait for teardown of both, even on the first failure.
     const checks = await Promise.allSettled([
-      verifyTypeScriptRegression(t, paths, warm),
-      validate(t, paths),
+      verifyTypeScriptRegression(t, paths, warm, images, live),
+      validate(t, paths, images, live),
     ]);
+    // A baseline failure must not hide an unconfirmed candidate guest.
+    for (const check of checks)
+      if (check.status === "rejected" && check.reason instanceof UncertainGuest)
+        throw check.reason;
     for (const check of checks)
       if (check.status === "rejected") throw check.reason;
   } else {
-    if (t.regression) verifyRegression(t);
-    await validate(t, paths, images);
+    if (t.regression) verifyRegression(t, live);
+    await validate(t, paths, images, live);
   }
   assertScope(t);
   if (patch(cwd, paths) !== diff) throw Error("Tests changed the patch");
+  live?.();
   return diff;
 }
 function patch(cwd: string, paths: string[]) {
@@ -586,7 +606,7 @@ function patch(cwd: string, paths: string[]) {
   if (p.status !== 0 || !p.stdout) throw Error("Cannot produce diff");
   return p.stdout;
 }
-export function verifyRegression(t: Task) {
+export function verifyRegression(t: Task, live?: () => void) {
   if (t.kind !== "build") throw Error("Expected a build");
   const paths = assertScope(t);
   const tests = paths.filter((p) => /^test_\w+\.py$/.test(p));
@@ -608,7 +628,14 @@ export function verifyRegression(t: Task) {
       throw Error("Expected a tracked regular test file");
     copyFileSync(from, to);
   }
-  const { status, log } = runTests(t, work(t.id), undefined, source);
+  const { status, log } = runTests(
+    t,
+    work(t.id),
+    undefined,
+    source,
+    undefined,
+    live,
+  );
   writeFileSync(join(reports(t.id), "before.log"), log);
   if (status !== 1 || !observedFailure(log))
     throw Error("Missing regression on the original code. See before.log");
@@ -644,7 +671,14 @@ export function testEvidence(
 }
 
 // Keep the event loop available for other projects while the full CI suite runs.
-function workerCheck(id: string, command: string[], seconds: number) {
+function workerCheck(
+  id: string,
+  command: string[],
+  seconds: number,
+  live?: () => void,
+) {
+  // Check every execution, including the suite after any proposal checks.
+  live?.();
   return new Promise<{ status: number; log: string }>((resolve) => {
     execFile(
       "docker",
@@ -722,11 +756,14 @@ async function verifyTypeScriptRegression(
   t: Task,
   paths: string[],
   warm?: ReturnType<typeof prewarm>,
+  images?: GuestImages,
+  live?: () => void,
 ) {
   const tests = paths.filter(newTestFile);
   if (!tests.length || tests.length === paths.length)
     throw Error("Expected production code and new tests");
   const execute = async (id: string) => {
+    live?.();
     if (warm) copyCandidate(id, t, work(t.id), tests);
     // Restore the guest's local archive baseline, leaving only the new tests.
     run("docker", [
@@ -740,14 +777,17 @@ async function verifyTypeScriptRegression(
       "--",
       ...paths.filter((p) => !newTestFile(p)),
     ]);
-    return workerCheck(id, baselineCommand(t, tests), 120);
+    return workerCheck(id, baselineCommand(t, tests), 120, live);
   };
   let output: Awaited<ReturnType<typeof execute>> | undefined;
   if (warm)
     await warm.use(async (id) => {
       output = await execute(id);
     });
-  else output = await inWorker(t, execute, paths);
+  else {
+    live?.();
+    output = await inWorker(t, execute, paths, images);
+  }
   const { status, log } = output!;
   writeFileSync(join(reports(t.id), "before.log"), log);
   if (status !== 1 || !regressionEvidence(t.project, log, paths))
@@ -786,15 +826,16 @@ export function assertCandidateBytes(
   if (actual !== expected.join("\n"))
     throw Error("Verification changed candidate bytes");
 }
-function runSuite(t: Task, images?: GuestImages) {
+function runSuite(t: Task, images?: GuestImages, live?: () => void) {
   const paths = assertScope(t);
+  live?.();
   return inWorker(
     t,
     async (id) => {
       if ((t.manual || t.work) && isolatedEngine(t.project)) {
         const extra: string[] = [];
         const check = async (command: string[]) => {
-          const { status, log } = await workerCheck(id, command, 60);
+          const { status, log } = await workerCheck(id, command, 60, live);
           extra.push(command[0] + " exit " + status + "\n" + log.slice(-8000));
           writeFileSync(
             join(reports(t.id), "proposal-checks.log"),
@@ -811,6 +852,7 @@ function runSuite(t: Task, images?: GuestImages) {
         id,
         suite(spec(t.project)),
         isolatedEngine(t.project) ? 1080 : 600,
+        live,
       );
       if (
         !result.status &&
@@ -834,11 +876,16 @@ export class SuiteFailure extends Error {
     this.evidence = status === 0;
   }
 }
-async function validate(t: Task, paths: string[], images?: GuestImages) {
+async function validate(
+  t: Task,
+  paths: string[],
+  images?: GuestImages,
+  live?: () => void,
+) {
   const { status, log } =
     spec(t.project).legacy !== "python"
-      ? await runSuite(t, images)
-      : runTests(t, work(t.id), images);
+      ? await runSuite(t, images, live)
+      : runTests(t, work(t.id), images, undefined, undefined, live);
   writeFileSync(join(reports(t.id), "tests.log"), log);
   if (status !== 0 || !testEvidence(t.project, log, { task: t, paths }))
     throw new SuiteFailure(status);

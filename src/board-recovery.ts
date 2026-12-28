@@ -4,6 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { assertBoardCurrent, prepare, trustedTip } from "./intake.ts";
 import { checkTask, type Task } from "./policy.ts";
+import { boardPartialAllowed } from "./partial.ts";
 import { reports, work } from "./projects.ts";
 import type { Queue } from "./state.ts";
 
@@ -26,7 +27,7 @@ const firstBuild = `SELECT j.id,j.task,j.reason FROM jobs j
  AND NOT EXISTS (SELECT 1 FROM integrations WHERE job=j.id OR previous=j.id)
  AND NOT EXISTS (SELECT 1 FROM revisions WHERE job=j.id OR root=j.id)
  AND NOT EXISTS (SELECT 1 FROM panel_results WHERE subject=j.id)
- AND NOT EXISTS (SELECT 1 FROM controls WHERE name IN ('freeze:'||j.id,'ambiguous:'||j.id,
+ AND NOT EXISTS (SELECT 1 FROM controls WHERE name IN ('freeze:'||j.id,'ambiguous:'||j.id,'writer-instruction:'||j.id,
    'local:'||j.id,'superseded:'||j.id,'replace-wait:'||j.id,'rejected:'||j.id,'veto:'||j.id,'review-hold:'||j.id,'single:'||j.id,'maintenance-hold:'||j.id))
  AND NOT EXISTS (SELECT 1 FROM jobs n WHERE n.project=j.project AND n.rowid>j.rowid
    AND (coalesce(json_extract(n.task,'$.issue'),json_extract(n.task,'$.brief.issue'))=json_extract(j.task,'$.issue')
@@ -59,6 +60,7 @@ export function resumeBoard(
   if (
     prior.id !== id ||
     prior.create ||
+    !boardPartialAllowed(q, prior, manual) ||
     q.maintenanceHold(prior) ||
     q.paused(prior.project) ||
     recoveryRestrictions(q.db, prior.project, id, id).length
@@ -91,6 +93,7 @@ export function resumeBoard(
       !active() ||
       q.paused(next.project) ||
       !current ||
+      !boardPartialAllowed(q, prior, manual) ||
       q.maintenanceHold(prior) ||
       recoveryRestrictions(q.db, prior.project, id, id).length ||
       current.task !== row.task ||

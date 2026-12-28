@@ -87,15 +87,19 @@ function partialRestriction(raw: string, t: Task, d?: Delivery) {
 
 // Older unpublished repairs have no revision row. Match the exact host
 // reservation and both build records, never a title or a job-name prefix.
+// CROSS JOIN keeps SQLite from scanning all events per later build during
+// a claim. Only possible reservation events need the second job lookup.
 export function previousAttempt(q: Queue, id: string) {
   return !!q.db
     .prepare(
-      `SELECT 1 FROM jobs j JOIN jobs n ON n.project=j.project
+      `SELECT 1 FROM jobs j JOIN events e ON e.detail='Bounded repair of '||j.id
+       OR (e.job=j.id AND e.detail GLOB 'Infrastructure retry *')
+    CROSS JOIN jobs n ON n.project=j.project
     AND n.rowid>j.rowid AND json_extract(n.task,'$.kind')='build'
     AND coalesce(json_extract(n.task,'$.issue'),json_extract(n.task,'$.brief.issue'))
         IS coalesce(json_extract(j.task,'$.issue'),json_extract(j.task,'$.brief.issue'))
-    JOIN events e ON (e.job=n.id AND e.detail='Bounded repair of '||j.id)
-      OR (e.job=j.id AND e.detail='Infrastructure retry '||n.id||' reserved without another repair')
+    AND ((e.job=n.id AND e.detail='Bounded repair of '||j.id)
+      OR (e.job=j.id AND e.detail='Infrastructure retry '||n.id||' reserved without another repair'))
     WHERE j.id=? LIMIT 1`,
     )
     .get(id);

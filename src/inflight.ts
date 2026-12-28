@@ -7,6 +7,8 @@ import { control, flow, onOutcome, save } from "./delivery.ts";
 import { bindFiles, discoveryAllowed } from "./scope.ts";
 import { deferRefresh } from "./replay.ts";
 import { managedRepair } from "./main-repair.ts";
+import { checkExportReservation } from "./preflight.ts";
+import { ceiling } from "./repair-budget.ts";
 import { recoveryRestrictions } from "./recovery-restrictions.ts";
 
 function authority(q: Queue, t: Task) {
@@ -44,17 +46,52 @@ function authority(q: Queue, t: Task) {
     pilot: pilot ? digest(pilot) : null,
   };
 }
+// A preflight repin can change the base, never the correction's scope or
+// authority. Return both counts so only preflight can prove a legacy refund.
+export function retainedRepair(q: Queue, t: Task) {
+  const entry = control(q, "intent:" + t.id);
+  if (entry === undefined) return;
+  const { task, attempt, root } = JSON.parse(entry);
+  const f = flow(q, t);
+  if (!f && attempt === 0 && root === t.id) return;
+  const original = { ...t, base: task.base };
+  const { pin } = dispatchIntent(q, original);
+  if (
+    !f ||
+    f.project !== t.project ||
+    !Number.isSafeInteger(f.attempt) ||
+    !Number.isSafeInteger(attempt) ||
+    attempt < 0 ||
+    attempt > ceiling ||
+    !/^[a-f0-9]{40}$/.test(task.base) ||
+    JSON.stringify(task) !== JSON.stringify(original) ||
+    JSON.stringify(pin) !== JSON.stringify({ ...authority(q, t), attempt })
+  )
+    throw Error(
+      "Dispatch scope or permission changed. Inspect repair reservation.",
+    );
+  return { reserved: Number(attempt), base: task.base, delivery: f };
+}
+
 // Durable before checkout. The worker can bind output paths but cannot
 // alter the brief, scope envelope, delivery restrictions or repair count.
 export function rememberBuild(q: Queue, t: Task) {
   checkTask(t);
-  const row = q.db
-    .prepare(
-      "SELECT task FROM jobs WHERE id=? AND status IN ('running','verifying','held')",
-    )
-    .get(t.id);
-  if (row?.task !== JSON.stringify(t)) throw Error("Build reservation changed");
-  save(q, "intent:" + t.id, JSON.stringify({ task: t, ...authority(q, t) }));
+  const remember = () => {
+    const row = q.db
+      .prepare(
+        "SELECT task FROM jobs WHERE id=? AND status IN ('running','verifying','held')",
+      )
+      .get(t.id);
+    if (row?.task !== JSON.stringify(t))
+      throw Error("Build reservation changed");
+    const prior = retainedRepair(q, t);
+    if (prior && prior.delivery.attempt !== prior.reserved)
+      throw Error("Repair reservation changed");
+    save(q, "intent:" + t.id, JSON.stringify({ task: t, ...authority(q, t) }));
+  };
+  if (q.db.isTransaction) remember();
+  else q.tx(remember);
 }
 // Product repairs inherit the prior file list as context. A successful
 // writer still reports its entire change, including any new regression
@@ -89,7 +126,9 @@ export function bindOutput(q: Queue, t: Task, edits: unknown, tree: string) {
     return bound;
   });
 }
-export function checkIntent(q: Queue, t: Task) {
+// The reservation precedes the writer's file binding. An ancestry check
+// needs that original task even after the delivery has advanced.
+export function dispatchIntent(q: Queue, t: Task) {
   const entry = control(q, "intent:" + t.id);
   if (!entry) throw Error("Missing dispatch intent. Reassess the assignment.");
   const { task, ...pin } = JSON.parse(entry);
@@ -105,9 +144,16 @@ export function checkIntent(q: Queue, t: Task) {
       : task;
   if (
     (binding && binding !== digest(JSON.stringify(t))) ||
-    JSON.stringify(bound) !== JSON.stringify(t) ||
-    JSON.stringify(authority(q, t)) !== JSON.stringify(pin)
+    JSON.stringify(bound) !== JSON.stringify(t)
   )
+    throw Error(
+      "Dispatch scope or permission changed. Reassess before replay.",
+    );
+  return { task: task as Task, pin };
+}
+export function checkIntent(q: Queue, t: Task) {
+  const { pin } = dispatchIntent(q, t);
+  if (JSON.stringify(authority(q, t)) !== JSON.stringify(pin))
     throw Error(
       "Dispatch scope or permission changed. Reassess before replay.",
     );
@@ -166,6 +212,9 @@ export function staleBuild(q: Queue, t: Task, patch: string) {
     String(q.db.prepare("SELECT task FROM jobs WHERE id=?").get(job)?.task),
   );
   const f = flow(q, build);
+  // An incident grant cannot follow main. Let the ordinary failure path
+  // hold the job and its delivery, including stale specialist results.
+  if (managedRepair(q, build.project, f?.root ?? job)) return false;
   if (
     (directedBuild(build) || directedBuild(t)) &&
     !permitsDraftReplay(q, build)
@@ -187,6 +236,7 @@ export function staleBuild(q: Queue, t: Task, patch: string) {
   if (f && f.stage !== (patch ? "repairing" : "review")) return false;
   if (!f?.pr || (directedBuild(build) && patch)) {
     try {
+      checkExportReservation(q, build);
       checkIntent(q, build);
       const exported = JSON.parse(control(q, "export:" + job) ?? "null");
       if (
@@ -241,21 +291,61 @@ export function interruptedDraftPin(
 // A killed supervisor may have saved the immutable export before recording
 // the test result. Never treat that export as having passed verification.
 export function interruptedExport(q: Queue, load = sealedPatch) {
+  const holdInterrupted = (
+    project: string,
+    root: string,
+    job: string,
+    build?: Task,
+  ) => {
+    let reason = "Interrupted main repair. Reassess the incident.";
+    if (!managedRepair(q, project, root)) {
+      if (!build) return false;
+      try {
+        checkExportReservation(q, build);
+        return false;
+      } catch {
+        reason = "Cannot confirm original assignment controls for export";
+      }
+    }
+    if (
+      !q.db
+        .prepare(
+          "INSERT OR IGNORE INTO controls SELECT ?,'inspect' FROM jobs WHERE id=? AND status='held' AND reason='Interrupted. Inspect checkout before requeue.'",
+        )
+        .run("interrupted:" + job, job).changes
+    )
+      return true;
+    q.db
+      .prepare(
+        "UPDATE deliveries SET stage='held',updated=? WHERE root=? AND job=? AND stage='repairing'",
+      )
+      .run(Date.now(), root, job);
+    q.notice(job, reason);
+    return true;
+  };
   // Before the new export exists, only the last sealed predecessor
   // can be retried. Its original branch and budget remain unchanged.
   const abandoned = q.db
     .prepare(
-      `SELECT d.job,d.root,i.previous,i.digest FROM deliveries d
+      `SELECT d.project,d.job,d.root,i.previous,i.digest FROM deliveries d
     JOIN jobs j ON j.id=d.job JOIN integrations i ON i.job=j.id AND i.mode='replay'
     JOIN controls c ON c.name='intent:'||i.previous
     WHERE d.pr IS NULL AND d.head IS NULL AND d.digest IS NULL AND d.stage IN ('repairing','held')
     AND j.status='held' AND j.reason='Interrupted. Inspect checkout before requeue.'
-    AND NOT EXISTS(SELECT 1 FROM controls WHERE name IN ('single:'||i.previous,'freeze:'||d.root,'export:'||j.id,'ambiguous:'||j.id))
+    AND NOT EXISTS(SELECT 1 FROM controls WHERE name IN ('single:'||i.previous,'freeze:'||d.root,'export:'||j.id,'ambiguous:'||j.id,'interrupted:'||j.id))
     AND d.project NOT IN (SELECT project FROM paused_projects) LIMIT 1`,
     )
     .get();
   if (abandoned)
     q.tx(() => {
+      if (
+        holdInterrupted(
+          String(abandoned.project),
+          String(abandoned.root),
+          String(abandoned.job),
+        )
+      )
+        return;
       if (
         q.db
           .prepare(
@@ -288,6 +378,12 @@ export function interruptedExport(q: Queue, load = sealedPatch) {
   if (!row) return;
   const t: Task = JSON.parse(String(row.task));
   try {
+    if (
+      q.tx(() =>
+        holdInterrupted(t.project, flow(q, t)?.root ?? t.id, t.id, t),
+      )
+    )
+      return;
     const saved = JSON.parse(String(row.value));
     checkIntent(q, t);
     const patch = load(t, saved.patch);

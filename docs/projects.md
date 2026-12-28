@@ -156,6 +156,6 @@ without additions cannot qualify. See [the eligibility check](../src/scope.ts).
 - Tactus and Honest Onions use their own Linux volumes. Treat their existing
   interactive containers as privileged. For unattended work, use separate clones
   without personal auth volumes, VS Code credential forwarding, paid-provider
-  fallback or the Honest Onions private export. Keep Tactus database tests on a
-  dedicated runner with its own Docker engine. Never pass the host Docker socket
-  into an agent workspace.
+  fallback or the Honest Onions private export. Keep Tactus PostgreSQL and
+  Garage tests on a dedicated runner with its own Docker engine. Never pass
+  the host Docker socket into an agent workspace.

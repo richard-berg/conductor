@@ -5,6 +5,7 @@ import { Queue } from "../src/state.ts";
 import { projects, checkTask, type Task, type Project } from "../src/policy.ts";
 import { sample, summary, kind } from "../src/report.ts";
 import { deferInfrastructure, wakeRetries } from "../src/preflight.ts";
+import { guestUnavailable } from "../src/linux.ts";
 import {
   requestExtension,
   finishExtension,
@@ -160,15 +161,10 @@ test("prelaunch equipment failures retry with fresh worktrees and no extra repai
   attach(q, "repairing");
   let job = t;
   for (let i = 0; i < 2; i++) {
-    q.db.exec("UPDATE jobs SET status='held'");
-    assert.equal(
-      deferInfrastructure(
-        q,
-        job,
-        "Command failed: pwsh -File C:\\folder\\validation\\start.ps1",
-      ),
-      true,
-    );
+    q.db
+      .prepare("UPDATE jobs SET status='held',reason=? WHERE id=?")
+      .run(guestUnavailable, job.id);
+    assert.equal(deferInfrastructure(q, job, guestUnavailable), true);
     assert.equal(backlog(q), 0);
     wakeRetries(q, Date.now() + 600000);
     assert.equal(backlog(q), 1);

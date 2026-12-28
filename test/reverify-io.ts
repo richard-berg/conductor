@@ -61,7 +61,12 @@ child.execFileSync = ((cmd: string, args: string[], options: object) => {
   if (cmd === "docker") {
     if (args[0] === "ps") return "e".repeat(64);
     if (args[0] === "image" && args[1] === "inspect") {
-      if (args[3] === "{{.Os}}") return change === "tag" ? "" : "linux";
+      if (
+        change === "tag" &&
+        args.at(-1) === "conductor-" + task.project + ":" + task.base
+      )
+        return "";
+      if (args[3] === "{{.Os}}") return "linux";
       if (args.at(-1)?.startsWith("conductor-") && Atomics.load(gate, 2))
         return "linux sha256:" + "b".repeat(64);
       return "linux " + image;

@@ -2990,12 +2990,47 @@ export function advance(
     // A submitted write still needs reconciliation. Never start a new
     // effect for an obsolete result, even if selection changed during I/O.
     const epoch = control(q, "assignment-latest:" + f.root);
+    const draftOnly =
+      f.project === "conductor" && f.root.startsWith("draft-dashboard-");
     const allowed = () =>
       active() &&
       !q.paused(f.project) &&
       !assignmentBlocked(q, f.root) &&
       epoch === control(q, "assignment-latest:" + f.root) &&
       (!managedRepair(q, f.project, f.root) || !blocked(q, f.project, f.root));
+    // A replay reserves the only reconciliation slot. Retire an expired
+    // reservation locally even when its authority no longer permits retry.
+    if (f.stage === "replaying" && Date.now() - f.updated > 45 * 60000) {
+      q.tx(() => {
+        if (
+          !q.db
+            .prepare(
+              `SELECT 1 FROM deliveries d JOIN jobs j ON j.id=d.job
+               WHERE d.root=? AND d.job=? AND d.stage='replaying' AND d.updated=?
+               AND d.project=? AND d.digest IS ? AND d.pr IS ? AND d.head IS ?
+               AND j.status NOT IN ('running','verifying')`,
+            )
+            .get(f.root, f.job, f.updated, f.project, f.digest, f.pr, f.head)
+        )
+          return;
+        if (
+          !draftOnly &&
+          allowed() &&
+          !control(q, "freeze:" + f.root) &&
+          !feedbackStopped(q, f.root) &&
+          !f.pr &&
+          !f.head &&
+          f.digest &&
+          control(q, "intent:" + f.job) &&
+          !control(q, "single:" + f.job) &&
+          !control(q, "ambiguous:" + f.job)
+        )
+          stage(q, f, "refresh", "Retry interrupted unpublished replay");
+        else stage(q, f, "held", "Recovery needed for interrupted integration");
+        observeExpiry(q.db, f.job, "replaying", f.updated);
+      });
+      continue;
+    }
     if (
       managedRepair(q, f.project, f.root) &&
       !["publishing", "merging", "sync"].includes(f.stage) &&
@@ -3095,7 +3130,7 @@ export function advance(
     )
       continue;
     // A draft-only grant never enters managed discussion, readiness or integration.
-    if (f.project === "conductor" && f.root.startsWith("draft-dashboard-")) {
+    if (draftOnly) {
       if (!assignmentBlocked(q, f.root))
         dispatchDraft(q, JSON.parse(String(row.task)), allowed);
       continue;
@@ -3190,22 +3225,7 @@ export function advance(
       }
       continue;
     }
-    if (f.stage === "replaying") {
-      if (Date.now() - f.updated > 45 * 60000) {
-        if (
-          !f.pr &&
-          !f.head &&
-          f.digest &&
-          control(q, "intent:" + f.job) &&
-          !control(q, "single:" + f.job) &&
-          !control(q, "ambiguous:" + f.job)
-        )
-          stage(q, f, "refresh", "Retry interrupted unpublished replay");
-        else stage(q, f, "held", "Recovery needed for interrupted integration");
-        observeExpiry(q.db, f.job, "replaying", f.updated);
-      }
-      continue;
-    }
+    if (f.stage === "replaying") continue;
     if (
       (f.stage === "draft" || f.stage === "publish") &&
       !f.pr &&

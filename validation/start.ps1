@@ -29,16 +29,30 @@ if ([IO.Path]::GetFullPath($common) -ne [IO.Path]::GetFullPath($repo)) {
 $sha = git -C $dir rev-parse HEAD
 if ($Base -and $Base -ne $sha) { throw 'Unexpected worktree revision' }
 $image = "conductor-${Project}:$sha"
+function Get-LocalImageField([string]$Format, [string]$Reference) {
+  try {
+    docker image inspect --format $Format $Reference
+  } catch {
+    if (!$ImageId) { throw }
+    # Only these read-only probes precede devcontainer up. Never emit the
+    # retry signal for a mismatched pin, a launch failure or cleanup.
+    [Console]::Out.WriteLine('conductor-image-probe-failed')
+    exit 75
+  }
+}
 $enginePins = @{}
-if ($ImageId) {
-  if (!$Base -or !$Candidate -or !$Manual -or $Test -or
-      [bool]$EngineId -ne $workerProfile.engine) { throw 'Invalid saved verification inputs' }
-  if ($EngineId) { $enginePins = @{ WorkerTag = $image; EngineId = $EngineId } }
-  # Reverify launches the approved immutable image even if a tag moves
-  # between the board check and devcontainer up.
-  $image = $ImageId
-} elseif ($EngineId) { throw 'Missing worker image pin' }
-docker image inspect --format '{{.Os}}' $image | Out-Null
+if ($workerProfile.engine) {
+  if (!$Base -or !$ImageId -or !$EngineId -or $Test) { throw 'Missing approved worker and engine identities' }
+  $enginePins = @{ WorkerTag = $image; ImageId = $ImageId; EngineId = $EngineId }
+  if ((Get-LocalImageField '{{.Id}}' $image) -cne $ImageId) {
+    throw 'Unexpected worker image'
+  }
+} elseif ($EngineId) { throw 'Unexpected engine pin' }
+elseif ($ImageId -and (!$Base -or !$Candidate -or !$Manual -or $Test)) {
+  throw 'Invalid saved verification inputs'
+}
+if ($ImageId) { $image = $ImageId }
+Get-LocalImageField '{{.Os}}' $image | Out-Null
 # Only tracked source edits may override the committed snapshot. No .git,
 # ignored local settings, secrets, untracked files or host dependency trees.
 $changed = @(git -C $dir diff --name-only --no-renames HEAD --)
@@ -75,6 +89,24 @@ try {
   }
   # PowerShell 7.4+ preserves bytes between native commands.
   git -C $dir archive --format=tar $sha | docker exec -i -w /source $id tar -xf - --no-same-owner
+  if ((!$? -or $LASTEXITCODE -ne 0) -and $workerProfile.engine) { throw 'Worker archive extraction failed' }
+  if ($workerProfile.engine) {
+    # Check the actual extracted baseline before any candidate can replace it.
+    # Keep binary data out of PowerShell and check each native result separately.
+    $expected = @(node "$root/adapters/fixture-archive.ts" $repo $sha)
+    if ($LASTEXITCODE -ne 0 -or $expected.Count -ne 2 -or
+        @($expected -cnotmatch '\A[a-f0-9]{64}  [a-z0-9./-]+\z').Count) {
+      throw 'Invalid fixture checksums'
+    }
+    $fixtures = @($expected | ForEach-Object { ($_ -split '  ')[1] })
+    $observed = @(docker exec -w /source $id sh -ec '
+      for file in "$@"; do test -f "$file"; test ! -L "$file"; done
+      exec sha256sum -- "$@"
+    ' fixtures @fixtures)
+    if ($LASTEXITCODE -ne 0 -or ($observed -join "`n") -cne ($expected -join "`n")) {
+      throw 'Worker fixture archive mismatch'
+    }
+  }
   if ($typescript) {
     # Provide a local diff base for pnpm verify without exposing host Git metadata.
     docker exec -w /source $id sh -ec '

@@ -7,7 +7,13 @@ import {
   type Answer,
 } from "./review-history.ts";
 import { isDeepStrictEqual, stripVTControlCharacters } from "node:util";
-import { changesCoverage, managedRepair } from "./main-repair.ts";
+import {
+  changesCoverage,
+  managedRepair,
+  requireLiveRepair,
+  requireRepairAuthority,
+} from "./main-repair.ts";
+import { enabled as deliveryEnabled } from "./delivery.ts";
 import { checkHarness, harnessRecord, type Run } from "./harness.ts";
 import { snapshots } from "./candidates.ts";
 import { assess } from "./repair-budget.ts";
@@ -23,6 +29,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join, basename } from "node:path";
 import { env, root } from "./host.ts";
 import { inWorker } from "./linux.ts";
+import { engineImages } from "./intake.ts";
 import {
   archiveInterrupted,
   assertScope,
@@ -417,17 +424,28 @@ export function regressionPair(
 export async function challenge(q: Queue, t: Task) {
   const b = subject(q, t),
     file = challengePath(b);
+  const delivery = q.db
+    .prepare("SELECT root FROM deliveries WHERE project=? AND job=?")
+    .get(b.project, b.id);
+  const owner = String(delivery?.root ?? b.id);
+  const managed = managedRepair(q, b.project, owner);
+  if (managed) requireRepairAuthority(q, b, owner);
   const paths = assertScope(b);
   const code = testCode(readFileSync(join(reports(t.id), "result.md"), "utf8"));
   const python = file.endsWith(".py");
-  const execute = (
+  const images = engineImages(q, b);
+  const launch = (
     side: "base" | "candidate",
     source: string,
     tracked?: string,
   ): Promise<Run> =>
     inWorker(
-      b,
+      // checkout(t) detached the specialist at the same project and base
+      // checked by subject(). Only the build checkout contains the edits.
+      side === "base" ? { ...b, id: t.id } : b,
       async (id) => {
+        // A cold guest can finish provisioning after the grant expires.
+        checkChallenge();
         // Untrusted code only enters the disposable guest over stdin.
         const docker = (args: string[], input?: string) =>
           execFileSync("docker", ["exec", "-i", "-w", "/source", id, ...args], {
@@ -442,11 +460,15 @@ export async function challenge(q: Queue, t: Task) {
           });
         const testFile = tracked ?? file;
         const structured = !!tracked && !python && spec(b.project).legacy;
-        if (!tracked)
+        if (!tracked) {
           docker(
             ["sh", "-ec", 'set -C; cat > "$1"', "challenge", file],
             source,
           );
+          // Copying can outlast the grant. Keep revocation outside the
+          // catch that interprets a failed command as a test result.
+          checkChallenge();
+        }
         let log = "";
 
         try {
@@ -492,6 +514,7 @@ export async function challenge(q: Queue, t: Task) {
         return { status: 0, log: structured ? log : log.slice(-32000) };
       },
       side === "base" ? [] : paths,
+      images,
     );
   const binding = () => {
     const live = subject(q, t);
@@ -508,20 +531,28 @@ export async function challenge(q: Queue, t: Task) {
       );
     const patch = digest(candidate);
     const flow = q.db
-      .prepare("SELECT digest,stage FROM deliveries WHERE job=?")
+      .prepare("SELECT root,project,digest,stage FROM deliveries WHERE job=?")
       .get(live.id);
-    if (flow && (flow.stage !== "review" || flow.digest !== patch))
+    if (
+      (managed &&
+        (!flow || flow.root !== owner || flow.project !== b.project)) ||
+      (flow && (flow.stage !== "review" || flow.digest !== patch))
+    )
       throw Error("Challenge candidate changed");
     return { job: t.id, subject: live.id, base: live.base, patch };
   };
   const supported = python && spec(b.project).verification === "unittest";
-  const delivery = q.db
-    .prepare("SELECT root FROM deliveries WHERE project=? AND job=?")
-    .get(b.project, b.id);
-  const managed =
-    typeof delivery?.root === "string" &&
-    managedRepair(q, b.project, delivery.root);
   const pin = supported || managed ? binding() : undefined;
+  const checkChallenge = () => {
+    if (!managed) return;
+    if (!deliveryEnabled() || !isDeepStrictEqual(pin, binding()))
+      throw Error("Managed reproduction candidate or authority changed");
+    requireLiveRepair(q, b, owner);
+  };
+  const execute = (...args: Parameters<typeof launch>) => {
+    checkChallenge();
+    return launch(...args);
+  };
   const saved = harnessRecord(q, t.id);
   let pair:
     | { before: Run; after?: Run; source: string; vitestFixture?: string }
@@ -540,6 +571,7 @@ export async function challenge(q: Queue, t: Task) {
       throw Error("Ambiguous failing fixture. Inspect repair scope");
     const fixture = fixtures[0];
     const reservation = "main-probe:" + t.id;
+    checkChallenge();
     if (
       !q.db
         .prepare("INSERT OR IGNORE INTO controls VALUES(?,?)")
@@ -549,7 +581,7 @@ export async function challenge(q: Queue, t: Task) {
         "Managed reproduction already attempted. Inspect evidence before retry",
       );
     const before = await execute("base", code, fixture);
-    if (before.status !== 1 || !isDeepStrictEqual(pin, binding()))
+    if (before.status !== 1)
       throw Error(
         "Failure not reproduced on pinned base. Inspect prerequisites and intent",
       );
@@ -591,22 +623,17 @@ export async function challenge(q: Queue, t: Task) {
       throw Error(
         "Missing executed failing-before and passing-after evidence. Inspect fixture and assertions",
       );
+    checkChallenge();
     q.tx(() => {
-      if (
-        !isDeepStrictEqual(pin, binding()) ||
-        !q.db
-          .prepare(
-            "SELECT 1 FROM deliveries WHERE project=? AND root=? AND job=? AND stage='review' AND digest=?",
-          )
-          .get(b.project, delivery!.root!, b.id, pin.patch)
-      )
+      if (!deliveryEnabled() || !isDeepStrictEqual(pin, binding()))
         throw Error("Managed reproduction candidate changed");
+      requireRepairAuthority(q, b, owner);
       q.db.prepare("INSERT INTO controls VALUES(?,?)").run(
         "main-proof:" + b.id,
         JSON.stringify({
           ...pin,
           version: 2,
-          root: delivery!.root,
+          root: owner,
           project: b.project,
           source: pair.source,
           before: digest(pair.before.log),

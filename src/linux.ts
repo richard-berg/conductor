@@ -1,4 +1,5 @@
 import { isolatedEngine } from "./registry.ts";
+import { enginePins } from "../adapters/engine.ts";
 import { join } from "node:path";
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
@@ -21,15 +22,10 @@ export function imageReady(task: Task) {
   if (task.kind !== "build") return false;
   try {
     if (isolatedEngine(task.project)) {
-      const pg = readFileSync(
-        join(root, "validation/engine/postgres.sha256"),
-        "utf8",
-      ).trim();
       if (
-        !/^[a-f0-9]{64}$/.test(pg) ||
         run(
           "docker",
-          ["image", "inspect", "--format", "{{.Os}}", "conductor-engine:" + pg],
+          ["image", "inspect", "--format", "{{.Os}}", enginePins().tag],
           root,
           10000,
         ) !== "linux"
@@ -57,6 +53,32 @@ export function imageReady(task: Task) {
 
 export type GuestImages = { id: string; engine: string };
 export class UncertainGuest extends Error {}
+export const guestUnavailable = "Guest infrastructure unavailable before launch";
+
+function failedBeforeLaunch(error: unknown, pinned: boolean) {
+  if (!(error instanceof Error)) return false;
+  const failure = error as Error & {
+    syscall?: string;
+    code?: string | number;
+    killed?: boolean;
+    signal?: string | null;
+    stdout?: string;
+  };
+  // A busy host can refuse to spawn PowerShell at all. Once spawned, only
+  // start.ps1's explicit probe result for a pinned image permits a retry.
+  if (failure.killed || failure.signal) return false;
+  return (
+    (failure.syscall === "spawn pwsh" &&
+      typeof failure.code === "string" &&
+      ["EAGAIN", "EMFILE", "ENFILE", "ENOMEM"].includes(failure.code)) ||
+    (pinned &&
+      failure.code === 75 &&
+      failure.killed === false &&
+      failure.signal === null &&
+      typeof failure.stdout === "string" &&
+      failure.stdout.trim() === "conductor-image-probe-failed")
+  );
+}
 
 export function checkGuestImages(t: Task, images: GuestImages) {
   const id = /^sha256:[a-f0-9]{64}$/;
@@ -77,22 +99,26 @@ export async function inWorker<T>(
   if (task.kind !== "build") throw Error("Expected a build");
   if (candidate.some((file) => !task.paths.includes(file)))
     throw Error("Unapproved candidate");
+  if (isolatedEngine(task.project) && !images)
+    throw Error("Missing approved worker and engine identities");
   if (images) checkGuestImages(task, images);
   let id: string;
   try {
     id = await launchWorker(task, candidate, images);
   } catch (error) {
-    if (images) throw new UncertainGuest("Guest launch unconfirmed");
-    throw error;
+    if (!failedBeforeLaunch(error, !!images))
+      throw new UncertainGuest("Guest launch unconfirmed");
+    // Only pinned launches issue the infrastructure retry signal.
+    if (!images) throw error;
+    throw Error(guestUnavailable);
   }
   try {
     return await fn(id);
   } finally {
     try {
       stopWorker(task, id);
-    } catch (error) {
-      if (images) throw new UncertainGuest("Guest cleanup unconfirmed");
-      throw error;
+    } catch {
+      throw new UncertainGuest("Guest cleanup unconfirmed");
     }
   }
 }
@@ -150,7 +176,7 @@ function stopWorker(task: Task, id: string) {
         "label=conductor.engine=" + id,
       ]);
       if (!/^[a-f0-9]{64}$/.test(vm))
-        throw Error("Missing dedicated database engine");
+        throw Error("Missing dedicated test engine");
       run("docker", ["stop", "--timeout", "2", vm]);
     }
   } finally {
@@ -191,6 +217,7 @@ export function exportWorker(
   cwd: string,
   id: string,
   files = task.paths,
+  images?: GuestImages,
 ) {
   checkTask(task);
   if (
@@ -200,21 +227,21 @@ export function exportWorker(
     !/^[a-f0-9]{64}$/.test(id)
   )
     throw Error("Expected a build worker");
+  if (images) checkGuestImages(task, images);
+  const tag = "conductor-" + task.project + ":" + task.base;
   const folder = run("pwsh", [
     "-NoProfile",
     "-File",
     join(root, "validation/save.ps1"),
     "-Container",
     id,
+    ...(images ? ["-ImageId", images.id, "-WorkerTag", tag] : []),
     "-Files",
     files.join(","),
     ...removalArgs(task, files),
     ...(task.manual || task.work ? ["-Manual"] : []),
   ]);
-  if (
-    readFileSync(join(folder, "base.txt"), "utf8").trim() !==
-    "conductor-" + task.project + ":" + task.base
-  )
+  if (readFileSync(join(folder, "base.txt"), "utf8").trim() !== tag)
     throw Error("Worker revision mismatch");
   const edits = files.map((file) => {
     const dest = sourceDestination(cwd, file, creates(task, file));
@@ -263,15 +290,20 @@ export function sourceDestination(
 }
 // A verification guest is prepared during the build. It receives only exact
 // candidate bytes, is used once and is torn down even on cancellation.
-export function prewarm(t: Task) {
+export function prewarm(t: Task, images?: GuestImages) {
   let resume!: (value: ((id: string) => Promise<void>) | undefined) => void;
   const gate = new Promise<((id: string) => Promise<void>) | undefined>((r) => {
     resume = r;
   });
-  const ready = inWorker(t, async (id) => {
-    const fn = await gate;
-    if (fn) await fn(id);
-  });
+  const ready = inWorker(
+    t,
+    async (id) => {
+      const fn = await gate;
+      if (fn) await fn(id);
+    },
+    [],
+    images,
+  );
   ready.catch(() => {}); // consumed on use or cancellation
   return {
     async use(fn: (id: string) => Promise<void>) {
@@ -280,7 +312,13 @@ export function prewarm(t: Task) {
     },
     async dispose() {
       resume(undefined);
-      await ready.catch(() => {});
+      try {
+        await ready;
+      } catch (error) {
+        // An unused baseline can fail before launch. An unconfirmed guest
+        // must still block retries, even when the primary turn failed first.
+        if (error instanceof UncertainGuest) throw error;
+      }
     },
   };
 }

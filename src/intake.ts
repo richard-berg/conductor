@@ -1,14 +1,18 @@
 import { checkExportPin, pinPilot, directedBuild } from "./pilot-scope.ts";
 import { checkIntent, rememberBuild } from "./inflight.ts";
+import { flow } from "./delivery.ts";
+import { checkRepairTip } from "./main-repair.ts";
 import { observeFinding, verifyFinding } from "./commission.ts";
 import { observation, updateImpact } from "./issues.ts";
 import { intakeOrder, intakeReservations } from "./ranking.ts";
-import { pgSetup, dependencyInputs } from "../adapters/legacy-images.ts";
+import { enginePins } from "../adapters/engine.ts";
+import { fixtureChecksums } from "../adapters/fixture-archive.ts";
+import { dependencyInputs } from "../adapters/legacy-images.ts";
 export { dependencyInputs } from "../adapters/legacy-images.ts";
 import { isolatedEngine, spec, pythonProject } from "./registry.ts";
 import { imageKey } from "../adapters/images.ts";
 import { discoveryAllowed } from "./scope.ts";
-import { execFileSync } from "node:child_process";
+import { execFileSync, type SpawnSyncReturns } from "node:child_process";
 import { author } from "./identity.ts";
 import { jobLimit } from "./risk.ts";
 import { createHash } from "node:crypto";
@@ -25,7 +29,7 @@ import {
 } from "./policy.ts";
 import type { Queue } from "./state.ts";
 import { offlineLoad, prerequisites, linkedWork } from "./prerequisites.ts";
-import { imageReady } from "./linux.ts";
+import { checkGuestImages } from "./linux.ts";
 import { productHold } from "./product-policy.ts";
 
 export const intakeFlag = join(data, "board-builds");
@@ -382,6 +386,7 @@ export function repin(q: Queue, t: Task, base: string) {
     throw Error("Invalid repin");
   if (directedBuild(t))
     throw Error("Directed draft requires the authorized base");
+  checkRepairTip(q, t, flow(q, t)?.root ?? t.id, () => base);
   if (
     q.db
       .prepare(
@@ -425,9 +430,9 @@ export function repin(q: Queue, t: Task, base: string) {
   if (ready !== "eligible") throw Error(ready);
   return next;
 }
-export function refreshBrief(q: Queue, t: Task) {
+export function refreshBrief(q: Queue, t: Task, readTip = trustedTip) {
   if (t.kind !== "build") return;
-  const base = trustedTip(t.project);
+  const base = readTip(t.project);
   if (base === t.base) return;
   const next = repin(q, t, base);
   q.tx(() => {
@@ -444,18 +449,21 @@ export function refreshBrief(q: Queue, t: Task) {
   t.base = base;
 }
 // Only reuse a reviewed build's image for identical frozen install inputs.
-// The isolated engine also requires an unchanged Testcontainers setup and local database pin.
+// The isolated engine also requires unchanged fixtures and both local pins.
 export function prepare(
   q: Queue,
   t: Task,
   live: boolean,
   observed?: Map<string, string>,
 ) {
+  // Onboarding and reserve discovery probe readiness with read-only audits.
+  checkTask(t);
   const { project, base } = t;
   const tree = treeAt(project, base);
   const invalid = scopeError(t, tree);
   if (invalid) return invalid;
-  return prepareImage(q, t, tree, live, observed);
+  const result = reviewedImage(q, t, tree, live, observed);
+  return typeof result === "string" ? result : "eligible";
 }
 export function scopeError(t: Task, tree: string) {
   if (!t.work && tree.includes("\tspecs/" + t.issue + "/"))
@@ -466,28 +474,43 @@ export function scopeError(t: Task, tree: string) {
     if (creates(t, path) ? !!entry : !entry?.startsWith("100644 blob "))
       return "scope does not match pinned files";
   }
-  if (isolatedEngine(t.project)) {
-    const pg = readFileSync(
-      join(root, "validation/engine/postgres.sha256"),
-      "utf8",
-    ).trim();
-    if (
-      !/^[a-f0-9]{64}$/.test(pg) ||
-      !git(t.project, "show", t.base + ":" + pgSetup).includes(
-        "postgres:17-alpine@sha256:" + pg,
-      )
-    )
-      return "needs PostgreSQL pin review";
-  }
+  return pinError(t.project, t.base, tree);
 }
-// After a completed merge, reuse
-// the reviewed Linux image only if both install inputs are byte-identical.
+function pinError(project: Project, base: string, tree: string) {
+  if (!isolatedEngine(project)) return;
+  const result = fixtureChecksums(
+    join(data, "repos", project + ".git"),
+    base,
+    env(),
+    tree,
+  );
+  if (typeof result === "string") return result;
+}
+// Reuse a reviewed Linux image after a merge only for identical inputs.
 export function dispatchImageReady(q: Queue, t: Task) {
   try {
-    return prepareImage(q, t, treeAt(t.project, t.base), true) === "eligible";
+    dispatchImages(q, t);
+    return true;
   } catch {
     return false;
   }
+}
+
+// Scheduler readiness is cached and a single-job launch can skip the probe.
+// Admit the actual build against its current base and keep both IDs for
+// every guest in this attempt, even when the tags change during a model turn.
+export function engineImages(q: Queue, t: Task) {
+  if (isolatedEngine(t.project)) return dispatchImages(q, t);
+}
+
+export function dispatchImages(q: Queue, t: Task) {
+  checkImageBuild(t);
+  const tree = treeAt(t.project, t.base);
+  const invalid = pinError(t.project, t.base, tree);
+  if (invalid) throw Error(invalid);
+  const result = reviewedImage(q, t, tree, true);
+  if (typeof result === "string") throw Error(result);
+  return result;
 }
 // Git archive applies export-ignore and export-subst. Hash the actual install
 // context, fixing mtime and removing only the global PAX commit comment.
@@ -513,10 +536,13 @@ export function fingerprint(project: Project, base: string, tree: string) {
   ];
   if (isolatedEngine(project))
     files.push(
+      "../adapters/engine.ts",
       "engine/Dockerfile",
       "engine/postgres.sha256",
+      "engine/garage.sha256",
       "engine/init.sh",
       "engine/launch.sh",
+      "engine/start.ps1",
     );
   for (const file of files)
     hash.update(file).update(
@@ -564,19 +590,39 @@ function imageId(name: string) {
     throw Error("Expected a Linux validation image");
   return value.slice(6);
 }
+// Only an explicit absence of this exact tag permits recreation. A failed
+// daemon probe or malformed response says nothing about the current owner.
+function validationTagId(tag: string) {
+  try {
+    return imageId(tag);
+  } catch (error) {
+    const result = error as Partial<SpawnSyncReturns<string>>;
+    if (
+      error instanceof Error &&
+      result.status === 1 &&
+      result.signal === null &&
+      typeof result.stdout === "string" &&
+      !result.stdout.trim() &&
+      typeof result.stderr === "string" &&
+      [
+        "Error: No such image: " + tag,
+        "Error response from daemon: No such image: " + tag,
+      ].includes(result.stderr.trim())
+    )
+      return undefined;
+    throw error;
+  }
+}
 function engine(project: Project) {
-  if (!isolatedEngine(project)) return "";
-  const pin = readFileSync(
-    join(root, "validation/engine/postgres.sha256"),
-    "utf8",
-  ).trim();
-  if (!/^[a-f0-9]{64}$/.test(pin)) throw Error("Invalid PostgreSQL pin");
-  return imageId("conductor-engine:" + pin);
+  return isolatedEngine(project) ? imageId(enginePins().tag) : "";
 }
 export function approveImage(q: Queue, project: Project, base: string) {
   if (!Object.hasOwn(projects, project) || !/^[0-9a-f]{40}$/.test(base))
     throw Error("Expected project and full reviewed commit");
-  const key = fingerprint(project, base, treeAt(project, base));
+  const tree = treeAt(project, base);
+  const invalid = pinError(project, base, tree);
+  if (invalid) throw Error(invalid);
+  const key = fingerprint(project, base, tree);
   const id = imageId("conductor-" + project + ":" + base);
   q.db
     .prepare("INSERT OR REPLACE INTO controls VALUES(?,?)")
@@ -595,14 +641,18 @@ function waitSummary(
   if (waits.size)
     return "Prerequisite • " + [...waits.values()].join(" ").slice(0, 600);
 }
-function prepareImage(
+function checkImageBuild(t: Task) {
+  checkTask(t);
+  if (t.kind !== "build") throw Error("Expected a build");
+}
+function reviewedImage(
   q: Queue,
   t: Task,
   tree: string,
   live: boolean,
   observed?: Map<string, string>,
 ) {
-  const result = checkImage(
+  return checkImage(
     t,
     tree,
     live,
@@ -610,7 +660,6 @@ function prepareImage(
       q.db.prepare("SELECT value FROM controls WHERE name=?").get(key)?.value,
     observed,
   );
-  return typeof result === "string" ? result : "eligible";
 }
 
 // Reverify can check the approved image and probe offline dependencies, but
@@ -619,6 +668,7 @@ export function checkSavedImage(
   t: Task,
   approvals: ReadonlyMap<string, string>,
 ) {
+  checkImageBuild(t);
   const tree = treeAt(t.project, t.base);
   const invalid = scopeError(t, tree);
   if (invalid) throw Error(invalid);
@@ -662,6 +712,7 @@ function checkImage(
   const row = approval(fingerprint(project, base, tree));
   if (!row) return "needs reviewed validation image";
   const expected: { id: string; engine: string } = JSON.parse(String(row));
+  if (isolatedEngine(project)) checkGuestImages(t, expected);
   if (
     engine(project) !== expected.engine ||
     imageId(expected.id) !== expected.id
@@ -678,14 +729,19 @@ function checkImage(
       observed,
     );
     if (wait) return wait;
+    // The offline probe can outlast a change to the engine tag.
+    if (engine(project) !== expected.engine)
+      return "reviewed image identity changed";
   }
   const tag = "conductor-" + project + ":" + base;
-  if (!imageReady(t)) {
+  let current = validationTagId(tag);
+  if (current === undefined) {
     if (!live) return "eligible with matching local dependencies";
     if (live === "existing") return "approved validation tag unavailable";
     run("docker", ["image", "tag", expected.id, tag]);
+    current = imageId(tag);
   }
-  return imageId(tag) === expected.id
+  return current === expected.id
     ? { id: expected.id, engine: expected.engine }
     : "image tag differs from approved image";
 }

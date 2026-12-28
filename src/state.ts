@@ -1,4 +1,6 @@
 import { taskBlocked } from "./assignment-gates.ts";
+import { queuedReservationRestriction } from "./preflight.ts";
+import { blocked as recoveryBlocked, managedRepair } from "./main-repair.ts";
 import {
   isolatedEngine,
   autonomy,
@@ -996,9 +998,34 @@ export class Queue {
         continue;
       if (t.kind === "build" && readyBuilds && !readyBuilds.has(t.id)) continue;
       const blocked = () => {
+        const reservation = queuedReservationRestriction(
+          this,
+          t,
+          preview || remainingWaits ? "preview" : now,
+        );
+        if (reservation) return reservation;
         if (taskBlocked(this, t))
           return "Assignment paused, cancelled or awaiting operator request";
         if (impact && choice.restriction) return choice.restriction;
+        // Legacy ordering skips rankQueue on claims. An incident grant
+        // must still be current, including for an explicit single job.
+        if (!impact && t.kind === "build") {
+          const delivery = this.db
+            .prepare("SELECT root FROM deliveries WHERE job=?")
+            .get(t.id);
+          const root = String(delivery?.root ?? t.id);
+          if (
+            managedRepair(this, t.project, root) &&
+            recoveryBlocked(
+              Object.create(this, { readOnly: { value: true } }),
+              t.project,
+              root,
+              undefined,
+              now,
+            )
+          )
+            return "Waiting for current incident authority";
+        }
         const hold = this.maintenanceHold(t);
         if (hold) return hold;
         if (

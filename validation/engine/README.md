@@ -1,29 +1,54 @@
-# Offline Tactus database tests
+# Offline Tactus PostgreSQL and Garage tests
 
 Use Docker Desktop in Linux mode on x86-64 with working KVM in the Linux
 backend, PowerShell 7.4+, Git, tar, Node and the Dev Container CLI. The
 worker and launcher have separate memory limits of 10 GiB and 5 GiB. The
 VM has 4 GiB and four virtual CPUs. There is no fallback to a desktop daemon
-for database tests.
+for Testcontainers.
 
 ## Prepare and test
 
 Review the pinned Tactus revision and dependencies in the local bare cache.
-Run the following from Conductor. The build uses the network to fetch the
-toolchain, Linux packages, npm dependencies and PostgreSQL. The smoke test
-uses the existing audit worktree for this revision and makes no model calls.
+Use an isolated Conductor trial workspace with its own cache and queue.
+The build uses the network to fetch the toolchain, Linux packages, npm
+dependencies, PostgreSQL and Garage. Review the resulting worker and
+launcher before recording approval in that workspace.
 
 ```powershell
-$worktree = 'watch-tactus-2a41ddfba5c54bc2'
+$worktree = 'watch-tactus-<first 16 hex digits of the reviewed revision>'
 $sha = git -C "data/work/$worktree" rev-parse HEAD
+node adapters/engine.ts
 ./validation/build.ps1 -Project tactus -Base $sha
+# After reviewing both images
+node src/main.ts approve-image tactus $sha
 node validation/engine/smoke.ts $worktree
 ```
 
-The build checks the image digest in Tactus's Testcontainers setup against
-`postgres.sha256`. A change requires reviewing the upstream pin and updating
-the local digest. The guest image carries the verified OCI index and Linux
-amd64 layers so the guest can resolve the pinned image without a registry.
+The smoke test uses the existing audit worktree and opens the trial queue
+read-only to check the approval. It cannot create or repair a tag, queue
+work or approve an image for production. It makes no model calls.
+
+The build and intake require one exact quoted image reference per fixture
+in the pinned Tactus tree. Comments are ignored. A URL inside a string
+cannot hide another reference on the same line.
+
+| Tactus fixture | Image | Local digest |
+| --- | --- | --- |
+| `packages/test-db/src/global-setup.ts` | `postgres:17-alpine` | `postgres.sha256` |
+| `packages/object-store/src/fixtures/garage.ts` | `dxflrs/garage:v2.6.0` | `garage.sha256` |
+
+Review any upstream change before updating a pin. `node adapters/engine.ts`
+prints both references and the launcher tag. Its suffix is the SHA-256 of
+the lowercase PostgreSQL and Garage hex digests joined by a colon, in that
+order, without a newline. The `conductor-engine:pg-garage-<hash>` tag leaves
+the PostgreSQL-only launcher available to earlier releases.
+
+The guest carries the original registry manifests and Linux amd64 layers.
+At boot, containerd imports both archives locally into the guest's `moby`
+namespace. Startup checks both exact references before handing the engine
+to the worker. The smoke test runs Garage's version command with pulls
+disabled and exercises PostgreSQL role tests. Qualify the entire workspace
+separately with `pnpm verify --all` in a fresh offline worker.
 The Node image uses the frozen workspace lockfile with install scripts disabled.
 
 ## Isolation
@@ -37,7 +62,7 @@ network namespace. Only the trusted launcher receives `/dev/kvm`.
 The worker has full control of its disposable guest Docker engine. Treat
 everything in the guest as untrusted. The guest has no shared folders,
 persistent disks or default route. [QEMU restricted user networking](https://www.qemu.org/docs/master/system/invocation.html)
-forwards the engine API on port 2375 and database ports 52000–52063 on
+forwards the engine API on port 2375 and fixture ports 52000–52063 on
 the job's loopback interface. These ports have no host publication. Never
 attach this launcher to a shared network. The Docker API is unauthenticated
 within that one job.
@@ -55,10 +80,15 @@ before stopping its launcher and worker.
 the worker. Fixed paths and baseline regression tests apply to legacy work
 orders. For routine onboarding use the [local trial](../../docs/operations.md#onboarding-a-project).
 
-For a newer verified main, automatic intake can reuse the local dependency
-image of a reviewed build only if all install inputs, archive attributes and
-`packages/test-db/src/global-setup.ts` match. The database pin must still
-match the local engine.
+For a newer verified main, automatic intake can reuse a reviewed image only
+if the install inputs, applicable archive attributes, both fixture blobs and
+engine inputs match. [Image approval](../../docs/operations.md) records the
+immutable worker and combined launcher IDs. Builds, baseline checks,
+candidate verification and challenges launch workers by the approved ID.
+Before granting KVM, the supervisor checks the running worker against that
+ID and checks both tags against the approved pair. A mismatch stops startup.
+Both the device group probe and the VM use the approved launcher ID, so
+a later tag change cannot redirect either command.
 
 With `regression` enabled, Conductor starts a second worker, restores the
 original source in that worker and runs only the new tests. A failed assertion

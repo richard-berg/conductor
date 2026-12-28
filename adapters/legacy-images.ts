@@ -3,7 +3,7 @@ import {
   pythonProject,
   type Project,
 } from "../src/registry.ts";
-export const pgSetup = "packages/test-db/src/global-setup.ts";
+import { fixtures } from "./engine.ts";
 export function dependencyInputs(
   tree: string,
   project: Project = "honest-onions",
@@ -19,11 +19,35 @@ export function dependencyInputs(
       })
       .join("\0");
   }
+  return workspaceInputs(
+    tree,
+    isolatedEngine(project) ? Object.values(fixtures) : [],
+  );
+}
+
+// Diagnostic comparison only. A pre-Garage tree is always a different
+// install and can never supply a key for an image approval.
+export function preGarageBase(project: Project, tree: string) {
+  if (
+    project !== "tactus" ||
+    tree.split("\0").some((line) => line.endsWith("\t" + fixtures.garage))
+  )
+    return false;
+  workspaceInputs(tree, [fixtures.postgres]);
+  return true;
+}
+
+function workspaceInputs(tree: string, setup: string[]) {
+  const fixtureInputs = new Set(setup);
+  for (const path of setup) {
+    for (let i = path.indexOf("/"); i >= 0; i = path.indexOf("/", i + 1))
+      fixtureInputs.add(path.slice(0, i) + "/.gitattributes");
+  }
   const inputs = tree
     .split("\0")
     .filter(
       (line) =>
-        (isolatedEngine(project) && line.endsWith("\t" + pgSetup)) ||
+        fixtureInputs.has(line.slice(line.indexOf("\t") + 1)) ||
         /\t(?:(?:apps|packages|tooling)\/[^/]+\/package\.json|package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|(?:(?:apps|packages|tooling)\/(?:[^/]+\/)?)?\.gitattributes)$/.test(
           line,
         ),
@@ -32,7 +56,7 @@ export function dependencyInputs(
     "package.json",
     "pnpm-lock.yaml",
     "pnpm-workspace.yaml",
-    ...(isolatedEngine(project) ? [pgSetup] : []),
+    ...setup,
   ])
     if (!inputs.some((l) => l.endsWith("\t" + name)))
       throw Error("Incomplete workspace");

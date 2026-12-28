@@ -6,6 +6,14 @@ import {
 } from "./replay.ts";
 import { snapshots } from "./candidates.ts";
 import {
+  checkRepair,
+  checkRepairTip,
+  managedRepair,
+  repairVerification,
+  requireLiveRepair,
+  requireRepairAuthority,
+} from "./main-repair.ts";
+import {
   checkIntent,
   interruptedExport,
   interruptedDraftPin,
@@ -14,9 +22,10 @@ import {
 } from "./inflight.ts";
 import { directedBuild, permitsDraftReplay, pinPilot } from "./pilot-scope.ts";
 import { recoveryRestrictions } from "./recovery-restrictions.ts";
+import { checkExportReservation } from "./preflight.ts";
 import { checkDraftReplay, verifiedDraft } from "./live-draft.ts";
 import { reviewedPilotBase } from "./pilot-review.ts";
-import { compatibleBase } from "./intake.ts";
+import { compatibleBase, engineImages } from "./intake.ts";
 import { restored } from "./recovery.ts";
 import { execFileSync } from "node:child_process";
 import { readFileSync, mkdirSync, existsSync, writeFileSync } from "node:fs";
@@ -34,7 +43,13 @@ import {
   inspect,
   github,
 } from "./publisher.ts";
-import { assertCurrent, reports, work, verify, checkout } from "./projects.ts";
+import {
+  assertCurrent,
+  reports,
+  work,
+  verifyBuild,
+  checkout,
+} from "./projects.ts";
 import {
   carryRepair,
   revisedDraft,
@@ -85,6 +100,8 @@ export function adopt(q: Queue, id: string) {
   const hold = q.maintenanceHold(t);
   if (hold) throw Error(hold);
   const existing = flow(q, t);
+  if (managedRepair(q, t.project, existing?.root ?? id))
+    throw Error("Stale main repair. Reassess the incident");
   if (existing) {
     if (
       !existing.digest ||
@@ -167,9 +184,11 @@ const replayIO = {
       bytes: string,
       snapshot?: import("./candidates.ts").SnapshotExport,
     ) => void,
+    q: Queue,
+    live?: () => void,
   ) {
     materialize();
-    return verify(t, undefined, undefined, record);
+    return verifyBuild(t, engineImages(q, t), undefined, undefined, record, live);
   },
 };
 
@@ -259,6 +278,20 @@ export async function reconcile(
   if (!row || !active()) return;
   const previous: Task = JSON.parse(String(row.task));
   const f = flow(q, previous)!;
+  const managed = managedRepair(q, f.project, f.root);
+  const checkRepairOwner = (task: Task, job: string) => {
+    if (!managed) return;
+    if (
+      task.project !== f.project ||
+      !active() ||
+      q.paused(f.project) ||
+      !q.db
+        .prepare("SELECT 1 FROM deliveries WHERE root=? AND project=? AND job=?")
+        .get(f.root, f.project, job)
+    )
+      throw Error("Main repair reservation changed");
+    requireRepairAuthority(q, task, f.root);
+  };
   if (
     host &&
     (previous.project !== "conductor" ||
@@ -289,7 +322,12 @@ export async function reconcile(
   if (replaying.stage !== "replaying") return;
   let targetBase = "";
   try {
+    // A restart may inherit refresh or image-wait from an older supervisor.
+    // Validate both the saved source and the destination before any replay.
+    checkRepairOwner(previous, previous.id);
+    checkExportReservation(q, previous);
     const base = (targetBase = runtime.trustedTip(previous.project));
+    if (managed) checkRepairTip(q, previous, f.root, () => base);
     const revised = revisedDraft(q, previous, replaying);
     if (
       revised &&
@@ -324,6 +362,7 @@ export async function reconcile(
         .prepare("SELECT 1 FROM controls WHERE name=?")
         .get("intent:" + previous.id);
     const directed = directedBuild(previous);
+    const pinned = managed || inflight || directed;
     const interrupted =
       inflight && control(q, "interrupted:" + previous.id) === "reserved";
     const sameDraft = directed && previous.base === base;
@@ -366,6 +405,7 @@ export async function reconcile(
             .prepare("SELECT value FROM controls WHERE name=?")
             .get("rereview:" + previous.id)?.value === f.head),
     );
+    if (managed) requireLiveRepair(q, t, f.root, runtime.trustedTip);
     const attempt = beginRefresh(q, f.root, Date.now());
     if (
       inflight &&
@@ -396,6 +436,7 @@ export async function reconcile(
       : io.sealedPatch(previous, f.digest!);
     if (!original || digest(original) !== f.digest)
       throw Error("Sealed replay export changed");
+    if (managed) checkRepair(q, f.project, f.root, t.paths, original);
     if (sameDraft) {
       const snapshot = inspectSnapshot(previous);
       if (
@@ -429,6 +470,7 @@ export async function reconcile(
     if (!active() || q.paused(t.project)) throw Error("Reconciliation paused");
     if (q.db.prepare("SELECT id FROM jobs WHERE id=?").get(t.id))
       throw Error("Reconciliation already exists");
+    if (managed) requireLiveRepair(q, t, f.root, runtime.trustedTip);
     const { patch, files } = io.replayPatch(
       previous,
       t,
@@ -440,7 +482,7 @@ export async function reconcile(
       throw Error(
         "Revised draft replay conflicts or changes the sealed patch. Inspect the original PR.",
       );
-    if ((inflight || directed) && (!clean || patch !== original))
+    if (pinned && (!clean || patch !== original))
       throw Error("Patch changed or conflicted. Inspect the original export.");
     if (!clean) {
       q.event(
@@ -472,6 +514,8 @@ export async function reconcile(
       });
     };
     const register = () => {
+      checkRepairOwner(t, previous.id);
+      checkExportReservation(q, previous);
       if (sameDraft) {
         checkInterruptedDraft(q, previous, previous, f.digest!);
         if (
@@ -539,13 +583,17 @@ export async function reconcile(
       if (!changed.changes) throw Error("Lost integration ownership");
       if (clean) rememberBuild(q, t);
     };
+    if (managed) requireLiveRepair(q, t, f.root, runtime.trustedTip);
     if (clean) {
       let actual = "";
+      const live = repairVerification(q, t, f.root, active, runtime.trustedTip);
+      if (!!live !== managed) throw Error("Main repair assignment changed");
       await q.reverify(
         t.id,
         async () => {
           id = t.id;
           checkCurrent(q, t);
+          live?.();
           const exported = (
             bytes: string,
             snapshot?: import("./candidates.ts").SnapshotExport,
@@ -554,23 +602,25 @@ export async function reconcile(
               q,
               t,
               bytes,
-              inflight || directed || revised ? original : undefined,
+              pinned || revised ? original : undefined,
               snapshot,
             );
           if (host) {
             materialize();
             actual = await host.verify(t, exported);
           } else {
-            actual = await io.verify(t, materialize, exported);
+            actual = await io.verify(t, materialize, exported, q, live);
           }
-          if ((inflight || directed) && actual !== original)
+          if (pinned && actual !== original)
             throw Error("Replayed patch changed. Inspect the original export.");
           checkCurrent(q, t);
+          live?.();
         },
         () => {
+          checkRepairOwner(t, t.id);
           if (!active()) throw Error("Reconciliation paused");
           checkIntent(q, t);
-          if (inflight || directed) {
+          if (pinned) {
             const saved = JSON.parse(
               String(
                 q.db
@@ -636,6 +686,7 @@ export async function reconcile(
     );
   } catch (e) {
     if (
+      !managed &&
       targetBase &&
       e instanceof Error &&
       /^(Base changed\.|Main advanced during reconciliation)/.test(e.message)

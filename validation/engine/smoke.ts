@@ -1,11 +1,17 @@
 // Real Testcontainers run, without a model session or production queue entry.
 import { strict as assert } from "node:assert";
 import { join } from "node:path";
+import { enginePins } from "../../adapters/engine.ts";
 import { data, root, run } from "../../src/host.ts";
-import { imageReady, inWorker } from "../../src/linux.ts";
+import { checkSavedImage } from "../../src/intake.ts";
+import { inWorker } from "../../src/linux.ts";
+import { imageApprovals } from "../../src/reverify-host.ts";
+import { Queue } from "../../src/state.ts";
+import { boundState, installed } from "../../src/writer.ts";
 import type { Task } from "../../src/policy.ts";
 
 const project = "tactus";
+assert(!installed && !boundState(data), "Use a private trial workspace");
 const id = process.argv[2] ?? "";
 assert(
   new RegExp("^watch-" + project + "-[a-f0-9]{16}$").test(id),
@@ -23,14 +29,28 @@ const task: Task = {
   paths: [],
   work: "goal",
 };
-assert(imageReady(task), "Prepare both pinned images first");
+// Read approvals from the trial workspace. Never create an approval, repair
+// a tag or give an audit worktree a special path around KVM admission.
+function approvedImages() {
+  const queue = new Queue(join(data, "conductor.sqlite"), undefined, {
+    readOnly: true,
+  });
+  try {
+    return checkSavedImage(task, new Map(imageApprovals(queue, task)));
+  } finally {
+    queue.db.close();
+  }
+}
+const images = approvedImages();
 const docker = (...args: string[]) => run("docker", args, root, 210000);
 const findVM = (id: string) =>
   docker("ps", "--no-trunc", "-q", "--filter", "label=conductor.engine=" + id);
-const worker = await inWorker(task, async (id) => {
+async function exercise(id: string) {
   const vm = findVM(id);
   assert.match(vm, /^[0-9a-f]{64}$/);
   const [agent, launcher] = JSON.parse(docker("inspect", id, vm));
+  assert.equal(agent.Image, images.id);
+  assert.equal(launcher.Image, images.engine);
   for (const session of [agent, launcher]) {
     assert.equal(session.HostConfig.Privileged, false);
     assert(session.HostConfig.ReadonlyRootfs);
@@ -60,6 +80,19 @@ const worker = await inWorker(task, async (id) => {
     docker("info", "--format", "{{.ID}}"),
   );
   assert.equal(inside("docker", "ps", "-aq"), "");
+  const { garageRef } = enginePins();
+  const version = inside(
+    "docker",
+    "run",
+    "--rm",
+    "--pull=never",
+    "--network=none",
+    garageRef,
+    "/garage",
+    "--version",
+  );
+  assert.match(version, /\bgarage v?2\.6\.0\b/i);
+  console.log("Offline Garage executable verified", garageRef);
   const result = inside(
     "timeout",
     "180",
@@ -81,7 +114,8 @@ const worker = await inWorker(task, async (id) => {
     "PostgreSQL role tests passed inside a private engine",
   );
   return id;
-});
+}
+const worker = await inWorker(task, exercise, [], images);
 assert.equal(findVM(worker), "");
 assert.equal(docker("ps", "-q", "--filter", "id=" + worker), "");
-console.log("Worker and database VM stopped");
+console.log("Worker and test VM stopped");

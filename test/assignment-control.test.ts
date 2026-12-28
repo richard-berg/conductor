@@ -16,6 +16,9 @@ import {
   taskBlocked,
 } from "../src/assignment-gates.ts";
 import { processAssignments } from "../src/assignment-execution.ts";
+import { guestUnavailable } from "../src/linux.ts";
+import { deferInfrastructure, wakeRetries } from "../src/preflight.ts";
+import { setReviewStop } from "../src/review-stop.ts";
 import { assignmentClient } from "../src/assignment-cli.ts";
 import { compareAssignment } from "../src/command-transition.ts";
 import { assignmentApi } from "../src/assignment-api.ts";
@@ -35,7 +38,9 @@ import {
   recordExport,
   interruptedExport,
 } from "../src/inflight.ts";
-import { compatibleBase } from "../src/intake.ts";
+import { compatibleBase, dependencyInputs } from "../src/intake.ts";
+import { fixtures } from "../adapters/engine.ts";
+import { recoverBoardPreflight } from "../src/board-recovery.ts";
 import { pinPilot } from "../src/pilot-scope.ts";
 import { refreshed, recordReplayExport } from "../src/reconcile.ts";
 import { digest } from "../src/publisher.ts";
@@ -221,6 +226,100 @@ test("queued correction is private, pauses with the request and uses the existin
   assert.equal(s.q.status().length, 1);
   assert.ok(inspectionRequired(s.q, board.id));
 });
+
+test("a changed Garage fixture cannot detach a queued board correction after restart", (t) => {
+  const s = scenario(t);
+  s.q.add(board);
+  const request = act(s.q, board.id, "changes", "Fix only the heading");
+  processAssignments(s.q, context, () => assert.fail());
+  assert.equal(lookupAssignment(s.q, request.id)?.state, "applied");
+  const files = [
+    "package.json",
+    "pnpm-lock.yaml",
+    "pnpm-workspace.yaml",
+    ...Object.values(fixtures),
+  ];
+  const reason = "Installation inputs changed before checkout";
+  assert.throws(
+    () =>
+      compatibleBase(
+        board,
+        head,
+        (_, sha) =>
+          files
+            .map(
+              (p) =>
+                "100644 blob " + (p === fixtures.garage ? sha : base) + "\t" + p,
+            )
+            .join("\0"),
+        (project, _, tree) => dependencyInputs(tree, project),
+      ),
+    { message: reason },
+  );
+  s.q.db.prepare("UPDATE jobs SET status='held',reason=?").run(reason);
+  s.restart();
+  const resume = recoverBoardPreflight(s.q, () => true, {
+    tip: () => head,
+    current: () => {},
+    image: () => "eligible",
+    answer: () => assert.fail(),
+  });
+  assert.equal(resume, undefined);
+  assert.deepEqual(
+    s.q.status().map((r) => [r.id, r.status, r.reason]),
+    [[board.id, "held", reason]],
+  );
+  assert.match(control(s.q, "writer-instruction:" + board.id)!, /Fix only/);
+  assert.equal(s.q.db.prepare("SELECT 1 FROM deliveries").get(), undefined);
+});
+
+for (const restriction of ["correction", "inspection", "review-stop"]) {
+  test("initial goal keeps its " + restriction + " after restart", (t) => {
+    const s = scenario(t);
+    const goal: Task = {
+      id: "goal-heading",
+      project: "tactus",
+      kind: "build",
+      work: "goal",
+      priority: 1,
+      objective: "Repair headings",
+      publish: true,
+      paths: [],
+      base,
+    };
+    s.q.add(goal);
+    if (restriction === "correction") {
+      const r = act(s.q, goal.id, "changes", "Fix only the heading");
+      processAssignments(s.q, context, () => assert.fail());
+      assert.equal(lookupAssignment(s.q, r.id)?.state, "applied");
+    } else if (restriction === "inspection") {
+      requireInspection(s.q, goal.id, "request");
+    } else s.q.tx(() => setReviewStop(s.q, goal.id));
+    assert.equal(taskBlocked(s.q, goal), false);
+    s.q.db.exec("UPDATE jobs SET status='held'");
+    assert.equal(
+      s.q.tx(() => deferInfrastructure(s.q, goal, guestUnavailable)),
+      false,
+    );
+    s.restart();
+    wakeRetries(s.q, s.now + 600000);
+    assert.deepEqual(
+      s.q.status().map((j) => [j.id, j.status]),
+      [[goal.id, "held"]],
+    );
+    const view = decisionView(s.q, goal.id, context())!;
+    assert.equal(view.scheduled, false);
+    if (restriction === "correction")
+      assert.match(control(s.q, "writer-instruction:" + goal.id)!, /Fix only/);
+    else
+      for (const operation of ["ready", "merge"])
+        assert.ok(
+          view.operations
+            .find((o) => o.operation === operation)
+            ?.reasons.includes(restriction),
+        );
+  });
+}
 
 test("cancel during stalled preflight supersedes one durable request, no redraft or extra charge", (t) => {
   for (const failed of [false, true]) {

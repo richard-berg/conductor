@@ -12,12 +12,8 @@ if($LASTEXITCODE -ne 0 -or $sha -notmatch '\A[0-9a-f]{40}\z' -or ($Base -and $Ba
 if ($Project -in 'honest-onions','tactus') {
   $PSNativeCommandUseErrorActionPreference = $true
   if ($Project -eq 'tactus') {
-    $digest = Get-Content -LiteralPath "$PSScriptRoot/engine/postgres.sha256"
-    $setup = git --git-dir=$repo show "${sha}:packages/test-db/src/global-setup.ts"
-    if ($digest -cnotmatch '\A[a-f0-9]{64}\z' -or !($setup -like "*postgres:17-alpine@sha256:$digest*")) {
-      throw 'Review the changed Testcontainers PostgreSQL pin'
-    }
-    docker build --build-arg "POSTGRES=$digest" -t "conductor-engine:$digest" "$PSScriptRoot/engine"
+    $pins = node "$root/adapters/engine.ts" $repo $sha | ConvertFrom-Json
+    docker build --build-arg "POSTGRES=$($pins.postgres)" --build-arg "GARAGE=$($pins.garage)" -t $pins.tag "$PSScriptRoot/engine"
   }
   $recipe = Join-Path $PSScriptRoot typescript/Dockerfile
   $pnpm = if ($Project -eq 'tactus') { '12.15.0' } else { '12.11.2' }
