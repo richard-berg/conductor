@@ -687,7 +687,7 @@ test("selected CLI and paused children survive restart and hand off to the next 
   assert.ok(!existsSync(missing));
 });
 
-test("release switches during enrollment and resume block stale writes and preserve STOP", (t) => {
+test("release switches during enrollment, resume and once block stale work and preserve STOP", (t) => {
   const { active, data, file, pointer, run } = fixture(t, true);
   const stop = join(data, "STOP");
   writeFileSync(stop, "paused");
@@ -711,14 +711,19 @@ test("release switches during enrollment and resume block stale writes and prese
         }))
     });
     const q = new Queue(${JSON.stringify(file)});
-    if (command !== "connect" && !q.routes())
+    if (command !== "connect" && !q.routes()) {
       for (const lane of lanes) q.connect(lane, reading(lane), now);
+      q.add({
+        id: "one", project: "monday-to-azure", kind: "audit", priority: 2,
+        base: "1".repeat(40), objective: "audit", paths: []
+      });
+    }
     q.db.close();
     const switchRelease = () => writeFileSync(${JSON.stringify(pointer)}, "${next}");
     for (const stream of [process.stdin, process.stdout])
       Object.defineProperty(stream, "isTTY", { value: true });
     processes.spawnSync = () => ({ status: 0 });
-    processes.spawn = () => { throw Error("Unexpected external client"); };
+    processes.execFileSync = processes.spawn = () => { throw Error("Unexpected external client"); };
     readline.createInterface = () => ({ question: async () => "premium-1", close() {} });
     syncBuiltinESMExports();
     let probes = 0;
@@ -732,12 +737,24 @@ test("release switches during enrollment and resume block stale writes and prese
         switchRelease();
       return reading(lane, mode === "probe" ? 90 : 5);
     };
+    globalThis.testCheckout = () => {
+      console.log("checkout started");
+      if (mode === "checkout") switchRelease();
+    };
+    globalThis.testWorker = () => {
+      console.log("worker started");
+      throw Error("Unexpected worker");
+    };
     registerHooks({
       resolve(specifier, context, next) {
         const real = next(specifier, context);
-        if (specifier !== "./host.ts" || !context.parentURL?.endsWith("/router.ts"))
-          return real;
-        const source = 'export * from "' + real.url + '"; export const probe = globalThis.testProbe;';
+        const main = context.parentURL?.endsWith("/main.ts");
+        let source = 'export * from "' + real.url + '";';
+        if (specifier === "./host.ts" && (main || context.parentURL?.endsWith("/router.ts")))
+          source += 'export const probe = globalThis.testProbe, runCodex = globalThis.testWorker;';
+        else if (main && specifier === "./projects.ts")
+          source += 'export const assertCurrent = () => {}, checkout = globalThis.testCheckout;';
+        else return real;
         return { url: "data:text/javascript," + encodeURIComponent(source), shortCircuit: true };
       }
     });
@@ -773,7 +790,14 @@ test("release switches during enrollment and resume block stale writes and prese
       return;
     }
     assert.equal(result.status, 1);
-    assert.match(result.stderr, refusal);
+    assert.doesNotMatch(result.stdout, /worker started/);
+    if (mode === "checkout") {
+      assert.match(result.stdout, /checkout started/);
+      assert.match(result.stderr, /Stopped or reading expired before dispatch/);
+    } else {
+      assert.doesNotMatch(result.stdout, /checkout started/);
+      assert.match(result.stderr, refusal);
+    }
     assert.equal(readFileSync(stop, "utf8"), "paused");
     const db = new DatabaseSync(file, { readOnly: true });
     try {
@@ -796,6 +820,7 @@ test("release switches during enrollment and resume block stale writes and prese
         assert.equal(db.prepare("SELECT 1 FROM workers").get(), undefined);
         assert.equal(db.prepare("SELECT 1 FROM native_routes").get(), undefined);
       }
+      return db.prepare("SELECT * FROM jobs WHERE id='one'").get();
     } finally {
       db.close();
     }
@@ -804,9 +829,92 @@ test("release switches during enrollment and resume block stale writes and prese
   attempt("report", 12, "connect-all", "--resume");
   attempt("probe", 6, "resume");
   attempt("failure", 6, "resume");
-  attempt("ready", 6, "resume");
+  const queued = attempt("ready", 6, "resume");
+  assert.equal(queued?.status, "queued");
+  assert.deepEqual(attempt("ready", 1, "once", "standard-2", "one"), queued);
+  const claimed = attempt("checkout", 1, "once", "standard-2", "one");
+  assert.equal(claimed?.status, "held");
   attempt("stable", 12, "connect-all", "--resume");
   assert.ok(!existsSync(stop));
+});
+
+test("cycle failure reporting and alert scans stop writing on release replacement", (t) => {
+  // Fail before any external polling. Seed an expired observation so that
+  // the inbox scan itself has a pending write before it records the summary.
+  const script = `
+    import { registerHooks } from "node:module";
+    import { writeFileSync } from "node:fs";
+    Date.now = () => Date.UTC(2026, 11, 27);
+    const [, mode, , pointer] = process.argv;
+    globalThis.switchRelease = () => writeFileSync(pointer, "${next}");
+    globalThis.fail = q => {
+      q.db.prepare("INSERT OR REPLACE INTO controls VALUES(?,?)")
+        .run("inbox-dependency-times:v1", JSON.stringify([["old", Date.now()]]));
+      if (mode === "failure") globalThis.switchRelease();
+      if (mode === "notice") {
+        const event = q.event.bind(q);
+        q.event = (job, detail) => {
+          event(job, detail);
+          if (job === "error") globalThis.switchRelease();
+        };
+      }
+      throw Error("Synthetic cycle failure");
+    };
+    registerHooks({
+      resolve(specifier, context, next) {
+        const real = next(specifier, context);
+        let source;
+        if (specifier === "./watch-main.ts" && context.parentURL?.endsWith("/main.ts"))
+          source = "export const mainReport = globalThis.fail;";
+        else if (mode === "scan" && specifier === "./inbox.ts" && context.parentURL?.endsWith("/notify.ts"))
+          source = 'export * from "' + real.url + '"; import { inbox as scan } from "' + real.url + '";' +
+            'export function inbox(...args) { const result = scan(...args); globalThis.switchRelease(); return result; }';
+        else return real;
+        return { url: "data:text/javascript," + encodeURIComponent(source), shortCircuit: true };
+      }
+    });
+    await import("./src/main.ts");
+  `;
+  for (const mode of ["failure", "notice", "scan", "stable"]) {
+    const { active, data, file, pointer, run } = fixture(t, true);
+    mkdirSync(join(data, "manifests"));
+    writeFileSync(
+      join(data, "manifests", "notifications.json"),
+      JSON.stringify({ windows: "silent", summaryHour: 0 }),
+    );
+    const result = run(
+      active,
+      "--input-type=module",
+      "-e",
+      script,
+      mode,
+      "cycle",
+      pointer,
+    );
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /Synthetic cycle failure/);
+    assert.equal(
+      readFileSync(pointer, "utf8").trim(),
+      mode === "stable" ? first : next,
+    );
+    const db = new DatabaseSync(file, { readOnly: true });
+    try {
+      const count = (table: string, filter = "1") =>
+        db.prepare("SELECT count(*) n FROM " + table + " WHERE " + filter)
+          .get()?.n;
+      const notice = Number(mode === "scan" || mode === "stable");
+      assert.equal(count("events", "job='error'"), Number(mode !== "failure"));
+      assert.equal(count("events", "job='cycle'"), notice);
+      assert.equal(count("notices", "job='cycle'"), notice);
+      assert.equal(count("inbox_alerts"), Number(mode === "stable"));
+      assert.equal(
+        count("controls", "name='inbox-dependency-times:v1' AND value='[]'"),
+        Number(mode === "stable"),
+      );
+    } finally {
+      db.close();
+    }
+  }
 });
 
 test("installed Linux scheduler rejects missing or invalid HOME before opening the queue", (t) => {

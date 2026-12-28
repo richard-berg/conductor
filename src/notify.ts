@@ -128,7 +128,7 @@ export async function notify(
     "SELECT data_version,total_changes() writes FROM pragma_data_version",
   );
   const before = JSON.stringify(version.get());
-  const rows = await inbox(q, context, now);
+  const rows = await inbox(q, context, now, undefined, active);
   const daily = summary(rows, now, policy.summaryHour);
   const actions = new Map(rows.filter((r) => r.alert).map((r) => [r.id, r]));
   const pending = q.tx(() => {

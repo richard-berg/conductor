@@ -209,6 +209,16 @@ const db =
 function stopped() {
   return existsSync(stopFile) || Date.now() >= cutoff;
 }
+// Cancellation and error reporting must fail closed without masking the
+// original failure when an open queue has lost writer admission.
+function writerAdmitted() {
+  try {
+    admitWriter(file);
+    return true;
+  } catch {
+    return false;
+  }
+}
 function resumeScheduler(stamp: bigint, detail: string) {
   admitWriter(file);
   if (
@@ -223,7 +233,7 @@ function tick(limit = 1, start = Date.now()) {
   return dispatch(db, {
     // A probe can span a release switch. Leave new claims to the selected
     // scheduler, but let execute finish a turn it already owns.
-    stopped: () => stopped() || (installed && !selectedRelease()),
+    stopped: () => stopped() || !writerAdmitted(),
     read: probe,
     imageReady: (t) => dispatchImageReady(db, t),
     execute,
@@ -309,6 +319,7 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
         !validReading(before, lane, Date.now()) ||
         !db.routes()?.includes(lane) ||
         cancel() ||
+        !writerAdmitted() ||
         db.maintenanceHold(t) ||
         db.paused(t.project) ||
         taskBlocked(db, t)
@@ -574,10 +585,13 @@ function inboxContext() {
   };
 }
 async function sendAlerts() {
+  if (!writerAdmitted()) return;
   const context = inboxContext();
   await notify(db, context, {
     active: () =>
-      !stopped() && (!installed || selectedRelease() === context.release),
+      !stopped() &&
+      writerAdmitted() &&
+      (!installed || selectedRelease() === context.release),
   });
 }
 async function main() {
@@ -871,6 +885,7 @@ async function main() {
       !existsSync(stopFile) ||
       statSync(stopFile, { bigint: true }).mtimeNs !== stamp;
     const readings = await available(db, [lane]);
+    admitWriter(file);
     if (cancel()) throw Error("Pause changed");
     observeOperatorAction(db.db, id, "once");
     const selected = db.route(readings, Date.now(), id);
@@ -1263,6 +1278,7 @@ async function main() {
     }
     if (command === "discover") return;
     const value = await tick(jobLimit, start);
+    admitWriter(file);
     db.event("cycle", value);
     // Publish a newly reviewed change promptly. Poll CI once per cycle.
     advance(db, active, start + 65 * 60000, true);
@@ -1333,15 +1349,17 @@ try {
   await main();
 } catch (e) {
   const msg = e instanceof Error ? e.message.slice(0, 300) : "command failed";
-  if (!inspect && !marking && (!installed || selectedRelease()))
+  if (!inspect && !marking && writerAdmitted()) {
     db.event("error", msg);
-  if (
-    ["cycle", "integrate", "strategize", "refresh", "discover"].includes(
-      command,
-    ) &&
-    !msg.startsWith("Worker failed.")
-  )
-    db.notice("cycle", "Scheduler failed. Check status.");
+    if (
+      ["cycle", "integrate", "strategize", "refresh", "discover"].includes(
+        command,
+      ) &&
+      !msg.startsWith("Worker failed.") &&
+      writerAdmitted()
+    )
+      db.notice("cycle", "Scheduler failed. Check status.");
+  }
   console.error(msg);
   process.exitCode = 1;
 } finally {
