@@ -593,9 +593,10 @@ function native(f: ReturnType<typeof fixture>) {
               nodes: removed.has(pr)
                 ? [
                     {
+                      __typename: "RemovedFromMergeQueueEvent",
                       id: "removal",
-                      reason: "CHECKS_FAILED",
-                      beforeCommit: { oid: p.head.sha },
+                      reason: "failed_checks",
+                      beforeCommit: { oid: "17a5b7639211c1033578132f23676d949ace9f3a" },
                     },
                   ]
                 : [],
@@ -808,6 +809,28 @@ test("native waiting, prior removal and disappearance require reconciliation wit
     s.q.db.prepare("SELECT stage FROM deliveries").get()?.stage,
     "held",
   );
+  assert.deepEqual(s.effects, []);
+});
+
+test("native recovery allows a successor only for a removal attributed to the previous head", (t) => {
+  const f = fixture(t);
+  const { s, project, pulls, record, signal, bad, tip, poll } = f;
+  pulls.splice(2);
+  const n = native(f);
+  const prefix = "native-ejected:" + targetFor(project)!.repositoryId + ":";
+  const pin = s.q.db.prepare("INSERT INTO controls VALUES(?,?)");
+  for (const pr of [636, 637]) {
+    n.removed.add(pr);
+    pin.run(prefix + pr + ":" + "a".repeat(40), "removal");
+  }
+  // A separate receipt for the current head still takes precedence.
+  pin.run(prefix + "636:" + pulls[0]!.head.sha, "another-removal");
+  record(bad, 1, { test: signal });
+  record(tip, 2, {});
+  poll(n.api, n.route);
+  const status = (pr: number) => results(s.q, project).find((r) => r.pr === pr)?.status;
+  assert.match(String(status(636)), /ejection/);
+  assert.equal(status(637), "managed");
   assert.deepEqual(s.effects, []);
 });
 
