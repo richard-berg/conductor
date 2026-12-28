@@ -38,7 +38,7 @@ const schema = `
   INSERT INTO events VALUES (9223372036854775807,x'0012ff');
 `;
 
-function setup(t: TestContext, wal = false) {
+function setup(t: TestContext, wal: boolean | "RESTART" | "TRUNCATE" = false) {
   const base = mkdtempSync(join(import.meta.dirname, ".linux-state-"));
   t.after(() => rmSync(base, { recursive: true, force: true }));
   const source = join(base, "source");
@@ -51,6 +51,10 @@ function setup(t: TestContext, wal = false) {
     if (wal) db.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0");
     db.exec(schema);
     if (wal) {
+      if (typeof wal === "string") {
+        const checkpoint = db.prepare(`PRAGMA wal_checkpoint(${wal})`).get();
+        assert.equal(checkpoint?.busy, 0);
+      }
       db.exec("INSERT INTO controls VALUES ('wal-only','committed')");
       for (const suffix of ["", "-wal"])
         copyFileSync(join(base, "generator.sqlite" + suffix), path + suffix);
@@ -75,6 +79,11 @@ function files(path: string): unknown {
     const stat = statSync(entry);
     return [name, stat.mtimeMs, stat.isDirectory() ? files(entry) : readFileSync(entry)];
   });
+}
+
+function run(...args: string[]) {
+  return spawnSync(process.execPath,
+    [join(import.meta.dirname, "../src/linux-state.ts"), ...args], { encoding: "utf8" });
 }
 
 test("offline WAL without SHM, all records and private evidence survive, no authority", async (t) => {
@@ -133,6 +142,52 @@ test("offline WAL without SHM, all records and private evidence survive, no auth
   }
   await assert.rejects(importState(source, stage));
   assert.deepEqual(files(stage), after);
+});
+
+test("rejects a damaged salt in the first frame of the final multi-frame commit", async (t) => {
+  const { source, stage, path } = setup(t, true);
+  const wal = readFileSync(path + "-wal");
+  const frame = 24 + wal.readUInt32BE(8);
+  const last = wal.length - frame;
+  // A nonzero database size marks a commit. Walk back to the preceding one.
+  assert.ok(wal.readUInt32BE(last + 4) > 0);
+  let first = last;
+  while (first > 32 && wal.readUInt32BE(first - frame + 4) === 0) first -= frame;
+  assert.ok(first > 32 && first < last);
+  assert.deepEqual(wal.subarray(first + 8, first + 16), wal.subarray(16, 24));
+  wal.writeUInt8(wal.readUInt8(first + 8) ^ 1, first + 8);
+  writeFileSync(path + "-wal", wal);
+  assert.equal(statSync(path + "-wal").size, wal.length);
+
+  const before = files(source);
+  await assert.rejects(importState(source, stage), /unverified WAL/);
+  assert.deepEqual(files(source), before);
+  assert.ok(existsSync(join(stage, "STOP")));
+  assert.ok(!existsSync(join(stage, report)));
+});
+
+test("CLI rejects a genuine WAL restart with older frames and gives safe guidance", (t) => {
+  const { source, stage } = setup(t, "RESTART");
+  const before = files(source);
+  const result = run("import", source, stage);
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, "");
+  assert.match(result.stderr, /unverified WAL.*Preserve the database and WAL.*fresh.*offline snapshot/);
+  assert.ok(!result.stderr.includes(source) && !result.stderr.includes(stage));
+  assert.deepEqual(files(source), before);
+  assert.ok(existsSync(join(stage, "STOP")));
+  assert.ok(!existsSync(join(stage, report)));
+});
+
+test("imports a fresh committed WAL after a truncating checkpoint", async (t) => {
+  const { source, stage } = setup(t, "TRUNCATE");
+  const before = files(source);
+  const pin = await importState(source, stage);
+  validateState(stage, pin);
+  assert.deepEqual(files(source), before);
+  const manifest = JSON.parse(readFileSync(join(stage, report), "utf8"));
+  assert.ok(manifest.walFrames > 0);
+  assert.equal(manifest.records.tables.find((r: { name: string }) => r.name === "controls").count, 8);
 });
 
 test("transferred stage is self-contained, stale SHM stays behind, large artifacts are exact", async (t) => {
@@ -259,8 +314,6 @@ test("untrusted links are held and validation rejects unexpected paths or modifi
 
 test("CLI prints only the pin and pause status, fails closed on validation errors", (t) => {
   const { source, stage } = setup(t);
-  const run = (...args: string[]) => spawnSync(process.execPath,
-    [join(import.meta.dirname, "../src/linux-state.ts"), ...args], { encoding: "utf8" });
   const result = run("import", source, stage);
   assert.equal(result.status, 0, result.stderr);
   const pin = JSON.parse(result.stdout).manifestSha256;

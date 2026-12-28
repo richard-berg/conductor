@@ -5,7 +5,7 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { snapshot, verifyRecords } from "./linux-state-db.ts";
+import { snapshot, UnverifiedWalError, verifyRecords } from "./linux-state-db.ts";
 import {
   copy, createStage, database, inventory, local, report, sourcePlan,
   sync, syncDirectory, writeNew,
@@ -110,8 +110,9 @@ if (import.meta.main) {
       validateState(action === "import" ? second : first, pin);
       console.log(JSON.stringify({ paused: true, authority: "none", manifestSha256: pin }));
     }
-  } catch {
+  } catch (error) {
     // File and SQLite errors may expose private names, schema or path details.
+    if (error instanceof UnverifiedWalError) console.error(error.message);
     console.error("Offline state check failed. Keep STOP. Do not use this stage.");
     process.exitCode = 1;
   }

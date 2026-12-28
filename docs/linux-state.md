@@ -79,10 +79,10 @@ Its paths are relative to the source or stage and use forward slashes.
 - `conductor.sqlite` is a standalone SQLite backup in DELETE journal mode.
   The source is opened only as ordinary files. SQLite opens a private scratch
   copy, rebuilds shared memory, reads committed WAL frames and backs up the
-  resulting database. `walFrames` records the recovered frame count. A hot
-  rollback journal, unrecognized sidecar, incomplete frame or unverified
-  current WAL tail blocks import. Older frames with another salt can remain
-  after a WAL reset. The WAL checks cannot prove export completeness.
+  resulting database. `walFrames` records the recovered frame count. It must
+  account for every frame in the supplied WAL. A hot rollback journal,
+  unrecognized sidecar, incomplete frame or unrecovered suffix blocks import.
+  The WAL checks cannot prove export completeness.
 - `records` gives integrity and foreign key results plus counts and ordered
   SHA-256 digests for every ordinary rowid table, including the schema,
   controls, jobs, deliveries, pauses, merge entries and optional tables such
@@ -132,6 +132,15 @@ running or verifying jobs, replaying deliveries and recent pulses. It
 compares two source inventories including file identities, sizes, change
 times and supported hashes. This detects drift without locking the source.
 It cannot exclude races on a mutable or hostile filesystem.
+
+If import reports an incomplete or unverified WAL, preserve the database
+and WAL together. A legitimate WAL reset can leave older frames at the end.
+A damaged commit can also change a frame salt and cause SQLite to silently
+recover only earlier commits. The importer rejects both cases. Do not delete,
+truncate or checkpoint the suspect WAL to make the check pass. Reconcile the
+latest expected commits against independent records. Obtain a fresh offline
+snapshot from a verified source after a clean shutdown and retry in a new
+directory. A reset with no leftover frames can pass the check.
 
 The stage is created exclusively. STOP is the first file. Scratch files and
 partial copies stay inside the new directory. Files are flushed and the

@@ -100,24 +100,24 @@ function requestControls(db: DatabaseSync) {
   return { count, sha256: hash.digest("hex") };
 }
 
-// SQLite can silently disregard a damaged WAL suffix. Require a complete
-// committed prefix. After a WAL reset, older frames can remain beyond it.
-function checkWal(file: string, log: number) {
+export class UnverifiedWalError extends Error {
+  constructor() {
+    super("Incomplete or unverified WAL. Preserve the database and WAL. Obtain a fresh, verified offline snapshot.");
+  }
+}
+
+// Measure the supplied WAL before SQLite opens the scratch copy. A different
+// frame salt can mean either an older WAL generation or a damaged commit.
+function suppliedWalFrames(file: string) {
   const size = statSync(file).size;
-  if (!size) return;
+  if (!size) return 0;
   const fd = openSync(file, "r");
   try {
     const header = Buffer.alloc(32);
-    if (readSync(fd, header, 0, 32, 0) !== 32 || !(log > 0))
-      throw Error("Unreadable WAL");
-    const frame = 24 + header.readUInt32BE(8);
-    const end = 32 + log * frame;
-    if (size === end) return;
-    const tail = Buffer.alloc(8);
-    if (size < end || (size - end) % frame !== 0 ||
-        readSync(fd, tail, 0, 8, end + 8) !== 8 ||
-        tail.equals(header.subarray(16, 24)))
-      throw Error("Incomplete or unverified WAL");
+    if (readSync(fd, header, 0, 32, 0) !== 32) throw new UnverifiedWalError();
+    const frames = (size - 32) / (24 + header.readUInt32BE(8));
+    if (!Number.isInteger(frames) || frames < 1) throw new UnverifiedWalError();
+    return frames;
   } finally {
     closeSync(fd);
   }
@@ -126,6 +126,7 @@ function checkWal(file: string, log: number) {
 // Both paths are private files in the newly created staging directory.
 // Only the scratch copy may rebuild SHM or checkpoint a WAL.
 export async function snapshot(scratch: string, target: string, hasWal: boolean) {
+  const expectedFrames = hasWal ? suppliedWalFrames(scratch + "-wal") : 0;
   const db = new DatabaseSync(scratch);
   try {
     configure(db);
@@ -134,13 +135,14 @@ export async function snapshot(scratch: string, target: string, hasWal: boolean)
     if (before.tables.some((t) => t.name === "pulses") &&
         db.prepare("SELECT 1 FROM pulses WHERE at > ?").get(Date.now() - 90_000))
       throw Error("Recent heartbeat. Stop all writers and wait for drain");
-    await backup(db, target);
     let walFrames = 0;
     if (hasWal) {
       const result = db.prepare("PRAGMA wal_checkpoint(PASSIVE)").get()!;
       walFrames = Number(result.log);
-      checkWal(scratch + "-wal", walFrames);
+      // SQLite can silently recover only the prefix through the previous commit.
+      if (walFrames !== expectedFrames) throw new UnverifiedWalError();
     }
+    await backup(db, target);
     const output = new DatabaseSync(target);
     try {
       configure(output);
