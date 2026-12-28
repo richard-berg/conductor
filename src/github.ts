@@ -39,6 +39,7 @@ type Snapshot = {
   main: Rule[];
   work: Rule[];
   renovate: Rule[];
+  queueBranch?: Rule[];
   sets: Map<number, Settings>;
   actions?: {
     sha_pinning_required: boolean;
@@ -48,9 +49,13 @@ type Snapshot = {
   };
 };
 
+function usesForkingRenovate(project: Project) {
+  return spec(project).repository === "honest-onions/honest-onions";
+}
+
 export function checkBranchRules(
   project: Project,
-  { main, work, renovate, sets, actions: permissions }: Snapshot,
+  { main, work, renovate, queueBranch, sets, actions: permissions }: Snapshot,
 ) {
   const failures: string[] = [];
   const python = pythonProject(project);
@@ -78,15 +83,27 @@ export function checkBranchRules(
       .map((r) => r.type)
       .sort()
       .join(",") === "creation,deletion,update";
+  const onMain = main.filter((r) => r.ruleset_id === restriction);
+  const exclusions = refs?.exclude ?? [];
+  const scopeMatches = usesForkingRenovate(project)
+    ? exclusions.length === 2 &&
+      exclusions.includes("refs/heads/main") &&
+      exclusions.includes("refs/heads/gh-readonly-queue/main/pr-*") &&
+      onMain.length === 0 &&
+      locked(renovate) &&
+      queueBranch?.length === 0 &&
+      main.some((r) => r.type === "merge_queue")
+    : exclusions.length === 1 &&
+      exclusions[0] === "refs/heads/renovate/**" &&
+      locked(onMain) &&
+      renovate.length === 0;
   if (
     !lock ||
     lock.enforcement !== "active" ||
     lock.target !== "branch" ||
     refs?.include.join(",") !== "~ALL" ||
-    refs.exclude.join(",") !== "refs/heads/renovate/**" ||
     !locked(work) ||
-    !locked(main.filter((r) => r.ruleset_id === restriction)) ||
-    renovate.length
+    !scopeMatches
   )
     failures.push("Unexpected branch restrictions or exception");
   if (
@@ -149,6 +166,11 @@ export function checkBranchRules(
     )
       failures.push("Missing required GitHub Actions check " + context);
   }
+  if (
+    usesForkingRenovate(project) &&
+    !actions.some((c) => c.context === "license/cla")
+  )
+    failures.push("Missing required license/cla status");
   return failures;
 }
 
@@ -226,6 +248,11 @@ export function githubReport(only?: Project) {
           main,
           work,
           renovate,
+          ...(usesForkingRenovate(project)
+            ? {
+                queueBranch: branch("gh-readonly-queue/main/pr-1-health-check"),
+              }
+            : {}),
           sets,
           ...(pythonProject(project)
             ? {
