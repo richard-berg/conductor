@@ -45,6 +45,7 @@ import { notify } from "../src/notify.ts";
 import {
   assessCI,
   MergeConflict,
+  BaseChanged,
   syncBranch,
   assertPull,
   candidate,
@@ -1390,3 +1391,156 @@ for (const mode of ["native", "managed"] as const) {
     },
   );
 }
+for (const race of [
+  "clean",
+  "unconfirmed",
+  "edited",
+  "conflict",
+  "lost reply",
+] as const)
+  test(
+    "a late target push before admission survives restart · " + race,
+    (ctx) => {
+      const s = scenario(ctx);
+      const task: Task = {
+        ...t,
+        issue: 1,
+        boardDigest: "a".repeat(64),
+        regression: true,
+        paths: [path, "packages/synthetic/src/generate.test.ts"],
+      };
+      delete task.publish;
+      s.q.add(task);
+      s.q.db.exec("UPDATE jobs SET status='ready'");
+      s.q.db
+        .prepare(
+          "INSERT INTO deliveries(root,job,project,branch,pr,head,tree,digest,stage,updated,attempt) VALUES(?,?,?,?,73,?,?,?,'ci',?,1)",
+        )
+        .run(
+          task.id,
+          task.id,
+          task.project,
+          target.branch,
+          head,
+          tree,
+          digest("patch"),
+          s.now,
+        );
+      save(s.q, "draft:" + task.id, "no");
+      save(s.q, "publication:" + task.id, JSON.stringify(copy));
+      save(s.q, "approved:" + task.id, head);
+      const tip = "d".repeat(40);
+      const live = { ...pr, node_id: "PR", base: { ...pr.base, sha: tip } };
+      let trusted = base;
+      const api = endpoint((url, method = "GET", body) => {
+        if (method === "POST" && url === "graphql") {
+          s.effect("redraft", body);
+          if (race === "lost reply") throw Error("Lost redraft response");
+          return {
+            data: {
+              convertPullRequestToDraft: {
+                pullRequest: { isDraft: true, headRefOid: head },
+              },
+            },
+          };
+        }
+        assert.equal(method, "GET");
+        if (url === "pulls/73") {
+          if (race !== "unconfirmed") trusted = tip;
+          return live;
+        }
+        if (url === "pulls/73/reviews?per_page=100") return [];
+        return remote(url);
+      });
+      const unexpected = () => assert.fail("Unexpected delivery operation");
+      const run = () =>
+        advance(s.q, () => true, Infinity, false, {
+          poll() {},
+          discussion: unexpected,
+          trustedTip: () => trusted,
+          assertBoardCurrent() {},
+          sealedPatch: () => "patch",
+          prepare: unexpected,
+          inspect,
+          github: () => api,
+          confirmSync: unexpected,
+          tree: unexpected,
+          authenticate() {},
+          change: unexpected,
+          sync: unexpected,
+        });
+      run();
+      const stage = () => flow(s.q, task)?.stage;
+      if (race === "unconfirmed") {
+        assert.equal(stage(), "held");
+        assert.equal(s.effects.length, 0);
+        assert.equal(control(s.q, "ambiguous:" + task.id), undefined);
+        return;
+      }
+      assert.equal(
+        stage(),
+        "ci",
+        JSON.stringify(s.q.db.prepare("SELECT detail FROM notices").all()),
+      );
+      assert.equal(s.effects.length, 0);
+      s.restart();
+      save(s.q, "freeze:" + task.id, head);
+      run();
+      assert.equal(stage(), "ci");
+      assert.equal(s.effects.length, 0);
+      s.q.db
+        .prepare("DELETE FROM controls WHERE name=?")
+        .run("freeze:" + task.id);
+      if (race === "edited") live.head = { ...live.head, sha: base };
+      if (race === "conflict") live.mergeable = false;
+      run();
+      s.restart();
+      if (race !== "clean") {
+        assert.equal(stage(), "held");
+        assert.equal(
+          control(s.q, "ambiguous:" + task.id),
+          race === "lost reply" ? "yes" : undefined,
+        );
+        run();
+        assert.equal(s.effects.length, race === "lost reply" ? 1 : 0);
+        return;
+      }
+      assert.equal(
+        stage(),
+        "refresh",
+        JSON.stringify(s.q.db.prepare("SELECT detail FROM notices").all()),
+      );
+      assert.equal(control(s.q, "approved:" + task.id), undefined);
+      assert.equal(control(s.q, "draft:" + task.id), "yes");
+      assert.equal(flow(s.q, task)?.attempt, 1);
+      assert.equal(flow(s.q, task)?.pr, 73);
+      assert.equal(flow(s.q, task)?.head, head);
+      assert.equal(s.effects.length, 1);
+      assert.match(
+        JSON.stringify(s.effects[0]?.value),
+        /convertPullRequestToDraft/,
+      );
+    },
+  );
+test("the last managed tip check distinguishes advancement from edits and conflicts", () => {
+  const tip = "d".repeat(40);
+  const verify = (pull: Pull) =>
+    merge(
+      target,
+      endpoint((path, method = "GET") => {
+        assert.equal(method, "GET");
+        if (path === "pulls/73") return pull;
+        if (path === "commits/main") return { sha: tip };
+        return remote(path);
+      }),
+    );
+  assert.throws(() => verify(pr), BaseChanged);
+  const moved = { ...pr, base: { ...pr.base, sha: tip } };
+  assert.throws(() => verify(moved), BaseChanged);
+  assert.throws(
+    () => verify({ ...moved, head: { ...pr.head, sha: base } }),
+    /PR ownership/,
+  );
+  assert.throws(() => verify({ ...moved, body: "edited" }), /PR ownership/);
+  assert.throws(() => verify({ ...pr, mergeable: false }), MergeConflict);
+});
