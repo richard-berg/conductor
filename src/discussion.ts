@@ -160,6 +160,14 @@ export function tracked(q: Queue, t: Target) {
 }
 // Compare the published contents, including edits and deletions, without
 // saving comment text in the integration reservation. Page order is immaterial.
+// Only ordinary issue comments have an admission cutoff. A command or
+// a review (including an inline comment) still needs immediate inspection.
+export function reviewDigest(items: Activity[]) {
+  return discussionDigest(
+    items.filter(({ kind, c }) => kind !== "issue" || commandOnly(c.body)),
+  );
+}
+
 export function discussionDigest(items: Activity[]) {
   return digest(
     JSON.stringify(

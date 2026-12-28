@@ -17,10 +17,12 @@ import {
 import {
   activity,
   discussionDigest,
+  reviewDigest,
   inspectDiscussion,
   operator,
   refreshDiscussion,
 } from "./discussion.ts";
+import { feedbackProtection } from "./feedback-protection.ts";
 import { productFeedback } from "./product-feedback.ts";
 import {
   blocked,
@@ -53,6 +55,7 @@ export type Entry = {
   mode: "managed" | "native";
   feedbackEnforced?: true;
   discussionDigest?: string;
+  reviewDigest?: string;
   job: string;
   root: string;
   pr: number;
@@ -374,6 +377,7 @@ export function reserveIntegration(q: Queue, e: Entry, allowed: () => boolean) {
 // GitHub can land a change before the next poll. Report late activity
 // without treating it as a new command or retrying an irreversible merge.
 function finalDiscussion(
+  q: Queue,
   e: Entry,
   sha: string,
   api: Endpoint,
@@ -385,7 +389,13 @@ function finalDiscussion(
     same(e, p);
     if (p.state !== "closed" || p.merged !== true || p.merge_commit_sha !== sha)
       return "could not be verified";
-    if (discussionDigest(activity(p, api, true)) !== e.discussionDigest)
+    const observed = discussionDigest(activity(p, api, true));
+    if (
+      observed !== e.discussionDigest &&
+      !q.db
+        .prepare("SELECT 1 FROM controls WHERE name=?")
+        .get("late-comments:" + e.job + ":" + observed)
+    )
       return "changed since admission";
   } catch {
     return "could not be verified";
@@ -407,7 +417,7 @@ function complete(
   );
   if (result.merge_base_commit.sha !== sha)
     throw Error("Queue result missing on target");
-  const discussion = finalDiscussion(e, sha, api, merged);
+  const discussion = finalDiscussion(q, e, sha, api, merged);
   q.tx(() => {
     if (e.handoff?.manual && !confirm)
       throw Error("Explicit squash observation required");
@@ -540,7 +550,7 @@ function holdProtection(
     });
     q.notice(
       e.job,
-      `PR #${e.pr} on ${e.head} held before ${e.mode} admission. Merge-time feedback protection is unavailable. Inspect current feedback, checks and permissions in GitHub.`,
+      `PR #${e.pr} on ${e.head} held before ${e.mode} admission. Cannot verify required review thread resolution on GitHub. Inspect current feedback, checks and permissions in GitHub.`,
     );
     return true;
   });
@@ -554,8 +564,8 @@ export function integrate(
   allowed: () => boolean,
   now: number,
   policy: Route = route(t.project),
-  // No installed route currently proves atomic enforcement for ordinary
-  // comments. Isolated queue replays supply an enforcing remote.
+  // Isolated replays can supply their own enforcing remote. Production
+  // checks GitHub's effective branch rule before the final discussion read.
   enforced?: (entry: Readonly<Entry>) => boolean,
 ) {
   if (t.project === "conductor")
@@ -597,6 +607,7 @@ export function integrate(
   // preflight, including lists whose PR counters still report zero.
   function reserveSubmission(nodeId?: string) {
     api.prepareWrite?.();
+    const protectedByGitHub = !enforced && feedbackProtection(e, api);
     const live = api<Remote>("pulls/" + e.pr);
     same(e, live);
     assertPull(t, live);
@@ -609,7 +620,7 @@ export function integrate(
     if (discussion.fresh.length) throw Error("Unprocessed GitHub feedback");
     if (mergeFeedback(q, e.root, e.head))
       throw Error("Inspect outstanding PR feedback before integration");
-    if (enforced?.(e) !== true) {
+    if (!protectedByGitHub && enforced?.(e) !== true) {
       if (!holdProtection(q, e, allowed, observed))
         throw new TargetHold(
           "Integration preflight changed. Refresh before admission.",
@@ -620,6 +631,7 @@ export function integrate(
     }
     e.feedbackEnforced = true;
     e.discussionDigest = discussionDigest(discussion.items);
+    if (protectedByGitHub) e.reviewDigest = reviewDigest(discussion.items);
     reserveIntegration(q, e, allowed);
   }
   if (policy.mode === "native") {
@@ -768,9 +780,37 @@ export function reconcileEntry(
     const target: Target = { ...e, branch: p.head.ref };
     let unsafe = true;
     try {
-      unsafe =
-        refreshDiscussion(q, target, p, api).length > 0 ||
-        mergeFeedback(q, e.root, e.head);
+      if (
+        e.reviewDigest &&
+        e.discussionDigest &&
+        e.feedbackEnforced &&
+        !e.handoff
+      ) {
+        const items = activity(p, api, true);
+        const observed = discussionDigest(items);
+        unsafe =
+          changed ||
+          reviewDigest(items) !== e.reviewDigest ||
+          mergeFeedback(q, e.root, e.head) ||
+          !feedbackProtection(e, api);
+        if (!unsafe && observed !== e.discussionDigest)
+          q.tx(() => {
+            if (!owns(q, e, payload)) return;
+            if (
+              q.db
+                .prepare("INSERT OR IGNORE INTO controls VALUES(?,?)")
+                .run("late-comments:" + e.job + ":" + observed, "yes").changes
+            )
+              q.notice(
+                e.job,
+                `New or changed comments after admission. Follow up on https://github.com/${spec(e.project).repository}/pull/${e.pr}.`,
+              );
+          });
+      } else {
+        unsafe =
+          refreshDiscussion(q, target, p, api).length > 0 ||
+          mergeFeedback(q, e.root, e.head);
+      }
     } catch {
       /* incomplete discussion is a restriction */
     }
