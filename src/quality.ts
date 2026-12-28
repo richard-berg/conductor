@@ -41,7 +41,7 @@ const questions: Record<Role, string> = {
   architecture:
     "Check contracts, layering, coupling, duplicate domain rules, regressions and integration across callers. Identify specific defects or justify clearance.",
   security:
-    "Review data handling, permissions, privacy, validation, logging and tenant separation. Escalate consequential security decisions to the operator.",
+    "Review data handling, permissions, privacy, validation, logging and tenant separation. Inspect every changed installation or CI input, including indirect execution, package provenance, workflow privileges, verification strength and side effects before publication. Veto uncertain or unsafe execution. Escalate consequential security decisions to the operator.",
   performance:
     "Verify complexity, scale assumptions and measurement quality. Request evidence for unsupported improvement claims.",
 };

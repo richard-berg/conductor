@@ -10,7 +10,12 @@ import { inspectionRequired } from "./assignment-gates.ts";
 import { spec } from "./registry.ts";
 import { digest } from "./publisher.ts";
 import { checkTask, localOnly, type Task } from "./policy.ts";
-import { control, readinessApproved, requiresHuman } from "./delivery.ts";
+import {
+  control,
+  readinessApproved,
+  requiresHuman,
+  safeCI,
+} from "./delivery.ts";
 import { reviewStop } from "./review-stop.ts";
 import { heldProtection, mergeFeedback } from "./integration.ts";
 import { productFeedback } from "./product-feedback.ts";
@@ -401,9 +406,7 @@ export function evidence(q: Queue, root: string, now: number) {
     !registration.automaticDelivery ||
     !!(
       localOnly(t) &&
-      (!t.work ||
-        !d?.digest ||
-        control(q, "safe-ci:" + id) !== base + ":" + d.digest)
+      (!t.work || !d?.digest || !safeCI(q, t, root, d.digest))
     );
   // These outcomes were authenticated at ingress. No historical body,
   // rejected input, bot feedback or display note is interpreted here.
