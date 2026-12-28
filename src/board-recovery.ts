@@ -26,16 +26,13 @@ const firstBuild = `SELECT j.id,j.task,j.reason FROM jobs j
  AND NOT EXISTS (SELECT 1 FROM integrations WHERE job=j.id OR previous=j.id)
  AND NOT EXISTS (SELECT 1 FROM revisions WHERE job=j.id OR root=j.id)
  AND NOT EXISTS (SELECT 1 FROM panel_results WHERE subject=j.id)
- AND NOT EXISTS (SELECT 1 FROM controls WHERE name IN ('freeze:'||j.id,'ambiguous:'||j.id,
+ AND NOT EXISTS (SELECT 1 FROM controls WHERE name IN ('freeze:'||j.id,'ambiguous:'||j.id,'writer-instruction:'||j.id,
    'local:'||j.id,'superseded:'||j.id,'replace-wait:'||j.id,'rejected:'||j.id,'veto:'||j.id,'review-hold:'||j.id,'single:'||j.id,'maintenance-hold:'||j.id))
  AND NOT EXISTS (SELECT 1 FROM jobs n WHERE n.project=j.project AND n.rowid>j.rowid
    AND (coalesce(json_extract(n.task,'$.issue'),json_extract(n.task,'$.brief.issue'))=json_extract(j.task,'$.issue')
      OR (json_extract(n.task,'$.manual')=1 AND n.id LIKE j.project||'-'||json_extract(j.task,'$.issue')||'-%')))`;
 
-// A successor reads only its own writer instruction. Keep a corrected job
-// on hold, including if the correction appears during the image probe.
 const unstarted = `${firstBuild}
- AND NOT EXISTS (SELECT 1 FROM controls WHERE name='writer-instruction:'||j.id)
  AND coalesce(j.tokens,0)=0 AND NOT EXISTS(SELECT 1 FROM history WHERE job=j.id AND phase='model')
  AND j.reason IN ('Approved scope or inputs changed before checkout','Installation inputs changed before checkout',
    'Base changed. Reassess against latest main.','needs reviewed validation image')`;

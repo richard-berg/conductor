@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import { assignmentBlocked, taskBlocked } from "./assignment-gates.ts";
 import { type Task } from "./policy.ts";
 import type { Queue } from "./state.ts";
@@ -95,6 +96,8 @@ const retryId = (id: string) =>
   "retry-" + createHash("sha256").update(id).digest("hex").slice(0, 28);
 const reservation = (id: string) =>
   "Infrastructure retry " + id + " reserved without another repair";
+const retryJob = /^retry-[a-f0-9]{28}$/;
+const boardResume = /^board-.+-[0-9]+-resume$/;
 
 function retryBinding(q: Queue, project: string, id: string) {
   const flow = q.db.prepare("SELECT * FROM deliveries WHERE job=?").get(id);
@@ -105,6 +108,7 @@ function retryBinding(q: Queue, project: string, id: string) {
     !flow.root ||
     flow.stage !== "repairing" ||
     flow.head !== null ||
+    flow.tree !== null ||
     flow.pr !== null ||
     flow.digest !== null
   )
@@ -117,8 +121,18 @@ function retryBinding(q: Queue, project: string, id: string) {
 function losesBinding(q: Queue, project: string, id: string, root?: string) {
   if (
     q.db
-      .prepare("SELECT 1 FROM controls WHERE name=?")
-      .get("writer-instruction:" + id)
+      .prepare("SELECT 1 FROM controls WHERE name IN (?,?,?,?,?,?,?,?,?)")
+      .get(
+        "writer-instruction:" + id,
+        "single:" + id,
+        "replacement:" + id,
+        "partial:" + id,
+        "ambiguous:" + id,
+        "superseded:" + id,
+        "review-hold:" + id,
+        "veto:" + id,
+        "rejected:" + id,
+      )
   )
     return true;
   return (
@@ -126,8 +140,32 @@ function losesBinding(q: Queue, project: string, id: string, root?: string) {
     (managedRepair(q, project, id) ||
       assignmentBlocked(q, id) ||
       !!q.db
-        .prepare("SELECT 1 FROM controls WHERE name IN (?,?)")
-        .get("inspection:" + id, "review-stop:" + id))
+        .prepare("SELECT 1 FROM controls WHERE name IN (?,?,?,?)")
+        .get(
+          "inspection:" + id,
+          "review-stop:" + id,
+          "local:" + id,
+          "freeze:" + id,
+        ))
+  );
+}
+
+// Only the host's explicit pre-launch result or a known preflight operation
+// is evidence for an engine retry. In particular, older supervisors also
+// retried generic launcher exits and Docker teardown failures.
+function transientFailure(project: string, message: string) {
+  if (message === guestUnavailable) return true;
+  if (isolatedEngine(project))
+    return (
+      message === "Stopped or reading expired before dispatch" ||
+      message === "needs reviewed validation image" ||
+      message === "Base changed. Reassess against latest main." ||
+      /^Command failed: (?:docker (?:image (?:inspect|tag)|inspect|info)|gh api|git (?:(?:--git-dir=|-C ).+ )?fetch)(?: |$)/.test(
+        message,
+      )
+    );
+  return /^(?:Command failed: (?:.*?\\)?(?:pwsh(?:\.exe)? .*validation[\\/]start\.ps1|docker |gh |git .*fetch )|Stopped or reading expired before dispatch|needs reviewed validation image|Base changed\. Reassess)/i.test(
+    message,
   );
 }
 
@@ -142,24 +180,22 @@ export function deferInfrastructure(q: Queue, t: Task, message: string) {
   )
     return false;
   const binding = retryBinding(q, t.project, t.id);
-  if (!binding || losesBinding(q, t.project, t.id, binding.root)) return false;
-  // An engine launch requires positive evidence that no guest started.
-  // A generic PowerShell exit alone is only retryable for legacy workers.
-  const transient =
-    message === guestUnavailable ||
-    (!isolatedEngine(t.project) &&
-      /^Command failed: (?:.*?\\)?pwsh(?:\.exe)? .*validation[\\/]start\.ps1/i.test(
-        message,
-      )) ||
-    /^(?:Command failed: (?:.*?\\)?(?:docker |gh |git .*fetch )|Stopped or reading expired before dispatch|needs reviewed validation image|Base changed\. Reassess)/i.test(
-      message,
-    );
+  if (
+    !binding ||
+    losesBinding(q, t.project, t.id, binding.root) ||
+    !intactReservation(q, t, binding.root)
+  )
+    return false;
   const count = Number(
     q.db
       .prepare("SELECT value FROM controls WHERE name=?")
       .get("preflight:" + t.id)?.value ?? 0,
   );
-  if (!transient || count >= 2 || (!binding.root && t.boardDigest)) {
+  if (
+    !transientFailure(t.project, message) ||
+    count >= 2 ||
+    (!binding.root && t.boardDigest)
+  ) {
     if (binding.attempt > 0)
       q.db
         .prepare("UPDATE deliveries SET attempt=attempt-1 WHERE job=?")
@@ -184,66 +220,127 @@ export function deferInfrastructure(q: Queue, t: Task, message: string) {
   return true;
 }
 
-// A restart can inherit either backoff from an older supervisor. Verify
-// each exact reservation before making the successor visible to dispatch.
-function intactRetry(q: Queue, project: string, id: string) {
-  const binding = retryBinding(q, project, id);
-  if (!binding) return false;
-  const { root } = binding;
+// A repin can advance the base. Neither a resume nor an infrastructure
+// retry may change the assignment or take another delivery's job.
+function sameAssignment(t: Task, id: string, task: unknown) {
+  if (typeof task !== "string") return false;
+  try {
+    const prior: Task = JSON.parse(task);
+    return isDeepStrictEqual(prior, { ...t, id, base: prior.base });
+  } catch {
+    return false;
+  }
+}
+
+function intactBoard(q: Queue, t: Task, id: string, root?: string) {
+  if (!boardResume.test(id)) return true;
+  if (
+    !root ||
+    t.work !== "issue" ||
+    root !== "board-" + t.project + "-" + t.issue ||
+    id !== root + "-resume" ||
+    losesBinding(q, t.project, root, root)
+  )
+    return false;
+  const prior = q.db
+    .prepare(
+      `SELECT task FROM jobs WHERE id=? AND project=? AND status='held'
+       AND NOT EXISTS (SELECT 1 FROM deliveries WHERE job=jobs.id)`,
+    )
+    .get(root, t.project);
+  return sameAssignment(t, root, prior?.task);
+}
+
+// A restart can inherit either backoff or an already awakened successor.
+// Walk to the first build, including a possible board resume beneath it.
+function intactReservation(q: Queue, t: Task, root?: string) {
+  let id = t.id;
+  if (!retryJob.test(id)) return intactBoard(q, t, id, root);
+  if (t.boardDigest && !root) return false;
   const counter = q.db.prepare("SELECT value FROM controls WHERE name=?");
   const count = counter.get("preflight:" + id)?.value;
   if (count !== "1" && count !== "2") return false;
   const previous = q.db.prepare(
-    `SELECT DISTINCT j.id,c.value FROM events e JOIN jobs j ON j.id=e.job
+    `SELECT DISTINCT j.id,j.task,j.reason,c.value FROM events e JOIN jobs j ON j.id=e.job
      LEFT JOIN controls c ON c.name='preflight:'||j.id
      LEFT JOIN controls i ON i.name='intent:'||j.id
      WHERE e.detail=? AND j.project=? AND j.status='held'
+       AND coalesce(j.tokens,0)=0 AND NOT EXISTS (
+         SELECT 1 FROM history WHERE job=j.id AND phase='model'
+           AND (j.started IS NULL OR at>=j.started))
+       AND NOT EXISTS (SELECT 1 FROM deliveries WHERE job=j.id OR (root=j.id AND root IS NOT ?))
        AND (i.name IS NULL OR CASE WHEN json_valid(i.value)
          THEN json_extract(i.value,'$.root') END = coalesce(?,j.id))`,
   );
   for (let remaining = Number(count); remaining > 0; remaining--) {
-    const rows = previous.all(reservation(id), project, root ?? null);
+    const rows = previous.all(
+      reservation(id),
+      t.project,
+      root ?? null,
+      root ?? null,
+    );
     const prior = rows[0];
     if (
       rows.length !== 1 ||
       typeof prior?.id !== "string" ||
       prior.value !== (remaining === 2 ? "1" : null) ||
+      retryJob.test(prior.id) !== (remaining === 2) ||
       retryId(prior.id) !== id ||
-      losesBinding(q, project, prior.id, root)
+      !sameAssignment(t, prior.id, prior.task) ||
+      losesBinding(q, t.project, prior.id, root) ||
+      (isolatedEngine(t.project) &&
+        (typeof prior.reason !== "string" ||
+          !transientFailure(t.project, prior.reason)))
     )
       return false;
     id = prior.id;
   }
-  return true;
+  return intactBoard(q, t, id, root);
 }
 
-// A previous supervisor may already have awakened the retry. Repeat the
-// ancestry check inside the claim transaction, including for a single job.
-export function queuedRetryRestriction(
+// Check the same durable evidence at wake and inside the claim transaction.
+// A previous supervisor may already have queued the successor.
+export function queuedReservationRestriction(
   q: Queue,
   t: Task,
   at: number | "preview",
 ) {
   // Match the whole generated ID, even if its counter is missing. Reviews
   // and other follow-ups can share the prefix without being retries.
-  if (t.kind === "build" && /^retry-[a-f0-9]{28}$/.test(t.id))
-    return retryRestriction(q, t.project, t.id, at);
+  if (t.kind === "build" && (retryJob.test(t.id) || boardResume.test(t.id)))
+    return reservationRestriction(q, t.project, t.id, at);
 }
 
-function retryRestriction(
+function reservationRestriction(
   q: Queue,
   project: string,
   id: string,
   at: number | "preview",
 ) {
-  if (intactRetry(q, project, id)) return;
-  const reason = "Cannot confirm original assignment controls for retry";
+  const binding = retryBinding(q, project, id);
+  const row = q.db
+    .prepare("SELECT task FROM jobs WHERE id=? AND project=?")
+    .get(id, project);
+  const task: Task | undefined = row && JSON.parse(String(row.task));
+  if (
+    task?.id === id &&
+    task.project === project &&
+    task.kind === "build" &&
+    (retryJob.test(id) || boardResume.test(id)) &&
+    binding &&
+    intactReservation(q, task, binding.root)
+  )
+    return;
+  const reason = boardResume.test(id)
+    ? "Cannot confirm original assignment controls for board resume"
+    : "Cannot confirm original assignment controls or preflight safety for retry";
   if (at !== "preview") {
-    q.db
+    const held = q.db
       .prepare(
         "UPDATE jobs SET status='held',ended=?,reason=? WHERE id=? AND status IN ('queued','waiting')",
       )
       .run(at, reason, id);
+    if (!held.changes) return reason;
     q.db
       .prepare(
         "UPDATE deliveries SET stage='held',updated=? WHERE job=? AND stage='repairing'",
@@ -267,7 +364,7 @@ export function wakeRetries(q: Queue, now: number) {
       .all(now);
     for (const row of due) {
       const id = String(row.id);
-      if (retryRestriction(q, String(row.project), id, now)) continue;
+      if (reservationRestriction(q, String(row.project), id, now)) continue;
       q.db
         .prepare("UPDATE jobs SET status='queued',reason=NULL WHERE id=?")
         .run(id);

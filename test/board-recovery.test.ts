@@ -4,6 +4,9 @@ import { recoverBoardPreflight, resumeBoard } from "../src/board-recovery.ts";
 import { Queue } from "../src/state.ts";
 import type { Task } from "../src/policy.ts";
 import { onOutcome } from "../src/delivery.ts";
+import { deferInfrastructure, wakeRetries } from "../src/preflight.ts";
+import { guestUnavailable } from "../src/linux.ts";
+import { scenario } from "./scenario.ts";
 
 const board: Task = {
   project: "tactus",
@@ -211,4 +214,108 @@ test("recovery cannot bypass an explicit rejection through legacy resume", () =>
   assert.throws(() => resumeBoard(q, board.id, main, active, live), /eligible/);
   assert.equal(q.db.prepare("SELECT count(*) n FROM deliveries").get()?.n, 0);
   q.db.close();
+});
+
+test("an explicit board resume cannot discard a writer correction either", () => {
+  const q = held();
+  q.db
+    .prepare("INSERT INTO controls VALUES(?,'Keep the heading')")
+    .run("writer-instruction:" + board.id);
+  assert.throws(() => resumeBoard(q, board.id, main, active, live), /eligible/);
+  q.db.close();
+});
+
+function resumed(t: test.TestContext) {
+  const s = scenario(t);
+  s.q.add(board);
+  s.q.db.prepare("UPDATE jobs SET status='held',reason=?,tokens=0").run(stale);
+  const id = resumeBoard(s.q, board.id, undefined, active, live);
+  return { s, next: { ...board, id, base: main } };
+}
+
+for (const mode of ["scheduled", "once", "waiting", "chained"]) {
+  test("inherited board correction blocks " + mode + " after restart", async (t) => {
+    const { s, next } = resumed(t);
+    let job = next;
+    const retries = mode === "waiting" ? 1 : mode === "chained" ? 2 : 0;
+    for (let n = 0; n < retries; n++) {
+      s.q.db
+        .prepare("UPDATE jobs SET status='held',reason=? WHERE id=?")
+        .run(guestUnavailable, job.id);
+      assert.ok(s.q.tx(() => deferInfrastructure(s.q, job, guestUnavailable)));
+      const id = String(s.q.db.prepare("SELECT job FROM deliveries").get()!.job);
+      job = { ...job, id };
+      s.advance(300000);
+      if (mode !== "waiting") wakeRetries(s.q, s.now);
+    }
+    // An older release could reserve the resume despite this instruction.
+    s.q.db
+      .prepare("INSERT INTO controls VALUES(?,'Keep the heading')")
+      .run("writer-instruction:" + board.id);
+    s.restart();
+    if (mode === "waiting") wakeRetries(s.q, s.now);
+    else {
+      s.q.db.exec("PRAGMA query_only=ON");
+      for (const impact of [false, true]) {
+        const row = s.q.preview(s.now, impact)[0]!;
+        assert.match(row.wait!, /original assignment controls/);
+        assert.equal(row.proposed, null);
+      }
+      s.q.db.exec("PRAGMA query_only=OFF");
+      assert.equal(s.q.status()[0]?.status, "queued");
+      if (mode === "once") {
+        const lane = "premium-1";
+        const m = {
+          owner: lane,
+          at: s.now,
+          windows: [
+            {
+              windowDurationMins: 10080,
+              usedPercent: 5,
+              resetsAt: s.now / 1000 + 86400,
+            },
+          ],
+        };
+        s.q.connect(lane, m, s.now);
+        assert.equal(s.q.route([{ lane, m }], s.now, job.id), undefined);
+      } else await s.workers(1);
+    }
+    assert.deepEqual(s.effects, []);
+    assert.equal(s.q.db.prepare("SELECT 1 FROM usage_turns").get(), undefined);
+    assert.equal(s.q.status()[0]?.status, "held");
+    const flow = s.q.db.prepare("SELECT * FROM deliveries").get()!;
+    assert.equal(flow.root, board.id);
+    assert.equal(flow.job, job.id);
+    assert.equal(flow.stage, "held");
+    assert.equal(flow.attempt, 0);
+    assert.equal(s.q.status().find((r) => r.id === board.id)?.reason, stale);
+    s.restart();
+    wakeRetries(s.q, s.now);
+    assert.equal(s.q.db.prepare("SELECT count(*) n FROM notices").get()?.n, 1);
+  });
+}
+
+test("a correction on the current board writer is retained and dispatchable", async (t) => {
+  const { s, next } = resumed(t);
+  s.q.db
+    .prepare("INSERT INTO controls VALUES(?,'Keep the heading')")
+    .run("writer-instruction:" + next.id);
+  s.restart();
+  s.reply(next.id, "held");
+  await s.workers(1);
+  assert.equal(s.effects.length, 1);
+  assert.equal(s.q.db.prepare("SELECT job FROM deliveries").get()?.job, next.id);
+});
+
+test("a detached resume cannot run while another job owns the delivery", async (t) => {
+  const { s, next } = resumed(t);
+  s.q.db.exec("UPDATE deliveries SET job='other'");
+  s.restart();
+  await s.workers(1);
+  assert.deepEqual(s.effects, []);
+  assert.equal(s.q.status().find((r) => r.id === next.id)?.status, "held");
+  assert.equal(
+    s.q.db.prepare("SELECT stage FROM deliveries").get()?.stage,
+    "repairing",
+  );
 });

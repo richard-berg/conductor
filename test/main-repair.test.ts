@@ -226,7 +226,7 @@ for (const source of ["commissioned", "selected"]) {
   });
 }
 
-test("an approved repair dispatches ahead of an unrelated queued build after restart", async (t) => {
+test("legacy scheduling skips a commissioned repair without its current grant after restart", async (t) => {
   const s = scenario(t);
   s.q.add(ordinary);
   const send = confirmFailure(s);
@@ -239,12 +239,22 @@ test("an approved repair dispatches ahead of an unrelated queued build after res
   assert.equal(s.q.status().length, 2);
   assert.equal(blocked(s.q, project, ordinary.id, permission, s.now), true);
   assert.equal(blocked(s.q, project, root, permission, s.now), false);
-  s.reply(root, "held");
+  // The grant used at commissioning isn't installed for the new supervisor.
+  assert.equal(blocked(s.q, project, root, undefined, s.now), true);
+  assert.match(
+    s.q.preview(s.now).find((r) => r.task.id === root)!.wait!,
+    /incident authority/,
+  );
+  s.reply(ordinary.id, "held");
   await s.workers(1);
-  assert.equal(s.q.status().find((j) => j.id === root)?.status, "held");
+  assert.equal(s.q.status().find((j) => j.id === root)?.status, "queued");
   assert.equal(
     s.q.status().find((j) => j.id === ordinary.id)?.status,
-    "queued",
+    "held",
+  );
+  assert.equal(
+    s.q.db.prepare("SELECT 1 FROM usage_turns WHERE job=?").get(root),
+    undefined,
   );
   assert.equal(
     s.q.db.prepare("SELECT count(*) n FROM refresh_budget").get()?.n,
