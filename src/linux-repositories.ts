@@ -487,6 +487,14 @@ function reason(error: unknown) {
 export function stageRepositories(backup: string, stage: string, expected?: string) {
   checkRoot(backup, false);
   checkRoot(stage, true);
+  // Case folding and short names can hide containment from path comparisons.
+  const input = lstatSync(backup, { bigint: true });
+  for (let dir = dirname(stage); ; dir = dirname(dir)) {
+    const parent = lstatSync(dir, { bigint: true });
+    if (parent.dev === input.dev && parent.ino === input.ino)
+      throw Error("Overlapping paths (same directory identity)");
+    if (dirname(dir) === dir) break;
+  }
   requireSafe(!inside(backup, stage) && !inside(stage, backup), "Overlapping paths");
   requireSafe(expected === undefined || /^[a-f0-9]{64}$/.test(expected), "Invalid expected SHA-256");
   directory(stage);

@@ -298,6 +298,13 @@ test("rejects overlaps, linked directories and hardlinks before copying reposito
   mkdirSync(join(backup, "repos"), { recursive: true });
   mkdirSync(work);
   assert.throws(() => stageRepositories(backup, join(backup, "stage")), /Overlapping/);
+  assert.throws(() => stageRepositories(backup, join(work, "nested")), /same directory identity/);
+  assert.deepEqual(readdirSync(work), []);
+  const aliasName = backup.toUpperCase();
+  if (existsSync(aliasName) && statSync(aliasName).ino === statSync(backup).ino) {
+    assert.throws(() => stageRepositories(backup, join(aliasName, "stage")), /same directory identity/);
+    assert.ok(!existsSync(join(backup, "stage")));
+  }
   assert.throws(() => stageRepositories("relative", stage), /absolute/);
   const outside = join(root, "outside");
   mkdirSync(outside);
