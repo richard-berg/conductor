@@ -2,7 +2,7 @@ import { pilotObservationDue } from "./pilot-merge.ts";
 import { consumeWakeups } from "./issues.ts";
 import { trackSupervisorPause } from "./assignment-preflight.ts";
 import { sample, writeReport } from "./report.ts";
-import { spawn } from "node:child_process";
+import { spawnScheduled } from "./scheduled-command.ts";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { data, root, node, stopFile, env } from "./host.ts";
@@ -21,7 +21,7 @@ import {
 import { DatabaseSync } from "node:sqlite";
 const q = new Queue(join(data, "conductor.sqlite"));
 const trackPause = trackSupervisorPause(q);
-const children = new Map<string, ReturnType<typeof spawn>>();
+const children = new Map<string, ReturnType<typeof spawnScheduled>>();
 const clock = new Map<string, number>();
 let nextProbe = 0;
 let disconnected = false;
@@ -106,22 +106,14 @@ function launch(key: string, command: string, period: number, minutes: number) {
     }
     if (!lock) return;
   }
-  const child = spawn(
+  const child = spawnScheduled(
     node,
     command === "new-work"
       ? ["src/new-work-runner.ts"]
       : ["src/main.ts", command],
-    {
-      env: env(),
-      cwd: root,
-      windowsHide: true,
-      stdio: "ignore",
-    },
-  );
-  children.set(key, child);
-  clock.set(key, Date.now() + period);
-  const watchdog = setTimeout(() => {
-    if (child.exitCode === null && child.pid) {
+    { env: env(), cwd: root },
+    minutes * 60000,
+    () => {
       if (currentRelease())
         q.notice(
           key,
@@ -129,21 +121,27 @@ function launch(key: string, command: string, period: number, minutes: number) {
             ? "New work checks timed out. Inspect the receipt and validation resources before refreshing the preview."
             : "Worker exceeded its time limit. Inspect the job and Docker resources.",
         );
-      child.kill();
-    }
-  }, minutes * 60000);
+    },
+    finished,
+  );
+  children.set(key, child);
+  clock.set(key, Date.now() + period);
   child.on("error", () => {
     if (currentRelease()) q.notice(key, "Cannot launch supervisor child");
   });
-  child.on("close", (code) => {
+  function finished(code: number | null, cleanupUnconfirmed: boolean) {
     lock?.close();
-    clearTimeout(watchdog);
     children.delete(key);
     if (disconnected) {
       if (!children.size && server.listening) closeDashboard();
       return;
     }
     if (!currentRelease()) return;
+    if (cleanupUnconfirmed)
+      q.notice(
+        key,
+        "Cannot confirm timed-out process group exit. Inspect remaining processes and Docker resources.",
+      );
     if (command === "work") {
       if (code === 0) {
         clock.set(key, 0);
@@ -154,7 +152,7 @@ function launch(key: string, command: string, period: number, minutes: number) {
       }
     }
     if (code !== 0 && code !== 3) q.event(key, "Child exited " + code);
-  });
+  }
 }
 let nextAlert = 0;
 function step() {
