@@ -7,7 +7,16 @@ coordinates review, pull requests and delivery.
 See the [Conductor vocabulary](AGENTS.md#conductor-vocabulary) for how
 objectives, assignments, jobs and pull requests fit together.
 
-## Try it locally
+## Linux operator sessions and qualification
+
+From a trusted Linux checkout, run `bash Start-Agent.sh` for a private
+shell or `bash Start-Agent.sh --mode codex` for a private Codex session.
+Each launch starts a separate change. See [Linux operations](docs/linux-operations.md)
+for prerequisites, session recovery, WSL2 qualification and offline migration
+rehearsals. Before installing a service, verify that the selected revision includes
+[PR #194](https://github.com/richard-berg/conductor/pull/194).
+
+## Try it locally on Windows
 
 Use PowerShell 7.4+, Git, Node 24.21.0 (`.node-version`), pnpm and Python
 on Windows. From a fresh clone, run
@@ -22,7 +31,7 @@ pnpm check
 This leaves dispatch paused. No credentials or running services are needed
 for these checks.
 
-## Run your own queue
+## Run your own queue on Windows
 
 Start with [the architecture](ARCHITECTURE.md) and [project adapters](docs/projects.md).
 The GitHub owner (`richard-berg`), [active registrations](projects/), account

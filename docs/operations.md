@@ -1,5 +1,13 @@
 # Operating Conductor
 
+Use [Linux operations](linux-operations.md)
+for private [operator sessions](linux-operator-sessions.md), host and WSL2
+qualification, offline transfer and recovery. For Linux service installation
+and deployment, require a revision that includes
+[PR #194](https://github.com/richard-berg/conductor/pull/194).
+The Windows login task, profile locations and release commands below apply
+only to Windows.
+
 Run commands from the repository root. Keep `data/STOP` in place during enrollment.
 
 Use the [Conductor vocabulary](../AGENTS.md#conductor-vocabulary) to distinguish
@@ -1256,6 +1264,9 @@ operation is replayed.
 
 ### Work environments
 
+- For a prospective Linux host, [qualify each project](linux-operations.md#qualify-each-project)
+  separately. A passing offline worker test leaves dispatch, publication and
+  release decisions with their existing owners.
 - Prefer Linux devcontainers for product edits and tests. Windows owns scheduling,
   Docker lifecycle, private Git caches and artifact review. Keep model authentication
   and publication authority outside untrusted code. Native builds use a
