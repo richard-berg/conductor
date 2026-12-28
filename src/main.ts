@@ -54,6 +54,7 @@ import { finishExtension } from "./extension.ts";
 import {
   resumeUnstarted,
   deferInfrastructure,
+  settleFailedTurn,
   wakeRetries,
 } from "./preflight.ts";
 import { authorizeRepair, seedExtraRepair } from "./extra-repair.ts";
@@ -109,13 +110,12 @@ import {
   routeReport,
   pollMeters,
 } from "./router.ts";
-import { exportWorker, inWorker, prewarm } from "./linux.ts";
+import { exportWorker, inWorker, prewarm, UncertainGuest } from "./linux.ts";
 import {
   data,
   stopFile,
   probe,
   runCodex,
-  InterruptedTurn,
   CommandDeclined,
 } from "./host.ts";
 import { holdDeclinedCommand } from "./command-hold.ts";
@@ -482,24 +482,25 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
       },
     );
     return t.id + " " + outcome;
-  } catch (e) {
+  } catch (error) {
+    const result = await settleFailedTurn(
+      db,
+      t.id,
+      error,
+      warm,
+      command === "once"
+        ? undefined
+        : async () => {
+            const reading = await probe(db.home(lane));
+            return db.retryExhausted(t, lane, reading, Date.now(), () =>
+              basename(archiveInterrupted(t)),
+            );
+          },
+    );
+    if (result.requeued) return null;
+    const e = result.error;
     if (e instanceof CommandDeclined)
       return holdDeclinedCommand(db, t, lane, before, e);
-    if (e instanceof InterruptedTurn && command !== "once") {
-      try {
-        await warm?.dispose();
-        const reading = await probe(db.home(lane));
-        if (
-          db.retryExhausted(t, lane, reading, Date.now(), () =>
-            basename(archiveInterrupted(t)),
-          )
-        )
-          return null;
-      } catch {
-        // A failed probe, ownership change or archival error requires inspection.
-        db.event(t.id, "Could not safely retry interrupted turn");
-      }
-    }
     const message =
       e instanceof Error
         ? (e.message.split("\n")[0]?.slice(0, 230) ?? "failed")
@@ -521,6 +522,9 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
       after,
       Date.now(),
       () => {
+        // Never classify a guest of unknown state by a retryable message.
+        if (t.kind === "build" && e instanceof UncertainGuest)
+          return onOutcome(db, t, "held", "");
         if (e instanceof WorkerBlocker && e.question)
           workerQuestion(db, t, e.question, {
             release: selectedRelease() ?? "development",
@@ -577,7 +581,6 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
     throw Error(t.id + " held: " + message);
   } finally {
     clearInterval(heartbeat);
-    await warm?.dispose();
   }
 }
 function inboxContext() {

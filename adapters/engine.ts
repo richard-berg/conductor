@@ -38,7 +38,7 @@ export function enginePins(
 // or escaped quote in an unrelated literal must not hide the rest of a line.
 function imageRefs(source: string) {
   const refs: string[] = [];
-  const image = /^(?:postgres|dxflrs\/garage):/;
+  const image = /^(?:postgres|dxflrs\/garage)[:@]/;
   // Template expressions contain code, including other quoted literals.
   const expressions: number[] = [];
   let depth = 0;

@@ -13,11 +13,20 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
-import { codexArgs, root } from "../src/host.ts";
-import { guestUnavailable, inWorker, UncertainGuest } from "../src/linux.ts";
+import { codexArgs, InterruptedTurn, root } from "../src/host.ts";
+import {
+  guestUnavailable,
+  inWorker,
+  prewarm,
+  UncertainGuest,
+} from "../src/linux.ts";
 import { captureBlocked, inspectPartial } from "../src/partial.ts";
 import type { Task } from "../src/policy.ts";
-import { deferInfrastructure, wakeRetries } from "../src/preflight.ts";
+import {
+  deferInfrastructure,
+  settleFailedTurn,
+  wakeRetries,
+} from "../src/preflight.ts";
 import { WorkerBlocker } from "../src/response.ts";
 import { Queue } from "../src/state.ts";
 
@@ -239,6 +248,9 @@ function repair(ctx: test.TestContext) {
 }
 
 async function attempt(q: Queue, job: Task, invoke: Launch) {
+  q.db.exec(
+    "UPDATE jobs SET status='running',lane='standard-1' WHERE status='queued'",
+  );
   const original = child.execFile;
   const sync = child.execFileSync;
   child.execFile = Object.assign(() => {}, {
@@ -261,9 +273,6 @@ async function attempt(q: Queue, job: Task, invoke: Launch) {
     child.execFileSync = sync;
     syncBuiltinESMExports();
   }
-  q.db.exec(
-    "UPDATE jobs SET status='running',lane='standard-1' WHERE status='queued'",
-  );
   let deferred = false;
   const meter = { at: 0, owner: "test", windows: [] };
   q.finish(
@@ -282,14 +291,47 @@ async function attempt(q: Queue, job: Task, invoke: Launch) {
   return { error, deferred };
 }
 
+const busy: Launch = async () => {
+  throw Object.assign(Error("Host busy"), {
+    syscall: "spawn pwsh",
+    code: "EAGAIN",
+  });
+};
+
+test("assignment restrictions during launch prevent an initial goal from escaping on a retry ID", async (ctx) => {
+  const goal: Task = {
+    id: "initial-goal",
+    project: task.project,
+    kind: "build",
+    work: "goal",
+    objective: task.objective,
+    base: task.base,
+    priority: 1,
+    paths: [],
+  };
+  for (const restriction of ["cancel", "pause", "pending", undefined]) {
+    const q = new Queue(":memory:");
+    ctx.after(() => q.db.close());
+    q.add(goal);
+    const { error, deferred } = await attempt(q, goal, async (cmd, args) => {
+      if (restriction)
+        q.db
+          .prepare("INSERT INTO controls VALUES(?,?)")
+          .run("assignment-" + restriction + ":" + goal.id, "request");
+      return busy(cmd, args);
+    });
+    assert.equal(error.message, guestUnavailable);
+    assert.equal(deferred, !restriction, restriction ?? "unrestricted");
+    wakeRetries(q, Date.now() + 600000);
+    assert.deepEqual(
+      q.status().map((row) => row.status),
+      restriction ? ["held"] : ["queued", "held"],
+    );
+  }
+});
+
 test("scheduler retries a confirmed pre-launch failure twice on fresh jobs without charging a repair", async (ctx) => {
   const q = repair(ctx);
-  const busy: Launch = async () => {
-    throw Object.assign(Error("Host busy"), {
-      syscall: "spawn pwsh",
-      code: "EAGAIN",
-    });
-  };
   const probe = hasPowerShell() ? launcher(ctx, "probe-error") : busy;
   let job = task;
   for (const invoke of [probe, busy]) {
@@ -339,5 +381,97 @@ test("scheduler holds uncertain launch and cleanup even on the first repair", as
     assert.ok(error instanceof UncertainGuest);
     assert.equal(deferred, false);
     assert.deepEqual(q.status().map((row) => row.status), ["held"]);
+  }
+});
+
+test("an interrupted turn can retry on quota only after both guests stop", async (ctx) => {
+  const job: Task = {
+    id: "interrupted-regression",
+    project: task.project,
+    kind: "build",
+    base: task.base,
+    priority: 1,
+    objective: task.objective,
+    regression: true,
+    paths: [
+      "packages/synthetic/src/validate.ts",
+      "packages/synthetic/src/validate.test.ts",
+    ],
+  };
+  const baseline = "2".repeat(64);
+  const engine = "5".repeat(64);
+  const now = Date.UTC(2026, 11, 27);
+  const lane = "premium-1";
+  const before = {
+    owner: lane,
+    at: now,
+    windows: [
+      { windowDurationMins: 10080, usedPercent: 5, resetsAt: now / 1000 + 600 },
+    ],
+  };
+  const original = child.execFile;
+  for (const [failed, limited] of [
+    [baseline, true],
+    [id, true],
+    [undefined, true],
+    [undefined, false],
+  ] as const) {
+    const q = new Queue(":memory:");
+    ctx.after(() => q.db.close());
+    q.connect(lane, before, now);
+    q.add(job);
+    assert.deepEqual(q.claim(lane, before, now), job);
+    const launches = [id, baseline];
+    const stops: string[] = [];
+    child.execFile = Object.assign(() => {}, {
+      [promisify.custom]: async () => ({ stdout: launches.shift() }),
+    }) as unknown as typeof original;
+    ctx.mock.method(child, "execFileSync", (cmd: string, args: string[]) => {
+      assert.equal(cmd, "docker");
+      if (args[0] === "ps") return engine;
+      assert.equal(args[0], "stop");
+      const guest = args.at(-1)!;
+      stops.push(guest);
+      if (guest === failed) throw Error("Command failed: docker stop");
+      return "";
+    });
+    syncBuiltinESMExports();
+    let probed = false;
+    let archived = false;
+    let warm: ReturnType<typeof prewarm> | undefined;
+    try {
+      await inWorker(
+        job,
+        async () => {
+          warm = prewarm(job, images);
+          throw new InterruptedTurn("Quota exhausted");
+        },
+        [],
+        images,
+      );
+      assert.fail("Expected interruption");
+    } catch (error) {
+      const result = await settleFailedTurn(q, job.id, error, warm, async () => {
+        probed = true;
+        const reading = limited ? { ...before, limited: true as const } : before;
+        return q.retryExhausted(job, lane, reading, now, () => {
+          archived = true;
+          return "archive";
+        });
+      });
+      if (!result.requeued) {
+        const expected = failed ? UncertainGuest : InterruptedTurn;
+        assert.ok(result.error instanceof expected);
+        q.finish(job, lane, "held", result.error.message, 0, before);
+      }
+    } finally {
+      child.execFile = original;
+      ctx.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+    assert.deepEqual(stops, [engine, id, engine, baseline]);
+    assert.equal(probed, !failed);
+    assert.equal(archived, !failed && limited);
+    assert.equal(q.status()[0]?.status, !failed && limited ? "queued" : "held");
   }
 });

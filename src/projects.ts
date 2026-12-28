@@ -39,6 +39,7 @@ import { createHash } from "node:crypto";
 import {
   inWorker,
   checkGuestImages,
+  UncertainGuest,
   type GuestImages,
   sourceDestination,
   copyCandidate,
@@ -545,6 +546,10 @@ export async function verifyBuild(
       verifyTypeScriptRegression(t, paths, warm, images),
       validate(t, paths, images),
     ]);
+    // A baseline failure must not hide an unconfirmed candidate guest.
+    for (const check of checks)
+      if (check.status === "rejected" && check.reason instanceof UncertainGuest)
+        throw check.reason;
     for (const check of checks)
       if (check.status === "rejected") throw check.reason;
   } else {

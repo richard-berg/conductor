@@ -1,10 +1,12 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
+import { taskBlocked } from "./assignment-gates.ts";
 import { type Task } from "./policy.ts";
 import type { Queue } from "./state.ts";
 import { reports, work } from "./projects.ts";
 import { directedBuild } from "./pilot-scope.ts";
-import { guestUnavailable } from "./linux.ts";
+import { CommandDeclined, InterruptedTurn } from "./host.ts";
+import { guestUnavailable, type prewarm } from "./linux.ts";
 import { isolatedEngine } from "./registry.ts";
 import { repin, trustedTip } from "./intake.ts";
 
@@ -62,10 +64,43 @@ export function resumeUnstarted(q: Queue, id: string) {
   });
 }
 
+// The primary worker has settled. Keep ownership until its baseline settles
+// too, before probing quota, archiving the turn or considering other retries.
+export async function settleFailedTurn(
+  q: Queue,
+  id: string,
+  error: unknown,
+  warm: ReturnType<typeof prewarm> | undefined,
+  retryExhausted?: () => Promise<boolean>,
+) {
+  try {
+    await warm?.dispose();
+  } catch (cleanup) {
+    if (error instanceof CommandDeclined)
+      q.event(id, "Guest state unconfirmed after command decline");
+    else return { error: cleanup };
+  }
+  if (error instanceof InterruptedTurn && retryExhausted) {
+    try {
+      if (await retryExhausted()) return { requeued: true };
+    } catch {
+      q.event(id, "Could not safely retry interrupted turn");
+    }
+  }
+  return { error };
+}
+
 // Inside Queue.finish's transaction. No write or model call has started.
 // Preserve the repair reservation across bounded retries with fresh worktrees.
 export function deferInfrastructure(q: Queue, t: Task, message: string) {
-  if (t.kind !== "build" || directedBuild(t) || q.maintenanceHold(t))
+  // Before the first delivery exists, only the original job ID carries
+  // assignment restrictions. Check it before reserving a fresh retry ID.
+  if (
+    t.kind !== "build" ||
+    directedBuild(t) ||
+    taskBlocked(q, t) ||
+    q.maintenanceHold(t)
+  )
     return false;
   const flow = q.db.prepare("SELECT * FROM deliveries WHERE job=?").get(t.id);
   if (

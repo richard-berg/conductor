@@ -72,6 +72,9 @@ test("both fixture files need an unambiguous exact image reference", () => {
       good.replace("@sha256:", "@sha256:f"),
       good.replace("@sha256:", "-other@sha256:"),
       good + "\n" + good.replace(/@sha256:\w+/, ""),
+      good + "\n" + good.replace(/:[^@]+@/, "@"),
+      good + '\nconst other = "dxflrs/garage@sha256:' + "f".repeat(64) + '";',
+      good + "\nconst other = `postgres@sha256:${digest}`;",
       "`${prefix}" + ref + "`",
     ]) {
       const read = (p: string) => (p === path ? bad : setup(p));
@@ -174,7 +177,7 @@ test("retagging after preflight cannot redirect either KVM launch", (ctx) => {
 });
 
 test("ordinary build, warm baseline and verification all pass both approved IDs", async (ctx) => {
-  const path = "packages/db/src/bootstrap.ts";
+  let path = "packages/db/src/bootstrap.ts";
   const t: Task = {
     project: "tactus",
     id: "synthetic",
@@ -211,14 +214,32 @@ test("ordinary build, warm baseline and verification all pass both approved IDs"
   try {
     await assert.rejects(inWorker(t, async () => {}, [], images), UncertainGuest);
     await assert.rejects(prewarm(t, images).use(async () => {}), UncertainGuest);
+    await assert.rejects(prewarm(t, images).dispose(), UncertainGuest);
     await assert.rejects(verifyBuild(t, images, "patch"), UncertainGuest);
-    assert.equal(launches.length, 3);
+    const candidate = launches[3]!;
+    assert.equal(candidate[candidate.indexOf("-Candidate") + 1], path);
+    // Only the production file changed, so the baseline rejects the missing
+    // test. The parallel candidate's uncertain launch must take precedence.
+    path = "packages/synthetic/src/validate.ts";
+    const regression: Task = {
+      id: t.id,
+      project: t.project,
+      kind: "build",
+      base,
+      priority: 1,
+      objective: t.objective,
+      paths: [path, "packages/synthetic/src/validate.test.ts"],
+      regression: true,
+    };
+    await assert.rejects(
+      verifyBuild(regression, images, "patch"),
+      UncertainGuest,
+    );
+    assert.equal(launches.length, 5);
     for (const args of launches) {
       assert.equal(args[args.indexOf("-ImageId") + 1], images.id);
       assert.equal(args[args.indexOf("-EngineId") + 1], images.engine);
     }
-    const candidate = launches[2]!;
-    assert.equal(candidate[candidate.indexOf("-Candidate") + 1], path);
   } finally {
     child.execFile = original;
     ctx.mock.restoreAll();

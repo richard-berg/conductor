@@ -107,9 +107,8 @@ export async function inWorker<T>(
   } finally {
     try {
       stopWorker(task, id);
-    } catch (error) {
-      if (images) throw new UncertainGuest("Guest cleanup unconfirmed");
-      throw error;
+    } catch {
+      throw new UncertainGuest("Guest cleanup unconfirmed");
     }
   }
 }
@@ -265,7 +264,13 @@ export function prewarm(t: Task, images?: GuestImages) {
     },
     async dispose() {
       resume(undefined);
-      await ready.catch(() => {});
+      try {
+        await ready;
+      } catch (error) {
+        // An unused baseline can fail before launch. An unconfirmed guest
+        // must still block retries, even when the primary turn failed first.
+        if (error instanceof UncertainGuest) throw error;
+      }
     },
   };
 }
