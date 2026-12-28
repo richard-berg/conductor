@@ -5,6 +5,12 @@ Verify that the reviewed release includes that support for host tools, Codex
 profiles and publisher identity. This also applies to rollback targets.
 Installing the bootstrap alone does not provide those capabilities.
 
+**Linux support for private Python verification is also a rollout prerequisite.**
+Before cutover, verify on disposable Linux infrastructure that the Python
+test guest can read a private worktree created under the service's
+`UMask=0077` and run the expected tests. Keep rollout blocked until this
+works without relaxing the service umask or exposing private files.
+
 Restrict access to the service's loopback network namespace to trusted
 users and processes. The operator and selector must reach the dashboard
 in that namespace. Anyone who can reach or impersonate the listener on
@@ -59,9 +65,11 @@ and user unit, reloads the user manager and enables the unit. It never selects
 a release, starts the service or creates an approval. A missing state directory
 on first install gets an initialized queue with no jobs and STOP present.
 If the directory already exists it must contain a regular, single-link
-Conductor database. The installer and bootstrap check SQLite integrity and the
-schema read-only, including before each supervisor launch. They never initialize
-or migrate an existing database. The bootstrap pins the table and index
+Conductor database. The installer and bootstrap run SQLite's full
+`PRAGMA integrity_check` and verify the schema read-only, including before
+each supervisor launch. A stale index key can hide a project pause from
+indexed lookups even when `quick_check` passes. They never initialize or
+migrate an existing database. The bootstrap pins the table and index
 declarations from a fresh queue, including all three outcome tables. Positional
 writes require the original column order. A missing outcome table could otherwise
 be recreated empty, hiding lost history. Additional optional tables are allowed.
@@ -138,17 +146,37 @@ launch. The journal reports the wait. The service can still appear active
 without a writable dashboard, and failure restart waits for the drain. The
 unit's 100-minute stop timeout still applies to a service stop.
 
-Keep dispatch paused. Inspect `systemctl --user status conductor.service`,
-`journalctl --user -u conductor.service`, surviving processes, the binding,
-pointer, manifest, inventory and receipts. If a unit has failed, investigate
-and correct the cause before resetting its failed state. Do not restart the
-unit during handoff, manually edit the pointer or promote a pending receipt.
-Only a matching current pointer proves replacement. If dashboard confirmation
-fails the new selection can already be in effect.
+Keep STOP present. A failed dashboard confirmation can leave the new selection
+in effect. With `Restart=on-failure` and `RestartSec=60`, systemd can retry
+the current pointer 60 seconds after a failed exit. Inspect the user manager
+and journal before intervening.
+
+```sh
+systemctl --user status conductor.service
+systemctl --user show conductor.service -p ActiveState -p SubState -p Result -p MainPID -p NRestarts
+journalctl --user -u conductor.service
+```
+
+`activating/auto-restart` means a retry is pending even if `MainPID=0`.
+Check surviving processes, the binding, pointer, manifest, inventory and
+receipts. Only a matching current pointer proves replacement. Do not restart
+the unit during handoff, manually edit the pointer or promote a pending receipt.
+
+Before rollback, wait for the selector to exit. Use
+`systemctl --user stop conductor.service` to cancel a pending retry or
+request a graceful stop if the service is running. Allow the drain to finish.
+Investigate any failure and correct its cause before using
+`systemctl --user reset-failed conductor.service` if needed. Recheck for
+`inactive/dead`, no pending restart, no surviving supervisors, watchdogs or
+other writers, no running or verifying jobs and no outstanding integration
+reservations. If the drain is uncertain or queue integrity fails, keep STOP
+in place and halt recovery. A release rollback cannot repair the queue.
 
 Only the operator may reselect the interrupted version or roll back to a
-compatible previously selected isolated release. Validate first, then select
-using the same trusted tools and the exact recorded image available locally.
+compatible previously selected isolated release. Use the serialized selector
+below with the same trusted tools and the exact recorded image available
+locally. Validate first, then select only if validation succeeds and the
+service remains stopped and drained. Let the selector start the service.
 
 ```sh
 pwsh -NoProfile -NonInteractive -File ./deploy.ps1 -Rollback "$VERSION" -StageOnly

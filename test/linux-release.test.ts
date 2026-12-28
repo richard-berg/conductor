@@ -19,6 +19,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
 import {
   bootstrapFiles,
   checkUnit,
@@ -309,22 +310,24 @@ test(
   },
 );
 
+function storageSnapshot(storage: string) {
+  return readdirSync(storage)
+    .sort()
+    .map((name) => [name, readFileSync(join(storage, name))]);
+}
+
 test("Linux refuses damaged and unrelated queues without starting a supervisor or changing state", async (t) => {
   const { home, storage, pointer, log, release, queue } = await installed(t);
   release(first, "");
   writeFileSync(pointer, first);
   const valid = readFileSync(queue);
-  const snapshot = () =>
-    readdirSync(storage)
-      .sort()
-      .map((name) => [name, readFileSync(join(storage, name))]);
   async function refused() {
-    const before = snapshot();
+    const before = storageSnapshot(storage);
     await assert.rejects(installation(home, true));
     await assert.rejects(installation(home, false));
     await assert.rejects(supervise(home));
     assert.ok(!existsSync(log));
-    assert.deepEqual(snapshot(), before);
+    assert.deepEqual(storageSnapshot(storage), before);
     assert.equal(readFileSync(pointer, "utf8"), first);
   }
   for (const size of [0, 100, 4096, valid.length - 1]) {
@@ -352,6 +355,65 @@ test("Linux refuses damaged and unrelated queues without starting a supervisor o
   writeFileSync(queue, valid);
   assert.equal(await supervise(home), 0);
   assert.equal(readFileSync(log, "utf8"), first);
+});
+
+test("Linux rejects a stale project pause index before changing state or launching", async (t) => {
+  const { home, storage, pointer, log, release, queue } = await installed(t);
+  release(first, "");
+  writeFileSync(pointer, first);
+  const db = new DatabaseSync(queue);
+  const index = "sqlite_autoindex_paused_projects_1";
+  let page;
+  try {
+    db.exec("INSERT INTO paused_projects VALUES ('tactus')");
+    const size = Number(db.prepare("PRAGMA page_size").get()!.page_size);
+    const root = db
+      .prepare("SELECT rootpage FROM sqlite_schema WHERE name=?")
+      .get(index)!.rootpage;
+    page = { offset: (Number(root) - 1) * size, size };
+  } finally {
+    db.close();
+  }
+  // Change only the index key. Keep the record length and entry count intact.
+  const damaged = readFileSync(queue);
+  const bytes = damaged.subarray(page.offset, page.offset + page.size);
+  const key = bytes.indexOf("tactus");
+  assert.ok(key >= 0);
+  bytes.write("cactus", key);
+  writeFileSync(queue, damaged);
+  const before = storageSnapshot(storage);
+  const probe = new DatabaseSync(pathToFileURL(queue).href + "?immutable=1", {
+    readOnly: true,
+  });
+  try {
+    assert.equal(probe.prepare("PRAGMA quick_check").get()?.quick_check, "ok");
+    assert.equal(
+      probe
+        .prepare("SELECT project FROM paused_projects NOT INDEXED")
+        .get()?.project,
+      "tactus",
+    );
+    assert.equal(
+      probe
+        .prepare(
+          `SELECT 1 FROM paused_projects INDEXED BY ${index} WHERE project='tactus'`,
+        )
+        .get(),
+      undefined,
+    );
+  } finally {
+    probe.close();
+  }
+  for (const attempt of [
+    () => installation(home, true),
+    () => installation(home, false),
+    () => supervise(home),
+  ]) {
+    await assert.rejects(attempt(), /Queue integrity failed/);
+    assert.ok(!existsSync(log));
+    assert.deepEqual(storageSnapshot(storage), before);
+    assert.equal(readFileSync(pointer, "utf8"), first);
+  }
 });
 
 test("Linux checks every persistent object created on a fresh queue and accepts optional tables", async (t) => {

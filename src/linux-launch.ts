@@ -182,7 +182,8 @@ export function verifyQueue(storage: string) {
   );
   try {
     db.exec("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN");
-    if (db.prepare("PRAGMA quick_check").get()?.quick_check !== "ok")
+    // A stale index key can hide a project pause even when quick_check passes.
+    if (db.prepare("PRAGMA integrity_check").get()?.integrity_check !== "ok")
       throw Error("Queue integrity failed");
     verifySchema(db);
   } finally {
