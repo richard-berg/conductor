@@ -7,7 +7,7 @@ import {
   readFileSync,
   rmSync,
 } from "node:fs";
-import { syncBuiltinESMExports } from "node:module";
+import { registerHooks, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -24,6 +24,7 @@ import { imageReady, inWorker, prewarm, UncertainGuest } from "../src/linux.ts";
 import type { Task } from "../src/policy.ts";
 import { verifyBuild } from "../src/projects.ts";
 import { Queue } from "../src/state.ts";
+import { projects } from "../src/registry.ts";
 
 const pins = enginePins();
 const base = "a".repeat(40);
@@ -249,8 +250,57 @@ test("ordinary build, warm baseline and verification all pass both approved IDs"
   }
 });
 
-test("approval, dispatch and saved verification require the combined engine identity", async (ctx) => {
+// Isolate the board, mirror and intake flag. Both callers use the real
+// prepare function with the same synthetic tree and image store as dispatch.
+async function readinessCallers() {
+  const source = (name: string) =>
+    new URL("../src/" + name, import.meta.url).href;
+  const onboarding = source("onboarding.ts?readiness");
+  const reserve = source("reserve.ts?readiness");
+  const overrides: Record<string, string> = {
+    "./projects.ts":
+      "export const ensureMirror = () => {}, boardQueue = () => [];",
+    "./github.ts": "export const githubReport = () => [{ failures: [] }];",
+    "./intake.ts": `export const trustedTip = () => "${base}",
+      intakeFlag = new URL(${JSON.stringify(import.meta.url)});`,
+    "./host.ts": `export const data = ${JSON.stringify(import.meta.dirname)};`,
+  };
+  const hooks = registerHooks({
+    resolve(name, context, next) {
+      if (
+        (context.parentURL !== onboarding && context.parentURL !== reserve) ||
+        !Object.hasOwn(overrides, name)
+      )
+        return next(name, context);
+      const code = `export * from ${JSON.stringify(source(name))}; ${overrides[name]}`;
+      return {
+        url: "data:text/javascript," + encodeURIComponent(code),
+        shortCircuit: true,
+      };
+    },
+  });
+  try {
+    const { projectCheck }: typeof import("../src/onboarding.ts") =
+      await import(onboarding);
+    const { replenish }: typeof import("../src/reserve.ts") =
+      await import(reserve);
+    return { projectCheck, replenish };
+  } finally {
+    hooks.deregister();
+  }
+}
+
+test("onboarding, reserve, dispatch and saved verification require the approved engine identity", async (ctx) => {
   const q = new Queue(":memory:");
+  const { projectCheck, replenish } = await readinessCallers();
+  const original = projects.tactus!;
+  projects.tactus = { ...original, guidance: [] };
+  ctx.after(() => {
+    projects.tactus = original;
+  });
+  for (const project of Object.keys(projects))
+    if (project !== "tactus")
+      q.db.prepare("INSERT INTO paused_projects VALUES(?)").run(project);
   const task: Task = {
     project: "tactus",
     id: "offline",
@@ -304,8 +354,36 @@ test("approval, dispatch and saved verification require the combined engine iden
   try {
     const approve = () => approveImage(q, task.project, base);
     assert.throws(() => engineImages(q, task), /needs reviewed/);
+    assert.equal(
+      projectCheck(q, task.project).image,
+      "needs reviewed validation image",
+    );
+    replenish(q);
+    assert.equal(q.status().length, 0);
     await assert.rejects(inWorker(task, async () => {}), /Missing approved/);
     const key = approve();
+    current = "sha256:" + "3".repeat(64);
+    assert.equal(
+      projectCheck(q, task.project).image,
+      "reviewed image identity changed",
+    );
+    replenish(q);
+    assert.equal(q.status().length, 0);
+    current = engine;
+    const check = projectCheck(q, task.project);
+    assert.deepEqual(check.failures, []);
+    assert.equal(check.image, "eligible");
+    assert.equal(q.status().length, 0);
+    replenish(q);
+    assert.equal(q.status().length, 1);
+    assert.match(String(q.status()[0]!.id), /^reserve-tactus-/);
+    const probe: Task = { ...task, kind: "audit" };
+    delete probe.work;
+    assert.throws(() => prepare(q, { ...probe, id: "" }, true), /Invalid task/);
+    assert.equal(dispatchImageReady(q, probe), false);
+    assert.throws(() => engineImages(q, probe), /Expected a build/);
+    assert.throws(() => checkSavedImage(probe, new Map()), /Expected a build/);
+    await assert.rejects(inWorker(probe, async () => {}), /Expected a build/);
     const receipt = String(
       q.db.prepare("SELECT value FROM controls WHERE name=?").get(key)?.value,
     );

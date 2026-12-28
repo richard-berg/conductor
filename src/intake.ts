@@ -452,6 +452,8 @@ export function prepare(
   live: boolean,
   observed?: Map<string, string>,
 ) {
+  // Onboarding and reserve discovery probe readiness with read-only audits.
+  checkTask(t);
   const { project, base } = t;
   const tree = treeAt(project, base);
   const invalid = scopeError(t, tree);
@@ -494,6 +496,7 @@ export function engineImages(q: Queue, t: Task) {
 }
 
 export function dispatchImages(q: Queue, t: Task) {
+  checkImageBuild(t);
   const tree = treeAt(t.project, t.base);
   const invalid = pinError(t.project, t.base, tree);
   if (invalid) throw Error(invalid);
@@ -630,6 +633,10 @@ function waitSummary(
   if (waits.size)
     return "Prerequisite • " + [...waits.values()].join(" ").slice(0, 600);
 }
+function checkImageBuild(t: Task) {
+  checkTask(t);
+  if (t.kind !== "build") throw Error("Expected a build");
+}
 function reviewedImage(
   q: Queue,
   t: Task,
@@ -653,6 +660,7 @@ export function checkSavedImage(
   t: Task,
   approvals: ReadonlyMap<string, string>,
 ) {
+  checkImageBuild(t);
   const tree = treeAt(t.project, t.base);
   const invalid = scopeError(t, tree);
   if (invalid) throw Error(invalid);
@@ -717,8 +725,6 @@ function checkImage(
     if (engine(project) !== expected.engine)
       return "reviewed image identity changed";
   }
-  checkTask(t);
-  if (t.kind !== "build") throw Error("Expected a build");
   const tag = "conductor-" + project + ":" + base;
   let current = validationTagId(tag);
   if (current === undefined) {

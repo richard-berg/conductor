@@ -1,4 +1,5 @@
 import { taskBlocked } from "./assignment-gates.ts";
+import { queuedRetryRestriction } from "./preflight.ts";
 import {
   isolatedEngine,
   autonomy,
@@ -996,6 +997,12 @@ export class Queue {
         continue;
       if (t.kind === "build" && readyBuilds && !readyBuilds.has(t.id)) continue;
       const blocked = () => {
+        const retry = queuedRetryRestriction(
+          this,
+          t,
+          preview || remainingWaits ? "preview" : now,
+        );
+        if (retry) return retry;
         if (taskBlocked(this, t))
           return "Assignment paused, cancelled or awaiting operator request";
         if (impact && choice.restriction) return choice.restriction;

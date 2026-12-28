@@ -217,6 +217,44 @@ function intactRetry(q: Queue, project: string, id: string) {
   return true;
 }
 
+// A previous supervisor may already have awakened the retry. Repeat the
+// ancestry check inside the claim transaction, including for a single job.
+export function queuedRetryRestriction(
+  q: Queue,
+  t: Task,
+  at: number | "preview",
+) {
+  // Match the whole generated ID, even if its counter is missing. Reviews
+  // and other follow-ups can share the prefix without being retries.
+  if (t.kind === "build" && /^retry-[a-f0-9]{28}$/.test(t.id))
+    return retryRestriction(q, t.project, t.id, at);
+}
+
+function retryRestriction(
+  q: Queue,
+  project: string,
+  id: string,
+  at: number | "preview",
+) {
+  if (intactRetry(q, project, id)) return;
+  const reason = "Cannot confirm original assignment controls for retry";
+  if (at !== "preview") {
+    q.db
+      .prepare(
+        "UPDATE jobs SET status='held',ended=?,reason=? WHERE id=? AND status IN ('queued','waiting')",
+      )
+      .run(at, reason, id);
+    q.db
+      .prepare(
+        "UPDATE deliveries SET stage='held',updated=? WHERE job=? AND stage='repairing'",
+      )
+      .run(at, id);
+    q.record(id, "held");
+    q.notice(id, reason);
+  }
+  return reason;
+}
+
 export function wakeRetries(q: Queue, now: number) {
   q.holdMaintenance(now);
   q.tx(() => {
@@ -229,23 +267,10 @@ export function wakeRetries(q: Queue, now: number) {
       .all(now);
     for (const row of due) {
       const id = String(row.id);
-      if (intactRetry(q, String(row.project), id)) {
-        q.db
-          .prepare("UPDATE jobs SET status='queued',reason=NULL WHERE id=?")
-          .run(id);
-        continue;
-      }
-      const reason = "Cannot confirm original assignment controls for retry";
+      if (retryRestriction(q, String(row.project), id, now)) continue;
       q.db
-        .prepare("UPDATE jobs SET status='held',ended=?,reason=? WHERE id=?")
-        .run(now, reason, id);
-      q.db
-        .prepare(
-          "UPDATE deliveries SET stage='held',updated=? WHERE job=? AND stage='repairing'",
-        )
-        .run(now, id);
-      q.record(id, "held");
-      q.notice(id, reason);
+        .prepare("UPDATE jobs SET status='queued',reason=NULL WHERE id=?")
+        .run(id);
     }
   });
 }

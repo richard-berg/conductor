@@ -184,6 +184,25 @@ test("automatic recovery backs off failed image checks, never retries review vet
   assert.equal(recoverBoardPreflight(q, active, live), undefined);
   q.db.close();
 });
+test("automatic resume rechecks job-bound corrections after the image probe", () => {
+  const q = held(stale);
+  assert.throws(
+    () =>
+      resumeBoard(q, board.id, undefined, active, {
+        ...live,
+        image: () => {
+          q.db
+            .prepare("INSERT INTO controls VALUES(?,'Keep the heading')")
+            .run("writer-instruction:" + board.id);
+          return "eligible";
+        },
+      }),
+    /Board reservation changed/,
+  );
+  assert.equal(q.status().length, 1);
+  assert.equal(q.db.prepare("SELECT 1 FROM deliveries").get(), undefined);
+  q.db.close();
+});
 test("recovery cannot bypass an explicit rejection through legacy resume", () => {
   const q = held();
   q.db

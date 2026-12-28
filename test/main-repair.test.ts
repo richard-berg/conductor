@@ -1,4 +1,4 @@
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { scenario } from "./scenario.ts";
 import { deferInfrastructure, wakeRetries } from "../src/preflight.ts";
@@ -130,7 +130,7 @@ const ordinary: Task = {
   objective: "Cover search pagination",
 };
 for (const source of ["commissioned", "selected"]) {
-  test(source + " repair stays held when authority is withdrawn", (t) => {
+  function inherited(t: TestContext, waiting = false) {
     const s = scenario(t);
     const commission = confirmFailure(s);
     const grant: Authority = {
@@ -175,7 +175,8 @@ for (const source of ["commissioned", "selected"]) {
     // An older release could already have reserved this detached successor.
     const id = "retry-" + digest(root).slice(0, 28);
     s.q.add({ ...task, id }, root);
-    s.q.db.prepare("UPDATE jobs SET status='waiting' WHERE id=?").run(id);
+    if (waiting)
+      s.q.db.prepare("UPDATE jobs SET status='waiting' WHERE id=?").run(id);
     s.q.db
       .prepare("INSERT INTO controls VALUES(?,'1'),(?,'1')")
       .run("preflight:" + id, "after:" + id);
@@ -184,8 +185,44 @@ for (const source of ["commissioned", "selected"]) {
       "Infrastructure retry " + id + " reserved without another repair",
     );
     s.restart();
+    assert.equal(blocked(s.q, project, root, undefined, s.now), true);
+    return { s, id };
+  }
+  test(source + " repair stays held when authority is withdrawn", (t) => {
+    const { s, id } = inherited(t, true);
     wakeRetries(s.q, s.now);
     assert.equal(s.q.status().find((j) => j.id === id)?.status, "held");
+  });
+  test(source + " repair cannot dispatch a detached queued retry after withdrawal", async (t) => {
+    const { s, id } = inherited(t);
+    s.q.setImpactScheduling(true);
+    s.q.db.exec("PRAGMA query_only=ON");
+    assert.match(s.q.preview(s.now)[0]!.wait!, /original assignment controls/);
+    s.q.db.exec("PRAGMA query_only=OFF");
+    assert.equal(s.q.status().find((j) => j.id === id)?.status, "queued");
+    await s.workers(1);
+    assert.deepEqual(s.effects, []);
+    assert.equal(s.q.status().find((j) => j.id === id)?.status, "held");
+    assert.equal(s.q.db.prepare("SELECT 1 FROM usage_turns").get(), undefined);
+  });
+  test(source + " repair cannot claim a detached queued retry with once", (t) => {
+    const { s, id } = inherited(t);
+    const lane = "premium-1";
+    const m = {
+      owner: lane,
+      at: s.now,
+      windows: [
+        {
+          windowDurationMins: 10080,
+          usedPercent: 5,
+          resetsAt: s.now / 1000 + 86400,
+        },
+      ],
+    };
+    s.q.connect(lane, m, s.now);
+    assert.equal(s.q.route([{ lane, m }], s.now, id), undefined);
+    assert.equal(s.q.status().find((j) => j.id === id)?.status, "held");
+    assert.equal(s.q.db.prepare("SELECT 1 FROM usage_turns").get(), undefined);
   });
 }
 

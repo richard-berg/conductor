@@ -86,7 +86,7 @@ const planned: Task = {
   remove: ["src/old.py"],
 };
 
-test("a retry keeps the planned deletion and the delivery's inspection stop", (t) => {
+test("a retry keeps the planned deletion and the delivery's inspection stop", async (t) => {
   const s = scenario(t);
   const repair = { ...planned, id: "repair-helper" };
   s.q.add(planned);
@@ -113,7 +113,12 @@ test("a retry keeps the planned deletion and the delivery's inspection stop", (t
   assert.equal(row.attempt, 1);
   assert.equal(row.root, planned.id);
   assert.ok(inspectionRequired(s.q, planned.id));
-  s.q.db.prepare("UPDATE jobs SET status='held' WHERE id=?").run(retry.id);
+  s.restart();
+  s.reply(retry.id, "held");
+  await s.workers(1);
+  assert.equal(s.effects.length, 1);
+  assert.equal(s.q.status().find((j) => j.id === retry.id)?.status, "held");
+  assert.ok(inspectionRequired(s.q, planned.id));
   s.q.db
     .prepare("INSERT INTO controls VALUES(?,?)")
     .run("writer-instruction:" + retry.id, "Keep the public interface");
