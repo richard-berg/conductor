@@ -79,7 +79,7 @@ function fake(t: TestContext) {
         return (args.includes("--push") ? state.push : state.fetch) + "\n";
       case "ls-remote":
         state.remoteReads++;
-        assert.deepEqual(args.slice(-3), ["origin", "refs/heads/main", topic + id]);
+        assert.deepEqual(args.slice(-3), [repo, "refs/heads/main", topic + id]);
         return state.main + "\trefs/heads/main\n" +
           (state.published ? state.published + "\t" + topic + id + "\n" : "");
       case "fetch":
@@ -110,7 +110,7 @@ function fake(t: TestContext) {
         return "";
       case "status": return state.status;
       case "ls-files": return state.index;
-      case "for-each-ref": return state.branch + "\n" + state.extraRef;
+      case "for-each-ref": return args.at(-1) === "refs/replace/" ? "" : state.branch + "\n" + state.extraRef;
     }
     throw Error("Unexpected Git call " + args.join(" "));
   }
@@ -150,7 +150,9 @@ test("clients use argv and the Eastern Fast cutoff for interactive Codex", () =>
   assert.deepEqual(client("claude", "tree", "policy").args, ["--append-system-prompt", "policy"]);
   assert.deepEqual(client("code", "a b", "policy").args, ["--new-window", "--wait", "a b"]);
   assert.equal(client("shell", "tree", "policy").command, "/bin/bash");
-  const env = environment("workspace");
+  const env = environment("workspace", { GH_REPO: "wrong/target", GH_HOST: "elsewhere.invalid", GIT_DIR: "outside" });
+  assert.equal(env.GH_REPO, undefined);
+  assert.equal(env.GH_HOST, undefined);
   assert.equal(env.PWD, "workspace");
   assert.equal(env.OLDPWD, undefined);
   assert.ok(!Object.keys(env).some((key) => key.startsWith("GIT_")));
@@ -326,7 +328,7 @@ test("Linux private Git checkout with a file-only synthetic remote", {
     git(cwd, ...argv) {
       // Only the test transport substitutes the local fixture after validation.
       if (argv[0] === "fetch" || argv[0] === "ls-remote") {
-        const i = argv.indexOf("origin");
+        const i = argv.indexOf(argv[0] === "fetch" ? "origin" : "https://github.com/honest-onions/honest-onions.git");
         assert.ok(i >= 0);
         argv[i] = source;
       }
@@ -368,6 +370,14 @@ test("Linux private Git checkout with a file-only synthetic remote", {
     rmSync(here);
     renameSync(here + "-saved", here);
   }
+  const replacement = "refs/replace/" + "d".repeat(40);
+  invoke(tree, "update-ref", replacement, "HEAD");
+  invoke(tree, "pack-refs", "--all", "--prune");
+  assert(!existsSync(join(tree, ".git", replacement)));
+  rmSync(join(tree, ".git", "refs", "replace"), { recursive: true, force: true });
+  assert.throws(() => run("--resume", id), /replacement ref/);
+  invoke(tree, "update-ref", "-d", replacement);
+  rmSync(join(tree, ".git", "refs", "replace"), { recursive: true, force: true });
   const shared = join(dirname(tree), "second-log");
   linkSync(join(tree, ".git", "logs", "HEAD"), shared);
   assert.throws(() => run("--resume", id), /shared Git file/);

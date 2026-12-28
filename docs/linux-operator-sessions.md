@@ -117,3 +117,9 @@ programs running as the same Linux user. Keep dependencies, temporary files,
 ports and volumes private. Keep all work in the assigned tree. Synchronize
 only through GitHub, publish only when authorized and follow the project's
 review and delivery rules. Managed project sessions must never deploy.
+
+Clients run as the trusted operator and inherit the operator's shell environment,
+including provider credentials and GitHub tokens if exported. Keep unrelated
+secrets out of that shell. The launcher clears Git overrides, GH_REPO and GH_HOST
+before starting Git or a client. Remote inspection uses canonical HTTPS, including
+when an existing checkout uses an approved SSH origin.

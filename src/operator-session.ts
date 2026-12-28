@@ -69,10 +69,10 @@ type Host = {
   output: (path: string) => void;
 };
 
-export function environment(cwd: string) {
-  const env: NodeJS.ProcessEnv = { ...process.env, PWD: cwd };
+export function environment(cwd: string, source = process.env) {
+  const env: NodeJS.ProcessEnv = { ...source, PWD: cwd };
   for (const key of Object.keys(env))
-    if (key.startsWith("GIT_") || key === "OLDPWD") delete env[key];
+    if (key.startsWith("GIT_") || ["OLDPWD", "GH_REPO", "GH_HOST", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"].includes(key)) delete env[key];
   return env;
 }
 
@@ -144,10 +144,10 @@ const main = "refs/heads/main";
 const pin = "refs/conductor/base";
 const sha = /^[0-9a-f]{40}$/;
 
-function published(run: Git, cwd: string, branch: string) {
+function published(run: Git, cwd: string, branch: string, repository: string) {
   const topic = "refs/heads/" + branch;
   const output = run(
-    cwd, "ls-remote", "--exit-code", "--refs", "origin", main, topic,
+    cwd, "ls-remote", "--exit-code", "--refs", "https://github.com/" + repository + ".git", main, topic,
   );
   const refs = new Map<string, string>();
   for (const line of output.split("\n").slice(0, -1)) {
@@ -169,7 +169,7 @@ function prepare(run: Git, tree: string, repository: string, branch: string) {
   run(tree, "init", "--quiet", "--template=", "--initial-branch=main");
   run(tree, "remote", "add", "origin", "https://github.com/" + repository + ".git");
   verifyOrigin(run, tree, repository);
-  const remote = published(run, tree, branch);
+  const remote = published(run, tree, branch, repository);
   if (remote.topic) throw Error("Topic branch already exists on GitHub");
   run(
     tree,
@@ -224,6 +224,8 @@ function verifyTree(
     if (lstatSync(join(dir, path), { throwIfNoEntry: false }))
       throw Error("Unexpected shared or redirected Git state");
   verifyOrigin(run, tree, repository);
+  if (run(tree, "for-each-ref", "--format=%(refname)", "refs/replace/"))
+    throw Error("Unexpected Git replacement ref");
   if (
     run(tree, "rev-parse", "--absolute-git-dir") !== dir + "\n" ||
     run(tree, "rev-parse", "--path-format=absolute", "--git-common-dir") !== dir + "\n" ||
@@ -250,7 +252,7 @@ function clean(run: Git, tree: string) {
     throw Error("Workspace has changes, untracked or ignored files");
 }
 
-function retirement(run: Git, tree: string, branch: string, head: string) {
+function retirement(run: Git, tree: string, branch: string, head: string, repository: string) {
   // A clean superproject can hide private submodule refs and stashes.
   // Check before status can ask a nested repository about its worktree.
   if (lstatSync(join(tree, ".git", "modules"), { throwIfNoEntry: false }) ||
@@ -276,7 +278,7 @@ function retirement(run: Git, tree: string, branch: string, head: string) {
   for (const ref of run(tree, "for-each-ref", "--format=%(refname)").split("\n"))
     if (ref && !expected.has(ref))
       throw Error("Additional refs or stash need operator review");
-  const remote = published(run, tree, branch);
+  const remote = published(run, tree, branch, repository);
   if ((remote.topic ?? remote.main) !== head)
     throw Error("HEAD does not match the published topic or main");
 }
@@ -361,7 +363,7 @@ export function operator(args: string[], host: Host) {
     }
     report([project, key, tree, branch, "base", base, "HEAD", head].join(" "));
     if (mode === "check") {
-      retirement(run, tree, branch, head);
+      retirement(run, tree, branch, head, repository);
       report("Retirement checks passed. Confirm inactivity and backups manually. Nothing removed.");
       return 0;
     }
