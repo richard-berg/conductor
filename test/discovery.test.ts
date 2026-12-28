@@ -3,6 +3,30 @@ import assert from "node:assert/strict";
 import { repositoryKey, requiredChecks } from "../adapters/github.ts";
 import { propose } from "../adapters/discovery.ts";
 import { guideHash } from "../src/instructions.ts";
+import { onboardingProject } from "../src/onboarding.ts";
+import { projects } from "../src/registry.ts";
+
+test("qualification resolves only exact registered owners before discovery", () => {
+  for (const [key, entry] of Object.entries(projects))
+    assert.equal(onboardingProject(entry.repository), key);
+  assert.equal(onboardingProject("honest-onions/honest-onions"), "honest-onions");
+  assert.equal(onboardingProject("richard-berg/sample"), "sample");
+  assert.throws(
+    () => onboardingProject("richard-berg/honest-onions"),
+    /registered repository/,
+  );
+  for (const slug of [
+    "untrusted/honest-onions",
+    "honest-onions/sample",
+    "honest-onions/honest-onions.git",
+    "honest-onions/honest-onions/extra",
+    "Honest-Onions/honest-onions",
+    "other/conductor",
+  ])
+    assert.throws(() => onboardingProject(slug));
+  assert.throws(() => repositoryKey("honest-onions/honest-onions"));
+});
+
 function inspect(files: Record<string, string>) {
   const blobs = new Map<string, Buffer>();
   const tree = Object.entries(files)
@@ -18,7 +42,7 @@ function inspect(files: Record<string, string>) {
     (id) => blobs.get(id)!,
   );
 }
-test("onboarding targets only the configured owner and GitHub Actions checks", () => {
+test("discovery targets only the configured owner and GitHub Actions checks", () => {
   assert.equal(repositoryKey("richard-berg/sample"), "sample");
   for (const path of [
     "other/sample",

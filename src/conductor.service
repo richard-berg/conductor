@@ -1,0 +1,19 @@
+[Unit]
+Description=Conductor selected release
+ConditionPathExists=%h/.local/share/Conductor/current.txt
+
+[Service]
+Type=exec
+WorkingDirectory=%h/.local/share/Conductor
+Environment=HOME=%h
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+UnsetEnvironment=NODE_OPTIONS NODE_PATH NODE_COMPILE_CACHE LOCALAPPDATA CODEX_HOME
+UMask=0077
+ExecStart=/usr/bin/node %h/.local/share/Conductor/bootstrap/linux-launch.ts
+Restart=on-failure
+RestartSec=60
+KillMode=mixed
+TimeoutStopSec=100min
+
+[Install]
+WantedBy=default.target

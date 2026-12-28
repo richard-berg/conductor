@@ -25,7 +25,7 @@ import { candidate } from "../src/publisher.ts";
 import { runTests } from "../src/python-verification.ts";
 import { watchedChange } from "../src/watch.ts";
 import { snapshots } from "../src/candidates.ts";
-import { replayPatch } from "../src/replay.ts";
+import { applyConflictSeed, replayPatch } from "../src/replay.ts";
 import { reusableFiles } from "../src/replacement.ts";
 import { Queue } from "../src/state.ts";
 import { propose } from "../src/planner.ts";
@@ -347,10 +347,15 @@ test("an approved worker export preserves a clean rename through an unrelated co
   assert.deepEqual(replay.files, ["keep.py"]);
   assert.match(replay.partial!, /deleted file mode 100644/);
   assert.match(replay.partial!, /new file mode 100644/);
-  execFileSync("git", ["apply", "--intent-to-add", "--whitespace=error", "-"], {
-    cwd,
-    input: replay.partial!,
-  });
+  assert.deepEqual(
+    applyConflictSeed(refresh, replay.partial!, cwd, replay.files),
+    [next, old],
+  );
+  assert.equal(git("diff", "--cached", "--name-only"), "");
+  assert.equal(
+    git("diff", "--name-status", "--no-renames"),
+    "A\t" + next + "\nD\t" + old + "\n",
+  );
   put("keep.py", "combined\n");
   const resolved = saveDraft(refresh, cwd);
   assert.deepEqual(candidate(refresh, resolved.patch, cwd).deletions, [
