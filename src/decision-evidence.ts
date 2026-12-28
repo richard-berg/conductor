@@ -19,7 +19,7 @@ import {
 import { reviewStop } from "./review-stop.ts";
 import { heldProtection, mergeFeedback } from "./integration.ts";
 import { productFeedback } from "./product-feedback.ts";
-import { panel, risk } from "./risk.ts";
+import { reviewPanel, risk } from "./risk.ts";
 import { recoveryRestrictions } from "./recovery-restrictions.ts";
 import { discoveryAllowed } from "./scope.ts";
 import { reviewRecords } from "./review-history.ts";
@@ -448,7 +448,7 @@ export function evidence(q: Queue, root: string, now: number) {
       row.reason === "Worker reported a blocker. See result.md",
     policy,
     risk: risk(t),
-    specialists: panel(t),
+    specialists: reviewPanel(q, t),
     human,
     approval,
     readinessFeedback,

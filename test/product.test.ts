@@ -670,3 +670,60 @@ test("routine tooling needs the exact offline security panel and final approval 
     }
   }
 });
+test("distinguish header prose from a change in authority or exposure", () => {
+  const path = "apps/api/src/display.ts";
+  const t = exportPaths([path]);
+  const prose = changed(
+    path,
+    "// Inspect permissions",
+    "// Inspect permissions and authentication secrets",
+  );
+  assert.ok(panel(t).includes("security"));
+  assert.equal(operatorBoundary(t, prose), false);
+  assert.equal(operatorBoundary(t, prose.replace("-1 +1", "-8 +8")), true);
+  assert.equal(
+    operatorBoundary(
+      t,
+      prose.replace(
+        "// Inspect permissions and",
+        "// @ts-ignore permissions and",
+      ),
+    ),
+    true,
+  );
+  assert.equal(
+    operatorBoundary(
+      t,
+      prose.replace("-// Inspect permissions", "-return hasRole(user)"),
+    ),
+    true,
+  );
+  const neutral = "src/display.ts";
+  const task = exportPaths([neutral]);
+  for (const [before, after] of [
+    ["return redact(value)", "return value"],
+    ["if (ctx.tenant_id !== row.tenant_id) throw error", "return row"],
+    ["if (!isOwner(user)) return deny()", "return row"],
+    ["return value", "await requests.post(url, data)"],
+    ["return value", "await graph.api(path).patch(data)"],
+    ["return view", "return fetch(url,{method:'PUT'})"],
+  ] as const) {
+    const patch = changed(neutral, before, after);
+    assert.equal(operatorBoundary(task, patch), true, before + " -> " + after);
+    const q = new Queue(":memory:");
+    try {
+      q.add(task);
+      onOutcome(q, task, "review", patch, undefined, true);
+      schedulePanel(q, task);
+      assert.ok(
+        q.db
+          .prepare(
+            "SELECT 1 FROM jobs WHERE json_extract(task,'$.specialist')='security'",
+          )
+          .get(),
+      );
+    } finally {
+      q.db.close();
+    }
+  }
+});

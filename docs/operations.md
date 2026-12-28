@@ -752,6 +752,13 @@ requirement lines and description or homepage edits in package manifests
 for the routine installation path. A mixed change inherits the stricter limit.
 Retain meaningful test coverage and check any change to expected behavior.
 
+A first-line prose comment in an existing security-sensitive TypeScript
+file can mention permissions without changing them. The host requires a
+single comment replacement and retains the security specialist. It checks
+both sides of other executable edits for authorization, redaction, tenant
+comparisons and outbound writes, including in files with neutral names.
+A host escalation adds security review and preserves the human decision.
+
 Sensitive areas still require security review. A scoped test, defensive fix or
 record of a settled decision can proceed when the host and independent
 reviewers clear the actual change. A hold for a failing check or a concrete

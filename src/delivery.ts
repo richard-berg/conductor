@@ -506,9 +506,10 @@ export function onOutcome(
   ) {
     if (!patch) throw Error("Missing verified bytes");
     if (t.work) {
-      if (operatorBoundary(t, patch))
+      if (operatorBoundary(t, patch)) {
+        save(q,"security-review:"+t.id, "required");
         save(q, "human:" + (f?.root ?? t.id), "required");
-      else if (cantoriWork(t) || localOnly(t))
+      } else if (cantoriWork(t) || localOnly(t))
         save(
           q,
           "screened:" + t.id,
