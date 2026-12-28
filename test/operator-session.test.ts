@@ -16,6 +16,7 @@ import test, { type TestContext } from "node:test";
 import {
   client,
   environment,
+  git as inspectGit,
   operator,
   options,
 } from "../src/operator-session.ts";
@@ -326,6 +327,8 @@ test("Linux private Git checkout with a file-only synthetic remote", {
         assert.ok(i >= 0);
         argv[i] = source;
       }
+      if (["status", "ls-files", "for-each-ref"].includes(argv[0]!))
+        return inspectGit(cwd, ...argv);
       const result = invoke(cwd, ...argv);
       if (argv[0] === "init") chmodSync(join(cwd, ".git"), 0o700);
       return result;
@@ -338,6 +341,30 @@ test("Linux private Git checkout with a file-only synthetic remote", {
   assert.equal(invoke(tree, "branch", "--show-current"), "agent/" + id + "\n");
   assert.equal(invoke(tree, "rev-parse", "--absolute-git-dir"), join(tree, ".git") + "\n");
   assert.equal(run("--check-retirement", id), 0);
+  const broken = join(tree, ".git", "refs", "heads", "broken");
+  writeFileSync(broken, "invalid ref");
+  assert.throws(() => run("--check-retirement", id), /Incomplete Git inspection/);
+  rmSync(broken);
+  if (process.getuid!() !== 0) {
+    const hidden = join(tree, "unreadable");
+    mkdirSync(hidden);
+    writeFileSync(join(hidden, "unpublished"), "retain");
+    chmodSync(hidden, 0);
+    try {
+      assert.throws(() => run("--check-retirement", id), /Incomplete Git inspection/);
+    } finally {
+      chmodSync(hidden, 0o700);
+    }
+  }
+  for (const path of ["logs", "refs/heads", "objects/info"]) {
+    const here = join(tree, ".git", path);
+    renameSync(here, here + "-saved");
+    symlinkSync(here + "-saved", here);
+    assert.throws(() => run("--resume", id), /Git symlink/);
+    rmSync(here);
+    renameSync(here + "-saved", here);
+  }
+  assert.equal(f.launches.length, 0);
   writeFileSync(join(tree, "file"), "retained");
   assert.equal(run("--resume", id, "--mode", "claude"), 7);
   assert.ok(f.launches[0]?.args.at(-1)?.includes("Never deploy"));

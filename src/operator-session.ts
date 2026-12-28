@@ -1,8 +1,9 @@
 // Operator entry point. Keep it independent of the supervisor and its data.
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   lstatSync,
+  readdirSync,
   mkdirSync,
   readFileSync,
   realpathSync,
@@ -75,8 +76,10 @@ export function environment(cwd: string) {
   return env;
 }
 
-function git(cwd: string, ...args: string[]) {
-  return execFileSync(
+export function git(cwd: string, ...args: string[]) {
+  // Git can exit zero with an incomplete inventory and warnings on stderr.
+  const inspect = ["status", "ls-files", "for-each-ref"].includes(args[0]!);
+  const result = spawnSync(
     "git",
     [
       "--no-optional-locks",
@@ -98,9 +101,13 @@ function git(cwd: string, ...args: string[]) {
       env: environment(cwd),
       encoding: "utf8",
       maxBuffer: 16 * 1024 * 1024,
-      stdio: ["ignore", "pipe", "inherit"],
+      stdio: ["ignore", "pipe", inspect ? "pipe" : "inherit"],
     },
   );
+  if (result.error) throw result.error;
+  if (result.status !== 0 || (inspect && result.stderr))
+    throw Error("Incomplete Git inspection or command failure");
+  return result.stdout;
 }
 
 function verifyOrigin(run: Git, cwd: string, repository: string) {
@@ -199,9 +206,16 @@ function verifyTree(
   base: string,
 ) {
   const dir = join(tree, ".git");
-  for (const path of ["HEAD", "config", "index", "refs", "info", "objects", "objects/info"])
-    if (lstatSync(join(dir, path), { throwIfNoEntry: false })?.isSymbolicLink())
-      throw Error("Unexpected Git symlink");
+  // A redirected log or nested ref can write into another workspace even
+  // when HEAD, the worktree and the common Git directory all look correct.
+  const pending = [dir];
+  while (pending.length) {
+    const folder = pending.pop()!;
+    for (const entry of readdirSync(folder, { withFileTypes: true })) {
+      if (entry.isDirectory()) pending.push(join(folder, entry.name));
+      else if (!entry.isFile()) throw Error("Unexpected Git symlink or special file");
+    }
+  }
   for (const path of [
     "commondir", "worktrees", "objects/info/alternates", "info/grafts", "refs/replace",
   ])
