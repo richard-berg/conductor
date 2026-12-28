@@ -1,9 +1,19 @@
 # Native queue rollout
 
-On December 26, 2026 all six registrations resolved to personal accounts
-and none of the target rules included a merge queue. Beancount Household,
-Cantori Attendance, Honest Onions, Monday to Azure and Tactus use managed
-integration on main. Conductor is directed and its dashboard pilot has no PR publication route.
+Honest Onions uses GitHub's native queue with operator-controlled admission.
+Its [pilot results](https://github.com/richard-berg/conductor/issues/1#issuecomment-8136253339)
+do not enable a Conductor route. Beancount Household, Cantori Attendance,
+Monday to Azure and the personal Tactus registration use managed integration.
+Conductor is directed and its dashboard pilot has no PR publication route.
+
+For `tactus-project/tactus`, verify the same working-branch restrictions as
+Honest Onions with Forking Renovate. Preserve required review thread resolution,
+the six registered CI checks, E2E, both CodeQL jobs, dependency review and
+the separate `license/cla` status. Verify all four shards behind the aggregate
+test job. A passing push alone does not exercise dependency review. Confirm
+the CLA on a live group before admitting normal work. Changing the registration
+leaves the new target without a route until separately qualified.
+
 [GitHub eligibility and setup](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue)
 require organization ownership. Treat a transfer as a separate operator
 decision. The current owner and publisher installation are pinned.

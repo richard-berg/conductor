@@ -1,7 +1,11 @@
 import { spec } from "./registry.ts";
 import { identities, accountFor } from "./repository-identity.ts";
 import { configuredRoute } from "./native-queue.ts";
-import { queueProblem } from "./queue-policy.ts";
+import {
+  admissionChecks,
+  organizationQueue,
+  queueProblem,
+} from "./queue-policy.ts";
 import { publisherApp, publisherPin } from "./identity.ts";
 import { run } from "./host.ts";
 import type { Project as Product } from "./policy.ts";
@@ -17,6 +21,7 @@ type Rule = {
   ruleset_id: number;
   parameters?: {
     required_status_checks?: { context: string; integration_id: number }[];
+    required_review_thread_resolution?: boolean;
     strict_required_status_checks_policy?: boolean;
     required_approving_review_count?: number;
     require_code_owner_review?: boolean;
@@ -49,13 +54,10 @@ type Snapshot = {
   };
 };
 
-function usesForkingRenovate(project: Project) {
-  return spec(project).repository === "honest-onions/honest-onions";
-}
-
 export function checkBranchRules(
   project: Project,
   { main, work, renovate, queueBranch, sets, actions: permissions }: Snapshot,
+  app = publisherApp(),
 ) {
   const failures: string[] = [];
   const python = pythonProject(project);
@@ -72,7 +74,6 @@ export function checkBranchRules(
   const restriction = work.find((r) => r.type === "update")?.ruleset_id;
   const lock = restriction === undefined ? undefined : sets.get(restriction);
   const refs = lock?.conditions.ref_name;
-  const app = publisherApp();
   if (app) publisherPin(project, app);
   const actors = lock?.bypass_actors ?? [];
   const actor = actors.find((a) => a.actor_type === "RepositoryRole");
@@ -85,7 +86,7 @@ export function checkBranchRules(
       .join(",") === "creation,deletion,update";
   const onMain = main.filter((r) => r.ruleset_id === restriction);
   const exclusions = refs?.exclude ?? [];
-  const scopeMatches = usesForkingRenovate(project)
+  const scopeMatches = organizationQueue(project)
     ? exclusions.length === 2 &&
       exclusions.includes("refs/heads/main") &&
       exclusions.includes("refs/heads/gh-readonly-queue/main/pr-*") &&
@@ -153,6 +154,15 @@ export function checkBranchRules(
         "Check squash and review requirements for owner-authored PRs",
       );
   }
+  if (
+    spec(project).repository === "tactus-project/tactus" &&
+    !required.some(
+      (r) =>
+        r.type === "pull_request" &&
+        r.parameters?.required_review_thread_resolution === true,
+    )
+  )
+    failures.push("Keep required review thread resolution on Tactus");
   const actions = required.flatMap((r) =>
     r.type === "required_status_checks"
       ? !python || r.parameters?.strict_required_status_checks_policy === true
@@ -160,14 +170,14 @@ export function checkBranchRules(
         : []
       : [],
   );
-  for (const context of checks[project]!) {
+  for (const context of admissionChecks(project)) {
     if (
       !actions.some((c) => c.context === context && c.integration_id === 15368)
     )
       failures.push("Missing required GitHub Actions check " + context);
   }
   if (
-    usesForkingRenovate(project) &&
+    organizationQueue(project) &&
     !actions.some((c) => c.context === "license/cla")
   )
     failures.push("Missing required license/cla status");
@@ -248,7 +258,7 @@ export function githubReport(only?: Project) {
           main,
           work,
           renovate,
-          ...(usesForkingRenovate(project)
+          ...(organizationQueue(project)
             ? {
                 queueBranch: branch("gh-readonly-queue/main/pr-1-health-check"),
               }
