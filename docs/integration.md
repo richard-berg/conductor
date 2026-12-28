@@ -30,20 +30,35 @@ The reservation transaction checks recorded feedback again. A new head
 does not clear an operator comment or a review recorded as feedback.
 There is no automatic clearance based on a later reply or approval.
 
-These reads cannot exclude feedback published between the last read and
-GitHub accepting the squash. Strict status checks and thread resolution
-alone do not cover ordinary PR comments. Before unattended rollout,
-demonstrate an enforced merge-time gate for that interval. A disposable
-replay can verify local behavior only. Until an installed provider proves
-that guarantee, both managed and native routes hold the reviewed PR for
-operator integration. A local approval cannot override the missing gate.
+The final discussion read is the cutoff for ordinary PR comments. It
+includes the issue comments endpoint even when GitHub reports zero.
+A new ordinary comment after that read is follow-up work. It cannot
+independently stop a remote write or authorize a repair.
+
+Before that read, both routes require GitHub to enforce resolution of
+review threads through merge. Conductor checks the effective branch rules
+and the active repository ruleset for the registered target. Missing
+resolution, a bypass, a different repository or an unreadable ruleset
+holds the PR for operator integration. Keep branch safeguards in place
+until the result is confirmed. This check does not authorize a new route,
+waive an existing review requirement or enable the Conductor self-cutover.
+
+The reservation records digests of the published discussion and the
+reviews, inline comments and command-only posts. While waiting, a change
+limited to ordinary comments generates a follow-up notice. Changed reviews,
+commands, missing protection or incomplete reads invalidate local approval
+and require inspection. Verify withdrawal on GitHub if still queued. On
+confirmation, changed or unreadable discussion triggers a notice unless
+the same change was already reported. A confirmed merge is recorded once.
+Older reservations and protected manual handoffs retain their previous
+policy. An operator can inspect the PR directly at any time.
 
 When the final preflight reaches this gate, Inbox records which queue
 stopped and the reviewed revision. No admission or merge was submitted.
 Open the PR and check the current head, base, required checks, feedback,
 review decisions and permissions. Follow the repository's protected
-operator workflow if authorized. A retry alone cannot enable unattended
-integration. A newer observation or candidate needs a fresh assessment.
+operator workflow if authorized. Recheck the
+effective rules before reassessing a held candidate.
 
 On 2026-12-26 the effective checks were strict for Beancount, Cantori
 and Monday. Honest Onions and Tactus need strict checks before deploying
