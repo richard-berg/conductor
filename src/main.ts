@@ -322,13 +322,13 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
             reports(t.id),
             evidence,
             db.home(lane),
-            worker,
+            worker ? { id: worker, images } : undefined,
             effort,
             started,
           ),
         );
       } catch (e) {
-        if (worker) captureBlocked(db, t, worker, e, conflicts);
+        if (worker) captureBlocked(db, t, worker, e, { conflicts, images });
         throw e;
       }
       if (worker)

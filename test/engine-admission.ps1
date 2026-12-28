@@ -1,5 +1,5 @@
 #Requires -Version 7.4
-param([Parameter(Mandatory)][string]$Validation)
+param([Parameter(Mandatory)][string]$Validation, [string]$Simulation)
 # Exercise the real worker and KVM admission scripts with no external commands.
 $ErrorActionPreference = 'Stop'
 $fixture = @{}
@@ -33,6 +33,7 @@ function git {
 }
 
 function devcontainer {
+  if ($Simulation -eq 'launch-error') { throw 'Launch result unavailable' }
   if ($env:CONDUCTOR_WORKER_IMAGE -cne $fixture.approvedWorker) {
     throw 'Mutable worker launch'
   }
@@ -45,6 +46,7 @@ function devcontainer {
 function docker {
   switch ($args[0]) {
     'image' {
+      if ($Simulation -eq 'probe-error') { throw 'Docker unavailable' }
       if ($args[-1] -ceq $fixture.workerTag) { return $fixture.currentWorker }
       if ($args[-1] -ceq $fixture.approvedWorker) { return 'linux' }
       if ($args[-1] -ceq $fixture.engineTag) {
@@ -55,6 +57,7 @@ function docker {
       }
     }
     'inspect' {
+      if ($args[1] -cne $fixture.worker) { throw 'Unexpected worker' }
       $actual = if ($scenario -eq 'wrong-worker') { $fixture.moved } else { $fixture.approvedWorker }
       return (@{
         Image=$actual
@@ -81,6 +84,12 @@ function docker {
     'stop' { return }
   }
   throw "Unexpected container operation $args"
+}
+
+if ($Simulation) {
+  $fixture.currentWorker = $fixture.approvedWorker
+  $fixture.currentEngine = $fixture.approvedEngine
+  return
 }
 
 foreach ($scenario in 'missing','worker-retag','engine-retag','wrong-worker','late-retag') {

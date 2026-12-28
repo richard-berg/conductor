@@ -109,6 +109,15 @@ test("quoted URLs and comment delimiters cannot hide conflicting image literals"
       check(good + '; const value = `http://${get("postgres:latest")}`;')!,
       /pin review/,
     );
+    // A quote inside a regexp can pair with the conflicting literal's
+    // opening quote. A trailing comment then makes the scan look balanced.
+    const other =
+      path === fixtures.postgres ? "postgres:latest" : "dxflrs/garage:latest";
+    for (const quote of ['"', "'", "`"]) {
+      const regexp = `const re = /${quote}/;`;
+      const literal = `const other = ${quote}${other}${quote}; // ${quote}`;
+      assert.match(check(`${good}; ${regexp} ${literal}`)!, /pin review/);
+    }
   }
 });
 

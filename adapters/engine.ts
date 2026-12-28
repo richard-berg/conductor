@@ -51,6 +51,10 @@ function imageRefs(source: string) {
       i = end + 2;
     } else {
       let quote = source[i++];
+      // Outside strings and comments, a slash could start a regexp whose
+      // quotes or comment delimiters would desynchronize this scanner.
+      // Distinguishing division requires a parser, so require review for both.
+      if (quote === "/") return;
       if (quote === "{") depth++;
       const continuation = quote === "}" && expressions.at(-1) === depth;
       if (quote === "}") {

@@ -1,6 +1,7 @@
 import { benefitPrompt, priorGuidance } from "./benefit.ts";
 import { historicalPrompt } from "../adapters/historical.ts";
-import { spec } from "./registry.ts";
+import { isolatedEngine, spec } from "./registry.ts";
+import type { GuestImages } from "./linux.ts";
 import { suite } from "../adapters/execution.ts";
 import { siblings } from "./extension.ts";
 import { turnUsage } from "./activity.ts";
@@ -199,9 +200,21 @@ export function probe(
     });
   });
 }
-export function linuxConfig(id: string) {
+type WorkerPin = Pick<Task, "project" | "base"> & { imageId: string };
+export function linuxConfig(id: string, pin?: WorkerPin) {
   if (!/^[a-f0-9]{64}$/.test(id)) throw Error("Invalid container");
-  const args = JSON.stringify([resolve(root, "src/linux-tool.ts"), id]);
+  if (
+    pin &&
+    (!isolatedEngine(pin.project) ||
+      !/^[a-f0-9]{40}$/.test(pin.base) ||
+      !/^sha256:[a-f0-9]{64}$/.test(pin.imageId))
+  )
+    throw Error("Invalid worker pin");
+  const args = JSON.stringify([
+    resolve(root, "src/linux-tool.ts"),
+    id,
+    ...(pin ? ["conductor-" + pin.project + ":" + pin.base, pin.imageId] : []),
+  ]);
   // Per-job CLI override. Only this container-bound tool is preauthorized.
   return `mcp_servers.worker={command=${JSON.stringify(node)},args=${args},required=true,enabled_tools=["linux_shell"],default_tools_approval_mode="prompt",tools={linux_shell={approval_mode="approve"}},tool_timeout_sec=1110}`;
 }
@@ -353,7 +366,7 @@ export function runCodex(
   dir: string,
   context: string,
   profile: Lane,
-  worker?: string,
+  worker?: { id: string; images: GuestImages | undefined },
   effort?: Effort,
   started?: () => void,
 ): Promise<number> {
@@ -361,6 +374,8 @@ export function runCodex(
     throw Error(
       "A native profile is required, with Linux isolation for builds",
     );
+  if (worker && isolatedEngine(t.project) !== !!worker.images)
+    throw Error("Unexpected worker pin");
   mkdirSync(dir, { recursive: true });
   const output = resolve(dir, "answer.json");
   const prompt = jobPrompt(t, cwd, context);
@@ -369,7 +384,16 @@ export function runCodex(
     worker || t.planning
       ? ""
       : contextFiles(t.specialist ? { ...t, kind: "review" } : t, cwd);
-  const args = codexArgs(t.kind, output, worker, Date.now(), effort);
+  const args = codexArgs(
+    t.kind,
+    output,
+    worker?.id,
+    Date.now(),
+    effort,
+    worker?.images
+      ? { project: t.project, base: t.base, imageId: worker.images.id }
+      : undefined,
+  );
   if (cantoriWork(t) && t.kind === "review") {
     // Only the independent Cantori reviewer receives this additional field.
     const index = args.indexOf("--output-schema") + 1;
@@ -521,14 +545,15 @@ export function codexArgs(
   worker: string | undefined,
   now: number,
   effort?: Effort,
+  pin?: WorkerPin,
 ) {
-  if (worker !== undefined && (kind !== "build" || !worker))
+  if ((worker !== undefined || pin) && (kind !== "build" || !worker))
     throw Error("Only a build can use a Linux worker");
   return [
     "exec",
     "--ignore-user-config",
     "--skip-git-repo-check",
-    ...(worker ? ["-c", linuxConfig(worker)] : []),
+    ...(worker ? ["-c", linuxConfig(worker, pin)] : []),
     "--disable",
     "shell_tool",
     "--disable",

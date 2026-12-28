@@ -1,6 +1,6 @@
 import { snapshots } from "./candidates.ts";
 import { run } from "./host.ts";
-import { exportWorker } from "./linux.ts";
+import { exportWorker, type GuestImages } from "./linux.ts";
 import { checkTask, type Task } from "./policy.ts";
 import { saveDraft, work } from "./projects.ts";
 import { digest } from "./publisher.ts";
@@ -26,7 +26,10 @@ export function captureBlocked(
   t: Task,
   worker: string,
   error: unknown,
-  conflicts?: string[],
+  { conflicts, images }: {
+    conflicts?: string[] | undefined;
+    images?: GuestImages | undefined;
+  } = {},
   cwd = work(t.id),
   transfer = exportWorker,
 ) {
@@ -92,7 +95,7 @@ export function captureBlocked(
         if (t.paths.length && bound.paths.some((p) => !t.paths.includes(p)))
           throw Error("Outside original scope");
         phase = "export";
-        transfer(bound, cwd, worker, conflicts);
+        transfer(bound, cwd, worker, conflicts, images);
         phase = "storage";
         const { paths, patch } = saveDraft(bound, cwd);
         result = { state: "partial" as const, paths, digest: digest(patch) };

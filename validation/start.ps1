@@ -28,11 +28,22 @@ if ([IO.Path]::GetFullPath($common) -ne [IO.Path]::GetFullPath($repo)) {
 $sha = git -C $dir rev-parse HEAD
 if ($Base -and $Base -ne $sha) { throw 'Unexpected worktree revision' }
 $image = "conductor-${Project}:$sha"
+function Get-LocalImageField([string]$Format, [string]$Reference) {
+  try {
+    docker image inspect --format $Format $Reference
+  } catch {
+    if (!$ImageId) { throw }
+    # Only these read-only probes precede devcontainer up. Never emit the
+    # retry signal for a mismatched pin, a launch failure or cleanup.
+    [Console]::Out.WriteLine('conductor-image-probe-failed')
+    exit 75
+  }
+}
 $enginePins = @{}
 if ($workerProfile.engine) {
   if (!$Base -or !$ImageId -or !$EngineId -or $Test) { throw 'Missing approved worker and engine identities' }
   $enginePins = @{ WorkerTag = $image; ImageId = $ImageId; EngineId = $EngineId }
-  if ((docker image inspect --format '{{.Id}}' $image) -cne $ImageId) {
+  if ((Get-LocalImageField '{{.Id}}' $image) -cne $ImageId) {
     throw 'Unexpected worker image'
   }
 } elseif ($EngineId) { throw 'Unexpected engine pin' }
@@ -40,7 +51,7 @@ elseif ($ImageId -and (!$Base -or !$Candidate -or !$Manual -or $Test)) {
   throw 'Invalid saved verification inputs'
 }
 if ($ImageId) { $image = $ImageId }
-docker image inspect --format '{{.Os}}' $image | Out-Null
+Get-LocalImageField '{{.Os}}' $image | Out-Null
 # Only tracked source edits may override the committed snapshot. No .git,
 # ignored local settings, secrets, untracked files or host dependency trees.
 $changed = @(git -C $dir diff --name-only --no-renames HEAD --)

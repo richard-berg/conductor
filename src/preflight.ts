@@ -4,6 +4,8 @@ import { type Task } from "./policy.ts";
 import type { Queue } from "./state.ts";
 import { reports, work } from "./projects.ts";
 import { directedBuild } from "./pilot-scope.ts";
+import { guestUnavailable } from "./linux.ts";
+import { isolatedEngine } from "./registry.ts";
 import { repin, trustedTip } from "./intake.ts";
 
 export function resumeUnstarted(q: Queue, id: string) {
@@ -71,8 +73,15 @@ export function deferInfrastructure(q: Queue, t: Task, message: string) {
     (flow.stage !== "repairing" || flow.head || flow.pr || flow.digest)
   )
     return false;
+  // An engine launch requires positive evidence that no guest started.
+  // A generic PowerShell exit alone is only retryable for legacy workers.
   const transient =
-    /^(?:Command failed: (?:.*?\\)?(?:pwsh(?:.exe)? .*validation[\\/]start.ps1|docker |gh |git .*fetch )|Stopped or reading expired before dispatch|needs reviewed validation image|Base changed\. Reassess)/i.test(
+    message === guestUnavailable ||
+    (!isolatedEngine(t.project) &&
+      /^Command failed: (?:.*?\\)?pwsh(?:\.exe)? .*validation[\\/]start\.ps1/i.test(
+        message,
+      )) ||
+    /^(?:Command failed: (?:.*?\\)?(?:docker |gh |git .*fetch )|Stopped or reading expired before dispatch|needs reviewed validation image|Base changed\. Reassess)/i.test(
       message,
     );
   const count = Number(

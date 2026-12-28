@@ -46,6 +46,31 @@ export function imageReady(task: Task) {
 
 export type GuestImages = { id: string; engine: string };
 export class UncertainGuest extends Error {}
+export const guestUnavailable = "Guest infrastructure unavailable before launch";
+
+function failedBeforeLaunch(error: unknown) {
+  if (!(error instanceof Error)) return false;
+  const failure = error as Error & {
+    syscall?: string;
+    code?: string | number;
+    killed?: boolean;
+    signal?: string | null;
+    stdout?: string;
+  };
+  // A busy host can refuse to spawn PowerShell at all. Once spawned, only
+  // start.ps1's explicit pre-launch image probe result permits a retry.
+  if (failure.killed || failure.signal) return false;
+  return (
+    (failure.syscall === "spawn pwsh" &&
+      typeof failure.code === "string" &&
+      ["EAGAIN", "EMFILE", "ENFILE", "ENOMEM"].includes(failure.code)) ||
+    (failure.code === 75 &&
+      failure.killed === false &&
+      failure.signal === null &&
+      typeof failure.stdout === "string" &&
+      failure.stdout.trim() === "conductor-image-probe-failed")
+  );
+}
 
 export function checkGuestImages(t: Task, images: GuestImages) {
   const id = /^sha256:[a-f0-9]{64}$/;
@@ -73,8 +98,9 @@ export async function inWorker<T>(
   try {
     id = await launchWorker(task, candidate, images);
   } catch (error) {
-    if (images) throw new UncertainGuest("Guest launch unconfirmed");
-    throw error;
+    if (!images) throw error;
+    if (failedBeforeLaunch(error)) throw Error(guestUnavailable);
+    throw new UncertainGuest("Guest launch unconfirmed");
   }
   try {
     return await fn(id);

@@ -8,25 +8,38 @@ import { createInterface } from "node:readline";
 import { data } from "./host.ts";
 import { sanitizedEnv } from "./policy.ts";
 
-const id = process.argv[2] ?? "";
+const [id = "", tag, imageId] = process.argv.slice(2);
 if (!/^[a-f0-9]{64}$/.test(id)) throw Error("Expected a full container ID");
 const env = sanitizedEnv();
-const inspect = spawnSync("docker", ["inspect", id], {
-  env,
-  encoding: "utf8",
-  windowsHide: true,
-  timeout: 10000,
-});
-if (inspect.status !== 0) throw Error("Worker unavailable");
-const [worker] = JSON.parse(inspect.stdout);
+function inspect(...args: string[]) {
+  const result = spawnSync("docker", args, {
+    env,
+    encoding: "utf8",
+    windowsHide: true,
+    timeout: 10000,
+  });
+  if (result.error || result.status !== 0) throw Error("Worker unavailable");
+  return result.stdout.trim();
+}
+const [worker] = JSON.parse(inspect("inspect", id));
+// Only tag-launched projects can derive their identity from Config.Image.
+// For an engine worker the supervisor binds the tag and immutable ID.
 const project = /^conductor-([a-z][a-z0-9-]{0,35}):[a-f0-9]{40}$/.exec(
-  worker.Config.Image,
+  tag ?? worker.Config.Image,
 )?.[1];
 if (
   worker.Id !== id ||
   !/^[0-9a-f]{32}$/.test(worker.Config.Labels["conductor.session"]) ||
   !project ||
   observer(project) ||
+  (isolatedEngine(project)
+    ? !tag ||
+      !imageId ||
+      !/^sha256:[a-f0-9]{64}$/.test(imageId) ||
+      worker.Config.Image !== imageId ||
+      worker.Image !== imageId ||
+      inspect("image", "inspect", "--format", "{{.Id}}", tag) !== imageId
+    : tag !== undefined || imageId !== undefined) ||
   !worker.HostConfig.CapDrop?.includes("ALL") ||
   worker.HostConfig.CapAdd?.length ||
   !worker.HostConfig.SecurityOpt?.some(
