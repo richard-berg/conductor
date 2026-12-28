@@ -1,4 +1,4 @@
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { record, tracked } from "../src/discussion.ts";
 import {
@@ -9,15 +9,21 @@ import {
   uncertain,
 } from "../src/integration.ts";
 import type { Endpoint } from "../src/publisher.ts";
-import { scenario } from "./scenario.ts";
+import { personalOnions, scenario } from "./scenario.ts";
 import { managedCandidate, managedIncident } from "./managed-incident.ts";
+
+function managedScenario(t: TestContext) {
+  personalOnions(t);
+  return scenario(t);
+}
+
 test("two green heads require fresh combined CI, strict protection and exactly one write across a crash", (t) =>
-  managedIncident(scenario(t)));
+  managedIncident(managedScenario(t)));
 test("an acknowledged squash outside the target stays reserved until ancestry is confirmed", (t) =>
-  managedIncident(scenario(t), "acknowledged"));
+  managedIncident(managedScenario(t), "acknowledged"));
 
 test("lost squash reply survives interrupted reconciliation and a stale open PR after restart", async (t) => {
-  const s = scenario(t);
+  const s = managedScenario(t);
   const { p, api, project, send, fixed, landed, advance } = managedCandidate(s);
   const pull = "pulls/" + p.number;
   const read: Endpoint = <T>(path: string, method?: string) => {
@@ -99,7 +105,7 @@ test("lost squash reply survives interrupted reconciliation and a stale open PR 
 });
 
 test("managed submission checks late discussion and retains operator feedback across heads", (t) => {
-  const s = scenario(t);
+  const s = managedScenario(t);
   const { d, api, p, second } = managedCandidate(s);
   const comment = {
     id: 42,

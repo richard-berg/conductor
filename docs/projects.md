@@ -102,17 +102,28 @@ read access only and cannot approve PRs. Python workers can reuse a reviewed
 local image across main revisions if both requirements files have identical
 Git entries. Changed dependency inputs require a new reviewed image.
 
-The app restrictions in [Honest Onions](https://github.com/richard-berg/honest-onions/rules/30337307),
-[Tactus](https://github.com/richard-berg/tactus/rules/30337313),
+[Honest Onions](https://github.com/honest-onions/honest-onions/rules/30337307)
+uses [Forking Renovate](https://github.com/apps/forking-renovate). Dependency
+PRs come from a fork. The working branch lock covers local `renovate/**` refs.
+It excludes only `refs/heads/main` and `refs/heads/gh-readonly-queue/main/pr-*`
+so GitHub can create temporary refs and land a passing queue entry. Treat
+temporary refs as untrusted. Any writer can use those names. Keep repository
+write access limited to Richard and the publisher App. Review new writers
+and Apps before granting access because they could enqueue eligible PRs.
+The diagnostic checks effective branch rules. Audit writers separately.
+
+The app restrictions in [Tactus](https://github.com/richard-berg/tactus/rules/30337313),
 [MondaySync](https://github.com/richard-berg/monday-to-azure/rules/30410760),
 [Cantori](https://github.com/richard-berg/cantori-attendance/rules/30410768)
 and [Beancount Household](https://github.com/richard-berg/beancount-household/rules/30513733)
 cover branch creation, updates and deletion outside the existing
 `refs/heads/renovate/**` exception. That naming exception applies to any
-writer. Treat Renovate branches as untrusted. Before optional App installation, the only exempt actor is the
-repository admin role. This applies to future admins too. GitHub
+writer. Treat Renovate branches as untrusted.
+
+Only the repository admin role and the configured publisher App may bypass
+the working branch lock. The role includes future admins. GitHub
 [skips that rule and its bypass event](https://github.blog/changelog/2025-09-10-github-ruleset-exemptions-and-repository-insights-updates/)
-for the exempt role. Keep this ruleset separate from the `main` rulesets.
+for exempt actors. Keep this ruleset separate from the `main` rulesets.
 Those still require a PR, checks from GitHub Actions and linear history, and
 prevent deletion and force pushes. They have no bypass list.
 
