@@ -81,9 +81,9 @@ The last observed queue state survives restart until the reservation clears.
 Before enqueue, Conductor repeats the target and PR checks and reads all
 three discussion lists, even when the counters are zero. A conflict or
 unprocessed feedback stops submission. An incomplete removal record needs
-inspection. Switching modes cannot clear a recorded ejection. The final
-read cannot exclude feedback arriving before GitHub accepts the mutation.
-Even if all required checks and review threads pass, an ordinary PR
-comment could arrive then or while the PR waits in the queue. Until an
-installed provider can enforce that condition through integration, keep
-unattended admission disabled. Use the [operator handoff](integration.md).
+inspection. Switching modes cannot clear a recorded ejection. Use the
+[discussion cutoff](integration.md) for ordinary comments. GitHub must
+require review thread resolution through merge with no bypass. Conductor
+records ordinary comments observed after the final read for follow-up.
+Changed reviews, incomplete evidence or missing protection require
+immediate inspection while queued.
