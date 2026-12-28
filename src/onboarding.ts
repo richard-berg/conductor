@@ -169,11 +169,19 @@ export async function trial(q: Queue, project: string, base: string) {
     ]);
   }
 }
+// A registered trial follows the reviewed slug exactly. Discovery still
+// requires the configured personal owner, and must never silently redirect
+// a former personal slug to its new organization.
+export function onboardingProject(repository: string) {
+  for (const [key, entry] of Object.entries(projects))
+    if (entry.repository === repository) return key;
+  const key = repositoryKey(repository);
+  if (projects[key]) throw Error("Use the registered repository for " + key);
+  return key;
+}
+
 export async function onboard(q: Queue, repository: string, flags: string[]) {
-  const project =
-    repository === projects.conductor?.repository
-      ? "conductor"
-      : repositoryKey(repository);
+  const project = onboardingProject(repository);
   if (
     flags.length > 1 ||
     flags.some((f) => !["--preview", "--trial"].includes(f))

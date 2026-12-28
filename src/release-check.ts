@@ -1,8 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import {
   lstatSync,
-  readdirSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -12,7 +10,11 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { verifiedRelease, verifyQueue } from "./linux-launch.ts";
+import { inspectQueue } from "./linux-queue.ts";
 import { validQueueFile } from "./queue-file.ts";
+import { inventory } from "./release-inventory.ts";
+export { inventory };
 
 // The operator provisions this record in the protected installation directory.
 // Neither the archive nor a successful workflow can supply it.
@@ -50,13 +52,29 @@ export function releaseApproval(
     throw Error("Missing independent release approval");
 }
 
-export function releaseDrained(storage: string) {
-  const stop = lstatSync(join(storage, "STOP"));
-  const file = join(storage, "conductor.sqlite");
-  if (!stop.isFile() || stop.nlink !== 1 || !validQueueFile(file))
-    throw Error("Expected paused, regular release state");
-  const db = new DatabaseSync(file, { readOnly: true });
+// Generic validation can also run against a minimal SQLite fixture. The
+// Linux selector supplies verifyQueue to require the installed schema.
+function releaseQueue(storage: string, check?: (db: DatabaseSync) => void) {
+  if (process.platform === "linux") return inspectQueue(storage, check);
+  const db = new DatabaseSync(join(storage, "conductor.sqlite"), {
+    readOnly: true,
+  });
   try {
+    if (check) check(db);
+    else if (db.prepare("PRAGMA quick_check").get()?.quick_check !== "ok")
+      throw Error("State integrity failed");
+  } finally {
+    db.close();
+  }
+}
+
+export function releaseDrained(storage: string, inspect = releaseQueue) {
+  const pause = join(storage, "STOP");
+  const stop = lstatSync(pause, { bigint: true });
+  const file = join(storage, "conductor.sqlite");
+  if (!stop.isFile() || stop.nlink !== 1n || !validQueueFile(file))
+    throw Error("Expected paused, regular release state");
+  inspect(storage, (db) => {
     if (
       db
         .prepare(
@@ -65,8 +83,19 @@ export function releaseDrained(storage: string) {
         .get()
     )
       throw Error("Active jobs must finish before selection");
-  } finally {
-    db.close();
+  });
+  // A full copy and integrity check can take time. Require the original
+  // pause to still be in place before reporting a successful Linux drain.
+  if (process.platform === "linux") {
+    const after = lstatSync(pause, { bigint: true });
+    if (
+      !after.isFile() ||
+      after.nlink !== 1n ||
+      after.dev !== stop.dev ||
+      after.ino !== stop.ino ||
+      after.ctimeNs !== stop.ctimeNs
+    )
+      throw Error("STOP changed during release verification");
   }
 }
 
@@ -117,6 +146,8 @@ export function guestArguments(image: string) {
     "-ec",
     `test "$(node -v)" = v24.21.0
      mkdir /tmp/data
+     mkdir -m 700 ./candidate
+     cd ./candidate
      tar -xf - --no-same-owner
      cmp package.json /deps/package.json
      cmp pnpm-lock.yaml /deps/pnpm-lock.yaml
@@ -146,47 +177,6 @@ function offline(cwd: string, image: string) {
   });
 }
 
-export function inventory(folder: string) {
-  if (!lstatSync(folder).isDirectory()) throw Error("Unsafe release directory");
-  const paths = new Set<string>();
-  function walk(dir: string) {
-    for (const file of readdirSync(join(folder, dir))) {
-      const name = join(dir, file);
-      const stat = lstatSync(join(folder, name));
-      if (stat.isDirectory()) walk(name);
-      else if (!stat.isFile() || stat.nlink !== 1)
-        throw Error("Unsafe release file");
-      else if (name !== "inventory.json") paths.add(name);
-    }
-  }
-  walk("");
-  const files: Record<string, string> = JSON.parse(
-    readFileSync(join(folder, "inventory.json"), "utf8"),
-  );
-  const verified = new Map<string, Buffer>();
-  for (const [name, hash] of Object.entries(files)) {
-    if (
-      !paths.delete(name) ||
-      name
-        .split(/[\\/]/)
-        .some(
-          (part) =>
-            !part || part === "." || part === ".." || part.includes(":"),
-        )
-    )
-      throw Error("Invalid release path");
-    const bytes = readFileSync(join(folder, name));
-    if (
-      createHash("sha256").update(bytes).digest("hex") !==
-      String(hash).toLowerCase()
-    )
-      throw Error("Release checksum mismatch");
-    verified.set(name, bytes);
-  }
-  if (paths.size) throw Error("Unlisted release file");
-  return verified;
-}
-
 // The launcher needs the real data path even while a release is being
 // validated. Never edit its manifest or import the staged host in this process.
 export function checkRelease(
@@ -195,6 +185,7 @@ export function checkRelease(
   storage: string,
   image?: string,
   guest = offline,
+  inspect = releaseQueue,
 ) {
   const files = inventory(folder);
   // The Linux worker directs TMPDIR into node_modules/.tmp. Node refuses
@@ -295,16 +286,11 @@ export function checkRelease(
   const file = join(storage, "conductor.sqlite");
   if (!validQueueFile(file))
     throw Error("The queue must be a regular file with a single link");
-  const db = new DatabaseSync(file, { readOnly: true });
-  try {
-    if (db.prepare("PRAGMA quick_check").get()?.quick_check !== "ok")
-      throw Error("State integrity failed");
-  } finally {
-    db.close();
-  }
+  inspect(storage);
 }
 
 if (import.meta.main) {
+  const inspect = process.platform === "linux" ? verifyQueue : releaseQueue;
   const [version, storage, folder = process.cwd(), image] =
     process.argv.slice(2);
   if (version === "--approval") {
@@ -314,13 +300,19 @@ if (import.meta.main) {
     console.log("Approval verified");
   } else if (version === "--drained") {
     if (process.argv.length !== 4) throw Error("Incomplete drain request");
-    releaseDrained(storage!);
+    releaseDrained(storage!, inspect);
     console.log("Drain verified");
   } else if (version === "--inventory") {
     inventory(storage!);
     console.log("Inventory verified");
+  } else if (version === "--linux-rollback") {
+    const [base, state, target, ...extra] = process.argv.slice(3);
+    if (!base || !state || !target || extra.length)
+      throw Error("Incomplete rollback request");
+    const { record } = verifiedRelease(base, state, target);
+    console.log(JSON.stringify(record));
   } else {
-    checkRelease(folder, version!, storage!, image);
+    checkRelease(folder, version!, storage!, image, offline, inspect);
     console.log("Validated release " + version);
   }
 }

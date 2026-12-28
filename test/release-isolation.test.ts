@@ -205,6 +205,28 @@ test("isolated validation supplies only disposable inputs to the pinned offline 
   assert.throws(() => inventory(folder), /Unsafe/);
 });
 
+test("the release guest extracts dot metadata inside its own directory", {
+  skip: process.platform !== "linux",
+}, (t) => {
+  const root = fixture(t);
+  const script = guestArguments("sha256:" + "c".repeat(64)).find((arg) =>
+    arg.includes("tar -xf -"),
+  )!;
+  const unpack = script.slice(script.indexOf("mkdir -m"), script.indexOf("cmp package.json"));
+  assert.match(unpack, /^mkdir -m 700 \.\/candidate\s+cd \.\/candidate\s+tar -xf - --no-same-owner/);
+  const input = join(root, "input");
+  const mount = join(root, "mount");
+  mkdirSync(input, { mode: 0o700 });
+  mkdirSync(mount);
+  writeFileSync(join(input, "payload"), "private", { mode: 0o600 });
+  const archive = spawnSync("tar", ["-cf", "-", "-C", input, "."]);
+  assert.equal(archive.status, 0, String(archive.stderr));
+  const result = spawnSync("sh", ["-ec", unpack], { cwd: mount, input: archive.stdout });
+  assert.equal(result.status, 0, String(result.stderr));
+  assert.equal(readFileSync(join(mount, "candidate", "payload"), "utf8"), "private");
+  assert.ok(!existsSync(join(mount, "payload")));
+});
+
 test("isolated selection rechecks evidence, holds the lock through dashboard confirmation and preserves state across rollback", (t) => {
   const root = fixture(t);
   writeFileSync(join(root, "disposable"), "");

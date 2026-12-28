@@ -20,8 +20,18 @@ if (installed && import.meta.main) {
   });
   scheduler.once("message", (message) => {
     if (message !== "released") return;
-    scheduler.disconnect();
-    scheduler.unref();
+    if (scheduler.connected) scheduler.disconnect();
+    if (
+      process.platform === "linux" &&
+      process.argv[2] === "--linux-bootstrap" &&
+      process.connected
+    ) {
+      // Yield the dashboard now but retain the scheduler until its last
+      // watchdog exits. A lost parent must not abort that wait.
+      process.send?.("released", () => {});
+    } else {
+      scheduler.unref();
+    }
   });
   for (const signal of ["SIGINT", "SIGTERM"] as const)
     process.on(signal, () => scheduler.kill(signal));
