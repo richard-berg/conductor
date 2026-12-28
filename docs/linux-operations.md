@@ -28,7 +28,8 @@ For WSL2, first [confirm the distribution and version](#test-wsl2-residency).
 Use Bash, coreutils, util-linux, a patched Git 2.31+ at `/usr/bin/git` and
 the Linux Node version pinned in [`.node-version`](../.node-version). Verify the
 selected binaries and filesystem before proceeding. Git 2.31 is the
-operator launcher minimum. Connected TypeScript qualification also needs
+operator launcher minimum. The repository staging tests also require
+`git repack --cruft` support. Connected TypeScript qualification also needs
 `git archive --mtime` support, as checked below.
 
 ```bash
@@ -319,6 +320,18 @@ Require exit code zero. If unsupported, provision a compatible Git before
 continuing. The [test fixture fallback](reverify-host.md) is unavailable
 for real approvals.
 
+Before any connected trial, compare the canonical repository name, owner,
+repository ID and Actions workflow ID with the [reviewed identity](../src/repository-identity.ts)
+and project registration. Stop on redirects or mismatches. An organization
+move requires its own reviewed registration, App installation and
+[queue qualification](native-queue.md) before admission. Never apply the
+personal Tactus route to an organization repository.
+
+Before a connected Honest Onions trial, confirm the selected release
+includes [exact registered repository matching](https://github.com/richard-berg/conductor/pull/209).
+Stop if that change is absent. Never substitute a personal owner for the
+registered organization.
+
 For an authorized connected trial, use a separate trusted private checkout
 with fresh disposable data and a dedicated Docker engine. Set `project`
 to one key above and `repository` to its registered `OWNER/REPOSITORY`.
@@ -354,8 +367,8 @@ failure. A passing export cannot clear a failed protection check. Retain
 [branch rules](projects.md#branch-rules), exact reviewed heads,
 [independent approval gates](operations.md#publication-decisions) and
 required checks. Reverify and review changed revisions. Preserve
-[managed integration](integration.md) for the three Python projects and
-the current Tactus registration. Honest Onions retains its
+[managed integration](integration.md) for the three Python projects. Keep Tactus
+paused if its registration or integration route differs from GitHub. Honest Onions retains its
 [native queue](native-queue.md), group checks, CLA and thread resolution.
 
 Conductor itself remains [directed](projects.md#conductor-dashboard-pilot).
