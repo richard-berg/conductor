@@ -56,11 +56,30 @@ Keep the hold and inspect the `pilot-merge:<job>` observation separately.
 Compare the operator PR, base, head, tree and merge commit on main with the
 saved candidate and independent merge evidence.
 
-Queued and waiting jobs need no checkout. Saved snapshots and completed or
-reviewed jobs normally do. Recorded predecessors and terminal deliveries
-can lack one (`historicalWithoutCheckout`). Historical refs still count.
-Inspect `archive/` separately. Quota archives hold the result because their
-checkouts are outside companion coverage.
+Queued and waiting jobs need no checkout. Saved snapshots and jobs in
+`ready`, `review` or `complete` normally do. The count
+`historicalWithoutCheckout` includes missing checkouts for jobs with
+`jobs.status = 'closed'`, recorded predecessors and terminal deliveries.
+Historical refs and independent holds still count. Inspect `archive/`
+separately. Quota archives hold the result because their checkouts are
+outside companion coverage.
+
+Unpublished attempts can lack revision rows. The comparison recognizes two
+exact host reservations in `events` for a predecessor A and successor B.
+
+| Event job | Exact detail |
+| --- | --- |
+| B | `Bounded repair of A` |
+| A | `Infrastructure retry B reserved without another repair` |
+
+Both jobs must be builds in the same project with the same issue (using
+`task.issue`, then `task.brief.issue`, or absent on both). B must follow A
+in `jobs.rowid` order. An inconsistent reservation yields
+`invalid-reservation` and supplies no link. Similar messages, job names
+and a shared issue alone establish nothing. For A → B → C, an
+`ambiguous:B` control holds C as `unconfirmed-predecessor` even if the
+delivery records only root A and current job C. B can lack its checkout.
+The link neither clears a held job nor permits a retry.
 
 ## Persisted restrictions checked offline
 
@@ -95,9 +114,11 @@ capacity while the outcome can remain unknown. Verify the remote outcome
 separately before considering any retry.
 
 `jobs`, `controls` and `deliveries` are required. Older schemas can lack the
-other tables, including `discussion` and `decision_events_v1`. Missing optional
-tables supply no evidence. A present table must expose the stored columns
-used by its checks. A clearance with no corresponding incident still fails.
+other tables, including `events`, `discussion` and `decision_events_v1`.
+Missing optional tables supply no evidence. A present table must expose the
+stored columns used by its checks. Event details must be text within the
+field limit, even before filtering by reservation prefix. A clearance with
+no corresponding incident still fails.
 
 ## Limits
 

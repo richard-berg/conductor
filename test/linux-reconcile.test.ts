@@ -20,6 +20,9 @@ import { test, type TestContext } from "node:test";
 import type { Entry } from "../src/decision-history.ts";
 import type { DenialEvent, Effect } from "../src/denials.ts";
 import { reconcileLinux } from "../src/linux-reconcile.ts";
+import { stageRepositories } from "../src/linux-repositories.ts";
+import { importState, validateState } from "../src/linux-state.ts";
+import { codes } from "../src/outcomes.ts";
 import type { Task } from "../src/policy.ts";
 import { Queue } from "../src/state.ts";
 
@@ -109,7 +112,7 @@ function fixture(t: TestContext, initialize?: (file: string) => void) {
     repositories: [repo],
     worktrees: [checkout("one")],
     holds: [] as { target: string; reason: string }[],
-  };
+  } satisfies ReturnType<typeof stageRepositories>;
   const args = () =>
     [
       state,
@@ -136,6 +139,7 @@ function fixture(t: TestContext, initialize?: (file: string) => void) {
     return result;
   }
   return {
+    root,
     state,
     companion,
     file,
@@ -144,6 +148,7 @@ function fixture(t: TestContext, initialize?: (file: string) => void) {
     repo,
     report,
     args,
+    save,
     run,
     held,
     write,
@@ -422,6 +427,100 @@ test("traces effects through old revisions, integrations and superseded predeces
   );
 });
 
+test("unpublished repairs and retries carry ambiguity forward without requiring historical checkouts", (t) => {
+  const f = fixture(t);
+  const middle = candidate("middle");
+  f.repo.snapshots.push(middle);
+  f.repo.refs[middle.ref] = commit;
+  f.report.worktrees = [];
+  f.sql(`
+    INSERT INTO jobs VALUES ('middle','demo','${task("middle")}','ready'),
+      ('current','demo','${task("current")}','waiting');
+    UPDATE deliveries SET job='current',stage='repairing',attempt=1,digest=NULL;
+    INSERT INTO controls VALUES ('export:middle','${JSON.stringify({
+      task: sha(task("middle")),
+      patch,
+    })}');
+    CREATE TABLE events(time INTEGER,job TEXT,detail TEXT);
+    INSERT INTO events VALUES
+      (1,'middle','Infrastructure retry current reserved without another repair'),
+      (1,'middle','Bounded repair of one'),
+      (1,'middle','Bounded repair of one');
+  `);
+  const matched = f.run();
+  assert.equal(matched.status, "matched");
+  assert.equal(matched.counts.historicalWithoutCheckout, 2);
+  assert.equal(matched.counts.expectedSnapshots, 2);
+  f.sql("INSERT INTO controls VALUES ('ambiguous:middle','PRIVATE')");
+  for (const [owner, detail] of [
+    ["middle", "Infrastructure retry current reserved without another repair"],
+    ["current", "Bounded repair of middle"],
+  ] as const) {
+    f.sql(`DELETE FROM events WHERE detail != 'Bounded repair of one';
+      INSERT INTO events VALUES (2,'${owner}','${detail}')`);
+    const result = f.held("ambiguous", "unconfirmed-predecessor");
+    assert.equal(result.counts.unconfirmedJobs, 2);
+    assert.deepEqual(result.findings, [
+      { reason: "ambiguous", target: "middle" },
+      { reason: "unconfirmed-predecessor", target: "current" },
+    ]);
+  }
+  f.repo.snapshots.pop();
+  delete f.repo.refs[middle.ref];
+  f.held("missing-candidate");
+  f.sql("DELETE FROM events WHERE job='current'");
+  f.held("missing-worktree");
+});
+
+test("reservation links require exact details, build identities, matching issue and project, and later admission", (t) => {
+  const f = fixture(t);
+  f.sql(`
+    CREATE TABLE events(time INTEGER,job TEXT,detail TEXT);
+    INSERT INTO jobs VALUES
+      ('prior','demo',json_set('${task("prior")}','$.brief',json_object('issue',42)),'complete'),
+      ('after','demo',json_set('${task("after")}','$.issue',42),'queued');
+    INSERT INTO controls VALUES ('ambiguous:prior','PRIVATE');
+    INSERT INTO events VALUES
+      (1,'after','Bounded repair of prior PRIVATE'),
+      (1,'prior','Infrastructure retry after reserved without another repair.'),
+      (1,'after','note: Bounded repair of prior');
+  `);
+  const unrelated = f.held("ambiguous", "missing-worktree");
+  assert.equal(unrelated.holds, 2);
+  assert.equal(unrelated.counts.unconfirmedJobs, 1);
+  f.sql("INSERT INTO events VALUES (2,'after','Bounded repair of prior')");
+  const linked = f.held("unconfirmed-predecessor");
+  assert.equal(linked.counts.historicalWithoutCheckout, 1);
+  assert.equal(linked.holds, 2);
+  const original = readFileSync(f.file);
+  for (const change of [
+    "UPDATE jobs SET task=json_set(task,'$.issue',43) WHERE id='after'",
+    "UPDATE jobs SET task=json_remove(task,'$.issue') WHERE id='after'",
+    "UPDATE jobs SET task=json_set(task,'$.kind','audit') WHERE id='prior'",
+    "UPDATE jobs SET task=json_set(task,'$.kind','review') WHERE id='after'",
+    "UPDATE jobs SET project='other',task=json_set(task,'$.project','other') WHERE id='after'",
+    "UPDATE jobs SET rowid=10 WHERE id='prior'",
+    "UPDATE events SET job='absent' WHERE time=2",
+    "UPDATE events SET job='prior' WHERE time=2",
+    "UPDATE events SET job='after',detail='Infrastructure retry prior reserved without another repair' WHERE time=2",
+  ]) {
+    f.sql(change);
+    const invalid = f.held("invalid-reservation", "missing-worktree");
+    assert.equal(invalid.counts.unconfirmedJobs, 1);
+    assert.equal(invalid.counts.historicalWithoutCheckout, 0);
+    assert.doesNotMatch(JSON.stringify(invalid), /PRIVATE/);
+    writeFileSync(f.file, original);
+  }
+  f.sql("UPDATE events SET detail=detail||char(0)||'extra' WHERE time=2");
+  assert.throws(f.run);
+  writeFileSync(f.file, original);
+  f.sql("UPDATE events SET detail=CAST(detail AS BLOB) WHERE time=2");
+  assert.throws(f.run);
+  writeFileSync(f.file, original);
+  f.sql("ALTER TABLE jobs ADD COLUMN rowid INTEGER");
+  assert.throws(f.run);
+});
+
 function publishedFixture(t: TestContext) {
   const now = Date.now();
   t.mock.method(Date, "now", () => now);
@@ -472,6 +571,86 @@ test("fresh Queue schema accepts an aged supervisor pulse and holds a recent one
     f.sql(`UPDATE pulses SET id='${id}'`);
     assert.throws(f.run);
   }
+});
+
+test("the offline reader recognizes every current job status and delivery stage on the older schema", (t) => {
+  const f = fixture(t);
+  for (const status of codes.job)
+    f.sql(
+      `INSERT INTO jobs VALUES ('${status}','demo','${task(status)}','${status}')`,
+    );
+  for (const stage of codes.delivery) {
+    const id = "delivery-" + stage;
+    f.sql(`INSERT INTO jobs VALUES ('${id}','demo','${task(id)}','ready');
+      INSERT INTO deliveries VALUES ('${id}','${id}','demo','${stage}',0,'${patch}',NULL,NULL,NULL)`);
+  }
+  const result = f.held(
+    "active-job",
+    "held-job",
+    "held-delivery",
+    "active-replay",
+  );
+  assert.equal(result.counts.jobs, codes.job.length + codes.delivery.length + 1);
+  assert.equal(result.counts.deliveries, codes.delivery.length + 1);
+});
+
+test("closed jobs need no checkout but retain snapshot and restriction checks", (t) => {
+  const f = publishedFixture(t);
+  f.sql("UPDATE jobs SET status='closed'");
+  f.report.worktrees = [];
+  const result = f.run();
+  assert.equal(result.status, "matched");
+  assert.equal(result.counts.historicalWithoutCheckout, 1);
+  f.sql("INSERT INTO controls VALUES ('freeze:one','yes')");
+  f.repo.snapshots = [];
+  delete f.repo.refs[candidate("one").ref];
+  assert.equal(f.held("freeze", "missing-candidate").holds, 2);
+});
+
+test("reconciles a validated Queue import with pinned companion bytes and preserves staging holds", async (t) => {
+  const f = publishedFixture(t);
+  const state = join(f.root, "imported");
+  const manifest = await importState(f.state, state);
+  validateState(state, manifest);
+  const { output } = JSON.parse(
+    readFileSync(join(state, "linux-state.json"), "utf8"),
+  );
+  const pin = output.files.find(
+    (entry: { path: string }) => entry.path === "conductor.sqlite",
+  ).sha256;
+  f.save();
+  const matched = reconcileLinux(
+    state,
+    f.companion,
+    pin,
+    sha(readFileSync(f.json)),
+  );
+  assert.equal(matched.status, "matched");
+  assert.equal(matched.paused, true);
+  assert.equal(matched.authority, "none");
+
+  // Empty backup exercises the actual companion handoff without invoking Git.
+  const backup = join(f.root, "backup");
+  const stage = join(f.root, "staged");
+  for (const path of [backup, join(backup, "repos"), join(backup, "work")])
+    mkdirSync(path, { mode: 0o700 });
+  const staged = stageRepositories(backup, stage);
+  assert.equal(staged.status, "held");
+  const report = sha(readFileSync(join(stage, "repositories.json")));
+  const held = reconcileLinux(state, stage, pin, report);
+  assert.equal(held.status, "held");
+  assert.equal(held.authority, "none");
+  assert.deepEqual(
+    held.findings.map((f) => f.reason),
+    [
+      "companion-hold",
+      "missing-repository",
+      "missing-candidate",
+      "missing-worktree",
+    ],
+  );
+  assert.throws(() => reconcileLinux(state, stage, pin, staged.sourceSha256));
+  validateState(state, manifest);
 });
 
 function denial(

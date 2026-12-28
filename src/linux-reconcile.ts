@@ -320,8 +320,8 @@ function reader(db: DatabaseSync) {
       return;
     }
     const schema = db.prepare("PRAGMA main.table_xinfo([" + table + "])").all();
-    // Denial clearances refer to earlier controls in insertion order.
-    const ordered = table === "controls";
+    // Reservation ancestry and denial clearances both depend on row order.
+    const ordered = table === "jobs" || table === "controls";
     if (ordered)
       check(!schema.some((c) => String(c.name).toLowerCase() === "rowid"));
     const stored = new Set(
@@ -335,6 +335,15 @@ function reader(db: DatabaseSync) {
         AND octet_length([${k}])<=4194304 THEN CAST([${k}] AS BLOB)
         ELSE 0 END AS [${k}]`;
     });
+    // Skip unrelated event traffic. Reject oversized or mistyped details
+    // through the bounded reader before asking SQLite to match any text.
+    const filter =
+      table === "events"
+        ? ` WHERE CASE
+            WHEN typeof(detail)!='text' OR octet_length(detail)>4194304 THEN 1
+            ELSE detail GLOB 'Bounded repair of *' OR detail GLOB 'Infrastructure retry *'
+          END`
+        : "";
     for (const row of db
       .prepare(
         "SELECT " +
@@ -342,6 +351,7 @@ function reader(db: DatabaseSync) {
           " FROM main.[" +
           table +
           "] NOT INDEXED" +
+          filter +
           (ordered ? " ORDER BY rowid" : ""),
       )
       .iterate()) {
@@ -364,6 +374,8 @@ function reader(db: DatabaseSync) {
 
 type Job = {
   project: string;
+  issue: number | null;
+  order: number;
   base: string;
   kind: string;
   status: string;
@@ -552,13 +564,16 @@ function compare(
     const kind = string(t.kind, /^(build|audit|review)$/);
     const status = string(
       r.status,
-      /^(queued|waiting|running|verifying|held|review|ready|complete)$/,
+      /^(queued|waiting|running|verifying|held|review|ready|complete|closed)$/,
     );
-    const revision =
-      t.boardDigest ??
-      (t.brief === undefined ? undefined : object(t.brief).hash);
+    const brief = t.brief === undefined ? undefined : object(t.brief);
+    const revision = t.boardDigest ?? brief?.hash;
+    const issue = t.issue ?? brief?.issue ?? null;
+    check(issue === null || (typeof issue === "number" && count(issue) > 0));
     jobs.set(id, {
       project: name,
+      issue,
+      order: jobs.size,
       kind,
       status,
       base: string(t.base, oid),
@@ -639,6 +654,33 @@ function compare(
     current = new Map<string, string>();
   const published = new Map<string, { pr: number; tree: string; id: string }>();
   const historical = new Set<string>();
+  // Unpublished attempts can leave no revision. As in inbox.ts, repairs
+  // name the prior job on the successor, retries do the reverse.
+  for (const e of rows("events", "job", "detail")) {
+    const detail = string(e.detail);
+    const repair = /^Bounded repair of ([-a-z0-9]+)$/.exec(detail);
+    const retry =
+      /^Infrastructure retry ([-a-z0-9]+) reserved without another repair$/.exec(
+        detail,
+      );
+    if (!repair && !retry) continue;
+    const previous = repair?.[1] ?? e.job ?? "";
+    const next = retry?.[1] ?? e.job ?? "";
+    const prior = jobs.get(previous);
+    const later = jobs.get(next);
+    if (
+      prior?.kind !== "build" ||
+      later?.kind !== "build" ||
+      prior.project !== later.project ||
+      prior.issue !== later.issue ||
+      prior.order >= later.order
+    ) {
+      hold("invalid-reservation");
+      continue;
+    }
+    connect(previous, next);
+    historical.add(previous);
+  }
   for (const r of rows(
     "deliveries",
     "root",
@@ -952,7 +994,8 @@ function compare(
     )
       hold("unexpected-snapshot", id);
     if (git.work.has(id)) continue;
-    if (historical.has(id)) historicalWithoutCheckout++;
+    if (t.status === "closed" || historical.has(id))
+      historicalWithoutCheckout++;
     else if (
       candidate ||
       partial.has(id) ||
