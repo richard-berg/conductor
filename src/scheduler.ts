@@ -6,6 +6,7 @@ import { spawnScheduled } from "./scheduled-command.ts";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { data, root, node, stopFile, env } from "./host.ts";
+import { linuxServiceHome } from "./host-paths.ts";
 import { jobLimit } from "./risk.ts";
 import { cutoff } from "./policy.ts";
 import { Queue } from "./state.ts";
@@ -20,6 +21,10 @@ import {
   selectedRelease,
 } from "./writer.ts";
 import { DatabaseSync } from "node:sqlite";
+// Validate the installed service environment before any writable queue open,
+// including during a paused start that won't launch children immediately.
+const serviceEnv = installed && process.platform === "linux" ? env() : undefined;
+if (serviceEnv) linuxServiceHome(serviceEnv);
 const lease = acquireSupervisorLease();
 const q = new Queue(join(data, "conductor.sqlite"));
 const trackPause = trackSupervisorPause(q);
@@ -128,7 +133,7 @@ function launch(key: string, command: string, period: number, minutes: number) {
     command === "new-work"
       ? ["src/new-work-runner.ts"]
       : ["src/main.ts", command],
-    { env: env(), cwd: root },
+    { env: serviceEnv ?? env(), cwd: root },
     minutes * 60000,
     () => {
       if (currentRelease())
@@ -233,7 +238,8 @@ function step() {
     launch("recovery", "observe-upgrade", 300000, 8);
   launch("meters", "meters", 60000, 1);
   launch("sessions", "sessions", 300000, 3);
-  launch("openrouter", "openrouter", 300000, 3);
+  if (process.platform !== "linux")
+    launch("openrouter", "openrouter", 300000, 3);
   if (
     q.db
       .prepare(
