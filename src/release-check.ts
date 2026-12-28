@@ -278,6 +278,13 @@ if (import.meta.main) {
   } else if (version === "--inventory") {
     inventory(storage!);
     console.log("Inventory verified");
+  } else if (version === "--linux-rollback") {
+    const [base, state, target, ...extra] = process.argv.slice(3);
+    if (!base || !state || !target || extra.length)
+      throw Error("Incomplete rollback request");
+    const { verifiedRelease } = await import("./linux-launch.ts");
+    const { record } = verifiedRelease(base, state, target);
+    console.log(JSON.stringify(record));
   } else {
     checkRelease(folder, version!, storage!, image);
     console.log("Validated release " + version);

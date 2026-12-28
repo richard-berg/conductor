@@ -17,6 +17,14 @@ function Start-ReleaseLauncher($First) {
   Invoke-LinuxSetup 'start'
 }
 
+function Get-LinuxRollbackReceipt($Node, $Base, $Storage, $Version) {
+  try {
+    $record = & $Node "$PSScriptRoot/release-check.ts" --linux-rollback $Base $Storage $Version
+    if ($record -isnot [string] -or !$record) { throw 'Incomplete rollback check' }
+    return $record
+  } catch { throw 'Linux bootstrap refused rollback receipt or release' }
+}
+
 function Invoke-LinuxRelease {
   param(
     [string]$Source, [switch]$Install, [switch]$StageOnly,

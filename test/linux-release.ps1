@@ -30,6 +30,9 @@ function Invoke-LinuxSetup($Operation) {
   if ($Operation -in @('install','verify','start')) { Assert-Locked }
   $script:events += $Operation
   if ($Operation -eq 'verify' -and $failService) { throw 'Invalid fixture unit' }
+  if ($Operation -eq 'verify' -and $lateDuplicate) {
+    [IO.File]::Copy($selectedReceipt, $pendingReceipt)
+  }
 }
 function Get-ReleaseHead { $tools }
 function Assert-PublishedMain($Commit) {
@@ -45,7 +48,7 @@ function New-ReleaseArchive($Folder, $Commit, $Isolated, $ToolsCommit) {
     throw 'Unexpected archive request'
   }
   [IO.Directory]::CreateDirectory("$Folder/src") | Out-Null
-  [IO.File]::WriteAllText("$Folder/src/supervisor.ts", 'process.exitCode = 0;')
+  [IO.File]::WriteAllText("$Folder/src/supervisor.ts", 'throw Error("Candidate ran on the host");')
 }
 function Test-ReleaseFiles($Node, $Folder, $Version, $Storage, $ImageId) {
   if ($ImageId -cne $image) { throw 'Lost offline validation' }
@@ -101,6 +104,37 @@ $target = 'd' * 40
 Approve 'activate'
 Invoke-LinuxRelease -Source $root -ApprovedCommit $target -ImageId $image
 if ([IO.File]::ReadAllText($current).Trim() -ceq $prior) { throw 'Missing second selection' }
+$second = [IO.File]::ReadAllText($current)
+$selectedReceipt = Join-Path $installationPath "selected-$prior.json"
+$pendingReceipt = Join-Path $installationPath "pending-$prior.json"
+function Refuse-UnsafeRollback($ExpectedEvents = 'inspect') {
+  $script:events = @()
+  Refuse 'Linux bootstrap refused' -Rollback $prior
+  if ([IO.File]::ReadAllText($current) -cne $second -or
+      ($script:events -join ',') -cne $ExpectedEvents) {
+    throw "Unsafe rollback affected the current selection: $script:events"
+  }
+}
+# Identical content does not make ambiguous or aliased receipts safe.
+[IO.File]::Copy($selectedReceipt, $pendingReceipt)
+Refuse-UnsafeRollback
+[IO.File]::Delete($pendingReceipt)
+$aliasPath = Join-Path $root 'receipt-alias'
+New-Item -ItemType HardLink -Path $aliasPath -Target $selectedReceipt | Out-Null
+Refuse-UnsafeRollback
+[IO.File]::Delete($aliasPath)
+if ($IsLinux) {
+  [IO.File]::Move($selectedReceipt, $aliasPath)
+  [IO.File]::CreateSymbolicLink($selectedReceipt, $aliasPath) | Out-Null
+  Refuse-UnsafeRollback
+  [IO.File]::Delete($selectedReceipt)
+  [IO.File]::Move($aliasPath, $selectedReceipt)
+}
+# Exercise the final check with a receipt that was valid at guest entry.
+$lateDuplicate = $true
+Refuse-UnsafeRollback 'inspect,validate,verify'
+$lateDuplicate = $false
+[IO.File]::Delete($pendingReceipt)
 $script:events = @()
 Invoke-LinuxRelease -Source $root -Rollback $prior
 if ([IO.File]::ReadAllText($current).Trim() -cne $prior -or

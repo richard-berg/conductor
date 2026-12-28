@@ -2,6 +2,8 @@ import { spawn } from "node:child_process";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { userInfo } from "node:os";
 import { basename, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
 import { inventory } from "./release-inventory.ts";
 
 export function linuxPaths(home: string) {
@@ -32,11 +34,69 @@ export function serviceHome() {
 function assertRegular(file: string) {
   const stat = lstatSync(file);
   if (!stat.isFile() || stat.nlink !== 1) throw Error("Unsafe control file");
+  return stat;
 }
 
 function read(file: string) {
   assertRegular(file);
   return readFileSync(file, "utf8");
+}
+
+// Never load the candidate or open a Queue writer to identify existing state.
+// A read-only SQLite connection can create WAL sidecars even on a failed
+// check. Only use immutable mode for a standalone database, never over a WAL.
+export function verifyQueue(storage: string) {
+  const file = join(storage, "conductor.sqlite");
+  const before = assertRegular(file);
+  if (before.size < 512) throw Error("Empty or truncated installation queue");
+  function hasJournal() {
+    let found = false;
+    for (const suffix of ["-wal", "-shm", "-journal"]) {
+      if (!lstatSync(file + suffix, { throwIfNoEntry: false })) continue;
+      assertRegular(file + suffix);
+      found = true;
+    }
+    return found;
+  }
+  const standalone = !hasJournal();
+  const db = new DatabaseSync(
+    standalone ? pathToFileURL(file).href + "?immutable=1" : file,
+    { readOnly: true },
+  );
+  try {
+    db.exec("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN");
+    if (db.prepare("PRAGMA quick_check").get()?.quick_check !== "ok")
+      throw Error("Queue integrity failed");
+    // Require ordinary tables and the core scheduler and delivery columns.
+    // Optional feature tables may be absent in a fresh installation.
+    const table = db.prepare(
+      "SELECT 1 FROM pragma_table_list WHERE schema='main' AND type='table' AND name=?",
+    );
+    for (const [name, columns] of Object.entries({
+      jobs: "id,project,task,priority,status,lane,started,ended,reason,tokens,weekly,short",
+      workers: "lane,owner,reading",
+      controls: "name,value",
+      pulses: "id,at,phase,pid",
+      history: "job,phase,at",
+      events: "time,job,detail",
+      notices: "id,job,detail,time,seen,notified",
+      deliveries:
+        "root,project,job,stage,attempt,branch,pr,head,tree,digest,feedback,updated",
+      integrations: "job,previous,digest,mode",
+      merge_entries: "project,job,payload",
+    })) {
+      if (!table.get(name)) throw Error("Missing queue table: " + name);
+      db.prepare(`SELECT ${columns} FROM main.${name} LIMIT 0`).get();
+    }
+  } finally {
+    db.close();
+  }
+  const after = assertRegular(file);
+  if (
+    before.ino !== after.ino ||
+    (standalone && (hasJournal() || before.ctimeMs !== after.ctimeMs))
+  )
+    throw Error("Queue changed during startup check");
 }
 
 function selectionReceipt(base: string, version: string) {
@@ -47,6 +107,8 @@ function selectionReceipt(base: string, version: string) {
       throw Error("Ambiguous selection receipts");
     return read(selected);
   }
+  if (read(join(base, "current.txt")).trim() !== version)
+    throw Error("No prior selection recorded for rollback");
   try {
     return read(pending);
   } catch (error) {
@@ -56,22 +118,14 @@ function selectionReceipt(base: string, version: string) {
   }
 }
 
-// Only the trusted bootstrap and inventory reader are loaded before this
-// check. A pending receipt is usable exclusively for the current pointer
-// (the selector may be interrupted between the two renames).
-export function selectedFolder(home: string) {
-  const { base, storage } = linuxPaths(home);
-  const version = read(join(base, "current.txt")).trim();
+// Rollback and startup must agree before a pointer can be replaced. A
+// pending receipt is usable exclusively for the interrupted current version.
+export function verifiedRelease(base: string, storage: string, version: string) {
   if (!/^\d{8}-\d{6}-[a-f0-9]{8}$/.test(version))
     throw Error("Invalid release pointer");
   const folder = join(base, "releases", version);
-  if (
-    realpathSync.native(folder) !== folder ||
-    realpathSync.native(storage) !== storage ||
-    read(join(storage, "supervisor-home.txt")).trim() !== base
-  )
+  if (realpathSync.native(folder) !== folder)
     throw Error("Unexpected installation binding");
-  assertRegular(join(storage, "conductor.sqlite"));
   const record = JSON.parse(selectionReceipt(base, version));
   if (
     record.version !== version ||
@@ -100,6 +154,19 @@ export function selectedFolder(home: string) {
     !files.has(join("src", "supervisor.ts"))
   )
     throw Error("Invalid selected release");
+  return { folder, record };
+}
+
+export function selectedFolder(home: string) {
+  const { base, storage } = linuxPaths(home);
+  const version = read(join(base, "current.txt")).trim();
+  if (
+    realpathSync.native(storage) !== storage ||
+    read(join(storage, "supervisor-home.txt")).trim() !== base
+  )
+    throw Error("Unexpected installation binding");
+  const { folder } = verifiedRelease(base, storage, version);
+  verifyQueue(storage);
   return folder;
 }
 

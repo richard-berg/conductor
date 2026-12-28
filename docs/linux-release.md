@@ -1,5 +1,18 @@
 # Linux installation and release selection
 
+**The Linux service requires the host support from [PR #196](https://github.com/richard-berg/conductor/pull/196).**
+Verify that the reviewed release includes that support for host tools, Codex
+profiles and publisher identity. This also applies to rollback targets.
+Installing the bootstrap alone does not provide those capabilities.
+
+Restrict access to the service's loopback network namespace to trusted
+users and processes. The operator and selector must reach the dashboard
+in that namespace. Anyone who can reach or impersonate the listener on
+`127.0.0.1:43127` can interfere with dashboard operations or handoff.
+A private home and a dedicated account do not isolate loopback. Keep
+untrusted users, workers and containers out of the namespace and do not
+forward the port.
+
 Use a dedicated unprivileged Linux account with a private, canonical home
 directory (mode 0700, simple absolute path without spaces), a local filesystem
 with working locks and atomic renames, and a persistent systemd user manager.
@@ -44,10 +57,13 @@ This Linux-only installation step takes the same `deploy.lock` as selection.
 It creates private installation directories, installs the reviewed bootstrap
 and user unit, reloads the user manager and enables the unit. It never selects
 a release, starts the service or creates an approval. A missing state directory
-on first install gets a new empty queue with STOP present. If the directory
-already exists it must contain a regular, single-link queue. The installer
-never opens an existing database for migration. A foreign binding, missing
-queue in existing state, or changed bootstrap or unit requires inspection.
+on first install gets an initialized queue with no jobs and STOP present.
+If the directory already exists it must contain a regular, single-link
+Conductor database. The installer and bootstrap check SQLite integrity and
+core queue tables and columns read-only, including before each supervisor
+launch. They never initialize or migrate an existing database. Inspect any
+unexpected binding, bootstrap or unit change. Stop if an existing state
+directory has a missing, empty, damaged or unrelated database.
 Recover partial setup under operator control. Never point a second supervisor
 at active state or delete a binding to make a migration pass.
 
@@ -119,10 +135,13 @@ pwsh -NoProfile -NonInteractive -File ./deploy.ps1 -Rollback "$VERSION" -StageOn
 pwsh -NoProfile -NonInteractive -File ./deploy.ps1 -Rollback "$VERSION"
 ```
 
-The selector completes a matching interrupted receipt on a selecting invocation,
-revalidates the recorded inventory and isolation evidence and checks drain and
-handoff again. Rollback preserves the queue and external results. Never restore
-an older queue to reconcile an interrupted release.
+The selector completes a matching interrupted receipt on a selecting invocation.
+It applies the bootstrap's receipt and inventory checks before guest validation
+and again before replacing the pointer. A rollback target must have a single
+regular, single-link receipt. Duplicate selected and pending receipts, symlinks
+and hard links block rollback. The selector also checks drain and handoff again.
+Rollback preserves the queue and external results. Never restore an older queue
+to reconcile an interrupted release.
 
 The synthetic tests in `test/linux-release.test.ts` and
 `test/release-isolation.test.ts` exercise local controls with simulated remote,

@@ -7,7 +7,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
-import { linuxPaths, serviceHome } from "./linux-launch.ts";
+import { linuxPaths, serviceHome, verifyQueue } from "./linux-launch.ts";
 
 const service = "conductor.service";
 
@@ -123,6 +123,7 @@ export async function installation(home: string, install: boolean) {
     throw Error("Unexpected supervisor installation for this state directory");
   if (!regular(join(storage, "conductor.sqlite")))
     throw Error("Missing installation queue");
+  verifyQueue(storage);
 }
 
 async function setup(operation: string) {

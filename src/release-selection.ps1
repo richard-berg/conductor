@@ -151,7 +151,12 @@ function Invoke-ReleaseSelection {
       }
       if (!$legacy) {
         if (!(Test-Path -LiteralPath $receipt)) {throw 'No prior selection recorded for rollback'}
-        $prior = Get-Content -Raw -LiteralPath $receipt | ConvertFrom-Json
+        if ($IsolatedOnly) {
+          $rollbackReceipt = Get-LinuxRollbackReceipt $Node $Base $Storage $version
+          $prior = $rollbackReceipt | ConvertFrom-Json
+        } else {
+          $prior = Get-Content -Raw -LiteralPath $receipt | ConvertFrom-Json
+        }
         if ($prior -isnot [pscustomobject] -or $prior.inventory -isnot [string] -or
             $prior.version -isnot [string] -or $prior.commit -isnot [string] -or
             $prior.inventory -cne (Get-FileHash -LiteralPath "$folder/inventory.json").Hash -or
@@ -242,6 +247,11 @@ function Invoke-ReleaseSelection {
       }
       $record = @{version=$version;commit=$commit;image=$ImageId;inventory=$digest;checks=$checks;tools=$head}
       [IO.File]::WriteAllText($pendingReceipt, ($record | ConvertTo-Json))
+    } elseif ($IsolatedOnly) {
+      # The receipt or its links could have changed during guest validation.
+      if ((Get-LinuxRollbackReceipt $Node $Base $Storage $version) -cne $rollbackReceipt) {
+        throw 'Rollback receipt changed during validation'
+      }
     }
     Set-ReleasePointer $tmp $pointer
     if (!$Rollback) { [IO.File]::Move($pendingReceipt, $receipt) }

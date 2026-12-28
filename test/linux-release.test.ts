@@ -6,14 +6,17 @@ import {
   linkSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import {
   bootstrapFiles,
@@ -24,6 +27,7 @@ import {
   linuxPaths,
   selectedFolder,
   supervise,
+  verifiedRelease,
 } from "../src/linux-launch.ts";
 import { releaseDrained } from "../src/release-check.ts";
 
@@ -112,12 +116,14 @@ test("Linux selection requires the loaded, enabled, unmodified user service and 
 const sha = (input: string) =>
   createHash("sha256").update(input).digest("hex").toUpperCase();
 
-test("Linux bootstrap verifies the selected receipt and follows a supervisor handoff", async (t) => {
-  const { home, base, storage, owner, pointer } = fixture(t);
+const first = "20261227-010101-aaaaaaaa";
+const next = "20261227-010101-bbbbbbbb";
+
+async function installed(t: TestContext) {
+  const paths = fixture(t);
+  const { home, base, storage, owner } = paths;
   await installation(home, true);
   writeFileSync(owner, base);
-  const first = "20261227-010101-aaaaaaaa";
-  const next = "20261227-010101-bbbbbbbb";
   const log = join(home, "log");
   function release(version: string, body: string) {
     const folder = join(base, "releases", version);
@@ -152,6 +158,11 @@ test("Linux bootstrap verifies the selected receipt and follows a supervisor han
     );
     return { folder, receipt };
   }
+  return { ...paths, log, release, queue: join(storage, "conductor.sqlite") };
+}
+
+test("Linux bootstrap verifies the selected receipt and follows a supervisor handoff", async (t) => {
+  const { home, base, owner, pointer, log, release, queue } = await installed(t);
   release(first, `writeFileSync(${JSON.stringify(pointer)}, "${next}");`);
   const { folder, receipt } = release(next, "process.exitCode = 7;");
   writeFileSync(pointer, "../other");
@@ -162,7 +173,6 @@ test("Linux bootstrap verifies the selected receipt and follows a supervisor han
   const pending = join(base, "pending-" + next + ".json");
   renameSync(receipt, pending);
   assert.equal(selectedFolder(home), folder);
-  const queue = join(storage, "conductor.sqlite");
   renameSync(queue, queue + ".saved");
   assert.throws(() => selectedFolder(home), /ENOENT/);
   renameSync(queue + ".saved", queue);
@@ -181,6 +191,101 @@ test("Linux bootstrap verifies the selected receipt and follows a supervisor han
   assert.throws(() => selectedFolder(home), /Inventory differs/);
   linkSync(pointer, join(home, "alias"));
   assert.throws(() => selectedFolder(home), /Unsafe control/);
+});
+
+test("Linux rollback refuses duplicate, hardlinked and unselected pending receipts", async (t) => {
+  const { base, storage, pointer, release } = await installed(t);
+  const { receipt } = release(first, "");
+  release(next, "");
+  writeFileSync(pointer, next);
+  const pending = join(base, `pending-${first}.json`);
+  const rollback = () => verifiedRelease(base, storage, first);
+  writeFileSync(pending, readFileSync(receipt));
+  assert.throws(rollback, /Ambiguous/);
+  rmSync(pending);
+  const alias = receipt + ".alias";
+  linkSync(receipt, alias);
+  assert.throws(rollback, /Unsafe control/);
+  rmSync(alias);
+  renameSync(receipt, pending);
+  assert.throws(rollback, /No prior selection/);
+  assert.equal(readFileSync(pointer, "utf8"), next);
+});
+
+test(
+  "Linux rollback refuses symlinked receipts and dangling duplicates",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const { base, storage, pointer, release } = await installed(t);
+    const { receipt } = release(first, "");
+    release(next, "");
+    writeFileSync(pointer, next);
+    const rollback = () => verifiedRelease(base, storage, first);
+    const saved = receipt + ".saved";
+    renameSync(receipt, saved);
+    symlinkSync(saved, receipt);
+    assert.throws(rollback, /Unsafe control/);
+    rmSync(receipt);
+    renameSync(saved, receipt);
+    symlinkSync("missing", join(base, `pending-${first}.json`));
+    assert.throws(rollback, /Ambiguous/);
+    assert.equal(readFileSync(pointer, "utf8"), next);
+  },
+);
+
+test("Linux refuses damaged and unrelated queues without starting a supervisor or changing state", async (t) => {
+  const { home, storage, pointer, log, release, queue } = await installed(t);
+  release(first, "");
+  writeFileSync(pointer, first);
+  const valid = readFileSync(queue);
+  const snapshot = () =>
+    readdirSync(storage)
+      .sort()
+      .map((name) => [name, readFileSync(join(storage, name))]);
+  async function refused() {
+    const before = snapshot();
+    await assert.rejects(installation(home, true));
+    await assert.rejects(installation(home, false));
+    await assert.rejects(supervise(home));
+    assert.ok(!existsSync(log));
+    assert.deepEqual(snapshot(), before);
+    assert.equal(readFileSync(pointer, "utf8"), first);
+  }
+  for (const size of [0, 100, 4096, valid.length - 1]) {
+    writeFileSync(queue, valid.subarray(0, size));
+    await refused();
+  }
+  writeFileSync(queue, "");
+  const unrelated = new DatabaseSync(queue);
+  try {
+    unrelated.exec(
+      "CREATE TABLE jobs(status TEXT); INSERT INTO jobs VALUES ('queued')",
+    );
+  } finally {
+    unrelated.close();
+  }
+  await refused();
+  writeFileSync(queue, valid);
+  assert.equal(await supervise(home), 0);
+  assert.equal(readFileSync(log, "utf8"), first);
+});
+
+test("Linux startup sees committed schema changes in an active WAL", async (t) => {
+  const { home, pointer, log, release, queue } = await installed(t);
+  release(first, "");
+  writeFileSync(pointer, first);
+  const db = new DatabaseSync(queue);
+  try {
+    const main = readFileSync(queue);
+    db.exec("ALTER TABLE controls RENAME COLUMN value TO obsolete");
+    const wal = readFileSync(queue + "-wal");
+    await assert.rejects(supervise(home), /no such column: value/);
+    assert.ok(!existsSync(log));
+    assert.deepEqual(readFileSync(queue), main);
+    assert.deepEqual(readFileSync(queue + "-wal"), wal);
+  } finally {
+    db.close();
+  }
 });
 
 test("Linux selection and rollback use real approval, lock, queue, receipts and bootstrap checks", async (t) => {
