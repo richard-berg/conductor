@@ -27,24 +27,19 @@
     {
       "path": "AGENTS.md",
       "sha256": [
-        "5afd7b8b5faaf373335fcb81d5497b760b4a55510cacc5b8b229327961865698",
-        "571df1cef8b2adce6c99496050fd83a847d1cfa2b0c41220cea0096281b7a7a0",
-        "35df758e4c88ea921a647df7dfab89b1db95b0f7b643b8ca5f7b13ebc3f35f1a"
-      ],
-      "scoped": "tactus.md",
-      "scopedSha256": "a3768b22ac6a1068616ca9427b6bc3575f8360b561984677de04ebb2f017b28b"
+        "7d7a05fe6a6ea37e6bc5457d2a16fcbe83e4fca801b71121d2118cc990474168"
+      ]
     },
     {
       "path": ".agents/skills/tactus-domain/SKILL.md",
       "sha256": [
-        "513a79757f00726b8ee6f8f0a6dfa1b7d0facc7c575c209348b2428a1c5eba64"
+        "d211f16bb55698083fee57d2f90b7587ac7c0155f1dfa8dfd14720de40c7eef0"
       ]
     },
     {
       "path": ".agents/skills/tactus-tests/SKILL.md",
       "sha256": [
-        "bd1514be309bfa85ee50dfd09c64c189cd9f0b4ea5f547a01adb99045cdd2b2b",
-        "ba8df83372f32f1ccb3e53b1da7e0c4d67bb53e7ca35588789a39eec201ee79c"
+        "de0fe446a84be76c0d0065205e543332cebcf086bcc4305b4815aca2572774dc"
       ],
       "implementationOnly": true
     }

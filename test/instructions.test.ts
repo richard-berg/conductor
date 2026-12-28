@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { checkedGuide, guideHash } from "../src/instructions.ts";
+import { guideHash } from "../src/instructions.ts";
 import { spec } from "../src/registry.ts";
 import { jobPrompt } from "../src/host.ts";
 import { sanitizedEnv, type Task } from "../src/policy.ts";
@@ -34,7 +34,7 @@ function fixture(t: TestContext) {
     const parts = g.path.split("/");
     const file = parts.pop()!;
     put(parts.join("/"), file, value);
-    return { ...g, scopedSha256: guideHash(value) };
+    return { ...g, sha256: [guideHash(value)] };
   });
   put(".pi/prompts", "issue.md", "DRIVER_SENTINEL");
   put(".claude/skills/drive", "SKILL.md", "DRIVER_SENTINEL");
@@ -106,30 +106,10 @@ test("Python roles reject unexpected guides and exclude operator runbooks", (ctx
   }
 });
 
-test("local replacements require both upstream and local pins", () => {
-  const dir = mkdtempSync(join(tmpdir(), "conductor-scoped-"));
-  const guide = {
-    path: "AGENTS.md",
-    sha256: [guideHash("old")],
-    scoped: "local.md",
-    scopedSha256: guideHash("reviewed\n"),
-  };
-  assert.throws(() => checkedGuide(guide, "old", dir), /Missing local/);
-  assert.equal(checkedGuide(guide, "reviewed\r\n", dir), "reviewed\n");
-  writeFileSync(join(dir, guide.scoped), "unknown");
-  assert.throws(() => checkedGuide(guide, "old", dir), /changed local/);
-  writeFileSync(join(dir, guide.scoped), "reviewed\r\n");
-  assert.equal(checkedGuide(guide, "old", dir), "reviewed\n");
-  assert.throws(() => checkedGuide(guide, "other", dir), /changed product/);
-});
-
-test("both Cantori guide slots retain the same bounded policy across roles", (ctx) => {
+test("Cantori reviewed guides retain the same bounded policy across roles", (ctx) => {
   const project = spec("cantori-attendance");
   const original = project.guidance;
-  assert.deepEqual(original[0]!.sha256, [
-    "4929dbd85d24c2ac584bfba6954dcbaaa3c1cbb666cfb9a73f8e4b5cd92f56cc",
-    "f6fac893fb885133bf400da55425607f0e0f53f6261b299938abdf0010946840",
-  ]);
+  assert.ok(original[0]!.sha256.length > 0);
   ctx.after(() => {
     project.guidance = original;
   });

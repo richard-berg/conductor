@@ -29,36 +29,27 @@
     {
       "path": "AGENTS.md",
       "sha256": [
-        "91b4a0eff4df7baba585465c8cef1947ea0c95f4cd434ed9010dbf653ae2f618",
-        "e1baea1808ba1c2756a366e27017bd8292e5afa2c01f32a46cf33cf3f0c78455"
-      ],
-      "scoped": "honest-onions.md",
-      "scopedSha256": "c73702225f960fd6dbe91fd0dfc077847a9a307cc5fde31fda0da8aa4d05d4e9"
+        "9dcad3cdf7eabc1fed3db470621f84166d62266b21b269625369d375fc02f640"
+      ]
     },
     {
       "path": ".agents/skills/honest-onions-domain/SKILL.md",
       "sha256": [
-        "c8d0b79990affa367fd72e93d104918c935b2833a7c2726781c3ac477ca5f15c"
-      ],
-      "scoped": "honest-onions-domain.md",
-      "scopedSha256": "38400d66ff1443deb6ea59e386860a16bcac88a582625b7ae6be863466279cc0"
+        "1f935cb5401e7e2d0f0c2f75c7bd7697b0c6bee5268b1b1ee433ffc75805aaee"
+      ]
     },
     {
       "path": ".agents/skills/honest-onions-engine/SKILL.md",
       "sha256": [
-        "b6ff8d1d3ae38af8102466ab85434630e9484ece73bf5f68742df38322eb0f28"
+        "70b6cadb3a03bf3ecf7495fa7ad366c8cfea7b6241c07cb3af5f44f11f05b2a4"
       ],
-      "scoped": "honest-onions-engine.md",
-      "scopedSha256": "55ce030e668c904700963a9d9c0f283450482692e610d6f8c3154713fe85363d",
       "implementationOnly": true
     },
     {
       "path": ".agents/skills/honest-onions-tests/SKILL.md",
       "sha256": [
-        "d387a61a23116b14c42ad0d567294a4635c3c3b75ee1c074807b0ed87995f40c"
+        "70804112b8556032db871475acd489aae56735611f8c4f2ef75c8f612b855045"
       ],
-      "scoped": "honest-onions-tests.md",
-      "scopedSha256": "238b4fb5b6838c04514cc1bcb944c9f542c64851d37d981acdcfb11148a956f5",
       "implementationOnly": true
     }
   ]

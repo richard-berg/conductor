@@ -3,7 +3,6 @@ data/
 .env*
 *.log
 /instructions/*
-!/instructions/README.md
 /pilot.json
 /monday-repair.json
 /release.json
