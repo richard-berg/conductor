@@ -1,6 +1,8 @@
 import { mkdirSync, existsSync, lstatSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { createInterface } from "node:readline/promises";
+import { join } from "node:path";
+import { linuxCredentialDirectory, privateFile } from "./host-paths.ts";
 import { codex, nativeEnv, probe, stopFile } from "./host.ts";
 import {
   budgetStatus,
@@ -198,14 +200,21 @@ export async function connect(
   const physical = db.home(lane);
   const e = nativeEnv(physical);
   const home = e.CODEX_HOME!;
-  mkdirSync(home, { recursive: true });
+  if (process.platform === "linux") {
+    linuxCredentialDirectory(home, true);
+    // A missing login can be enrolled. An unsafe existing login cannot.
+    privateFile(join(home, "auth.json"));
+  } else mkdirSync(home, { recursive: true });
   if (!lstatSync(home).isDirectory())
     throw Error("Unexpected profile directory");
   const cli = (args: string[]) =>
     spawnSync(codex, args, {
       env: e,
       cwd: home,
-      stdio: "inherit",
+      stdio:
+        process.platform === "linux" && args[1] === "status"
+          ? "ignore"
+          : "inherit",
       windowsHide: true,
     }).status;
   const checkPause = () => {

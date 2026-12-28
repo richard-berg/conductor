@@ -806,7 +806,11 @@ async function main() {
   }
   if (command === "connect-all") {
     if (!process.stdin.isTTY || !process.stdout.isTTY || Date.now() >= cutoff)
-      throw Error("Use an interactive PowerShell during the active campaign");
+      throw Error(
+        process.platform === "linux"
+          ? "Use an interactive terminal during the active campaign"
+          : "Use an interactive PowerShell during the active campaign",
+      );
     if (arg && arg !== "--resume") throw Error("Use connect-all [--resume]");
     if (!existsSync(stopFile)) {
       writeFileSync(stopFile, "Paused for native profile enrollment.", {

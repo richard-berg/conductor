@@ -110,7 +110,9 @@ export async function notify(
   q: Queue,
   context: Context,
   {
-    send = desktop,
+    // Linux retains the durable inbox and summaries without claiming
+    // Windows delivery, recording a failed attempt or scheduling retries.
+    send = process.platform === "linux" ? undefined : desktop,
     policy = notificationPolicy(),
     now = Date.now(),
     active = () => true,
@@ -195,7 +197,7 @@ export async function notify(
         if (old.seen || old.notified || Number(old.retry) > now) continue;
         notice = Number(old.notice);
       }
-      if (policy.windows === "silent" || due.length >= 4) continue;
+      if (!send || policy.windows === "silent" || due.length >= 4) continue;
       // One durable claim even across concurrent polls and a failed child.
       q.db
         .prepare("UPDATE inbox_alerts SET retry=? WHERE notice=?")
@@ -214,6 +216,7 @@ export async function notify(
     }
     return due;
   });
+  if (!send) return;
   for (const { message: m, item, signature } of pending) {
     if (!active()) return;
     if (

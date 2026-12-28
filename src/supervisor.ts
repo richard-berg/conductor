@@ -1,12 +1,14 @@
 import { fork } from "node:child_process";
 import { join } from "node:path";
 import { installed, root } from "./writer.ts";
+import { sanitizedEnv } from "./policy.ts";
 
 // The hash-checking Windows launcher waits for this entry point. Keep
 // watchdogs in the scheduler so they can outlive dashboard ownership.
 if (installed && import.meta.main) {
   const scheduler = fork(join(root, "src/scheduler.ts"), {
     cwd: root,
+    ...(process.platform === "linux" && { env: sanitizedEnv() }),
     // On Windows libuv otherwise terminates the process tree on parent exit.
     detached: true,
     execArgv: [],
