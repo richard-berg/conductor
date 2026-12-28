@@ -14,7 +14,7 @@ import { imageKey } from "../adapters/images.ts";
 import { discoveryAllowed } from "./scope.ts";
 import { execFileSync, type SpawnSyncReturns } from "node:child_process";
 import { author } from "./identity.ts";
-import { jobLimit } from "./risk.ts";
+import { jobLimit, restrictedEffect } from "./risk.ts";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -163,6 +163,9 @@ export function planIssue(
   i: Issue,
   prs: Pull[],
 ): Task | string {
+  if (!Number.isSafeInteger(i.number) || i.number < 1)
+    return "invalid board issue number";
+  if (!/^[a-f0-9]{40}$/.test(base)) return "invalid board base revision";
   if (
     row.BlockedBy ||
     row.Issue !== i.number ||
@@ -213,7 +216,10 @@ export function planIssue(
   try {
     checkTask(task);
   } catch {
-    return "requires operator decision";
+    const effect = restrictedEffect(task);
+    return effect
+      ? "requires operator decision about " + effect
+      : "invalid board assignment. Refresh intake and check the pinned task";
   }
   return task;
 }
