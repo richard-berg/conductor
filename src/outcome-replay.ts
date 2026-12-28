@@ -33,6 +33,19 @@ type Event = {
   pr: number | null;
   started: number | null;
 };
+export function intervention(e: Pick<Event, "kind" | "actor" | "code">) {
+  return (
+    e.actor === "operator" &&
+    e.kind !== "recovery" &&
+    e.kind !== "classification" &&
+    e.kind !== "objective" &&
+    !(
+      e.kind === "request" &&
+      ["duplicate", "rejected", "failed", "visible"].includes(e.code)
+    )
+  );
+}
+
 const opaque = (x: unknown) =>
   typeof x === "string" && /^[a-f0-9]{16}$/.test(x);
 const positive = (x: unknown) => timestamp(x) && x > 0;
@@ -129,6 +142,7 @@ function summarize(
   const waits: {
     cause: Cause;
     owner: string;
+    assignment: string | null;
     id: string;
     attempt: string | null;
     start: number;
@@ -208,6 +222,7 @@ function summarize(
     waits.push({
       cause,
       owner: owners[cause],
+      assignment: e.assignment,
       id,
       attempt: e.attempt,
       start: e.occurred,
@@ -227,11 +242,21 @@ function summarize(
     for (const [key, p] of pending)
       if (p.e.assignment === e.assignment) close(key, e.occurred);
   }
+  const verificationFailures = new Set<string>();
+  const recovered: {
+    assignment: string;
+    attempt: string;
+    verification: boolean;
+    attribution: "assisted" | "unknown" | "autonomous";
+  }[] = [];
   function finishRecovery(e: Event, success: boolean) {
     const r = recoveries.get(e.attempt!);
     const assignment = e.assignment!;
-    if (success && latest.get(assignment) === e.attempt)
+    const verification = verificationFailures.has(assignment);
+    if (success && latest.get(assignment) === e.attempt) {
       recoveryOrigins.delete(assignment);
+      verificationFailures.delete(assignment);
+    }
     if (!r) return;
     recoveries.delete(e.attempt!);
     if (!inside(e.occurred)) return;
@@ -240,18 +265,20 @@ function summarize(
       return;
     }
     counts.recoveries++;
-    if (
+    const attribution =
       r.actor === "operator" ||
       (interventionCounts.get(assignment) ?? 0) !== r.interventions
-    )
-      counts.assisted++;
-    else if (
-      e.code === "external" ||
-      r.actor !== "supervisor" ||
-      counts.unknown
-    )
-      counts.recoveryUnknown++;
-    else counts.autonomous++;
+        ? "assisted"
+        : e.code === "external" || r.actor !== "supervisor" || counts.unknown
+          ? "unknown"
+          : "autonomous";
+    counts[attribution === "unknown" ? "recoveryUnknown" : attribution]++;
+    recovered.push({
+      assignment,
+      attempt: e.attempt!,
+      verification,
+      attribution,
+    });
   }
   for (const e of events) {
     const at = e.occurred,
@@ -277,15 +304,7 @@ function summarize(
           )))
     )
       recoveryOrigins.set(assignment, interventions);
-    if (
-      e.actor === "operator" &&
-      e.kind !== "classification" &&
-      e.kind !== "objective" &&
-      !(
-        e.kind === "request" &&
-        ["duplicate", "rejected", "failed", "visible"].includes(e.code)
-      )
-    ) {
+    if (intervention(e)) {
       if (e.assignment !== null)
         interventionCounts.set(assignment, interventions + 1);
       if (period) counts.interventions++;
@@ -316,6 +335,7 @@ function summarize(
       if (e.code === "replacement") {
         endAssignment(e);
         recoveryOrigins.delete(assignment);
+        verificationFailures.delete(assignment);
       }
       if (e.code === "accepted") {
         if (admitted === null) {
@@ -453,8 +473,10 @@ function summarize(
         continue;
       }
       span(e, e.code as Phase, e.started, e.kind === "failed");
-      if (e.code === "offline" && e.kind === "failed" && e.role === "build")
+      if (e.code === "offline" && e.kind === "failed" && e.role === "build") {
+        verificationFailures.add(assignment);
         pending.set("engineering:" + id, { cause: "engineering", e });
+      }
     } else if (e.kind === "job") {
       const prev = jobs.get(e.job);
       if (!prev || !a) {
@@ -760,6 +782,7 @@ function summarize(
     admitted,
     completed,
     counts,
+    recovered,
     waits,
     blockedMs,
     causeMs,

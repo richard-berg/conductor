@@ -36,7 +36,7 @@ import {
   reports,
   reviewContext,
 } from "./projects.ts";
-import { panel, type Role } from "./risk.ts";
+import { reviewPanel, type Role } from "./risk.ts";
 import { concreteFinding } from "./response.ts";
 import { digest } from "./publisher.ts";
 import type { Task } from "./policy.ts";
@@ -56,7 +56,8 @@ function requiredPanel(q: Queue, t: Task) {
   const root = q.db
     .prepare("SELECT root FROM deliveries WHERE project=? AND job=?")
     .get(t.project, t.id)?.root;
-  return panel(
+  return reviewPanel(
+    q,
     t,
     typeof root === "string" && managedRepair(q, t.project, root),
   );

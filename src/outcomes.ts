@@ -45,6 +45,9 @@ export type Successor = {
   previous: string;
   reason: "retry" | "resume" | "replacement" | "repair" | "refresh";
   operator?: boolean;
+  // Execution of an already recorded grant carries assistance without
+  // attributing a second operator action to the supervisor's reservation.
+  assisted?: boolean;
 };
 export const codes = {
   admission: [
@@ -353,6 +356,7 @@ export function admitOutcome(db: DatabaseSync, t: Task, successor?: Successor) {
     recordOutcome(db, t.id, {
       kind: "recovery",
       code: "started",
+      actor: successor.assisted ? "operator" : "supervisor",
       link: successor.previous,
     });
 }

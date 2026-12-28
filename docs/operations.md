@@ -626,8 +626,12 @@ Omit `paths` for a new objective. Supplying a file list selects the older
 restricted workflow and confines each step to the named files.
 
 Record total human minutes and escaped defects after a merge with
-`node src/main.ts outcome MERGED_ROOT MINUTES DEFECT_COUNT`. Repeating the
-command replaces that observation. The dashboard shows the sample count.
+`node src/main.ts outcome MERGED_ROOT MINUTES DEFECT_COUNT [REGRESSION_COUNT]`.
+The optional final count is the subset of those defects that broke previously
+working behavior. Omit it when unknown. Repeating the command replaces
+the observation. The dashboard shows the sample count. Compare observed
+interventions, engineering waits, recoveries and defect coverage in the
+[seven-day offline report](objective-report.md#rolling-seven-day-autonomy-report).
 
 ### Directed dashboard pilot
 
@@ -751,6 +755,13 @@ The host accepts only same-package patch upgrades on plain, exact Python
 requirement lines and description or homepage edits in package manifests
 for the routine installation path. A mixed change inherits the stricter limit.
 Retain meaningful test coverage and check any change to expected behavior.
+
+A first-line prose comment in an existing security-sensitive TypeScript
+file can mention permissions without changing them. The host requires a
+single comment replacement and retains the security specialist. It checks
+both sides of other executable edits for authorization, redaction, tenant
+comparisons and outbound writes, including in files with neutral names.
+A host escalation adds security review and preserves the human decision.
 
 Sensitive areas still require security review. A scoped test, defensive fix or
 record of a settled decision can proceed when the host and independent

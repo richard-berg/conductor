@@ -1,3 +1,4 @@
+import { recordOutcome } from "./outcomes.ts";
 import { assignmentRoots } from "./decision-api.ts";
 import { decision, type Context, type DecisionView } from "./decision.ts";
 import { control, eligible, flow, save } from "./delivery.ts";
@@ -577,6 +578,14 @@ export function submitAssignment(
     }
     save(q, latest(root), id);
     save(q, receiptKey(id), JSON.stringify(record));
+    // Only a new receipt can reach this point. Replays and rollbacks do
+    // not contribute an intervention or alter recovery attribution.
+    recordOutcome(q.db, v.target.attempt, {
+      kind: "request",
+      code: "recorded",
+      actor: "operator",
+      link: "assignment:" + id,
+    });
     q.event(
       v.target.attempt,
       "Local operator · " +
