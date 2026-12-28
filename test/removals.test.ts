@@ -1,3 +1,4 @@
+import { verifyTestNames } from "../src/test-rename.ts";
 import assert from "node:assert/strict";
 import processes, { execFileSync } from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
@@ -559,3 +560,69 @@ test(
     assert.equal(readFileSync(join(cwd, old), "utf8"), "print(1)\n");
   },
 );
+test("a standalone Beancount test rename preserves exact bytes and rejects upstream callers", (ctx) => {
+  const { cwd, git, put, commit, original, tree } = workspace(ctx);
+  const from = "tests/test_labels.py",
+    to = "tests/test_tags.py";
+  const bytes = "def test_tag():\n    assert 1\n";
+  mkdirSync(join(cwd, "tests"));
+  put(from, bytes);
+  const t = { ...original, base: commit() };
+  const bound = bindFiles(t, [removal(from), write(to)], tree());
+  checkTask(bound);
+  assert.throws(() => bindFiles(t, [removal(from)], tree()));
+  for (const name of [
+    "tests/tag.py",
+    "tests/Test_labels.py",
+    "test_tags.py",
+    "tests/test_auth.py",
+    "tests/test_migrations.py",
+  ])
+    assert.throws(() => bindFiles(t, [removal(from), write(name)], tree()));
+  assert.throws(() =>
+    bindFiles(t, [removal(from), write(to), write("keep.py")], tree()),
+  );
+  assert.throws(() =>
+    bindFiles(t, [removal(from), write(to)], tree() + entry(to.toUpperCase())),
+  );
+  unlinkSync(join(cwd, from));
+  put(to, "# empty\n");
+  assert.throws(() => assertScope(bound, cwd), /test rename/);
+  put(to, bytes);
+  const { patch } = saveDraft(bound, cwd);
+  const published = candidate(bound, patch, cwd);
+  assert.equal(published.deletions?.[0]?.path, from);
+  assert.equal(published.additions[0]?.path, to);
+  assert.throws(
+    () =>
+      candidate(bound, patch.replace("+    assert 1", "+    assert 0"), cwd),
+    /test rename/,
+  );
+  git("restore", "--staged", "--", to);
+  unlinkSync(join(cwd, to));
+  put(from, bytes);
+  put("keep.py", "import test_labels\n");
+  assert.throws(
+    () => replayPatch(bound, { ...bound, base: commit() }, patch, cwd),
+    /test rename/,
+  );
+});
+test("test rename evidence compares every passing pytest ID on both runs", () => {
+  const from = "tests/test_labels.py",
+    to = "tests/test_tags.py";
+  const log =
+    from +
+    "::test_a PASSED  [ 50%]\ntests/test_b.py::test_b[1] PASSED [100%]\n== 2 passed in 0.01s ==\n";
+  const after = log.replace(from, to);
+  assert.equal(verifyTestNames(from, to, log, after), 2);
+  for (const altered of [
+    after.replace("test_a", "test_x"),
+    after.replace("test_b[1]", "test_b[2]"),
+    after.replace("2 passed", "1 passed"),
+    after.replace("PASSED", "SKIPPED"),
+    after + "1 deselected",
+    log,
+  ]) {
+    assert.throws(() => verifyTestNames(from, to, log, altered));
+  }
+});

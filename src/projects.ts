@@ -1,3 +1,5 @@
+import { checkTestRename, verifyTestNames } from "./test-rename.ts";
+import { testRename } from "./scope.ts";
 import { snapshots, type SnapshotExport } from "./candidates.ts";
 import { checkMigrationExport } from "./migrations.ts";
 import {
@@ -493,6 +495,12 @@ export function assertScope(t: Task, cwd = work(t.id)) {
     (removed.length && t.create?.some((p) => !paths.includes(p)))
   )
     throw Error("Candidate deletion inventory changed");
+  checkTestRename(
+    t,
+    paths,
+    (p) => readFileSync(sourceDestination(cwd, p, false)),
+    cwd,
+  );
   checkMigrationExport(
     t,
     paths,
@@ -654,6 +662,17 @@ export function testEvidence(
   scope?: CandidateScope,
 ) {
   const p = spec(project);
+  if (scope && testRename(project, scope.task.paths, scope.task.remove ?? [])) {
+    const evidence = standardEvidence(p, log);
+    const match =
+      /\nHost matched ([1-9]\d*) passing pytest IDs before and after the test rename\.\n$/.exec(
+        log,
+      );
+    return match &&
+      evidence === "Offline pytest completed. " + match[1] + " passed"
+      ? evidence + match[0].trimEnd()
+      : undefined;
+  }
   if (!p.legacy && p.verification !== "unittest")
     return standardEvidence(p, log);
   if (!pythonProject(project)) {
@@ -826,9 +845,41 @@ export function assertCandidateBytes(
   if (actual !== expected.join("\n"))
     throw Error("Verification changed candidate bytes");
 }
-function runSuite(t: Task, images?: GuestImages, live?: () => void) {
+async function runSuite(t: Task, images?: GuestImages, live?: () => void) {
   const paths = assertScope(t);
   live?.();
+  const move = testRename(t.project, t.paths, t.remove ?? []);
+  const command = suite(spec(t.project));
+  if (move) command.push("-v", "--color=no");
+  // The launcher verifies the complete deletion and write set. In a
+  // separate disposable guest put the identical module back under its
+  // original name before running the baseline. Never reuse test state.
+  const baseline = move
+    ? await inWorker(
+        t,
+        async (id) => {
+          assertCandidateBytes(id, work(t.id), paths, run, t.remove);
+          const restore = await workerCheck(
+            id,
+            ["mv", "--", move.to, move.from],
+            30,
+            live,
+          );
+          if (restore.status !== 0)
+            throw Error("Cannot restore test rename baseline");
+          const result = await workerCheck(id, command, 600, live);
+          if (
+            result.status !== 0 ||
+            !standardEvidence(spec(t.project), result.log)
+          )
+            throw Error("Missing passing test rename baseline");
+          return result.log;
+        },
+        paths,
+        images,
+      )
+    : undefined;
+
   return inWorker(
     t,
     async (id) => {
@@ -850,7 +901,7 @@ function runSuite(t: Task, images?: GuestImages, live?: () => void) {
       }
       const result = await workerCheck(
         id,
-        suite(spec(t.project)),
+        command,
         isolatedEngine(t.project) ? 1080 : 600,
         live,
       );
@@ -860,6 +911,13 @@ function runSuite(t: Task, images?: GuestImages, live?: () => void) {
         !pythonProject(t.project)
       )
         result.log += "\n" + receipt(spec(t.project)) + "\n";
+      if (!result.status && move && baseline !== undefined) {
+        const count = verifyTestNames(move.from, move.to, baseline, result.log);
+        result.log +=
+          "\nHost matched " +
+          count +
+          " passing pytest IDs before and after the test rename.\n";
+      }
       // Reject suites that rewrite the candidate.
       if (!result.status)
         assertCandidateBytes(id, work(t.id), paths, run, t.remove);

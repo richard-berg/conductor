@@ -237,6 +237,35 @@ export function removableProductFile(project: Project, path: string) {
   );
 }
 
+// A rename is a whole two-file assignment. Test deletion by itself never
+// qualifies. Bind creation and original type separately against the Git tree.
+export function testRename(
+  project: Project,
+  paths: string[],
+  remove: string[],
+) {
+  if (
+    project !== "beancount-household" ||
+    autonomy(project) === "directed" ||
+    spec(project).verification !== "pytest" ||
+    paths.length !== 2 ||
+    remove.length !== 1 ||
+    !paths.includes(remove[0]!) ||
+    !paths.every(
+      (path) =>
+        /^tests\/test_[a-z][a-z0-9_]*\.py$/.test(path) &&
+        !/(?:legal|licen[cs]e|migration|contract|guard|privacy|access|policy|protect|redact|secret|credential|security|safety|audit|auth|deploy|release|scan|conftest|sensitive)/i.test(
+          path,
+        ) &&
+        !sensitiveFile(project, path),
+    )
+  )
+    return;
+  const from = remove[0]!,
+    to = paths.find((p) => p !== from);
+  if (to) return { from, to };
+}
+
 // Never derive authority, project, execution mode or creation flags from a
 // worker. Edits in Linux name exports only. Actual contents come from save.ps1.
 export function bindFiles(t: Task, edits: unknown, tree: string): Task {
@@ -275,13 +304,24 @@ export function bindFiles(t: Task, edits: unknown, tree: string): Task {
       entries.set(key, line);
     }
   }
+  const move = testRename(t.project, paths, remove);
+  if (
+    move &&
+    (entries.has(move.to.toLowerCase()) ||
+      [...entries.values()].some(
+        (v) =>
+          /^tests\//i.test(v.split("\t")[1]!) &&
+          !v.split("\t")[1]!.startsWith("tests/"),
+      ))
+  )
+    throw Error("Ambiguous test rename");
   const create: string[] = [];
   for (const p of paths) {
     const line = entries.get(p.toLowerCase());
     if (
       remove.includes(p) &&
       (!permitsRemoval(t) ||
-        !removableProductFile(t.project, p) ||
+        (!move && !removableProductFile(t.project, p)) ||
         !line ||
         !/^100644 blob [a-f0-9]{40}\t/.test(line))
     )

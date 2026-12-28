@@ -19,6 +19,7 @@ import {
   productFile,
   permitsRemoval,
   removableProductFile,
+  testRename,
 } from "./scope.ts";
 import { roles, risk, type Role } from "./risk.ts";
 import { createHash } from "node:crypto";
@@ -129,7 +130,11 @@ export function checkTask(t: Task) {
         (p) =>
           !t.paths.includes(p) ||
           t.create?.includes(p) ||
-          !removableProductFile(t.project, p),
+          (!removableProductFile(t.project, p) &&
+            !(
+              t.create?.length === 1 &&
+              testRename(t.project, t.paths, t.remove!)?.to === t.create[0]
+            )),
       ))
   )
     throw Error("Invalid managed deletion");

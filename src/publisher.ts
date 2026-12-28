@@ -1,3 +1,4 @@
+import {checkTestRename} from "./test-rename.ts";
 import { enqueueRefusal } from "./native-queue.ts";
 import { ciExceptions } from "../adapters/review.ts";
 export { rescanWarning } from "../adapters/review.ts";
@@ -141,6 +142,7 @@ function reconstruct(t: Task, patch: string, cwd: string) {
   const paths = [...additions, ...deletions].map((a) => a.path);
   const read = (path: string) =>
     Buffer.from(additions.find((a) => a.path === path)!.contents, "base64");
+  checkTestRename(t,paths,read,cwd);
   return { git, additions, deletions, paths, read };
 }
 

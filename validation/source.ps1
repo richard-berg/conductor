@@ -10,7 +10,7 @@ function Assert-RemovalList([string]$Project, [string[]]$Files, [string[]]$Remov
     throw 'Unexpected deletion inventory'
   }
   $root = Split-Path $PSScriptRoot
-  node --input-type=module -e 'const {pathToFileURL}=await import("node:url");const [root,project,...files]=process.argv.slice(1);const {validateFiles,removableProductFile}=await import(pathToFileURL(root+"/src/scope.ts").href);validateFiles(files);if(!files.every(p=>removableProductFile(project,p)))process.exit(1)' $root $Project @Removals
+  node --input-type=module -e 'const {pathToFileURL}=await import("node:url");const [root,project,all,...files]=process.argv.slice(1);const paths=all.split(",");const {validateFiles,removableProductFile,testRename}=await import(pathToFileURL(root+"/src/scope.ts").href);validateFiles(paths);validateFiles(files);if(!testRename(project,paths,files)&&!files.every(p=>removableProductFile(project,p)))process.exit(1)' $root $Project ($Files -join ',') @Removals
   if ($LASTEXITCODE -ne 0) { throw 'Ineligible deletion' }
 }
 function Invoke-GuestRemovals([string]$Container, [string]$Operation, [string[]]$Removals) {
