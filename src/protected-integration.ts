@@ -42,6 +42,7 @@ import {
 import { recoveryRestrictions } from "./recovery-restrictions.ts";
 import { spec } from "./registry.ts";
 import { history, reviewInput } from "./review-history.ts";
+import { inputs as releaseInputs } from "./release-archive.ts";
 import { risk } from "./risk.ts";
 import type { Queue } from "./state.ts";
 import { targetFor, type Summary } from "./watch-main.ts";
@@ -477,6 +478,53 @@ function local(q: Queue, job: string, host: Host, reservation?: Entry) {
   };
 }
 
+// The workflow ID and green step names can survive a change to the command.
+// Check the same immutable inputs as release export, even after a restart.
+function verifyInputs(api: Endpoint, state: ReturnType<typeof local>) {
+  const release = state.originalPolicy.release;
+  const commit = api<{ sha: string; tree: { sha: string } }>(
+    "git/commits/" + release,
+  );
+  if (
+    commit.sha !== release ||
+    typeof commit.tree?.sha !== "string" ||
+    !oid(commit.tree.sha)
+  )
+    throw Error("Missing qualified release for verification inputs");
+  const blobs = (sha: string) => {
+    const page = api<{
+      sha: string;
+      truncated: boolean;
+      tree: { path: string; type: string; mode: string; sha: string }[];
+    }>("git/trees/" + sha + "?recursive=1");
+    if (
+      page.sha !== sha ||
+      page.truncated !== false ||
+      !Array.isArray(page.tree)
+    )
+      throw Error("Incomplete verification input tree");
+    return releaseInputs.map((path) => {
+      const matches = page.tree.filter(
+        (row) => row.path.toLowerCase() === path.toLowerCase(),
+      );
+      const file = matches[0];
+      if (
+        matches.length !== 1 ||
+        !file ||
+        file.path !== path ||
+        file.type !== "blob" ||
+        !["100644", "100755"].includes(file.mode) ||
+        typeof file.sha !== "string" ||
+        !oid(file.sha)
+      )
+        throw Error("Missing or unsafe verification input " + path);
+      return [file.mode, file.sha];
+    });
+  };
+  if (!isDeepStrictEqual(blobs(commit.tree.sha), blobs(state.candidate.tree)))
+    throw Error("Candidate verification inputs differ from qualified release");
+}
+
 // Context names alone can also occur in an unrelated Actions workflow.
 // Require those very check runs to be the jobs of the pinned PR workflow.
 type CheckEvidence = {
@@ -519,6 +567,7 @@ function checks(
     throw Error("Ready PR is not green and clean");
   type RunRef = { ref: string; sha: string; repo: { id: number } };
   type PullRun = Omit<Summary, "pull_requests"> & {
+    path: string;
     pull_requests: { number: number; head: RunRef; base: RunRef }[];
   };
   const page = api<{ total_count: number; workflow_runs: PullRun[] }>(
@@ -550,6 +599,7 @@ function checks(
     !validId(run.id) ||
     !validId(run.run_attempt) ||
     run.workflow_id !== source.workflow ||
+    run.path !== ".github/workflows/check.yml" ||
     run.event !== "pull_request" ||
     run.head_sha !== head ||
     run.head_branch !== p.head.ref ||
@@ -570,6 +620,9 @@ function checks(
       run_id: number;
       run_attempt: number;
       check_run_url?: string;
+      labels: string[];
+      runner_group_name: string;
+      steps: { name: string; status: string; conclusion: string }[];
       head_sha: string;
       status: string;
       conclusion: string;
@@ -587,10 +640,21 @@ function checks(
     const match = attempt.jobs.filter((j) => j.name === name);
     const j = match[0];
     const check = runs.find((r) => r.name === name);
+    const verification = Array.isArray(j?.steps)
+      ? j.steps.filter((step) => step.name === "Run pnpm check")
+      : [];
     if (
       match.length !== 1 ||
       !j ||
       !validId(j.id) ||
+      j.runner_group_name !== "GitHub Actions" ||
+      !Array.isArray(j.labels) ||
+      j.labels.length !== 1 ||
+      typeof j.labels[0] !== "string" ||
+      name !== "check (" + j.labels[0] + ")" ||
+      verification.length !== 1 ||
+      verification[0]?.status !== "completed" ||
+      verification[0].conclusion !== "success" ||
       !check ||
       !validId(check.id) ||
       (j.check_run_url === undefined
@@ -912,6 +976,7 @@ function observe(q: Queue, state: ReturnType<typeof local>, host: Host) {
   )
     throw Error("Issue or competing PR changed");
   const pr = inspect(q, state, host, draft);
+  verifyInputs(host.api, state);
   const ci = checks(host.api, pr);
   if (host.trustedTip(project) !== c.base)
     throw Error("Main advanced. Repeat verification and review");
@@ -1243,6 +1308,7 @@ export function advanceProtected(q: Queue, job: string, host: Host) {
     )
       throw Error("Squash identity or saved candidate changed");
     host.guards(project, true);
+    verifyInputs(host.api, state);
     checks(
       host.api,
       {
