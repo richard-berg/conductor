@@ -68,13 +68,34 @@ export function verifyQueue(storage: string) {
     if (db.prepare("PRAGMA quick_check").get()?.quick_check !== "ok")
       throw Error("Queue integrity failed");
     // Require ordinary tables and the core scheduler and delivery columns.
-    // Optional feature tables may be absent in a fresh installation.
+    // Include every table created on a fresh install. Recreating one empty
+    // could silently undo a project pause, review decision or pending write.
     const table = db.prepare(
       "SELECT 1 FROM pragma_table_list WHERE schema='main' AND type='table' AND name=?",
     );
     for (const [name, columns] of Object.entries({
       jobs: "id,project,task,priority,status,lane,started,ended,reason,tokens,weekly,short",
       workers: "lane,owner,reading",
+      paused_projects: "project",
+      meter_status: "lane,verified,checked,problem",
+      pull_status: "job,checked,state,verified",
+      external_merges: "job,repository,target,pr,recorded_head,merged_head,merge_commit,merged_at",
+      superseded_predecessors: "job,successor",
+      native_routes: "lane,enabled",
+      profile_homes: "lane,home",
+      usage_floors: "lane,minutes,reset,expires,used",
+      usage_turns: "job,lane,minutes,reset,expires,observed,estimate,released",
+      proposals: "id,project,base,plan,state,created",
+      issue_impact: "project,issue,downstream",
+      refresh_budget: "root,started,tries,turns,due",
+      refresh_conflicts: "job,root,base,files",
+      panel_results: "job,subject,role,decision,report",
+      revisions: "root,job,head,base,tree,pr,created",
+      discussion: "root,head,kind,id,actor,hash,body,outcome",
+      feedback_versions: "version,root,item,head,observed,evidence",
+      feedback_clearances: "version,source,actor,at,head",
+      feedback_requests: "root,review,head,phase,reason,writer,corrected",
+      inbox_alerts: "notice,item,signature,current,retry",
       controls: "name,value",
       pulses: "id,at,phase,pid",
       history: "job,phase,at",

@@ -60,7 +60,7 @@ a release, starts the service or creates an approval. A missing state directory
 on first install gets an initialized queue with no jobs and STOP present.
 If the directory already exists it must contain a regular, single-link
 Conductor database. The installer and bootstrap check SQLite integrity and
-core queue tables and columns read-only, including before each supervisor
+all baseline queue tables and columns read-only, including before each supervisor
 launch. They never initialize or migrate an existing database. Inspect any
 unexpected binding, bootstrap or unit change. Stop if an existing state
 directory has a missing, empty, damaged or unrelated database.

@@ -266,6 +266,14 @@ test("Linux refuses damaged and unrelated queues without starting a supervisor o
   }
   await refused();
   writeFileSync(queue, valid);
+  const paused = new DatabaseSync(queue);
+  try {
+    paused.exec("INSERT INTO paused_projects VALUES ('tactus'); ALTER TABLE paused_projects RENAME TO old_pauses");
+  } finally {
+    paused.close();
+  }
+  await refused();
+  writeFileSync(queue, valid);
   assert.equal(await supervise(home), 0);
   assert.equal(readFileSync(log, "utf8"), first);
 });
