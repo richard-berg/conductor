@@ -1,0 +1,477 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+  chmodSync,
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  truncateSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { test, type TestContext } from "node:test";
+import { reconcileLinux } from "../src/linux-reconcile.ts";
+
+const sha = (value: string | Buffer) =>
+  createHash("sha256").update(value).digest("hex");
+const base = "a".repeat(40),
+  tree = "b".repeat(40),
+  commit = "c".repeat(40);
+const head = "d".repeat(40),
+  patch = sha("private draft"),
+  project = "demo";
+const task = (id: string) =>
+  JSON.stringify({ id, project, base, kind: "build" });
+const candidate = (id: string, kind = "builds") => ({
+  ref: "refs/conductor/" + kind + "/" + id,
+  commit,
+  base,
+  tree,
+  patchSha256: patch,
+});
+const checkout = (id: string) => ({
+  id,
+  filesSha256: sha("files"),
+  linked: {
+    project,
+    admin: id + "1",
+    head: base,
+    indexSha256: sha("index"),
+    indexChanged: false,
+    changes: { modified: 0, untracked: 0, deleted: 0, modeChanges: 0 },
+  },
+});
+
+function fixture(t: TestContext) {
+  const root = mkdtempSync(join(process.cwd(), "offline #%-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const state = join(root, "state"),
+    companion = join(root, "companion");
+  const file = join(state, "conductor.sqlite"),
+    json = join(companion, "repositories.json");
+  const write = (file: string, value: string) =>
+    writeFileSync(file, value, { mode: 0o600 });
+  for (const dir of [state, companion]) {
+    mkdirSync(dir, { mode: 0o700 });
+    write(join(dir, "STOP"), "Offline\n");
+  }
+  function sql(query: string) {
+    const db = new DatabaseSync(file);
+    try {
+      db.exec(query);
+    } finally {
+      db.close();
+    }
+  }
+  sql(`
+    CREATE TABLE jobs(id TEXT PRIMARY KEY, project TEXT, task TEXT, status TEXT);
+    CREATE TABLE deliveries(root TEXT PRIMARY KEY, job TEXT UNIQUE, project TEXT,
+      stage TEXT, attempt INTEGER, digest TEXT, pr INTEGER, head TEXT, tree TEXT);
+    CREATE TABLE controls(name TEXT PRIMARY KEY, value TEXT);
+    INSERT INTO jobs VALUES ('one','demo','${task("one")}','ready');
+    INSERT INTO deliveries VALUES ('one','one','demo','local',0,'${patch}',NULL,NULL,NULL);
+    INSERT INTO controls VALUES ('export:one','${JSON.stringify({
+      task: sha(task("one")),
+      patch,
+      tree,
+      commit,
+    })}'),('review-snapshot:one','${JSON.stringify({ base, commit, tree, patch })}');
+  `);
+  chmodSync(file, 0o600);
+  const refs: Record<string, string> = {
+    [candidate("one").ref]: commit,
+    "refs/heads/main": base,
+  };
+  const repo = {
+    project,
+    head: base,
+    shallow: [base],
+    filesSha256: sha("repo"),
+    refs,
+    snapshots: [candidate("one")],
+  };
+  const report = {
+    status: "staged",
+    sourceSha256: sha("source"),
+    repositories: [repo],
+    worktrees: [checkout("one")],
+    holds: [] as { target: string; reason: string }[],
+  };
+  const args = () =>
+    [
+      state,
+      companion,
+      sha(readFileSync(file)),
+      sha(readFileSync(json)),
+    ] as const;
+  const save = () => write(json, JSON.stringify(report, null, 2) + "\n");
+  save();
+  const run = () => {
+    save();
+    return reconcileLinux(...args());
+  };
+  function held(...reasons: string[]) {
+    const result = run();
+    assert.equal(result.status, "held");
+    assert.equal(result.authority, "none");
+    assert.equal(result.paused, true);
+    for (const r of reasons)
+      assert.ok(
+        result.findings.some((f) => f.reason === r),
+        JSON.stringify(result),
+      );
+    return result;
+  }
+  return {
+    state,
+    companion,
+    file,
+    json,
+    sql,
+    repo,
+    report,
+    args,
+    run,
+    held,
+    write,
+  };
+}
+
+test("matches only pinned staged evidence, leaves all bytes and timestamps alone", (t) => {
+  const f = fixture(t);
+  const before = () =>
+    [f.state, f.companion].map((dir) =>
+      readdirSync(dir).map((name) => {
+        const path = join(dir, name);
+        return [
+          name,
+          sha(readFileSync(path)),
+          statSync(path, { bigint: true }).mtimeNs,
+        ];
+      }),
+    );
+  const initial = before(),
+    pins = f.args();
+  const result = reconcileLinux(...pins);
+  assert.equal(result.status, "matched");
+  assert.equal(result.authority, "none");
+  assert.equal(result.paused, true);
+  assert.equal(result.holds, 0);
+  assert.equal(result.counts.expectedSnapshots, 1);
+  assert.equal(result.counts.digestOnly, 0);
+  assert.deepEqual(before(), initial);
+  assert.throws(() =>
+    reconcileLinux(f.state, f.companion, sha("foreign"), pins[3]),
+  );
+  assert.throws(() =>
+    reconcileLinux(f.state, f.companion, pins[2], f.report.sourceSha256),
+  );
+  assert.throws(() => reconcileLinux(f.state, f.companion, pins[2], ""));
+  f.sql("UPDATE jobs SET status='running'");
+  assert.throws(() => reconcileLinux(...pins));
+});
+
+test("rejects overlap, missing STOP, linked files, sidecars and a WAL header", (t) => {
+  const f = fixture(t);
+  const [, , db, report] = f.args();
+  assert.throws(() => reconcileLinux(f.state, f.state, db, report));
+  const nested = join(f.state, "nested");
+  mkdirSync(nested, { mode: 0o700 });
+  f.write(join(nested, "STOP"), "");
+  f.write(join(nested, "repositories.json"), readFileSync(f.json, "utf8"));
+  assert.throws(() => reconcileLinux(f.state, nested, db, report));
+  for (const dir of [f.companion, f.state]) {
+    const stop = join(dir, "STOP");
+    unlinkSync(stop);
+    assert.throws(f.run);
+    f.write(stop, "");
+    const link = join(dir, "alias");
+    linkSync(stop, link);
+    assert.throws(f.run);
+    unlinkSync(link);
+  }
+  for (const suffix of ["-wal", "-shm", "-journal", "-unexpected"]) {
+    f.write(f.file + suffix, "");
+    assert.throws(f.run);
+    unlinkSync(f.file + suffix);
+  }
+  const bytes = readFileSync(f.file);
+  bytes[18] = bytes[19] = 2;
+  writeFileSync(f.file, bytes);
+  assert.throws(f.run);
+});
+
+test("checks snapshots against each receipt and the raw ref map", (t) => {
+  const f = fixture(t),
+    s = f.repo.snapshots[0]!;
+  s.commit = head;
+  assert.throws(f.run);
+  f.repo.refs[s.ref] = head;
+  s.tree = commit;
+  s.base = tree;
+  s.patchSha256 = sha("changed");
+  f.held("snapshot-base", "snapshot-commit", "snapshot-tree", "snapshot-patch");
+  f.repo.snapshots.push(s);
+  assert.throws(f.run);
+  f.repo.snapshots.length = 0;
+  assert.throws(f.run);
+  delete f.repo.refs[s.ref];
+  f.held("missing-candidate");
+  const extra = candidate("unknown");
+  f.repo.snapshots.push(extra);
+  f.repo.refs[extra.ref] = commit;
+  f.held("surplus-ref");
+});
+
+test("worktree identities, project coverage, changes and companion holds", (t) => {
+  const f = fixture(t),
+    w = f.report.worktrees[0]!;
+  w.linked.head = head;
+  f.held("worktree-pin");
+  w.linked.head = base;
+  w.linked.indexChanged = true;
+  f.held("changed-worktree");
+  w.linked.indexChanged = false;
+  w.linked.changes.untracked = 1;
+  f.held("changed-worktree");
+  f.report.worktrees.push(w);
+  assert.throws(f.run);
+  f.report.worktrees = [checkout("unknown")];
+  f.held("surplus-worktree", "missing-worktree");
+  f.repo.project = "other";
+  f.report.worktrees[0]!.linked.project = "other";
+  f.held(
+    "surplus-repository",
+    "missing-repository",
+    "missing-candidate",
+    "surplus-ref",
+  );
+  f.report.holds.push({ target: "sensitive", reason: "private" });
+  assert.throws(f.run);
+  f.report.status = "held";
+  const held = f.held("companion-hold");
+  assert.doesNotMatch(JSON.stringify(held), /sensitive|private/);
+});
+
+test("partial receipts bind the exact task, paths, state and distinct ref namespace", (t) => {
+  const f = fixture(t);
+  const draft = candidate("one", "partial");
+  f.sql(`DELETE FROM controls;
+    UPDATE jobs SET status='held';
+    UPDATE deliveries SET stage='held', digest=NULL;
+    INSERT INTO controls VALUES('partial:one','${patch}')`);
+  f.held("held-job", "held-delivery", "missing-partial", "surplus-ref");
+  f.repo.refs = { [draft.ref]: commit };
+  f.repo.snapshots = [draft];
+  f.sql(`UPDATE deliveries SET digest='${patch}'`);
+  assert.equal(f.run().counts.digestOnly, 1);
+  assert.equal(f.run().holds, 2);
+  f.sql("UPDATE deliveries SET digest=NULL");
+  const identity = {
+    project,
+    job: "one",
+    root: "one",
+    attempt: 0,
+    base,
+    assignment: sha(task("one")),
+  };
+  const receipt = (data: object) =>
+    f.sql(
+      `UPDATE controls SET value='${JSON.stringify({
+        ...identity,
+        ...data,
+      })}'`,
+    );
+  receipt({ state: "partial", paths: ["draft.txt"], digest: patch });
+  assert.equal(f.run().holds, 2);
+  f.sql(`UPDATE deliveries SET digest='${patch}'`);
+  f.held("missing-candidate", "mixed-snapshots");
+  f.sql("UPDATE deliveries SET digest=NULL");
+  draft.patchSha256 = sha("wrong");
+  f.held("snapshot-patch");
+  receipt({ state: "partial", paths: [], digest: patch });
+  assert.throws(f.run);
+  receipt({ state: "empty", assignment: sha("wrong") });
+  assert.throws(f.run);
+  receipt({ state: "empty" });
+  f.held("surplus-ref");
+  f.repo.snapshots = [];
+  f.repo.refs = {};
+  assert.equal(f.run().holds, 2);
+  receipt({ state: "failed", reason: "storage" });
+  f.held("failed-partial");
+});
+
+test("published history belongs to the earlier job, not the repair or its local commit", (t) => {
+  const f = fixture(t);
+  f.sql(`
+    CREATE TABLE revisions(root TEXT, job TEXT, head TEXT, base TEXT, tree TEXT, pr INTEGER);
+    INSERT INTO revisions VALUES ('one','one','${head}','${base}','${tree}',12);
+    INSERT INTO jobs VALUES ('two','demo','${task("two")}','queued');
+    UPDATE deliveries SET job='two',stage='repairing',attempt=1,digest=NULL,
+      pr=12,head='${head}',tree='${tree}';
+  `);
+  f.report.worktrees = [];
+  const result = f.run();
+  assert.equal(result.status, "matched");
+  assert.equal(result.counts.historicalWithoutCheckout, 1);
+  f.sql(`UPDATE revisions SET tree='${head}'`);
+  f.held("published-revision", "conflicting-tree", "snapshot-tree");
+  f.sql("DELETE FROM revisions");
+  f.held("missing-revision");
+});
+
+test("traces effects through old revisions, integrations and superseded predecessors", (t) => {
+  const f = fixture(t);
+  f.sql(`
+    INSERT INTO jobs VALUES
+      ('middle','demo','${task("middle")}','queued'),
+      ('prior','demo','${task("prior")}','queued'),
+      ('older','demo','${task("older")}','queued');
+    CREATE TABLE superseded_predecessors(job TEXT PRIMARY KEY, successor TEXT);
+    INSERT INTO superseded_predecessors VALUES ('prior','middle');
+    CREATE TABLE integrations(job TEXT PRIMARY KEY, previous TEXT, digest TEXT, mode TEXT);
+    INSERT INTO integrations VALUES ('prior','older','${patch}','replay');
+    CREATE TABLE revisions(root TEXT, job TEXT, head TEXT, base TEXT, tree TEXT, pr INTEGER);
+    INSERT INTO revisions VALUES ('one','middle','${head}','${base}','${tree}',7);
+    INSERT INTO controls VALUES ('ambiguous:older','yes'),
+      ('export:middle','${JSON.stringify({ task: sha(task("middle")), patch })}');
+  `);
+  const result = f.held("ambiguous", "unconfirmed-predecessor");
+  assert.equal(result.counts.unconfirmedJobs, 4);
+  assert.ok(
+    result.findings.some(
+      (f) => f.reason === "unconfirmed-predecessor" && f.target === "one",
+    ),
+  );
+  f.sql(`
+    DELETE FROM controls WHERE name='ambiguous:older';
+    INSERT INTO controls VALUES ('ambiguous-notice:middle','reserved'),
+      ('freeze:one','x'),('assignment-pause:one','p'),('assignment-pending:one','r');
+    CREATE TABLE merge_entries(job TEXT, project TEXT, payload TEXT);
+    INSERT INTO merge_entries VALUES ('one','demo','{"job":"one","root":"one","project":"demo"}');
+  `);
+  f.held(
+    "ambiguous-notice",
+    "freeze",
+    "assignment-pause",
+    "assignment-pending",
+    "unconfirmed-integration",
+  );
+});
+
+test("active work, fresh pulses, effect stages, project pauses and archived quota attempts", (t) => {
+  const f = fixture(t);
+  for (const status of ["running", "verifying"]) {
+    f.sql(`UPDATE jobs SET status='${status}'`);
+    f.held("active-job");
+  }
+  f.sql("UPDATE jobs SET status='ready'");
+  for (const stage of ["sync", "merging", "publishing", "replaying"]) {
+    f.sql(`UPDATE deliveries SET stage='${stage}'`);
+    f.held(stage === "replaying" ? "active-replay" : "unconfirmed-" + stage);
+  }
+  f.sql(`UPDATE deliveries SET stage='local';
+    CREATE TABLE pulses(id TEXT PRIMARY KEY, at INTEGER);
+    INSERT INTO pulses VALUES ('one',1);
+    INSERT INTO jobs VALUES ('pending','demo','${task("pending")}','waiting')`);
+  assert.equal(f.run().status, "matched");
+  mkdirSync(join(f.state, "quota-xyz"), { mode: 0o700 });
+  mkdirSync(join(f.state, "archive"), { mode: 0o700 });
+  f.sql(`UPDATE pulses SET at=${Date.now()};
+    CREATE TABLE paused_projects(project TEXT);
+    INSERT INTO paused_projects VALUES('demo')`);
+  const result = f.held("quota-archives", "recent-pulse", "paused-project");
+  assert.deepEqual(result.archives, { quota: 1, archive: true });
+});
+
+test("rejects duplicate JSON keys, invalid text, wrong assignments and hidden tables", (t) => {
+  const f = fixture(t);
+  const valid = readFileSync(f.json, "utf8");
+  f.write(f.json, valid.replace('"status":', '"status":"held","status":'));
+  assert.throws(() => reconcileLinux(...f.args()));
+  f.sql(`UPDATE controls SET value='{"task":"${sha("other")}","patch":"${patch}"}'
+    WHERE name='export:one'`);
+  assert.throws(f.run);
+  f.sql("DELETE FROM controls; UPDATE jobs SET id=id||char(0)||'suffix'");
+  assert.throws(f.run);
+  f.sql(`UPDATE jobs SET id='one',task='${task("other")}'`);
+  assert.throws(f.run);
+  f.sql(`UPDATE jobs SET task='${task("one")}',status='unexpected'`);
+  assert.throws(f.run);
+  f.sql(
+    "UPDATE jobs SET status='ready'; CREATE VIEW revisions AS SELECT * FROM jobs",
+  );
+  assert.throws(f.run);
+  f.sql("DROP VIEW revisions; DROP TABLE deliveries");
+  assert.throws(f.run);
+});
+
+test("does not accept cyclic ancestry, missing exports or unresolved filing", (t) => {
+  const f = fixture(t);
+  f.sql(`CREATE TABLE proposals(state TEXT);
+    INSERT INTO proposals VALUES ('filing');
+    DELETE FROM controls WHERE name='export:one'`);
+  f.held("unconfirmed-issue", "missing-export");
+  f.sql(`INSERT INTO jobs VALUES ('other','demo','${task("other")}','queued');
+    INSERT INTO controls VALUES ('superseded:other','one'),('superseded:one','other')`);
+  assert.throws(f.run);
+});
+
+test("bounded findings retain total holds, invalid digests do not become missing pins", (t) => {
+  const f = fixture(t);
+  f.sql(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<105)
+    INSERT INTO controls SELECT 'ambiguous:prior-'||i, 'yes' FROM n`);
+  const result = f.held("ambiguous");
+  assert.equal(result.holds, 105);
+  assert.equal(result.omitted, 5);
+  assert.equal(result.findings.length, 100);
+  f.sql("UPDATE deliveries SET digest=''");
+  assert.throws(f.run);
+});
+
+test("refuses oversized reports and computed evidence, compares older digest-only exports", (t) => {
+  const f = fixture(t);
+  const [state, companion, db, report] = f.args();
+  truncateSync(f.json, 16 * 1024 * 1024 + 1);
+  assert.throws(() => reconcileLinux(state, companion, db, report));
+  f.sql(`DELETE FROM controls;
+    INSERT INTO controls VALUES('export:one','${JSON.stringify({ task: sha(task("one")), patch })}')`);
+  const result = f.run();
+  assert.equal(result.status, "matched");
+  assert.equal(result.counts.digestOnly, 1);
+  f.sql(`UPDATE deliveries SET digest='${sha("wrong")}'`);
+  f.held("conflicting-patch");
+  f.sql(`ALTER TABLE jobs RENAME COLUMN status TO previous;
+    ALTER TABLE jobs ADD COLUMN status TEXT AS (previous)`);
+  assert.throws(f.run);
+});
+
+test("CLI distinguishes matched, held and invalid without printing paths or payloads", (t) => {
+  const f = fixture(t);
+  const cli = () =>
+    spawnSync(process.execPath, ["src/linux-reconcile.ts", ...f.args()], {
+      encoding: "utf8",
+      windowsHide: true,
+    });
+  const ok = cli();
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.equal(JSON.parse(ok.stdout).authority, "none");
+  f.sql("UPDATE deliveries SET stage='held'");
+  assert.equal(cli().status, 2);
+  f.sql("UPDATE jobs SET task='DO-NOT-PRINT'");
+  const failed = cli();
+  assert.equal(failed.status, 1);
+  assert.equal(failed.stdout, "");
+  assert.doesNotMatch(
+    failed.stderr,
+    /DO-NOT-PRINT|offline #|conductor\.sqlite/,
+  );
+});
