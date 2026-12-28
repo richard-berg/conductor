@@ -136,7 +136,7 @@ export function removableProductFile(project: Project, path: string) {
     /^(?:(?:(?:apps|packages)\/[^/]+\/)?src\/.+\.(?:py|[jt]sx?|css)|docs\/.+\.md|[a-zA-Z_]\w*\.py)$/.test(
       path,
     ) &&
-    !/(?:^|\/)\.|(?:^|[\/_.-])(?:tests?|__tests__|spec|conftest|fake_cloud|setup_webhooks|fixtures?|snapshots?|migrations?|license|third_party|codeowners|decisions?|adr|contracts?|requirements|technical-design|domain-model|canonical|deployment|bootstrap|release|install|verify|preflight|secrets?|credentials?|governance|review|agents|claude|setup|deploy|ci|infra|scripts|tooling|config|guidance|guard|polic(?:y|ies))(?=[\/_.-]|$)/i.test(
+    !/(?:^|\/)\.|(?:^|[\/_.-])(?:tests?|testing|__tests__|specs?|conftest|fake_cloud|setup_webhooks|fixtures?|snapshots?|migrations?|licen[cs]es?|third_party|legal|runbook|operator-guide|roadmap|protocol|codeowners|decisions?|adr|contracts?|requirements|technical-design|domain-model|canonical|deployment|bootstrap|release|install|verify|preflight|secrets?|credentials?|governance|review|agents|claude|setup|deploy|ci|infra|scripts|tooling|config|guidance|guard|acl|access|redact(?:ion)?|polic(?:y|ies))(?=[\/_.-]|$)/i.test(
       path,
     ) &&
     !sensitiveFile(project, path, false)
