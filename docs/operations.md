@@ -626,8 +626,12 @@ Omit `paths` for a new objective. Supplying a file list selects the older
 restricted workflow and confines each step to the named files.
 
 Record total human minutes and escaped defects after a merge with
-`node src/main.ts outcome MERGED_ROOT MINUTES DEFECT_COUNT`. Repeating the
-command replaces that observation. The dashboard shows the sample count.
+`node src/main.ts outcome MERGED_ROOT MINUTES DEFECT_COUNT [REGRESSION_COUNT]`.
+The optional final count is the subset of those defects that broke previously
+working behavior. Omit it when unknown. Repeating the command replaces
+the observation. The dashboard shows the sample count. Compare observed
+interventions, engineering waits, recoveries and defect coverage in the
+[seven-day offline report](objective-report.md#rolling-seven-day-autonomy-report).
 
 ### Directed dashboard pilot
 

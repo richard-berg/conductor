@@ -25,6 +25,46 @@ local lookup keys within a project. Match `ref`, `successor` and delivery
 pseudonyms. Private descriptions, rationale, findings, event text, paths,
 names of workers and revision hashes are omitted.
 
+## Rolling seven-day autonomy report
+
+Run `node src/objective-report.ts --data data/snapshot --week-ending 2026-12-28`
+to cover December 21 through December 27 UTC. Move the exclusive end date to
+roll the window. Add `--project KEY` for one project. The same offline snapshot
+requirements apply. This view contains counts and durations only.
+
+- `activity.assignments` counts distinct assignments with an accepted build
+  admission by the cutoff and an event, wait or active turn in the week.
+  Admissions can predate the week. Successors share the assignment reference.
+  Two assignments for the same objective count separately.
+- `interventionsPer100Assignments` divides 100 times the number of distinct
+  operational operator events by that assignment count. Multiple actions on
+  one assignment can put the rate above 100. An assignment request counts
+  once on receipt, even across restart or resubmission. Exclude duplicate
+  receipts, historical assessments and objective attestations. Earlier releases
+  may lack assignment request tracking. Actions outside Conductor are unseen.
+- `engineeringOnlyMs` counts the union of explicit engineering waits per
+  assignment, clipped to the week, excluding time overlapping any other
+  recorded cause on that assignment. For example a failed offline build
+  can wait for another attempt while an operator question is also open.
+  Generic holds without cause evidence supply no engineering duration.
+- `conflictRecoveries` counts assignments with a successful recorded recovery
+  on a conflict integration attempt. `verificationRecoveries` requires a failed
+  offline build check before recovery. Reaching review after verification can
+  establish recovery. It does not establish delivery. Each category counts an
+  assignment once in the week of success. The categories can overlap. Across
+  successes, any assisted recovery takes precedence over unknown, then
+  autonomous. Attribution follows the journal rules below.
+- `feedback.mergedPRs` counts distinct positive PR numbers with one merged
+  delivery dated in the week. Ambiguous groups are excluded. `escapedDefects`
+  and `postMergeRegressions` sum the latest [operator observations](operations.md)
+  for that cohort, with their own sample counts. Regressions are a subset of
+  escaped defects. A red main run alone establishes neither.
+- Missing journal, no represented assignments or no feedback samples yield
+  null for the corresponding measures. Zeros describe observations within
+  coverage. Inspect invalid streams, unknown streams, unknown observations
+  and sample counts before comparing weeks. The snapshot may lack entire
+  assignments from before recording began.
+
 ## Reading the outcome journal
 
 Each project has a separate `outcomes` section. It is null without the v1

@@ -171,6 +171,14 @@ test("URL selects one sibling, pauses survive restart and stale requests never r
     one.id,
   );
   assert.equal(lookupAssignment(s.q, key)?.id, one.id);
+  assert.equal(
+    s.q.db
+      .prepare(
+        "SELECT count(*) n FROM outcome_events_v1 WHERE actor='operator' AND kind='request' AND code='recorded'",
+      )
+      .get()?.n,
+    1,
+  );
   assert.throws(
     () =>
       submitAssignment(

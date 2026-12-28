@@ -1,3 +1,4 @@
+import { autonomyReport } from "./autonomy-report.ts";
 import { outcomes } from "./outcome-replay.ts";
 import { reference as ref } from "./outcomes.ts";
 import { existsSync, readdirSync } from "node:fs";
@@ -537,16 +538,17 @@ export function objectiveReport(db: DatabaseSync, w: Window, project?: string) {
 
 if (import.meta.main) {
   try {
-    const [data, folder, start, from, end, until, filter, project, ...extra] =
-      process.argv.slice(2);
+    const [data, folder, mode, ...args] = process.argv.slice(2);
+    const weekly = mode === "--week-ending";
+    const [from, end, until, filter, project, ...extra] =
+      weekly ? [undefined, undefined, ...args] : args;
     if (
       data !== "--data" ||
       !folder ||
-      start !== "--from" ||
-      end !== "--until" ||
-      !from ||
+      (!weekly && (mode !== "--from" || end !== "--until" || !from)) ||
       !until ||
-      (filter !== undefined && (filter !== "--project" || !project)) ||
+      (filter !== undefined &&
+        (filter !== "--project" || !project || !projects.includes(project))) ||
       extra.length
     )
       throw Error();
@@ -555,7 +557,7 @@ if (import.meta.main) {
       if (new Date(n).toISOString() !== s + "T00:00:00.000Z") throw Error();
       return n;
     };
-    const w = { from: date(from), until: date(until) };
+    const w = { from: weekly ? 0 : date(from!), until: date(until) };
     const file = join(folder, "conductor.sqlite");
     if (["-wal", "-shm", "-journal"].some((ext) => existsSync(file + ext)))
       throw Error();
@@ -564,13 +566,16 @@ if (import.meta.main) {
     });
     try {
       db.exec("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN");
-      console.log(JSON.stringify(objectiveReport(db, w, project), null, 2));
+      const report = weekly
+        ? autonomyReport(db, w.until, project ? [project] : projects)
+        : objectiveReport(db, w, project);
+      console.log(JSON.stringify(report, null, 2));
     } finally {
       db.close();
     }
   } catch {
     console.error(
-      "Expected a complete offline snapshot and a valid UTC window.\nUsage: node src/objective-report.ts --data DIRECTORY --from YYYY-MM-DD --until YYYY-MM-DD [--project KEY]",
+      "Expected a complete offline snapshot and a valid UTC window.\nUsage: node src/objective-report.ts --data DIRECTORY (--from YYYY-MM-DD --until YYYY-MM-DD | --week-ending YYYY-MM-DD) [--project KEY]",
     );
     process.exitCode = 1;
   }
