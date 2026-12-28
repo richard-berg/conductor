@@ -441,6 +441,25 @@ test("offline CLI repeats after restart without sidecars, data changes or privat
   assert.equal(run().status, 1);
   db.close();
   const before = readFileSync(file);
+  const weekly = (selection: string) =>
+    spawnSync(
+      process.execPath,
+      [
+        "src/objective-report.ts",
+        "--data",
+        dir,
+        "--week-ending",
+        "1970-01-08",
+        "--project",
+        selection,
+      ],
+      { encoding: "utf8" },
+    );
+  const baseline = weekly(project);
+  assert.equal(baseline.status, 0);
+  assert.equal(JSON.parse(baseline.stdout).projects[0].activity, null);
+  assert.equal(weekly(secret).status, 1);
+  assert.ok(!baseline.stdout.includes(secret));
   const first = run();
   assert.equal(first.status, 0, first.stderr);
   assert.equal(JSON.parse(first.stdout).projects[0].totals.mergedPRs, 2);

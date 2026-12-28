@@ -1,3 +1,4 @@
+import { saveFeedback } from "./autonomy-report.ts";
 import { assignmentCli } from "./assignment-cli.ts";
 import {
   checkExtraDispatch,
@@ -1163,21 +1164,7 @@ async function main() {
     return;
   }
   if (command === "outcome" && arg) {
-    const minutes = Number(process.argv[4]),
-      defects = Number(process.argv[5]);
-    if (
-      !Number.isSafeInteger(minutes) ||
-      minutes < 0 ||
-      !Number.isSafeInteger(defects) ||
-      defects < 0 ||
-      !db.db
-        .prepare("SELECT 1 FROM deliveries WHERE root=? AND stage='merged'")
-        .get(arg)
-    )
-      throw Error("Use outcome MERGED_ROOT TOTAL_MINUTES DEFECT_COUNT");
-    db.db
-      .prepare("INSERT OR REPLACE INTO controls VALUES(?,?)")
-      .run("outcome:" + arg, JSON.stringify({ minutes, defects }));
+    saveFeedback(db.db, arg, process.argv.slice(4));
     return;
   }
   if (command === "goal" && arg) {
