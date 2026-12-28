@@ -11,6 +11,11 @@ import {
   requireInspection,
 } from "../src/assignment-gates.ts";
 import { rememberBuild } from "../src/inflight.ts";
+import {
+  assignmentPreview,
+  submitAssignment,
+} from "../src/assignment-control.ts";
+import { denied } from "../src/denials.ts";
 import { guestUnavailable } from "../src/linux.ts";
 import type { Task } from "../src/policy.ts";
 import { scenario } from "./scenario.ts";
@@ -186,6 +191,179 @@ const engine: Task = {
   base: "a".repeat(40),
   paths: [],
 };
+
+const stale = "needs reviewed validation image";
+const live = {
+  trustedTip: () => "b".repeat(40),
+  repin: (_q: Queue, task: Task, base: string) => ({ ...task, base }),
+};
+
+function unstarted(t: test.TestContext) {
+  const s = scenario(t);
+  s.q.add(engine);
+  s.q.db.prepare("UPDATE jobs SET status='held',reason=?,tokens=0").run(stale);
+  return s;
+}
+
+for (const action of ["pause", "cancel"] as const) {
+  test(action + " on a retry cannot revive its predecessor", async (t) => {
+    const s = unstarted(t);
+    assert.ok(s.q.tx(() => deferInfrastructure(s.q, engine, stale)));
+    s.advance(300000);
+    wakeRetries(s.q, s.now);
+    const successor = String(s.q.status()[0]!.id);
+    const key = "assignment-" + action + ":" + successor;
+    const context = { paused: false, delivery: true, release: "test" };
+    const { root, selection } = assignmentPreview(s.q, successor, context)
+      .choices[0]!;
+    const request = submitAssignment(
+      s.q,
+      successor,
+      { root, selection, action, feedback: "", stop: false },
+      crypto.randomUUID(),
+      "cli",
+      () => context,
+    );
+    assert.equal(request.state, "applied");
+    assert.throws(() => resumeUnstarted(s.q, engine.id, live), /superseded/);
+    assert.equal(s.q.status()[1]?.reason, stale);
+    // Older supervisors could already have requeued this exact predecessor.
+    s.q.db
+      .prepare("UPDATE jobs SET status='queued',reason=NULL WHERE id=?")
+      .run(engine.id);
+    s.restart();
+    s.q.setImpactScheduling(action === "pause");
+    s.q.db.exec("PRAGMA query_only=ON");
+    const prior = s.q.preview(s.now).find((row) => row.task.id === engine.id)!;
+    assert.match(prior.wait!, /superseded/);
+    assert.equal(prior.proposed, null);
+    s.q.db.exec("PRAGMA query_only=OFF");
+    assert.equal(s.q.status()[1]?.status, "queued");
+    await s.workers(1);
+    assert.deepEqual(s.effects, []);
+    assert.equal(s.q.db.prepare("SELECT 1 FROM usage_turns").get(), undefined);
+    assert.equal(s.q.status()[1]?.status, "held");
+    assert.equal(s.q.status()[0]?.id, successor);
+    assert.equal(s.q.status()[0]?.status, "queued");
+    assert.equal(
+      s.q.db.prepare("SELECT value FROM controls WHERE name=?").get(key)?.value,
+      request.id,
+    );
+  });
+}
+
+test("recovery rechecks for a bounded repair reserved during repin", (t) => {
+  const { q } = unstarted(t);
+  assert.throws(
+    () =>
+      resumeUnstarted(q, engine.id, {
+        ...live,
+        repin(q, task, base) {
+          q.add({ ...task, id: "repair" });
+          q.event("repair", "Bounded repair of " + task.id);
+          return { ...task, base };
+        },
+      }),
+    /superseded/,
+  );
+  assert.equal(q.status()[1]?.reason, stale);
+  assert.equal(q.status()[1]?.status, "held");
+});
+
+test("unrelated later work and inexact events leave a valid recovery claimable", async (t) => {
+  const s = unstarted(t);
+  s.q.add({ ...engine, id: "other" });
+  s.q.event("other", "Bounded repair of " + engine.id + " (note)");
+  s.q.db.exec("UPDATE jobs SET status='held' WHERE id='other'");
+  resumeUnstarted(s.q, engine.id, live);
+  s.restart();
+  s.reply(engine.id, "held");
+  await s.workers(1);
+  assert.equal(s.effects.length, 1);
+  assert.deepEqual(s.effects[0]?.value, {
+    id: engine.id,
+    lane: "premium-1",
+    base: live.trustedTip(),
+  });
+});
+
+function draftDenial(q: Queue, task: Task, clear = false) {
+  const id = (clear ? "c" : "d").repeat(64);
+  const event = {
+    id,
+    project: task.project,
+    root: task.id,
+    attempt: task.id,
+    base: task.base,
+    operation: "publishDraft",
+    reason: "policy",
+    outcome: clear ? "clearance checked" : "reported",
+    supersedes: clear ? "d".repeat(64) : null,
+    at: Date.now(),
+  };
+  q.db
+    .prepare("INSERT INTO controls VALUES(?,?)")
+    .run("denial-event:" + task.id + ":" + id, JSON.stringify(event));
+}
+
+test("a detached retry cannot leave an open denial behind at reservation", (t) => {
+  const { q } = scenario(t);
+  q.add(engine);
+  q.db.prepare("UPDATE jobs SET status='held',reason=?").run(guestUnavailable);
+  draftDenial(q, engine);
+  const reserve = () =>
+    q.tx(() => deferInfrastructure(q, engine, guestUnavailable));
+  assert.equal(reserve(), false);
+  assert.equal(q.status().length, 1);
+  assert.ok(denied(q, engine.project, engine.id, "publishDraft"));
+  draftDenial(q, engine, true);
+  assert.ok(reserve());
+});
+
+for (const phase of ["wake", "claim"]) {
+  test("an inherited detached retry checks external denials at " + phase, async (t) => {
+    const s = scenario(t);
+    s.q.add(engine);
+    s.q.db
+      .prepare("UPDATE jobs SET status='held',reason=?")
+      .run(guestUnavailable);
+    assert.ok(s.q.tx(() => deferInfrastructure(s.q, engine, guestUnavailable)));
+    s.advance(300000);
+    if (phase === "claim") wakeRetries(s.q, s.now);
+    // Recreate a reservation made by a supervisor that ignored the denial.
+    draftDenial(s.q, engine);
+    s.restart();
+    if (phase === "wake") wakeRetries(s.q, s.now);
+    else {
+      s.q.db.exec("PRAGMA query_only=ON");
+      assert.match(
+        s.q.preview(s.now)[0]!.wait!,
+        /original assignment controls/,
+      );
+      s.q.db.exec("PRAGMA query_only=OFF");
+      await s.workers(1);
+    }
+    assert.equal(s.q.status()[0]?.status, "held");
+    assert.ok(denied(s.q, engine.project, engine.id, "publishDraft"));
+    assert.deepEqual(s.effects, []);
+    assert.equal(s.q.db.prepare("SELECT 1 FROM usage_turns").get(), undefined);
+  });
+}
+
+test("a retry retaining the delivery root preserves its external denial", async (t) => {
+  const { s, job } = engineRetries(t, 1, false);
+  draftDenial(s.q, engine);
+  s.restart();
+  wakeRetries(s.q, s.now);
+  s.reply(job.id, "held");
+  await s.workers(1);
+  assert.equal(s.effects.length, 1);
+  assert.ok(denied(s.q, engine.project, engine.id, "publishDraft"));
+  assert.equal(
+    s.q.db.prepare("SELECT root FROM deliveries").get()?.root,
+    engine.id,
+  );
+});
 
 function engineRetries(t: test.TestContext, count: number, queued: boolean) {
   const s = scenario(t);

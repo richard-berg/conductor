@@ -2,6 +2,9 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { assignmentBlocked, taskBlocked } from "./assignment-gates.ts";
+import { previousAttempt } from "./decision-evidence.ts";
+import { denialState } from "./denials.ts";
+import { boardPartialAllowed } from "./partial.ts";
 import { type Task } from "./policy.ts";
 import type { Queue } from "./state.ts";
 import { reports, work } from "./projects.ts";
@@ -12,7 +15,24 @@ import { managedRepair } from "./main-repair.ts";
 import { isolatedEngine } from "./registry.ts";
 import { repin, trustedTip } from "./intake.ts";
 
-export function resumeUnstarted(q: Queue, id: string) {
+// An unpublished successor can own the assignment without a delivery.
+// Its pause or cancellation must never make the earlier build current again.
+function superseded(q: Queue, id: string) {
+  return (
+    !!q.db
+      .prepare(
+        `SELECT 1 FROM controls WHERE name=?
+         UNION ALL SELECT 1 FROM deliveries WHERE root=? AND job<>root`,
+      )
+      .get("superseded:" + id, id) || previousAttempt(q, id)
+  );
+}
+
+export function resumeUnstarted(
+  q: Queue,
+  id: string,
+  live = { repin, trustedTip },
+) {
   const row = q.db
     .prepare(
       "SELECT task,reason FROM jobs WHERE id=? AND status='held' AND coalesce(tokens,0)=0",
@@ -36,8 +56,10 @@ export function resumeUnstarted(q: Queue, id: string) {
     q.paused(t.project)
   )
     throw Error("Prior checkout, evidence or project pause");
-  const next = repin(q, t, trustedTip(t.project));
+  if (superseded(q, id)) throw Error("Build already superseded");
+  const next = live.repin(q, t, live.trustedTip(t.project));
   q.tx(() => {
+    if (superseded(q, id)) throw Error("Build already superseded");
     const d = q.db.prepare("SELECT * FROM deliveries WHERE job=?").get(id);
     if (
       d &&
@@ -116,37 +138,47 @@ function retryBinding(q: Queue, project: string, id: string) {
   return { root: flow.root, attempt: Number(flow.attempt) };
 }
 
+function jobRestricted(q: Queue, id: string) {
+  return !!q.db
+    .prepare("SELECT 1 FROM controls WHERE name IN (?,?,?,?,?,?,?,?)")
+    .get(
+      "writer-instruction:" + id,
+      "single:" + id,
+      "replacement:" + id,
+      "ambiguous:" + id,
+      "superseded:" + id,
+      "review-hold:" + id,
+      "veto:" + id,
+      "rejected:" + id,
+    );
+}
+
 // The writer always reads corrections by job ID. Stops and incident checks
 // are bound to the assignment root, even after a grant has been withdrawn.
 function losesBinding(q: Queue, project: string, id: string, root?: string) {
   if (
-    q.db
-      .prepare("SELECT 1 FROM controls WHERE name IN (?,?,?,?,?,?,?,?,?)")
-      .get(
-        "writer-instruction:" + id,
-        "single:" + id,
-        "replacement:" + id,
-        "partial:" + id,
-        "ambiguous:" + id,
-        "superseded:" + id,
-        "review-hold:" + id,
-        "veto:" + id,
-        "rejected:" + id,
-      )
+    jobRestricted(q, id) ||
+    q.db.prepare("SELECT 1 FROM controls WHERE name=?").get("partial:" + id)
   )
     return true;
+  if (root === id) return false;
+  // A detached retry would move future writes away from this denial stream.
+  try {
+    if (denialState(q, project, id).open.length) return true;
+  } catch {
+    return true;
+  }
   return (
-    root !== id &&
-    (managedRepair(q, project, id) ||
-      assignmentBlocked(q, id) ||
-      !!q.db
-        .prepare("SELECT 1 FROM controls WHERE name IN (?,?,?,?)")
-        .get(
-          "inspection:" + id,
-          "review-stop:" + id,
-          "local:" + id,
-          "freeze:" + id,
-        ))
+    managedRepair(q, project, id) ||
+    assignmentBlocked(q, id) ||
+    !!q.db
+      .prepare("SELECT 1 FROM controls WHERE name IN (?,?,?,?)")
+      .get(
+        "inspection:" + id,
+        "review-stop:" + id,
+        "local:" + id,
+        "freeze:" + id,
+      )
   );
 }
 
@@ -222,13 +254,13 @@ export function deferInfrastructure(q: Queue, t: Task, message: string) {
 
 // A repin can advance the base. Neither a resume nor an infrastructure
 // retry may change the assignment or take another delivery's job.
-function sameAssignment(t: Task, id: string, task: unknown) {
-  if (typeof task !== "string") return false;
+function priorAssignment(t: Task, id: string, task: unknown) {
+  if (typeof task !== "string") return;
   try {
     const prior: Task = JSON.parse(task);
-    return isDeepStrictEqual(prior, { ...t, id, base: prior.base });
+    if (isDeepStrictEqual(prior, { ...t, id, base: prior.base })) return prior;
   } catch {
-    return false;
+    return;
   }
 }
 
@@ -239,16 +271,36 @@ function intactBoard(q: Queue, t: Task, id: string, root?: string) {
     t.work !== "issue" ||
     root !== "board-" + t.project + "-" + t.issue ||
     id !== root + "-resume" ||
-    losesBinding(q, t.project, root, root)
+    jobRestricted(q, root)
   )
     return false;
-  const prior = q.db
+  const row = q.db
     .prepare(
-      `SELECT task FROM jobs WHERE id=? AND project=? AND status='held'
+      `SELECT task,reason FROM jobs WHERE id=? AND project=? AND status='held'
        AND NOT EXISTS (SELECT 1 FROM deliveries WHERE job=jobs.id)`,
     )
     .get(root, t.project);
-  return sameAssignment(t, root, prior?.task);
+  const prior = priorAssignment(t, root, row?.task);
+  if (!prior) return false;
+  // The empty-receipt exception requires the original operator reservation.
+  // A later repin may change the base of the resumed job.
+  const manual =
+    row?.reason === "Worker reported a blocker. See result.md" &&
+    !!q.db
+      .prepare(
+        `SELECT 1 FROM history h WHERE h.job=? AND h.phase='model'
+         AND EXISTS (SELECT 1 FROM events WHERE job=h.job AND detail GLOB ?
+           AND substr(detail,-40)<>?)`,
+      )
+      .get(
+        root,
+        "Operator resumed blocked board build as " +
+          id +
+          " on " +
+          "[0-9a-f]".repeat(40),
+        prior.base,
+      );
+  return boardPartialAllowed(q, prior, manual);
 }
 
 // A restart can inherit either backoff or an already awakened successor.
@@ -286,7 +338,7 @@ function intactReservation(q: Queue, t: Task, root?: string) {
       prior.value !== (remaining === 2 ? "1" : null) ||
       retryJob.test(prior.id) !== (remaining === 2) ||
       retryId(prior.id) !== id ||
-      !sameAssignment(t, prior.id, prior.task) ||
+      !priorAssignment(t, prior.id, prior.task) ||
       losesBinding(q, t.project, prior.id, root) ||
       (isolatedEngine(t.project) &&
         (typeof prior.reason !== "string" ||
@@ -305,9 +357,12 @@ export function queuedReservationRestriction(
   t: Task,
   at: number | "preview",
 ) {
+  if (t.kind !== "build") return;
+  if (superseded(q, t.id))
+    return holdReservation(q, t.id, at, "Build already superseded");
   // Match the whole generated ID, even if its counter is missing. Reviews
   // and other follow-ups can share the prefix without being retries.
-  if (t.kind === "build" && (retryJob.test(t.id) || boardResume.test(t.id)))
+  if (retryJob.test(t.id) || boardResume.test(t.id))
     return reservationRestriction(q, t.project, t.id, at);
 }
 
@@ -334,6 +389,15 @@ function reservationRestriction(
   const reason = boardResume.test(id)
     ? "Cannot confirm original assignment controls for board resume"
     : "Cannot confirm original assignment controls or preflight safety for retry";
+  return holdReservation(q, id, at, reason);
+}
+
+function holdReservation(
+  q: Queue,
+  id: string,
+  at: number | "preview",
+  reason: string,
+) {
   if (at !== "preview") {
     const held = q.db
       .prepare(

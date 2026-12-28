@@ -6,6 +6,10 @@ import type { Task } from "../src/policy.ts";
 import { onOutcome } from "../src/delivery.ts";
 import { deferInfrastructure, wakeRetries } from "../src/preflight.ts";
 import { guestUnavailable } from "../src/linux.ts";
+import { captureBlocked } from "../src/partial.ts";
+import { accept, WorkerBlocker } from "../src/response.ts";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { scenario } from "./scenario.ts";
 
 const board: Task = {
@@ -47,6 +51,127 @@ function held(reason = worker) {
   q.db.prepare("UPDATE jobs SET status='held',reason=?,tokens=0").run(reason);
   if (reason === worker) q.record(board.id, "model");
   return q;
+}
+
+function captured(t: test.TestContext) {
+  const s = scenario(t);
+  s.q.add(board);
+  s.q.db.exec("UPDATE jobs SET status='running'");
+  s.q.record(board.id, "model");
+  const file = join(s.root, "answer.json");
+  writeFileSync(
+    file,
+    JSON.stringify({
+      ...answer,
+      report: "I need the operator to clarify the expected behavior.",
+    }),
+  );
+  assert.throws(
+    () => accept(board, s.root, s.root, true),
+    (error) => {
+      assert.ok(error instanceof WorkerBlocker);
+      captureBlocked(s.q, board, "fixture", error, undefined, s.root);
+      return true;
+    },
+  );
+  s.q.db
+    .prepare("UPDATE jobs SET status='held',reason=?,tokens=50")
+    .run(worker);
+  const key = "partial:" + board.id;
+  const read = () =>
+    String(
+      s.q.db.prepare("SELECT value FROM controls WHERE name=?").get(key)?.value,
+    );
+  const receipt = read();
+  assert.equal(JSON.parse(receipt).state, "empty");
+  const resume = () =>
+    resumeBoard(s.q, board.id, main, active, {
+      ...live,
+      answer: () => readFileSync(file, "utf8"),
+    });
+  return { s, resume, receipt, read, key };
+}
+
+test("an explicit board resume can claim after capture of an empty worker blocker", async (t) => {
+  const { s, resume, receipt, read } = captured(t);
+  assert.equal(recoverBoardPreflight(s.q, active, live), undefined);
+  const id = resume();
+  s.restart();
+  s.reply(id, "held");
+  await s.workers(1);
+  assert.deepEqual(
+    s.effects.map((e) => e.value),
+    [{ id, lane: "premium-1", base: main }],
+  );
+  assert.equal(read(), receipt);
+  assert.equal(s.q.status().find((j) => j.id === board.id)?.reason, worker);
+  assert.equal(
+    s.q.db.prepare("SELECT attempt FROM deliveries").get()?.attempt,
+    0,
+  );
+});
+
+test("an empty receipt alone cannot authorize a board resume", async (t) => {
+  const { s, resume } = captured(t);
+  const id = resume();
+  s.q.db
+    .prepare(
+      "UPDATE events SET detail=? WHERE job=? AND detail GLOB 'Operator resumed *'",
+    )
+    .run("Recovered unstarted board build as " + id + " on " + main, board.id);
+  s.restart();
+  await s.workers(1);
+  assert.deepEqual(s.effects, []);
+  assert.equal(s.q.status()[0]?.status, "held");
+});
+
+test("board resume rechecks partial evidence after the image probe", (t) => {
+  const { s, key } = captured(t);
+  assert.throws(
+    () =>
+      resumeBoard(s.q, board.id, main, active, {
+        ...live,
+        image: () => {
+          s.q.db.prepare("UPDATE controls SET value='{' WHERE name=?").run(key);
+          return "eligible";
+        },
+      }),
+    /Board reservation changed/,
+  );
+  assert.equal(s.q.status().length, 1);
+});
+
+for (const change of [
+  { state: "failed", reason: "storage" },
+  { state: "partial", paths: ["src/code.ts"], digest: "d".repeat(64) },
+  { paths: ["src/code.ts"] },
+  { root: "another" },
+  { attempt: 1 },
+  { assignment: "d".repeat(64) },
+  { base: main },
+  { revision: "e".repeat(64) },
+]) {
+  test("board rejects changed receipt " + Object.keys(change), async (t) => {
+    const { s, resume, receipt, key } = captured(t);
+    const replace = (value: string) =>
+      s.q.db
+        .prepare("UPDATE controls SET value=? WHERE name=?")
+        .run(value, key);
+    const changed = JSON.stringify({ ...JSON.parse(receipt), ...change });
+    replace(changed);
+    assert.throws(resume);
+    replace(receipt);
+    const id = resume();
+    replace(changed);
+    s.restart();
+    await s.workers(1);
+    assert.deepEqual(s.effects, []);
+    assert.equal(s.q.status().find((j) => j.id === id)?.status, "held");
+    assert.equal(
+      s.q.db.prepare("SELECT stage FROM deliveries").get()?.stage,
+      "held",
+    );
+  });
 }
 
 test("an operator can resume an empty worker blocker once on exact current main while preserving the old evidence", () => {

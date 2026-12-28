@@ -4,6 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { assertBoardCurrent, prepare, trustedTip } from "./intake.ts";
 import { checkTask, type Task } from "./policy.ts";
+import { boardPartialAllowed } from "./partial.ts";
 import { reports, work } from "./projects.ts";
 import type { Queue } from "./state.ts";
 
@@ -59,6 +60,7 @@ export function resumeBoard(
   if (
     prior.id !== id ||
     prior.create ||
+    !boardPartialAllowed(q, prior, manual) ||
     q.maintenanceHold(prior) ||
     q.paused(prior.project) ||
     recoveryRestrictions(q.db, prior.project, id, id).length
@@ -91,6 +93,7 @@ export function resumeBoard(
       !active() ||
       q.paused(next.project) ||
       !current ||
+      !boardPartialAllowed(q, prior, manual) ||
       q.maintenanceHold(prior) ||
       recoveryRestrictions(q.db, prior.project, id, id).length ||
       current.task !== row.task ||
