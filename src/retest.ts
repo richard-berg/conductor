@@ -15,9 +15,10 @@ import { managedRepair } from "./main-repair.ts";
 import { operator } from "./identity.ts";
 import { digest, github, type Endpoint } from "./publisher.ts";
 import {
+  awaitingCLA,
   combinedTree,
   confirmed,
-  counted,
+  recoveryChecks,
   inherited,
   openPulls,
   rulesProblem,
@@ -416,7 +417,9 @@ export function retest(
       previous = pair;
       if (
         previous &&
-        (previous.head !== head || !previous.status.startsWith("Authorize"))
+        (previous.head !== head ||
+          (previous.status !== awaitingCLA &&
+            !previous.status.startsWith("Authorize")))
       )
         return;
       const matches = inherited(t, checks, api, prior.run, candidates);
@@ -621,10 +624,16 @@ export function retest(
       }
       const problem =
         conclusion === "success"
-          ? rulesProblem(api, project, queue)
+          ? rulesProblem(api, project, queue, head)
           : undefined;
       const accepted =
-        conclusion === "success" && !problem && counted(api, checks, fresh);
+        conclusion === "success" &&
+        !problem &&
+        recoveryChecks(api, t, p, tip, fresh);
+      if (accepted === "pending" || problem === awaitingCLA) {
+        if (pending?.status !== uncertainRefresh) save("pending");
+        return;
+      }
       // A rerun can supersede either conclusion during discovery or check lookup.
       if (!sameRun()) return;
       const latest = unchanged();
@@ -683,7 +692,7 @@ export function retest(
     }
     if (live.mergeable !== true) return;
     if (!fresh) {
-      const problem = rulesProblem(api, project, queue);
+      const problem = rulesProblem(api, project, queue, head);
       if (problem) return save(problem, true);
     }
     if (!safeDiff(api, live))
