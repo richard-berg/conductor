@@ -6,6 +6,14 @@ checks. A second project can proceed independently. A moving base returns
 to the normal draft refresh path with its bounded refresh budget. Every
 replacement must earn verification, review and CI for its own revision.
 
+If main moves while CI or admission is reading a ready PR, confirm that
+movement independently on the trusted target. A late PR base change must
+match the new target. Keep the PR in CI until the next poll can check its
+head, scope, discussion and conflicts again and convert it to draft. Only
+a confirmed conversion clears readiness approval and starts bounded replay.
+A second inconsistent base, an unexpected edit or a conflict stops the
+write. An uncertain conversion requires operator inspection before retry.
+
 The PR head must already contain the latest target. Its tree is therefore
 the combined tree. Re-read required GitHub Actions results on that exact
 head and require strict up-to-date checks in the effective ruleset in

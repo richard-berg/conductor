@@ -205,6 +205,22 @@ export function description(t: Target) {
           : ""),
   };
 }
+// A changed base alone may be reconciled before submission. Every other
+// ownership and scope check must still pass on the same response.
+export class BaseChanged extends Error {
+  readonly expected: string;
+  readonly observed: string;
+  constructor(expected: string, observed: string) {
+    super("Target base changed. Verify ownership against current main");
+    this.expected = expected;
+    this.observed = observed;
+  }
+}
+function assertBase(expected: string, observed: string) {
+  if (observed === expected) return;
+  if (!/^[a-f0-9]{40}$/.test(observed)) throw Error("Invalid target base");
+  throw new BaseChanged(expected, observed);
+}
 export function assertPull(t: Target, p: Pull, expectedAuthor?: string) {
   const repo = spec(t.project).repository;
   const { title, body } = description(t);
@@ -222,7 +238,6 @@ export function assertPull(t: Target, p: Pull, expectedAuthor?: string) {
     p.base.ref !== branch(t.project) ||
     p.head.ref !== t.branch ||
     p.head.sha !== t.head ||
-    p.base.sha !== t.base ||
     p.title !== title ||
     p.body.replaceAll("\r\n", "\n") !== body ||
     p.state !== "open" ||
@@ -233,6 +248,7 @@ export function assertPull(t: Target, p: Pull, expectedAuthor?: string) {
     (!t.discussion && (p.comments !== 0 || p.review_comments !== 0))
   )
     throw Error("PR ownership, scope or discussion changed");
+  assertBase(t.base, p.base.sha);
 }
 
 export type Result = {
@@ -544,13 +560,12 @@ export function merge(t: Target, api: Endpoint) {
   if (t.draft) throw Error("Draft cannot merge");
   const p = inspect(t, api);
   if (conflicting(p)) throw new MergeConflict();
-  if (
-    p.mergeable !== true ||
-    p.mergeable_state !== "clean" ||
-    api<{ sha: string }>("commits/" + encodeURIComponent(branch(t.project)))
-      .sha !== t.base
-  )
-    throw Error("PR or main changed");
+  if (p.mergeable !== true || p.mergeable_state !== "clean")
+    throw Error("PR mergeability changed");
+  const tip = api<{ sha: string }>(
+    "commits/" + encodeURIComponent(branch(t.project)),
+  ).sha;
+  assertBase(t.base, tip);
   const result = api<{ merged: boolean; sha: string }>(
     "pulls/" + t.pr + "/merge",
     "PUT",

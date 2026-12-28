@@ -37,6 +37,7 @@ import {
   record,
   resolveAddressed,
   toggle,
+  changeDraft,
   tracked,
 } from "./discussion.ts";
 import {
@@ -94,6 +95,7 @@ import {
   candidate,
   conflicting,
   MergeConflict,
+  BaseChanged,
   assertPull,
   ci,
   digest,
@@ -1807,17 +1809,29 @@ function processFlow(
     );
     return;
   }
-  if (
-    (f.stage === "draft" || f.stage === "publish" || f.stage === "ci") &&
-    io.trustedTip(t.project) !== t.base
-  ) {
+  const deliveryBase =
+    f.stage === "draft" || f.stage === "publish" || f.stage === "ci"
+      ? io.trustedTip(t.project)
+      : t.base;
+  if (deliveryBase !== t.base) {
     if (f.pr && control(q, "draft:" + f.root) === "no") {
       const api = io.github(t.project, active);
-      const dest = { ...target(q, t, f), base: io.trustedTip(t.project) };
+      const dest = { ...target(q, t, f), base: deliveryBase };
+      // Ownership, discussion and conflicts must be checked before recording
+      // a possible write. A failed read has no ambiguous GitHub effect.
+      const pull = io.inspect(dest, api, t.base);
+      if (conflicting(pull)) return holdConflict(q, f);
+      if (!pull.node_id) throw Error("Missing PR node");
+      if (!active()) return;
       beginPublication(q, f, api);
-      toggle(dest, api, true, t.base);
-      save(q, "draft:" + f.root, "yes");
-      stage(q, { ...f, stage: "publishing" }, "refresh");
+      changeDraft(pull, api, true);
+      q.tx(() => {
+        save(q, "draft:" + f.root, "yes");
+        q.db
+          .prepare("DELETE FROM controls WHERE name=?")
+          .run("approved:" + f.root);
+        stage(q, { ...f, stage: "publishing" }, "refresh");
+      });
     } else stage(q, f, "refresh");
     return;
   }
@@ -3313,6 +3327,45 @@ export function advance(
             "Draft waiting for verified GitHub branch protections",
           );
         save(q, key, String(Date.now() + 300000));
+        continue;
+      }
+      // A ready PR must go back to draft before replay. Leave CI
+      // intact across a restart so the next poll follows the ordinary stale
+      // path, including all assignment, discussion and trusted-tip checks.
+      if (
+        !writing &&
+        live.stage === "ci" &&
+        live.pr &&
+        control(q, "draft:" + live.root) === "no" &&
+        (e instanceof BaseChanged ||
+          /^(Base changed\.|Main advanced$)/.test(detail))
+      ) {
+        const task: Task = JSON.parse(String(row.task));
+        let moved = false;
+        try {
+          const tip = io.trustedTip(task.project);
+          moved =
+            tip !== task.base &&
+            (!(e instanceof BaseChanged) ||
+              (e.expected === task.base && e.observed === tip));
+        } catch {
+          // Never infer movement from a PR response or an unavailable tip.
+        }
+        if (!canProcess()) continue;
+        if (moved) {
+          deferRefresh(q, live.root, Date.now());
+          q.event(
+            live.job,
+            "Main advanced before admission. Recheck the ready PR before replay",
+          );
+        } else {
+          stage(
+            q,
+            live,
+            "held",
+            "Cannot confirm changed main. Inspect the PR and trusted target",
+          );
+        }
         continue;
       }
       if (
