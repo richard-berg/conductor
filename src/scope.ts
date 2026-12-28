@@ -93,7 +93,7 @@ export function maintenanceBlock(t: Task, root?: string) {
 }
 
 // Posting even a draft can execute repository code. Keep these inputs offline
-// through final review. Only reviewedEngineering can clear the routine subset.
+// through final review. Manifest and lockfile pairs need sealed Git evidence.
 export function localProposal(path: string) {
   return (
     /(^|\/)(?:\.github|\.agents|\.claude|\.pi|\.codex|\.devcontainer|\.gitmodules|\.gitattributes|AGENTS\.md|CLAUDE\.md|CODEOWNERS|scripts|tooling|\.husky|\.circleci|\.gitlab-ci\.yml|renovate\.json|package\.json|(?:pnpm-lock|pnpm-workspace|yarn\.lock|package-lock|requirements|pyproject|pipfile|uv\.lock|poetry\.lock)[^/]*|Dockerfile[^/]*|\.dockerignore|infra|deploy|compose[^/]*\.ya?ml|[^/]+\.config\.[^/]+)(\/|$)/i.test(

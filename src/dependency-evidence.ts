@@ -1,7 +1,106 @@
 import { execFileSync } from "node:child_process";
-import { env } from "./host.ts";
+import { join } from "node:path";
+import { data, env } from "./host.ts";
 import type { Task } from "./policy.ts";
 import { snapshots } from "./candidates.ts";
+
+// Recognize the two documents and root dev mapping emitted by these pnpm
+// 12 workspaces. Reject ambiguous keys and unsupported layouts. The rest
+// of the graph must be byte-identical, including the toolchain document.
+function lockedDev(
+  lock: string,
+  manager: unknown,
+  name: string,
+  old: string,
+  version: string,
+) {
+  if (typeof manager !== "string" || !/^pnpm@12\.\d+\.\d+$/.test(manager))
+    return false;
+  const pnpm = manager.slice(5);
+  const documents = lock.split("\n---\n");
+  const [tools, workspace] = documents;
+  if (
+    documents.length !== 2 ||
+    !workspace ||
+    !tools?.startsWith(
+      "---\nlockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    configDependencies: {}\n    packageManagerDependencies:\n      pnpm:\n        specifier: " +
+        pnpm +
+        "\n        version: " +
+        pnpm +
+        "\n\npackages:\n",
+    ) ||
+    !tools.includes("\nsnapshots:\n")
+  )
+    return false;
+  const prefix =
+    /^lockfileVersion: '9\.0'\n\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\n\n(?:overrides:\n(?:  [a-z0-9-]+>[a-z0-9-]+: '-'\n)+\n)?importers:\n\n  \.:\n    devDependencies:\n/.exec(
+      workspace,
+    );
+  if (!prefix) return false;
+  const body = workspace.slice(prefix[0].length);
+  if (body.match(/^\S.*$/gm)?.join("\n") !== "packages:\nsnapshots:")
+    return false;
+
+  const [importers, graph] = body.split("\npackages:\n");
+  if (!importers || !graph) return false;
+  const [packages, snapshots] = graph.split("\nsnapshots:\n");
+  if (!packages || !snapshots) return false;
+  const root = importers.replace(/\n$/, "").split("\n\n")[0]!;
+  const lines = root.split("\n");
+  const seen = new Set<string>();
+  for (let i = 0; i < lines.length; i += 3) {
+    const key = /^      (?:'(@[\w.-]+\/[\w.-]+)'|([a-z][\w.-]*)):$/.exec(
+      lines[i]!,
+    );
+    const dependency = key?.[1] ?? key?.[2];
+    if (
+      !dependency ||
+      seen.has(dependency) ||
+      !/^        specifier: [~^a-zA-Z0-9][\w.:/*+-]*$/.test(
+        lines[i + 1] ?? "",
+      ) ||
+      !/^        version: [a-z0-9][\w.:/@()+-]*$/.test(lines[i + 2] ?? "")
+    )
+      return false;
+    seen.add(dependency);
+    if (
+      dependency === name &&
+      (lines[i + 1] !== "        specifier: " + old ||
+        lines[i + 2] !== "        version: " + version)
+    )
+      return false;
+  }
+  if (!seen.has(name)) return false;
+  const rest = importers.slice(root.length).trimEnd();
+  if (rest && !/^\n\n  [\w/-]+:\n/.test(rest)) return false;
+
+  // Count unquoted and single-quoted keys together. Other forms stay local.
+  const count = (section: string, expected: string) => {
+    let matches = 0;
+    for (const row of section.match(/^  \S.*$/gm) ?? []) {
+      const key = /^  (?:'([^']+)'|([\w./@()+-]+)):(?: \{\})?$/.exec(row);
+      if (!key) return;
+      if ((key[1] ?? key[2]) === expected) matches++;
+    }
+    return matches;
+  };
+  const key = name + "@" + version;
+  if (
+    count(importers, ".") !== 0 ||
+    count(packages, key) !== 1 ||
+    count(snapshots, key) !== 1
+  )
+    return false;
+  const record = packages
+    .split("\n  " + key + ":\n")[1]
+    ?.split(/\n(?=  \S)/)[0];
+  return (
+    !!record &&
+    /^    resolution: \{integrity: sha512-[a-zA-Z0-9+/]{86}==\}(?:\n    hasBin: true)?\n?$/.test(
+      record,
+    )
+  );
+}
 
 // Compare full files, never hunk indentation or the worker's account. A
 // declaration can catch up to an existing resolution with no new package.
@@ -35,13 +134,6 @@ export function floorChange(
   before.devDependencies[name] = next;
   if (canonical(before) !== nextManifest) return;
 
-  // pnpm 12 writes a toolchain document before the workspace. Recognize
-  // only its canonical root importer and an integrity-pinned exact version.
-  const workspace = lock.slice(lock.lastIndexOf("\n---\n") + 1);
-  if (!workspace.startsWith("---\nlockfileVersion: '9.0'\n")) return;
-  const root = workspace.split("\nimporters:\n\n  .:\n    devDependencies:\n");
-  if (root.length !== 2) return;
-  const importer = root[1]!.split("\n\n")[0]!;
   const version = next.slice(1);
   const entry =
     "      " +
@@ -51,47 +143,32 @@ export function floorChange(
     "\n        version: " +
     version;
   if (
-    !("\n" + importer + "\n").includes("\n" + entry + "\n") ||
-    lock.split(entry).length !== 2
-  )
-    return;
-  const packages = workspace.split("\npackages:\n")[1]?.split("\nsnapshots:\n");
-  if (!packages || packages.length !== 2) return;
-  const key = "\n  " + name + "@" + version + ":";
-  const resolution = packages[0]!.split(key + "\n")[1];
-  if (
-    resolution &&
-    /^    resolution: \{integrity: sha512-[a-zA-Z0-9+/]{86}==\}\n/.test(
-      resolution,
-    ) &&
-    packages[1]!.includes(key) &&
-    lock.replace(entry, entry.replace(old, next)) === nextLock
+    lock.split(entry).length === 2 &&
+    lock.replace(entry, entry.replace(old, next)) === nextLock &&
+    lockedDev(lock, before.packageManager, name, old, version)
   )
     return { name, old, next, version };
 }
 
-// Advisory only. The proposal stays private under the existing CI and
-// approval rules even when the declarations are the only changes.
-export function dependencyEvidence(t: Task, patch: string, cwd: string) {
+export function verifiedFloor(
+  t: Task,
+  patch: string,
+  cwd = join(data, "repos", t.project + ".git"),
+) {
   if (
     !t.work ||
+    t.manual ||
     !["tactus", "honest-onions"].includes(t.project) ||
-    !t.paths.includes("pnpm-lock.yaml")
-  )
-    return [];
-  const unknown = [
-    "Dependency inputs changed. No proof of unchanged resolution. Check installation effects independently.",
-  ];
-  if (
+    !t.paths.includes("pnpm-lock.yaml") ||
     t.paths.length !== 2 ||
     !t.paths.includes("package.json") ||
     t.create?.length ||
     t.remove?.length
   )
-    return unknown;
+    return;
   try {
     const sealed = snapshots(t, false, cwd).inspect();
-    if (sealed.patch !== patch) return unknown;
+    if (sealed.patch !== patch) return;
     const git = (...args: string[]) =>
       execFileSync("git", args, {
         cwd,
@@ -120,33 +197,45 @@ export function dependencyEvidence(t: Task, patch: string, cwd: string) {
           changes[i]!.endsWith("\t" + path),
       )
     )
-      return unknown;
+      return;
     const read = (tree: string, path: string) => {
       const bytes = git("cat-file", "blob", tree + ":" + path);
       if (!Buffer.from(bytes.toString()).equals(bytes))
         throw Error("Non UTF-8 input");
       return bytes.toString();
     };
-    const observed = floorChange(
+    return floorChange(
       read(t.base, "package.json"),
       read(t.base, "pnpm-lock.yaml"),
       read(sealed.tree, "package.json"),
       read(sealed.tree, "pnpm-lock.yaml"),
     );
-    if (observed)
-      return [
-        "Host comparison: " +
-          observed.name +
-          " root dev minimum " +
-          observed.old +
-          " to " +
-          observed.next +
-          " matches locked " +
-          observed.version +
-          ". Only the manifest and matching importer specifiers changed. Resolution, sources, integrity, scripts, permissions and verification commands are byte-for-byte unchanged. Check install and CI effects independently.",
-      ];
   } catch {
     /* Missing evidence cannot establish a routine change. */
   }
-  return unknown;
+}
+
+export function dependencyEvidence(t: Task, patch: string, cwd: string) {
+  if (
+    !t.work ||
+    !["tactus", "honest-onions"].includes(t.project) ||
+    !t.paths.includes("pnpm-lock.yaml")
+  )
+    return [];
+  const observed = verifiedFloor(t, patch, cwd);
+  if (!observed)
+    return [
+      "Dependency inputs changed. No proof of unchanged resolution. Check installation effects independently.",
+    ];
+  return [
+    "Host comparison: " +
+      observed.name +
+      " root dev minimum " +
+      observed.old +
+      " to " +
+      observed.next +
+      " matches locked " +
+      observed.version +
+      ". Only the manifest and matching importer specifiers changed. Resolution, sources, integrity, scripts, permissions and verification commands are byte-for-byte unchanged. Check install and CI effects independently.",
+  ];
 }
