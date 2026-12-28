@@ -32,9 +32,17 @@ reservation, a different target identity or an unaccounted write stops
 admission. The database upgrade preserves existing reservation payloads.
 Reconciliation selects the exact job even when another PR is still waiting.
 
-The reservation precedes enqueuePullRequest with expectedHeadOid. After
-a timeout, read the existing entry, removal history and merged PR before
-acting. A missing outcome stays reserved. An ejection keeps the branch
+The reservation precedes enqueuePullRequest with expectedHeadOid. The
+publisher saves the returned entry ID, queue ID, actor and server enqueue
+time on that exact reservation. After a lost reply it can recover a receipt
+only while GitHub still shows the matching publisher entry and add event.
+The removal event's beforeCommit may identify the combined group or be
+null if branch creation failed. For the same reviewed head, match the
+receipt to the first addition and removal after the recorded prior event.
+A later queue attempt, an unknown prior removal or incomplete evidence
+needs inspection. Never treat a missing entry as proof of ejection.
+
+A missing outcome stays reserved. An ejection keeps the branch
 and requires reassessment. A CI recheck alone cannot resubmit an ejected
 head. A separately verified and reviewed replacement must pass admission
 again. A changed head invalidates approval. Without confirmed removal of
