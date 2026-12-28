@@ -103,15 +103,22 @@ type Entry = {
 };
 
 function inventory(root: string) {
-  const entries = new Map<string, Entry>();
+  const byPath = new Map<string, Entry>();
+  const ordered: Entry[] = [];
+  const directories = new Map<string, { names: string[]; start: number; end: number }>();
   const device = lstatSync(root).dev;
+  function record(entry: Entry) {
+    byPath.set(entry.path, entry);
+    ordered.push(entry);
+  }
   function visit(path: string) {
     const full = join(root, path);
     const stat = lstatSync(full);
     requireSafe(stat.dev === device, "Unexpected mount");
     if (stat.isDirectory()) {
-      entries.set(path, { path, size: 0, mode: 0, hash: "", blob: undefined });
+      record({ path, size: 0, mode: 0, hash: "", blob: undefined });
       const names = readdirSync(full).sort();
+      const start = ordered.length;
       const seen = new Set<string>();
       for (const name of names) {
         component(name);
@@ -119,9 +126,11 @@ function inventory(root: string) {
         seen.add(name.toLowerCase());
         visit(path + "/" + name);
       }
+      // Descendants form one contiguous range in the original digest order.
+      directories.set(path, { names, start, end: ordered.length });
     } else {
       requireSafe(stat.isFile() && stat.nlink === 1, "Unexpected link or special file");
-      entries.set(path, {
+      record({
         path, size: stat.size, mode: stat.mode & 0o100,
         ...hashes(full, stat.size, path.startsWith("work/")),
       });
@@ -130,8 +139,18 @@ function inventory(root: string) {
   visit("repos");
   visit("work");
   for (const top of ["repos", "work"])
-    requireSafe(!entries.get(top)!.hash, "Missing backup directory");
-  return entries;
+    requireSafe(!byPath.get(top)!.hash, "Missing backup directory");
+  return {
+    byPath, ordered,
+    children(path: string) {
+      return directories.get(path)?.names ?? [];
+    },
+    *descendants(path: string) {
+      const range = directories.get(path);
+      if (!range) return;
+      for (let i = range.start; i < range.end; i++) yield ordered[i]!;
+    },
+  };
 }
 
 type Inventory = ReturnType<typeof inventory>;
@@ -143,15 +162,8 @@ function digest(entries: Entry[]) {
   return hash.digest("hex");
 }
 
-function children(entries: Inventory, path: string) {
-  const prefix = path + "/";
-  return [...entries.keys()]
-    .filter((p) => p.startsWith(prefix) && !p.slice(prefix.length).includes("/"))
-    .map((p) => p.slice(prefix.length));
-}
-
 function read(root: string, entries: Inventory, path: string) {
-  const entry = entries.get(path);
+  const entry = entries.byPath.get(path);
   requireSafe(entry?.hash && entry.size <= 4096, "Missing or invalid metadata " + path);
   const bytes = readFileSync(join(root, path));
   requireSafe(sha256(bytes) === entry.hash, "Changed metadata " + path);
@@ -289,17 +301,63 @@ function snapshots(repo: string, refs: Map<string, string>) {
   return result;
 }
 
+// Git can read the objects without validating their expiry metadata. Check the
+// staged SHA-1 mtimes v1 file explicitly before accepting a cruft pack.
+function verifyCruft(repo: string, stem: string, packSize: number, mtimesSize: number) {
+  const pack = join(repo, stem + ".pack");
+  const header = Buffer.alloc(12);
+  const checksum = Buffer.alloc(20);
+  const fd = openSync(pack, "r");
+  try {
+    requireSafe(packSize >= 32 &&
+      readSync(fd, header) === 12 && header.readUInt32BE(0) === 0x5041434b && // PACK
+      readSync(fd, checksum, 0, 20, packSize - 20) === 20 &&
+      checksum.toString("hex") === stem.slice(-40), "Invalid cruft pack " + stem);
+  } finally {
+    closeSync(fd);
+  }
+  const count = header.readUInt32BE(8);
+  // One big-endian uint32 per object, followed by the pack and file checksums.
+  requireSafe(mtimesSize === 12 + 4 * count + 40, "Invalid mtimes length " + stem);
+  const times = openSync(join(repo, stem + ".mtimes"), "r");
+  try {
+    requireSafe(readSync(times, header) === 12 &&
+      header.readUInt32BE(0) === 0x4d544d45 && // MTME
+      header.readUInt32BE(4) === 1 && header.readUInt32BE(8) === 1,
+      "Invalid mtimes header " + stem);
+    const hash = createHash("sha1").update(header);
+    const buffer = Buffer.allocUnsafe(Math.min(count * 4, 256 * 1024));
+    for (let left = count * 4; left > 0;) {
+      const n = readSync(times, buffer, 0, Math.min(left, buffer.length), null);
+      requireSafe(n > 0, "Truncated mtimes " + stem);
+      hash.update(buffer.subarray(0, n));
+      left -= n;
+    }
+    const trailer = Buffer.alloc(40);
+    requireSafe(readSync(times, trailer) === 40 &&
+      trailer.subarray(0, 20).equals(checksum) &&
+      hash.update(checksum).digest().equals(trailer.subarray(20)),
+      "Invalid mtimes checksum " + stem);
+  } finally {
+    closeSync(times);
+  }
+  // Recompute the pack and compare the entire corresponding index, including
+  // object IDs and offsets. Keep the normal strict fsck for the whole mirror.
+  git(repo, ["index-pack", "--verify", pack]);
+}
+
 function repository(root: string, stage: string, entries: Inventory, name: string) {
-  const prefix = "repos/" + name + "/";
+  const base = "repos/" + name;
+  const prefix = base + "/";
   const repo = join(stage, "repos", name);
   directory(repo);
   write(join(repo, "config"),
     "[core]\n\tbare = true\n\thooksPath = /dev/null\n\tfsmonitor = false\n" +
     "[gc]\n\tauto = 0\n[protocol]\n\tallow = never\n");
   const copied = [];
+  const cruft = [];
   let objects = 0;
-  for (const file of entries.values()) {
-    if (!file.path.startsWith(prefix)) continue;
+  for (const file of entries.descendants(base)) {
     const path = file.path.slice(prefix.length);
     // Older Git templates create this empty directory. Check every child as usual.
     if (path === "branches" && !file.hash) continue;
@@ -315,10 +373,12 @@ function repository(root: string, stage: string, entries: Inventory, name: strin
         "Unexpected repository directory " + path);
     } else if (/^objects\/[a-f0-9]{2}\/[a-f0-9]{38}$/.test(path)) {
       objects++;
-    } else if (/^objects\/pack\/pack-[a-f0-9]{40}\.(idx|pack|keep)$/.test(path)) {
+    } else if (/^objects\/pack\/pack-[a-f0-9]{40}\.(idx|pack|keep|mtimes)$/.test(path)) {
       const stem = file.path.slice(0, file.path.lastIndexOf("."));
-      requireSafe(entries.get(stem + ".idx")?.hash && entries.get(stem + ".pack")?.hash,
-        "Incomplete pack");
+      const pack = entries.byPath.get(stem + ".pack");
+      requireSafe(entries.byPath.get(stem + ".idx")?.hash && pack?.hash, "Incomplete pack");
+      if (path.endsWith(".mtimes"))
+        cruft.push({ stem: stem.slice(prefix.length), packSize: pack.size, mtimesSize: file.size });
       if (path.endsWith(".pack")) objects++;
     } else {
       requireSafe(/^(HEAD|packed-refs|shallow|refs\/.+)$/.test(path),
@@ -331,6 +391,8 @@ function repository(root: string, stage: string, entries: Inventory, name: strin
     copied.push(file);
   }
   requireSafe(objects, "Missing object database");
+  for (const { stem, packSize, mtimesSize } of cruft)
+    verifyCruft(repo, stem, packSize, mtimesSize);
   const head = read(root, entries, prefix + "HEAD");
   if (!oid.test(head)) {
     requireSafe(head.startsWith("ref: refs/heads/"), "Invalid bare HEAD");
@@ -338,7 +400,7 @@ function repository(root: string, stage: string, entries: Inventory, name: strin
   }
   const refs = verifyRefs(repo, copied, prefix);
   requireSafe(oid.test(head) || refs.has(head.slice(5)), "Unresolved bare HEAD");
-  const shallow = entries.has(prefix + "shallow")
+  const shallow = entries.byPath.has(prefix + "shallow")
     ? lines(readFileSync(join(repo, "shallow"))) : [];
   for (const id of shallow)
     requireSafe(oid.test(id), "Invalid shallow boundary");
@@ -387,10 +449,11 @@ function link(root: string, entries: Inventory, id: string) {
     "Conflicting worktree links");
   const head = read(root, entries, key + "/HEAD");
   requireSafe(oid.test(head), "Expected detached HEAD");
-  requireSafe(children(entries, key).every((f) =>
-    ["HEAD", "commondir", "gitdir", "index", "logs", "ORIG_HEAD", "refs"].includes(f)) &&
-    ![...entries.values()].some((entry) => entry.hash && entry.path.startsWith(key + "/refs/")),
+  requireSafe(entries.children(key).every((f) =>
+    ["HEAD", "commondir", "gitdir", "index", "logs", "ORIG_HEAD", "refs"].includes(f)),
     "Additional worktree administration state");
+  for (const entry of entries.descendants(key + "/refs"))
+    requireSafe(!entry.hash, "Additional worktree administration state");
   return { name, admin, key, head };
 }
 
@@ -438,7 +501,7 @@ function rebuild(
 
   // Keep any staged changes as private evidence. Do not install untrusted
   // index extensions, cache flags or paths. read-tree never checks out files.
-  const original = entries.get(key + "/index");
+  const original = entries.byPath.get(key + "/index");
   requireSafe(original?.hash && original.size <= 64 * 1024 * 1024,
     "Missing or oversized worktree index");
   const evidence = "indexes/" + id;
@@ -505,21 +568,21 @@ export function stageRepositories(backup: string, stage: string, expected?: stri
   let sourceSha256 = "";
   try {
     const entries = inventory(backup);
-    sourceSha256 = digest([...entries.values()]);
+    sourceSha256 = digest(entries.ordered);
     requireSafe(!expected || sourceSha256 === expected, "Backup digest mismatch");
     directory(join(stage, "repos"));
     directory(join(stage, "work"));
     directory(join(stage, "indexes"));
     const verified = new Set<string>();
     const unmatched = new Set<string>();
-    const names = children(entries, "repos");
+    const names = entries.children("repos");
     requireSafe(names.length, "No repositories");
     for (const name of names) {
       const path = "repos/" + name;
       try {
-        requireSafe(project.test(name) && !entries.get(path)!.hash, "Invalid project");
-        requireSafe(!entries.get(path + "/worktrees")?.hash, "Invalid worktrees directory");
-        for (const admin of children(entries, path + "/worktrees"))
+        requireSafe(project.test(name) && !entries.byPath.get(path)!.hash, "Invalid project");
+        requireSafe(!entries.byPath.get(path + "/worktrees")?.hash, "Invalid worktrees directory");
+        for (const admin of entries.children(path + "/worktrees"))
           unmatched.add(path + "/worktrees/" + admin);
         repositories.push(repository(backup, stage, entries, name));
         directory(join(stage, path, "worktrees"));
@@ -529,13 +592,14 @@ export function stageRepositories(backup: string, stage: string, expected?: stri
       }
     }
 
-    for (const id of children(entries, "work")) {
+    for (const id of entries.children("work")) {
       const path = "work/" + id;
       try {
-        requireSafe(job.test(id) && !entries.get(path)!.hash, "Invalid worktree ID");
-        const files = [...entries.values()].filter((e) =>
-          e.path.startsWith(path + "/") && e.path !== path + "/.git");
-        requireSafe(entries.get(path + "/.git")?.hash &&
+        requireSafe(job.test(id) && !entries.byPath.get(path)!.hash, "Invalid worktree ID");
+        const files = [];
+        for (const file of entries.descendants(path))
+          if (file.path !== path + "/.git") files.push(file);
+        requireSafe(entries.byPath.get(path + "/.git")?.hash &&
           files.every((file) => !file.path.split("/").some((part) =>
             /^(\.git|git~\d+)$/i.test(part))),
           "Missing gitfile or nested repository");

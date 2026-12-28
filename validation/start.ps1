@@ -4,6 +4,7 @@ param(
   [Parameter(Mandatory)][ValidatePattern('^[a-z0-9-]+$')][string]$Worktree,
   [ValidatePattern('\A[0-9a-f]{40}\z')][string]$Base,
   [string]$Candidate,
+  [string]$Removals,
   [switch]$Manual,
   [switch]$Tofu,
   [switch]$Test,
@@ -56,7 +57,12 @@ Get-LocalImageField '{{.Os}}' $image | Out-Null
 # ignored local settings, secrets, untracked files or host dependency trees.
 $changed = @(git -C $dir diff --name-only --no-renames HEAD --)
 if ($Base -and (($changed -join ',') -cne $Candidate)) { throw 'Unexpected candidate files' }
-foreach ($file in $changed) {
+$removed = @(if ($Removals) { $Removals.Split(',') })
+Assert-RemovalList $Project $changed $removed -Manual:$Manual
+$actual = @(git -C $dir diff --name-only --no-renames --diff-filter=D HEAD --)
+if (($actual -join ',') -cne ($removed -join ',')) { throw 'Unexpected candidate deletions' }
+$writes = @($changed | Where-Object { $removed -cnotcontains $_ })
+foreach ($file in $writes) {
   Assert-SourceFile $dir $file $Project -Manual:$Manual
   if (!$Manual -and $file.EndsWith('.test.ts') -and (git -C $dir ls-tree --name-only $sha -- $file)) {
     throw 'Existing TypeScript tests are protected'
@@ -103,14 +109,16 @@ try {
     if (!$Manual -or !$workerProfile.engine) { throw 'OpenTofu is restricted to reviewed engine proposals' }
     docker run --pull=never --rm --network=none --read-only --user nobody --cap-drop=ALL --entrypoint cat ghcr.io/opentofu/opentofu@sha256:d81dd6c4c57a513130c322e491ee88aa0524ff210e84a0b2f117f36f789bcf5a /usr/local/bin/tofu | docker exec -i -w /source $id sh -ec 'cat > node_modules/.bin/tofu; chmod 755 node_modules/.bin/tofu; test "$(node_modules/.bin/tofu version | head -1)" = "OpenTofu v1.13.13"'
   }
-  if ($changed.Count) {
-    tar -cf - -C $dir -- @changed | docker exec -i -w /source $id tar -xf - --no-same-owner
-    foreach ($file in $changed) {
+  Invoke-GuestRemovals $id remove $removed
+  if ($writes.Count) {
+    tar -cf - -C $dir -- @writes | docker exec -i -w /source $id tar -xf - --no-same-owner
+    foreach ($file in $writes) {
       $digest = (Get-FileHash -LiteralPath (Join-Path $dir $file) -Algorithm SHA256).Hash
       $copied = docker exec -w /source $id sha256sum -- $file
       if ($digest -ne ($copied -split ' ')[0]) { throw 'Candidate copy mismatch' }
     }
   }
+  Invoke-GuestRemovals $id absent $removed
   if ($workerProfile.engine) {
     $vm = & "$PSScriptRoot/engine/start.ps1" -Worker $id @enginePins
   }

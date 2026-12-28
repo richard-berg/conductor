@@ -692,6 +692,50 @@ test("CI fix appends to the owned PR with exact prior head and never silently dr
   );
   assert.equal(writes, 1);
 });
+test("publication removes only reviewed old paths and accounts for prior renames on the owned head", () => {
+  const old = "packages/synthetic/src/old.ts",
+    deleted = "packages/synthetic/src/unused.ts";
+  const additions = [{ path, contents: "eA==" }],
+    deletions = [{ path: old }, { path: deleted }];
+  const change = { tree: head, additions, deletions };
+  const payload: unknown[] = [];
+  const api = endpoint((url, method, body) => {
+    if (url === "git/refs") return {};
+    if (url === "pulls") return pr;
+    if (url === "pulls/73/files?per_page=100")
+      return [
+        { filename: path, status: "renamed", previous_filename: old },
+        { filename: deleted, status: "removed" },
+      ];
+    if (url === "graphql") {
+      const {
+        variables: { input },
+      } = body as {
+        variables: { input: { expectedHeadOid: string; fileChanges: unknown } };
+      };
+      payload.push([input.expectedHeadOid, input.fileChanges]);
+      return {
+        data: {
+          createCommitOnBranch: { commit: { oid: base, tree: { oid: head } } },
+        },
+      };
+    }
+    return remote(url);
+  });
+  const fresh = { ...target, pr: null, head: null, tree: null };
+  publish(fresh, change, api);
+  publish(fresh, { ...change, additions: [] }, api);
+  publish(target, change, api);
+  assert.throws(
+    () => publish(target, { ...change, deletions: [{ path: deleted }] }, api),
+    /drops/,
+  );
+  assert.deepEqual(payload, [
+    [base, { additions, deletions }],
+    [base, { deletions }],
+    [head, { additions }],
+  ]);
+});
 test("Graph fixture routes do not hide other private material", () => {
   const task = { ...t, project: "monday-to-azure" as const };
   const patch =

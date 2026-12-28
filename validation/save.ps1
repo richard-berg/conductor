@@ -4,6 +4,7 @@ param(
   [ValidatePattern('\Asha256:[0-9a-f]{64}\z')][string]$ImageId,
   [ValidatePattern('\Aconductor-[a-z][a-z0-9-]{0,35}:[0-9a-f]{40}\z')][string]$WorkerTag,
   [switch]$Manual,
+  [string]$Removals,
   [Parameter(Mandatory)][string[]]$Files
 )
 $ErrorActionPreference = 'Stop'
@@ -47,7 +48,11 @@ if not data or len(data) > 1048576 or b"\0" in data:
 data.decode("utf-8")
 sys.stdout.buffer.write(data)
 '@
+$removed = @(if ($Removals) { $Removals.Split(',') })
+Assert-RemovalList $project ($Files -split ',') $removed -Manual:$Manual
+Invoke-GuestRemovals $Container absent $removed
 foreach ($file in ($Files -split ',')) {
+  if ($removed -ccontains $file) { continue }
   Assert-SourceFile '' $file $project -Manual:$Manual
   $target = Join-Path $out $file
   $null = New-Item -ItemType Directory -Path (Split-Path $target) -Force
