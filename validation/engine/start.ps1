@@ -38,7 +38,8 @@ try {
   ' sh $pins.postgresRef $pins.garageRef
   Write-Output $vm
 } catch {
-  docker logs --tail 12 $vm | Out-Host
+  # Diagnostics are best effort. Preserve the readiness failure and stop the VM.
+  try { docker logs --tail 12 $vm | Out-Host } catch {}
   docker stop --timeout 2 $vm | Out-Null
   throw
 }

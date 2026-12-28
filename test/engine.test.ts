@@ -26,7 +26,9 @@ import {
 } from "../src/intake.ts";
 import { imageReady, inWorker, prewarm, UncertainGuest } from "../src/linux.ts";
 import type { Task } from "../src/policy.ts";
-import { verifyBuild } from "../src/projects.ts";
+import { verifyBuild, work } from "../src/projects.ts";
+import { digest } from "../src/publisher.ts";
+import { schedulePanel } from "../src/quality.ts";
 import { Queue } from "../src/state.ts";
 import { projects } from "../src/registry.ts";
 
@@ -78,7 +80,13 @@ test("both fixture files need an unambiguous exact image reference", () => {
       good.replace("@sha256:", "@sha256:f"),
       good.replace("@sha256:", "-other@sha256:"),
       good + "\n" + good.replace(/@sha256:\w+/, ""),
+      good + '\nconst other = "postgres";',
+      good + '\nconst other = "docker.io/library/postgres";',
+      good + '\nconst other = "dxflrs/garage";',
+      good + '\nconst other = "docker.io/dxflrs/garage";',
       good + '\nconst other = "docker.io/dxflrs/garage:latest";',
+      good + '\nnew GenericContainer("postgres").withCommand(["postgres", "-c"]);',
+      good + '\ncontainer.withCommand(["other", "postgres", "-c"]);',
       good + '\nconst other = "docker.io/library/postgres:latest";',
       good + "\n" + good.replace(/:[^@]+@/, "@"),
       good + '\nconst other = "dxflrs/garage@sha256:' + "f".repeat(64) + '";',
@@ -109,6 +117,7 @@ test("quoted URLs and comment delimiters cannot hide conflicting image literals"
       String.raw`const url = "escaped \" http://localhost"; `,
       'const marker = "/*"; ',
       "const failed = /container runtime strategy/i.test(cause.message); ",
+      "container.withCommand([\n  'postgres', '-c', 'fsync=off']); ",
       "const id = z.string().regex(/^[0-9a-f]{64}$/); ",
     ]) {
       assert.equal(check(prefix + good), undefined);
@@ -200,7 +209,7 @@ test("the guest packages both pinned repositories for local digest imports", () 
   }
 });
 
-test("baseline fixture checks precede overlays and both KVM launches stay pinned", (ctx) => {
+test("worker admission checks the baseline, pins KVM launches and stops the VM even if logs fail", (ctx) => {
   const root = mkdtempSync(join(tmpdir(), "engine-admission-"));
   ctx.after(() => rmSync(root, { recursive: true, force: true }));
   const validation = join(root, "validation");
@@ -306,6 +315,162 @@ test("ordinary build, warm baseline and verification all pass both approved IDs"
   }
 });
 
+function overrideImports(parents: string[], overrides: Record<string, string>) {
+  return registerHooks({
+    resolve(name, context, next) {
+      const real = next(name, context);
+      if (
+        !parents.includes(context.parentURL ?? "") ||
+        !Object.hasOwn(overrides, name)
+      )
+        return real;
+      const code = `export * from ${JSON.stringify(real.url)}; ${overrides[name]}`;
+      return {
+        url: "data:text/javascript," + encodeURIComponent(code),
+        shortCircuit: true,
+      };
+    },
+  });
+}
+
+test("managed Tactus challenge launches the clean specialist then the modified build with the same pins", async (ctx) => {
+  const s = scenario(ctx);
+  const { q, root } = s;
+  const { cwd, git } = s.repo();
+  const path = "packages/db/src/bootstrap.ts";
+  mkdirSync(dirname(join(cwd, path)), { recursive: true });
+  writeFileSync(join(cwd, path), "export const value = 0;\n");
+  git("add", path);
+  git("commit", "-qm", "baseline");
+  const base = git("rev-parse", "HEAD");
+  const baseline = git("diff", "--name-only", "HEAD");
+  writeFileSync(join(cwd, path), "export const value = 1;\n");
+  const candidate = git("diff", "--name-only", "HEAD");
+  const tracked = git("diff", "--name-status", "--no-renames");
+  assert.equal(tracked, "M\t" + path);
+  const patch = git("diff");
+  const build: Task = {
+    id: "main-fix-synthetic",
+    kind: "build",
+    project: "tactus",
+    work: "goal",
+    base,
+    paths: [path],
+    create: [],
+    priority: 1,
+    objective: "Repair bootstrap",
+  };
+  q.add(build);
+  q.db.exec("UPDATE jobs SET status='review'");
+  q.db
+    .prepare(
+      "INSERT INTO deliveries(root,project,job,stage,attempt,branch,digest,updated) VALUES(?,?,?,'review',1,'branch',?,?)",
+    )
+    .run(build.id, build.project, build.id, digest(patch), Date.now());
+  schedulePanel(q, build);
+  const row = q.db
+    .prepare(
+      "SELECT task FROM jobs WHERE json_extract(task,'$.specialist')='challenge'",
+    )
+    .get()!;
+  const specialist: Task = JSON.parse(String(row.task));
+  writeFileSync(join(root, "result.md"), "```ts\nexpect(value).toBe(1);\n```");
+  const images = {
+    id: "sha256:" + "1".repeat(64),
+    engine: "sha256:" + "2".repeat(64),
+  };
+  // Substitute saved evidence and image admission only for this challenge.
+  const url = new URL("../src/quality.ts?managed", import.meta.url).href;
+  const hooks = overrideImports([url], {
+    "./projects.ts": `export const reports = () => ${JSON.stringify(root)}, reviewContext = () => {};`,
+    "./candidates.ts": `export const snapshots = () => ({read: () => ${JSON.stringify(patch)}});`,
+    "./intake.ts": `export function engineImages(q, t) {
+      if (t.id !== "${build.id}") throw Error("Wrong approval subject");
+      return ${JSON.stringify(images)};
+    }`,
+  });
+  ctx.after(() => hooks.deregister());
+  const { challenge }: typeof import("../src/quality.ts") = await import(url);
+  const launches: string[][] = [];
+  const original = child.execFile;
+  const launch = async (cmd: string, args: string[]) => {
+    assert.equal(cmd, "pwsh");
+    launches.push(args.slice(4));
+    const checkout = args[args.indexOf("-Worktree") + 1];
+    const overlay = args.includes("-Candidate")
+      ? args[args.indexOf("-Candidate") + 1]
+      : "";
+    if (overlay !== (checkout === build.id ? candidate : baseline))
+      throw Error("Unexpected candidate files");
+    return { stdout: String(launches.length).repeat(64) };
+  };
+  child.execFile = Object.assign(() => {}, {
+    [promisify.custom]: launch,
+  }) as unknown as typeof original;
+  ctx.mock.method(
+    child,
+    "execFileSync",
+    (cmd: string, args: string[], options: { cwd: string }) => {
+      if (cmd === "git") {
+        if (args[0] === "rev-parse") return base;
+        if (args.includes("--name-status") && options.cwd === work(build.id))
+          return tracked;
+        return "";
+      }
+      assert.equal(cmd, "docker");
+      if (args[0] === "ps") return "3".repeat(64);
+      if (args[0] === "stop" || args.includes("challenge")) return "";
+      assert.ok(args.includes("vitest"));
+      if (launches.length === 1)
+        throw Object.assign(Error("Failed assertion"), {
+          status: 1,
+          stdout: "AssertionError: expected output\nTests 1 failed",
+        });
+      return "Tests 1 passed";
+    },
+  );
+  syncBuiltinESMExports();
+  try {
+    for (const mismatch of [
+      { project: "honest-onions" },
+      { base: "0".repeat(40) },
+    ])
+      await assert.rejects(
+        challenge(q, { ...specialist, ...mismatch }),
+        /Specialist scope mismatch/,
+      );
+    await challenge(q, specialist);
+  } finally {
+    child.execFile = original;
+    ctx.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+  const args = (id: string) => [
+    "-Project",
+    build.project,
+    "-Worktree",
+    id,
+    "-Base",
+    base,
+    "-ImageId",
+    images.id,
+    "-EngineId",
+    images.engine,
+    "-Manual",
+  ];
+  assert.deepEqual(launches, [
+    args(specialist.id),
+    [...args(build.id), "-Candidate", path],
+  ]);
+  const proof = q.db
+    .prepare("SELECT value FROM controls WHERE name=?")
+    .get("main-proof:" + build.id);
+  const receipt = JSON.parse(String(proof?.value));
+  assert.equal(receipt.subject, build.id);
+  assert.equal(receipt.job, specialist.id);
+  assert.equal(receipt.patch, digest(patch));
+});
+
 // Isolate the board, mirror and intake flag. Both callers use the real
 // prepare function with the same synthetic tree and image store as dispatch.
 async function readinessCallers() {
@@ -313,27 +478,13 @@ async function readinessCallers() {
     new URL("../src/" + name, import.meta.url).href;
   const onboarding = source("onboarding.ts?readiness");
   const reserve = source("reserve.ts?readiness");
-  const overrides: Record<string, string> = {
+  const hooks = overrideImports([onboarding, reserve], {
     "./projects.ts":
       "export const ensureMirror = () => {}, boardQueue = () => [];",
     "./github.ts": "export const githubReport = () => [{ failures: [] }];",
     "./intake.ts": `export const trustedTip = () => "${base}",
       intakeFlag = new URL(${JSON.stringify(import.meta.url)});`,
     "./host.ts": `export const data = ${JSON.stringify(import.meta.dirname)};`,
-  };
-  const hooks = registerHooks({
-    resolve(name, context, next) {
-      if (
-        (context.parentURL !== onboarding && context.parentURL !== reserve) ||
-        !Object.hasOwn(overrides, name)
-      )
-        return next(name, context);
-      const code = `export * from ${JSON.stringify(source(name))}; ${overrides[name]}`;
-      return {
-        url: "data:text/javascript," + encodeURIComponent(code),
-        shortCircuit: true,
-      };
-    },
   });
   try {
     const { projectCheck }: typeof import("../src/onboarding.ts") =

@@ -428,7 +428,9 @@ export async function challenge(q: Queue, t: Task) {
     tracked?: string,
   ): Promise<Run> =>
     inWorker(
-      b,
+      // checkout(t) detached the specialist at the same project and base
+      // checked by subject(). Only the build checkout contains the edits.
+      side === "base" ? { ...b, id: t.id } : b,
       async (id) => {
         // Untrusted code only enters the disposable guest over stdin.
         const docker = (args: string[], input?: string) =>

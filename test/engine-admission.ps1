@@ -12,6 +12,7 @@ $fixture.moved = 'sha256:' + ('5' * 64)
 $fixture.workerTag = "conductor-tactus:$($fixture.baseSha)"
 $fixture.engineTag = 'conductor-engine:pg-garage-' + ('6' * 64)
 $fixture.runs = [Collections.Generic.List[string]]::new()
+$fixture.stops = [Collections.Generic.List[string]]::new()
 $fixture.checksums = @(
   ('7' * 64) + '  packages/test-db/src/global-setup.ts'
   ('8' * 64) + '  packages/object-store/src/fixtures/garage.ts'
@@ -38,7 +39,7 @@ function git {
   if ($args -contains '--git-common-dir') { return $repo }
   if ($args -contains 'rev-parse') { return $fixture.baseSha }
   if ($args[2] -eq 'diff' -and $args -notcontains '--diff-filter=D' -and
-      $scenario -eq 'altered-fixture') { return 'synthetic.ts' }
+      $scenario -in 'altered-fixture','dirty-baseline') { return 'synthetic.ts' }
   if ($args[2] -in 'diff','archive') { return }
   throw "Unexpected source operation $args"
 }
@@ -110,9 +111,16 @@ function docker {
         return $fixture.checksums
       }
       if (!$fixture.checked) { throw 'Unchecked worker baseline' }
+      if ($scenario -eq 'logs-error' -and $args -contains 'timeout') { throw 'Engine not ready' }
       return
     }
-    'stop' { return }
+    'logs' {
+      if ($scenario -eq 'logs-error' -and $args[-1] -ceq $fixture.launcher) {
+        $fixture.logsFailed = $true
+        throw 'Logs unavailable'
+      }
+    }
+    'stop' { $fixture.stops.Add($args[-1]); return }
   }
   throw "Unexpected container operation $args"
 }
@@ -124,12 +132,13 @@ if ($Simulation) {
 }
 
 foreach ($scenario in 'missing','worker-retag','engine-retag','wrong-worker','extraction-error',
-    'checksum-error','missing-fixture','altered-fixture','probe-failed','late-retag') {
+    'checksum-error','missing-fixture','dirty-baseline','altered-fixture','probe-failed','logs-error','late-retag') {
   $fixture.extracted = $false
   $fixture.checked = $false
   $fixture.currentWorker = $fixture.approvedWorker
   $fixture.currentEngine = $fixture.approvedEngine
   $fixture.runs.Clear()
+  $fixture.stops.Clear()
   $pins = @{}
   if ($scenario -ne 'missing') {
     $pins = @{ImageId=$fixture.approvedWorker; EngineId=$fixture.approvedEngine}
@@ -141,15 +150,22 @@ foreach ($scenario in 'missing','worker-retag','engine-retag','wrong-worker','ex
     'extraction-error' { 'Worker archive extraction failed' }
     'checksum-error' { 'Invalid fixture checksums' }
     'missing-fixture' { 'Worker fixture archive mismatch' }
+    'dirty-baseline' { 'Unexpected candidate files' }
     'altered-fixture' { 'Worker fixture archive mismatch' }
     'probe-failed' { 'Worker fixture archive mismatch' }
+    'logs-error' { 'Engine not ready' }
     'late-retag' { $null }
     default { 'Unexpected engine or worker image' }
   }
   try {
     $result = & "$Validation/start.ps1" -Project tactus -Worktree synthetic -Base $fixture.baseSha @pins
   } catch {
-    if (!$expected -or $_.Exception.Message -cne $expected -or $fixture.runs.Count) { throw }
+    if (!$expected -or $_.Exception.Message -cne $expected) { throw }
+    if ($scenario -eq 'logs-error') {
+      if (!$fixture.logsFailed -or ($fixture.stops -join ',') -cne "$($fixture.launcher),$($fixture.worker)") {
+        throw 'Failed diagnostics must not prevent VM and worker cleanup'
+      }
+    } elseif ($fixture.runs.Count) { throw }
     continue
   }
   if ($expected -or $result -cne $fixture.worker -or $fixture.currentEngine -cne $fixture.moved -or

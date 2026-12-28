@@ -39,7 +39,7 @@ export function enginePins(
 function imageRefs(source: string) {
   const refs: string[] = [];
   const image =
-    /^(?:(?:[a-z0-9.-]+(?::\d+)?\/)?(?:library\/)?postgres|(?:[a-z0-9.-]+(?::\d+)?\/)?dxflrs\/garage)[:@]/i;
+    /^(?:(?:[a-z0-9.-]+(?::\d+)?\/)?(?:library\/)?postgres|(?:[a-z0-9.-]+(?::\d+)?\/)?dxflrs\/garage)(?:[:@]|$)/i;
   // Template expressions contain code, including other quoted literals.
   const expressions: number[] = [];
   let depth = 0;
@@ -87,7 +87,15 @@ function imageRefs(source: string) {
         expressions.push(++depth);
         i += 2;
       } else {
-        if (image.test(value)) refs.push(value);
+        // The database fixture overrides the executable in the pinned
+        // container. Only the first literal argv entry in withCommand
+        // names the executable. A bare container reference needs review.
+        const executable =
+          value === "postgres" &&
+          !continuation &&
+          /\.withCommand\(\[\s*$/.test(source.slice(0, start - 1)) &&
+          /^\s*,/.test(source.slice(i + 1));
+        if (!executable && image.test(value)) refs.push(value);
         i++;
       }
     }
