@@ -28,7 +28,7 @@ export function enginePins(
   return {
     postgres,
     garage,
-    tag: "conductor-engine:pg-garage-" + key,
+    tag: "conductor-engine:pg-garage-stream-" + key,
     postgresRef: "postgres:17-alpine@sha256:" + postgres,
     garageRef: "dxflrs/garage:v2.6.0@sha256:" + garage,
   };

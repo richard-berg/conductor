@@ -37,4 +37,6 @@ dockerd --containerd=/run/containerd/containerd.sock --storage-driver=overlayfs 
 until docker info >/dev/null 2>&1; do sleep 0.2; done
 docker image ls --digests
 echo 'Conductor engine ready'
-exec socat TCP-LISTEN:2375,bind=10.0.2.15,reuseaddr,fork UNIX-CONNECT:/var/run/docker.sock
+# Docker exec can close its input before the command produces any output.
+# Keep the response open up to the launcher's 50-minute lifetime.
+exec socat -t3000 TCP-LISTEN:2375,bind=10.0.2.15,reuseaddr,fork UNIX-CONNECT:/var/run/docker.sock
