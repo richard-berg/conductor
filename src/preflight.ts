@@ -281,7 +281,7 @@ function intactBoard(q: Queue, t: Task, id: string, root?: string) {
     )
     .get(root, t.project);
   const prior = priorAssignment(t, root, row?.task);
-  if (!prior) return false;
+  if (!prior || q.maintenanceHold(prior)) return false;
   // The empty-receipt exception requires the original operator reservation.
   // A later repin may change the base of the resumed job.
   const manual =
@@ -332,13 +332,15 @@ function intactReservation(q: Queue, t: Task, root?: string) {
       root ?? null,
     );
     const prior = rows[0];
+    if (rows.length !== 1 || typeof prior?.id !== "string") return false;
+    // A detached retry's hashed ID can hide a legacy maintenance origin.
+    const assignment = priorAssignment(t, prior.id, prior.task);
     if (
-      rows.length !== 1 ||
-      typeof prior?.id !== "string" ||
       prior.value !== (remaining === 2 ? "1" : null) ||
       retryJob.test(prior.id) !== (remaining === 2) ||
       retryId(prior.id) !== id ||
-      !priorAssignment(t, prior.id, prior.task) ||
+      !assignment ||
+      q.maintenanceHold(assignment) ||
       losesBinding(q, t.project, prior.id, root) ||
       (isolatedEngine(t.project) &&
         (typeof prior.reason !== "string" ||

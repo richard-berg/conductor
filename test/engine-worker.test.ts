@@ -385,7 +385,7 @@ test("scheduler holds uncertain launch and cleanup even on the first repair", as
 });
 
 test("an interrupted turn can retry on quota only after both guests stop", async (ctx) => {
-  const job: Task = {
+  const pinned: Task = {
     id: "interrupted-regression",
     project: task.project,
     kind: "build",
@@ -396,6 +396,14 @@ test("an interrupted turn can retry on quota only after both guests stop", async
     paths: [
       "packages/synthetic/src/validate.ts",
       "packages/synthetic/src/validate.test.ts",
+    ],
+  };
+  const onions: Task = {
+    ...pinned,
+    project: "honest-onions",
+    paths: [
+      "packages/engines/src/core/expand.ts",
+      "packages/engines/test/contract-core-expand.test.ts",
     ],
   };
   const baseline = "2".repeat(64);
@@ -410,21 +418,44 @@ test("an interrupted turn can retry on quota only after both guests stop", async
     ],
   };
   const original = child.execFile;
-  for (const [failed, limited] of [
+  for (const [failed, limited, unpinned] of [
     [baseline, true],
     [id, true],
     [undefined, true],
     [undefined, false],
+    [undefined, true, "timeout"],
+    [undefined, true, "unissued probe"],
+    [undefined, true, "busy"],
   ] as const) {
+    const job = unpinned ? onions : pinned;
+    const pins = unpinned ? undefined : images;
     const q = new Queue(":memory:");
     ctx.after(() => q.db.close());
     q.connect(lane, before, now);
     q.add(job);
     assert.deepEqual(q.claim(lane, before, now), job);
-    const launches = [id, baseline];
+    let launches = 0;
+    const launch: Launch = async (cmd, args) => {
+      if (++launches === 1) return { stdout: id };
+      if (unpinned === "busy") return busy(cmd, args);
+      if (unpinned === "timeout")
+        throw Object.assign(
+          Error("Command failed: pwsh -File validation/start.ps1"),
+          { killed: true, signal: "SIGTERM" },
+        );
+      // start.ps1 only issues this receipt for a pinned image.
+      if (unpinned === "unissued probe")
+        throw Object.assign(Error("Probe failed"), {
+          code: 75,
+          killed: false,
+          signal: null,
+          stdout: "conductor-image-probe-failed",
+        });
+      return { stdout: baseline };
+    };
     const stops: string[] = [];
     child.execFile = Object.assign(() => {}, {
-      [promisify.custom]: async () => ({ stdout: launches.shift() }),
+      [promisify.custom]: launch,
     }) as unknown as typeof original;
     ctx.mock.method(child, "execFileSync", (cmd: string, args: string[]) => {
       assert.equal(cmd, "docker");
@@ -436,6 +467,7 @@ test("an interrupted turn can retry on quota only after both guests stop", async
       return "";
     });
     syncBuiltinESMExports();
+    const uncertain = !!failed || (!!unpinned && unpinned !== "busy");
     let probed = false;
     let archived = false;
     let warm: ReturnType<typeof prewarm> | undefined;
@@ -443,11 +475,11 @@ test("an interrupted turn can retry on quota only after both guests stop", async
       await inWorker(
         job,
         async () => {
-          warm = prewarm(job, images);
+          warm = prewarm(job, pins);
           throw new InterruptedTurn("Quota exhausted");
         },
         [],
-        images,
+        pins,
       );
       assert.fail("Expected interruption");
     } catch (error) {
@@ -460,8 +492,10 @@ test("an interrupted turn can retry on quota only after both guests stop", async
         });
       });
       if (!result.requeued) {
-        const expected = failed ? UncertainGuest : InterruptedTurn;
+        const expected = uncertain ? UncertainGuest : InterruptedTurn;
         assert.ok(result.error instanceof expected);
+        if (unpinned)
+          assert.equal(result.error.message, "Guest launch unconfirmed");
         q.finish(job, lane, "held", result.error.message, 0, before);
       }
     } finally {
@@ -469,9 +503,13 @@ test("an interrupted turn can retry on quota only after both guests stop", async
       ctx.mock.restoreAll();
       syncBuiltinESMExports();
     }
-    assert.deepEqual(stops, [engine, id, engine, baseline]);
-    assert.equal(probed, !failed);
-    assert.equal(archived, !failed && limited);
-    assert.equal(q.status()[0]?.status, !failed && limited ? "queued" : "held");
+    assert.equal(launches, 2);
+    assert.deepEqual(stops, unpinned ? [id] : [engine, id, engine, baseline]);
+    assert.equal(probed, !uncertain, unpinned ?? "pinned");
+    assert.equal(archived, !uncertain && limited, unpinned ?? "pinned");
+    assert.equal(
+      q.status()[0]?.status,
+      !uncertain && limited ? "queued" : "held",
+    );
   }
 });

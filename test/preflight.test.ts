@@ -357,6 +357,79 @@ for (const phase of ["wake", "claim"]) {
   });
 }
 
+for (const impact of [false, true]) {
+  for (const status of ["waiting", "queued"]) {
+    const mode = impact ? "impact" : "baseline";
+    const label = `${mode} holds a detached ${status} legacy maintenance retry`;
+    test(label + " after restart", async (t) => {
+      const s = scenario(t);
+      const original: Task = {
+        id: "contract-honest-onions-core-expand",
+        project: "honest-onions",
+        kind: "build",
+        priority: 1,
+        base: "a".repeat(40),
+        objective: "Check core expansion",
+        regression: true,
+        paths: [
+          "packages/engines/src/core/expand.ts",
+          "packages/engines/test/contract-core-expand.test.ts",
+        ],
+      };
+      s.q.setImpactScheduling(impact);
+      s.q.add(original);
+      s.q.db
+        .prepare("UPDATE jobs SET status='held',reason=?")
+        .run(guestUnavailable);
+      assert.ok(s.q.maintenanceHold(original));
+      assert.equal(
+        s.q.tx(() => deferInfrastructure(s.q, original, guestUnavailable)),
+        false,
+      );
+
+      // Simulate a supervisor predating the maintenance hold. Exercise both
+      // retry generations with no delivery or work type to reveal the origin.
+      const legacy = t.mock.method(s.q, "maintenanceHold", () => undefined);
+      const count = impact ? 2 : 1;
+      let job = original;
+      for (let n = 1; n <= count; n++) {
+        assert.ok(s.q.tx(() => deferInfrastructure(s.q, job, guestUnavailable)));
+        const row = s.q.db
+          .prepare("SELECT task FROM jobs WHERE status='waiting'")
+          .get()!;
+        job = JSON.parse(String(row.task));
+        s.advance(300000);
+        if (n < count)
+          s.q.db
+            .prepare("UPDATE jobs SET status='held',reason=? WHERE id=?")
+            .run(guestUnavailable, job.id);
+      }
+      if (status === "queued") wakeRetries(s.q, s.now);
+      legacy.mock.restore();
+      assert.equal(s.q.status()[0]?.status, status);
+      s.restart();
+      assert.equal(s.q.impactScheduling, impact);
+      assert.match(job.id, /^retry-[a-f0-9]{28}$/);
+      assert.ok(s.q.maintenanceHold(original));
+      assert.equal(s.q.maintenanceHold(job), undefined);
+      if (status === "waiting") wakeRetries(s.q, s.now);
+      else {
+        s.q.db.exec("PRAGMA query_only=ON");
+        const row = s.q.preview(s.now)[0]!;
+        assert.match(row.wait!, /original assignment controls/);
+        assert.equal(row.proposed, null);
+        s.q.db.exec("PRAGMA query_only=OFF");
+        await s.workers(1);
+      }
+      const saved = s.q.status().find((row) => row.id === job.id)!;
+      assert.equal(saved.status, "held");
+      assert.match(String(saved.reason), /original assignment controls/);
+      assert.deepEqual(s.effects, []);
+      assert.equal(s.q.db.prepare("SELECT 1 FROM usage_turns").get(), undefined);
+    });
+  }
+}
+
 test("a retry retaining the delivery root preserves its external denial", async (t) => {
   const { s, job } = engineRetries(t, 1, false);
   draftDenial(s.q, engine);

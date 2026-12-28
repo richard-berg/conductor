@@ -55,7 +55,7 @@ export type GuestImages = { id: string; engine: string };
 export class UncertainGuest extends Error {}
 export const guestUnavailable = "Guest infrastructure unavailable before launch";
 
-function failedBeforeLaunch(error: unknown) {
+function failedBeforeLaunch(error: unknown, pinned: boolean) {
   if (!(error instanceof Error)) return false;
   const failure = error as Error & {
     syscall?: string;
@@ -65,13 +65,14 @@ function failedBeforeLaunch(error: unknown) {
     stdout?: string;
   };
   // A busy host can refuse to spawn PowerShell at all. Once spawned, only
-  // start.ps1's explicit pre-launch image probe result permits a retry.
+  // start.ps1's explicit probe result for a pinned image permits a retry.
   if (failure.killed || failure.signal) return false;
   return (
     (failure.syscall === "spawn pwsh" &&
       typeof failure.code === "string" &&
       ["EAGAIN", "EMFILE", "ENFILE", "ENOMEM"].includes(failure.code)) ||
-    (failure.code === 75 &&
+    (pinned &&
+      failure.code === 75 &&
       failure.killed === false &&
       failure.signal === null &&
       typeof failure.stdout === "string" &&
@@ -105,9 +106,11 @@ export async function inWorker<T>(
   try {
     id = await launchWorker(task, candidate, images);
   } catch (error) {
+    if (!failedBeforeLaunch(error, !!images))
+      throw new UncertainGuest("Guest launch unconfirmed");
+    // Only pinned launches issue the infrastructure retry signal.
     if (!images) throw error;
-    if (failedBeforeLaunch(error)) throw Error(guestUnavailable);
-    throw new UncertainGuest("Guest launch unconfirmed");
+    throw Error(guestUnavailable);
   }
   try {
     return await fn(id);
