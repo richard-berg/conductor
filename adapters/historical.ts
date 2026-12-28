@@ -296,9 +296,9 @@ export function historicalPrompt(t: Task) {
         JSON.stringify(t.create ?? []) +
         ". Preserve all tests and assertions. No package installation, credential use, cloud operations, bootstrap on real resources, live infrastructure commands or deployments. Use pnpm verify in Linux and run targeted offline checks. State unverified assumptions and remaining operator steps. "
       : isolatedEngine(t.project)
-        ? "Use the job's private Docker engine only through the repository checks. Only edit approved source files or create listed new tests. Never edit existing tests. Run pnpm verify after each step."
+        ? "Use the job's private Docker engine only through the repository checks. Only edit approved source files or create listed new tests. Never edit existing tests. Use targeted checks during development and pnpm verify for the finished candidate."
         : spec(t.project).legacy === "engines"
-          ? "Only edit existing approved source files or create listed new tests. Never edit existing tests. Run pnpm verify after each step."
+          ? "Only edit existing approved source files or create listed new tests. Never edit existing tests. Use targeted checks during development and pnpm verify for the finished candidate."
           : "Edit only existing approved files. Run python -m unittest and fix failures.") +
     " Return empty edits and verdict complete when done. Only these files may change and will be exported: " +
     t.paths.join(", ")
