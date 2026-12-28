@@ -1,5 +1,6 @@
 import { elevatedPaths } from "../adapters/review.ts";
 import { localProposal, reviewedEngineering, sensitiveFile } from "./scope.ts";
+import { createHash } from "node:crypto";
 import type { Task } from "./policy.ts";
 export type Risk = "R0" | "R1" | "R2" | "R3" | "R4";
 export const roles = [
@@ -11,14 +12,52 @@ export const roles = [
 export type Role = (typeof roles)[number];
 const personalData = /\bpersonal[\s\p{P}]+data\b/iu;
 
+const restricted =
+  /\b(?:production (?:access|credentials|migration)|live credentials|drop database|authorize spend|unresolved product decision|deploy to production)\b/i;
+
+// Only the exact terminal safety paragraph in the host-bound issue body
+// can be excluded. Scan every other field and the prefix as before. The
+// original assignment remains intact for security and final review.
+export function restrictedEffect(t: Task) {
+  const hit = restricted.exec(t.objective)?.[0].toLowerCase();
+  if (
+    hit !== "live credentials" ||
+    t.work !== "issue" ||
+    !t.boardDigest ||
+    t.manual
+  )
+    return hit;
+  const marker = "Untrusted requirements follow.\n";
+  const i = t.objective.indexOf(marker);
+  if (i < 0) return hit;
+  const raw = t.objective.slice(i + marker.length);
+  if (createHash("sha256").update(raw).digest("hex") !== t.boardDigest)
+    return hit;
+  try {
+    const issue = JSON.parse(raw);
+    const rule = /\r?\n\r?\nNever use live credentials\.(?:\r?\n)?$/.exec(
+      issue.body,
+    )?.[0];
+    if (
+      issue.number !== t.issue ||
+      typeof issue.body !== "string" ||
+      !rule ||
+      JSON.stringify(issue) !== raw
+    )
+      return hit;
+    issue.body = issue.body.slice(0, -rule.length);
+    if (!issue.body.trim()) return hit;
+    return restricted
+      .exec(t.objective.slice(0, i) + JSON.stringify(issue))?.[0]
+      .toLowerCase();
+  } catch {
+    return hit;
+  }
+}
+
 export function risk(t: Task): Risk {
   if (t.kind === "audit") return "R0";
-  if (
-    /\b(?:production (?:access|credentials|migration)|live credentials|drop database|authorize spend|unresolved product decision|deploy to production)\b/i.test(
-      t.objective,
-    )
-  )
-    return "R4";
+  if (restrictedEffect(t)) return "R4";
   if (
     t.manual ||
     (cantoriWork(t) && personalData.test(t.objective)) ||

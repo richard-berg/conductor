@@ -1,3 +1,4 @@
+import { risk, panel } from "../src/risk.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { join } from "node:path";
@@ -639,4 +640,36 @@ test("Tactus image reuse requires both regular fixture blobs unchanged", () => {
     );
   }
   assert.equal(dependencyInputs(setup), dependencyInputs(tree));
+});
+test("intake distinguishes malformed pins, offline safeguards and requested live effects", () => {
+  assert.equal(
+    planIssue(project, "stale", row, issue, []),
+    "invalid board base revision",
+  );
+  assert.equal(plan({ number: 0 }), "invalid board issue number");
+  const body =
+    "Test the parser using synthetic fixtures.\n\nNever use live credentials.";
+  const safe = plan({ body });
+  if (typeof safe === "string") assert.fail(safe);
+  assert.equal(risk(safe), "R3");
+  assert.equal(
+    typeof plan({ body: body.replaceAll("\n", "\r\n") + "\r\n" }),
+    "object",
+  );
+  assert.ok(panel(safe).includes("security"));
+  assert.throws(
+    () => checkTask({ ...safe, boardDigest: "0".repeat(64) }),
+    /Operator/,
+  );
+  for (const edits of [
+    { body: "Use live credentials." },
+    { body: "Never use live credentials except on retry." },
+    { body: "Grant production access.\n\nNever use live credentials." },
+    { title: "Deploy to production", body },
+    { body: "Use live credentials.\n\nNever use live credentials." },
+  ])
+    assert.match(
+      String(plan(edits)),
+      /^requires operator decision.*(?:credentials|production)/,
+    );
 });
