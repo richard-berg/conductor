@@ -3,7 +3,15 @@ import assert from "node:assert/strict";
 import { recoverBoardPreflight, resumeBoard } from "../src/board-recovery.ts";
 import { Queue } from "../src/state.ts";
 import type { Task } from "../src/policy.ts";
-import { onOutcome } from "../src/delivery.ts";
+import { advance, control, flow, onOutcome, save } from "../src/delivery.ts";
+import {
+  bindOutput,
+  interruptedExport,
+  recordExport,
+  rememberBuild,
+} from "../src/inflight.ts";
+import { reconcile, refreshed } from "../src/reconcile.ts";
+import { digest } from "../src/publisher.ts";
 import { deferInfrastructure, wakeRetries } from "../src/preflight.ts";
 import { guestUnavailable } from "../src/linux.ts";
 import { captureBlocked } from "../src/partial.ts";
@@ -350,29 +358,30 @@ test("an explicit board resume cannot discard a writer correction either", () =>
   q.db.close();
 });
 
-function resumed(t: test.TestContext) {
+function resumed(t: test.TestContext, retries = 0, waiting = false) {
   const s = scenario(t);
   s.q.add(board);
   s.q.db.prepare("UPDATE jobs SET status='held',reason=?,tokens=0").run(stale);
   const id = resumeBoard(s.q, board.id, undefined, active, live);
-  return { s, next: { ...board, id, base: main } };
+  let next = { ...board, id, base: main };
+  for (let n = 0; n < retries; n++) {
+    s.q.db
+      .prepare("UPDATE jobs SET status='held',reason=? WHERE id=?")
+      .run(guestUnavailable, next.id);
+    rememberBuild(s.q, next);
+    assert.ok(s.q.tx(() => deferInfrastructure(s.q, next, guestUnavailable)));
+    const id = String(s.q.db.prepare("SELECT job FROM deliveries").get()!.job);
+    next = { ...next, id };
+    s.advance(300000);
+    if (!waiting) wakeRetries(s.q, s.now);
+  }
+  return { s, next };
 }
 
 for (const mode of ["scheduled", "once", "waiting", "chained"]) {
   test("inherited board correction blocks " + mode + " after restart", async (t) => {
-    const { s, next } = resumed(t);
-    let job = next;
     const retries = mode === "waiting" ? 1 : mode === "chained" ? 2 : 0;
-    for (let n = 0; n < retries; n++) {
-      s.q.db
-        .prepare("UPDATE jobs SET status='held',reason=? WHERE id=?")
-        .run(guestUnavailable, job.id);
-      assert.ok(s.q.tx(() => deferInfrastructure(s.q, job, guestUnavailable)));
-      const id = String(s.q.db.prepare("SELECT job FROM deliveries").get()!.job);
-      job = { ...job, id };
-      s.advance(300000);
-      if (mode !== "waiting") wakeRetries(s.q, s.now);
-    }
+    const { s, next: job } = resumed(t, retries, mode === "waiting");
     // An older release could reserve the resume despite this instruction.
     s.q.db
       .prepare("INSERT INTO controls VALUES(?,'Keep the heading')")
@@ -419,6 +428,189 @@ for (const mode of ["scheduled", "once", "waiting", "chained"]) {
     assert.equal(s.q.db.prepare("SELECT count(*) n FROM notices").get()?.n, 1);
   });
 }
+
+function boardExport(t: test.TestContext, retries: number) {
+  const { s, next } = resumed(t, retries);
+  save(s.q, "writer-instruction:" + next.id, "Correct this heading");
+  s.q.db
+    .prepare("UPDATE jobs SET status='running',started=? WHERE id=?")
+    .run(s.now, next.id);
+  rememberBuild(s.q, next);
+  const build = bindOutput(
+    s.q,
+    next,
+    [{ path: "packages/core/src/index.ts", before: "", after: "" }],
+    "",
+  );
+  recordExport(s.q, build, "patch");
+  s.advance(91 * 60000);
+  s.restart();
+  s.q.recover(s.now);
+  assert.equal(s.q.status()[0]?.status, "held");
+  const unexpected = (): never => {
+    s.effect("unexpected", build.id);
+    throw Error("Unexpected replay operation");
+  };
+  const io = {
+    trustedTip: unexpected,
+    assertBoardCurrent: unexpected,
+    inspect: unexpected,
+    github: unexpected,
+    sealedPatch: unexpected,
+    prepare: unexpected,
+    replayPatch: unexpected,
+    verify: unexpected,
+  };
+  return { s, build, io };
+}
+
+for (const retries of [0, 2]) {
+  for (const phase of ["interrupted", "refresh"]) {
+    test(`board export with ${retries} retries checks original controls at ${phase}`, async (t) => {
+      const { s, build, io } = boardExport(t, retries);
+      const evidence = control(s.q, "export:" + build.id);
+      if (phase === "refresh") {
+        interruptedExport(s.q, () => "patch");
+        assert.equal(flow(s.q, build)?.stage, "refresh");
+      }
+      // An older supervisor could lose this instruction on the first resume.
+      save(s.q, "writer-instruction:" + board.id, "Keep the original heading");
+      s.restart();
+      await reconcile(s.q, active, io);
+      s.restart();
+      await reconcile(s.q, active, io);
+      assert.deepEqual(s.effects, []);
+      const f = flow(s.q, build)!;
+      assert.equal(f.stage, "held");
+      assert.equal(f.root, board.id);
+      assert.equal(f.attempt, 0);
+      assert.equal(f.digest, phase === "refresh" ? digest("patch") : null);
+      assert.equal(control(s.q, "export:" + build.id), evidence);
+      assert.equal(
+        control(s.q, "writer-instruction:" + build.id),
+        "Correct this heading",
+      );
+      assert.equal(
+        s.q.db.prepare("SELECT 1 FROM refresh_budget").get(),
+        undefined,
+      );
+      assert.equal(
+        s.q.db.prepare("SELECT 1 FROM integrations").get(),
+        undefined,
+      );
+      assert.equal(s.q.status().length, retries + 2);
+    });
+  }
+}
+
+test("an authorized interrupted board replay retains its unpublished retry", (t) => {
+  const { s, build } = boardExport(t, 0);
+  interruptedExport(s.q, () => "patch");
+  s.q.db.exec("UPDATE deliveries SET stage='replaying'");
+  s.advance(45 * 60000 + 1);
+  s.restart();
+  advance(s.q, active);
+  assert.equal(flow(s.q, build)?.stage, "refresh");
+  assert.equal(flow(s.q, build)?.digest, digest("patch"));
+});
+
+test("an expired restricted replay releases reconciliation for a valid board export", async (t) => {
+  const { s, build, io } = boardExport(t, 2);
+  interruptedExport(s.q, () => "patch");
+  const prior: Task = {
+    id: "original-goal",
+    project: "honest-onions",
+    kind: "build",
+    work: "goal",
+    priority: 1,
+    base: main,
+    paths: [],
+    objective: "Correct the heading",
+  };
+  s.q.add(prior);
+  s.q.db
+    .prepare("UPDATE jobs SET status='held',reason=? WHERE id=?")
+    .run(guestUnavailable, prior.id);
+  assert.ok(s.q.tx(() => deferInfrastructure(s.q, prior, guestUnavailable)));
+  s.advance(300000);
+  wakeRetries(s.q, s.now);
+  const queued = s.q.db.prepare("SELECT task FROM jobs WHERE status='queued'");
+  const retry: Task = JSON.parse(String(queued.get()!.task));
+  s.q.db.prepare("UPDATE jobs SET status='running' WHERE id=?").run(retry.id);
+  rememberBuild(s.q, retry);
+  recordExport(s.q, retry, "saved");
+  onOutcome(s.q, retry, "review", "saved", undefined, true);
+  // The old supervisor died just after reserving the global slot.
+  s.q.db
+    .prepare("UPDATE deliveries SET stage='replaying' WHERE job=?")
+    .run(retry.id);
+  s.q.db
+    .prepare("INSERT INTO refresh_budget VALUES(?,?,2,1,0)")
+    .run(retry.id, s.now);
+  save(s.q, "main-assignment:" + prior.project + ":" + prior.id, "withdrawn");
+  const before = flow(s.q, retry)!;
+  const evidence = control(s.q, "export:" + retry.id);
+  const budget = () =>
+    s.q.db.prepare("SELECT * FROM refresh_budget WHERE root=?").get(retry.id);
+  const reserved = budget();
+  s.restart();
+  s.advance(45 * 60000);
+  s.q.db.prepare("UPDATE jobs SET status='held' WHERE id=?").run(retry.id);
+  advance(s.q, active);
+  assert.deepEqual(flow(s.q, retry), before);
+  await reconcile(s.q, active, io);
+  assert.equal(flow(s.q, build)?.stage, "refresh");
+  s.advance(1);
+  s.q.db.prepare("UPDATE jobs SET status='verifying' WHERE id=?").run(retry.id);
+  advance(s.q, active);
+  assert.deepEqual(flow(s.q, retry), before);
+  s.q.db.prepare("UPDATE jobs SET status='held' WHERE id=?").run(retry.id);
+  const failure = t.mock.method(s.q, "notice", () => {
+    throw Error("Interrupted notice");
+  });
+  assert.throws(() => advance(s.q, active), /Interrupted notice/);
+  failure.mock.restore();
+  assert.deepEqual(flow(s.q, retry), before);
+  advance(s.q, active);
+  s.restart();
+  assert.deepEqual(
+    { ...flow(s.q, retry) },
+    { ...before, stage: "held", updated: s.now },
+  );
+  assert.equal(control(s.q, "export:" + retry.id), evidence);
+  assert.deepEqual(budget(), reserved);
+  await reconcile(s.q, active, {
+    ...io,
+    trustedTip: () => main,
+    assertBoardCurrent: () => {},
+    readTree: () => "",
+    readInstallation: () => "same",
+    sealedPatch: () => "patch",
+    prepare: () => "eligible",
+    replayPatch(previous, _next, patch) {
+      s.effect("replay", previous.id);
+      return { patch, files: [] };
+    },
+    async verify(next, _materialize, record) {
+      s.effect("verify", next.id);
+      record("patch");
+      return "patch";
+    },
+  });
+  const next = refreshed(build, main, true);
+  assert.deepEqual(
+    s.effects.map((e) => [e.kind, e.value]),
+    [
+      ["replay", build.id],
+      ["verify", next.id],
+    ],
+  );
+  assert.equal(flow(s.q, next)?.stage, "draft");
+  assert.equal(
+    control(s.q, "writer-instruction:" + build.id),
+    "Correct this heading",
+  );
+});
 
 test("a correction on the current board writer is retained and dispatchable", async (t) => {
   const { s, next } = resumed(t);

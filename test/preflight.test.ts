@@ -637,6 +637,66 @@ function claim(s: ReturnType<typeof scenario>, id?: string) {
   return s.q.route(connect(s), s.now, id);
 }
 
+for (const stop of ["pause", "freeze"]) {
+  for (const mode of ["once", "scheduled", "waiting"]) {
+    test(stop + " defers a resumed repair at " + mode + " across restart", (t) => {
+      const waiting = mode === "waiting";
+      const { s, job } = waiting
+        ? legacyResume(t, 2)
+        : refunded(t, mode === "once" ? 0 : 1);
+      if (waiting)
+        s.q.db.prepare("UPDATE jobs SET status='waiting' WHERE id=?").run(job.id);
+      else resumeUnstarted(s.q, job.id, live);
+      s.q.setImpactScheduling(mode === "scheduled");
+      if (stop === "pause")
+        s.q.db.prepare("INSERT INTO paused_projects VALUES(?)").run(job.project);
+      else
+        s.q.db
+          .prepare("INSERT INTO controls VALUES(?,'operator')")
+          .run("freeze:" + engine.id);
+      s.restart();
+      const before = flow(s.q, job);
+      const id = mode === "once" ? job.id : undefined;
+      if (waiting) wakeRetries(s.q, s.now);
+      else {
+        connect(s);
+        s.q.db.exec("PRAGMA query_only=ON");
+        for (const impact of [false, true]) {
+          const row = s.q.preview(s.now, impact)[0]!;
+          assert.match(row.wait!, stop === "pause" ? /paused/ : /operator/);
+          assert.equal(row.proposed, null);
+        }
+        s.q.db.exec("PRAGMA query_only=OFF");
+        assert.equal(claim(s, id), undefined);
+      }
+      s.restart();
+      assert.equal(s.q.status()[0]?.status, waiting ? "waiting" : "queued");
+      assert.deepEqual(flow(s.q, job), before);
+      assert.equal(s.q.db.prepare("SELECT 1 FROM usage_turns").get(), undefined);
+      assert.equal(s.q.db.prepare("SELECT 1 FROM notices").get(), undefined);
+      if (stop === "pause")
+        s.q.db
+          .prepare("DELETE FROM paused_projects WHERE project=?")
+          .run(job.project);
+      else
+        s.q.db
+          .prepare("DELETE FROM controls WHERE name=?")
+          .run("freeze:" + engine.id);
+      wakeRetries(s.q, s.now);
+      const claimed = claim(s, id)!.task;
+      assert.equal(claimed.id, job.id);
+      assert.equal(claimed.base, live.trustedTip());
+      assert.equal(flow(s.q, claimed)?.attempt, 2);
+      rememberBuild(s.q, claimed);
+      checkIntent(s.q, claimed);
+      assert.equal(
+        s.q.db.prepare("SELECT count(*) n FROM usage_turns").get()?.n,
+        1,
+      );
+    });
+  }
+}
+
 for (const impact of [false, true]) {
   for (const mode of ["waiting", "queued", "once", "direct"]) {
     const label = (impact ? "impact " : "baseline ") + mode;

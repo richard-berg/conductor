@@ -367,6 +367,25 @@ function intactReservation(q: Queue, t: Task, root?: string, attempt?: number) {
   return intactBoard(q, t, id, root);
 }
 
+// An export has bound output files and may already be in refresh. Walk the
+// reservation with the original dispatch scope and its actual delivery owner.
+export function checkExportReservation(q: Queue, t: Task) {
+  if (!boardResume.test(t.id) && !retryJob.test(t.id)) return;
+  const { task, pin } = dispatchIntent(q, t);
+  const delivery = q.db
+    .prepare("SELECT project,root,attempt FROM deliveries WHERE job=?")
+    .get(t.id);
+  const root = String(delivery?.root ?? t.id);
+  // A detached retry can become its own root only after export.
+  if (
+    (delivery && delivery.project !== t.project) ||
+    pin.root !== root ||
+    pin.attempt !== (delivery?.attempt ?? 0) ||
+    !intactReservation(q, task, root === t.id ? undefined : root, pin.attempt)
+  )
+    throw Error("Cannot confirm original assignment controls for export");
+}
+
 // An older supervisor could export a detached retry and even make it the
 // delivery root. Recheck its original reservation, independent of the current
 // delivery stage or job. Never infer a new grant from a hashed successor.
@@ -449,6 +468,20 @@ function checkReservation(q: Queue, t: Task, at: number | "preview" | "resume") 
     throw Error("Repair reservation changed");
 }
 
+// retainedRepair checks live authority too. A temporary stop must defer that
+// check, including any restoration of a legacy charge, until work can resume.
+function reservationPause(q: Queue, project: string, id: string) {
+  if (q.paused(project)) return "Project paused or restricted";
+  if (
+    q.db
+      .prepare(
+        "SELECT 1 FROM controls WHERE name='freeze:'||coalesce((SELECT root FROM deliveries WHERE job=?),?)",
+      )
+      .get(id, id)
+  )
+    return "Waiting for draft or operator";
+}
+
 // Check the same durable evidence at wake and inside the claim transaction.
 // A previous supervisor may already have queued the successor.
 export function queuedReservationRestriction(
@@ -459,6 +492,8 @@ export function queuedReservationRestriction(
   if (t.kind !== "build") return;
   if (superseded(q, t.id))
     return holdReservation(q, t.id, at, "Build already superseded");
+  const pause = reservationPause(q, t.project, t.id);
+  if (pause) return pause;
   // Match the whole generated ID, even if its counter is missing. Reviews
   // and other follow-ups can share the prefix without being retries.
   if (retryJob.test(t.id) || boardResume.test(t.id))
@@ -533,12 +568,12 @@ export function wakeRetries(q: Queue, now: number) {
     const due = q.db
       .prepare(
         `SELECT j.id,j.project FROM jobs j JOIN controls c ON c.name='after:'||j.id
-         WHERE j.status='waiting' AND CAST(c.value AS INTEGER)<=?
-           AND j.project NOT IN (SELECT project FROM paused_projects)`,
+         WHERE j.status='waiting' AND CAST(c.value AS INTEGER)<=?`,
       )
       .all(now);
     for (const row of due) {
       const id = String(row.id);
+      if (reservationPause(q, String(row.project), id)) continue;
       if (reservationRestriction(q, String(row.project), id, now)) continue;
       q.db
         .prepare("UPDATE jobs SET status='queued',reason=NULL WHERE id=?")

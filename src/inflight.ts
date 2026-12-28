@@ -7,6 +7,7 @@ import { control, flow, onOutcome, save } from "./delivery.ts";
 import { bindFiles, discoveryAllowed } from "./scope.ts";
 import { deferRefresh } from "./replay.ts";
 import { managedRepair } from "./main-repair.ts";
+import { checkExportReservation } from "./preflight.ts";
 import { ceiling } from "./repair-budget.ts";
 import { recoveryRestrictions } from "./recovery-restrictions.ts";
 
@@ -235,6 +236,7 @@ export function staleBuild(q: Queue, t: Task, patch: string) {
   if (f && f.stage !== (patch ? "repairing" : "review")) return false;
   if (!f?.pr || (directedBuild(build) && patch)) {
     try {
+      checkExportReservation(q, build);
       checkIntent(q, build);
       const exported = JSON.parse(control(q, "export:" + job) ?? "null");
       if (
@@ -289,8 +291,22 @@ export function interruptedDraftPin(
 // A killed supervisor may have saved the immutable export before recording
 // the test result. Never treat that export as having passed verification.
 export function interruptedExport(q: Queue, load = sealedPatch) {
-  const holdRepair = (project: string, root: string, job: string) => {
-    if (!managedRepair(q, project, root)) return false;
+  const holdInterrupted = (
+    project: string,
+    root: string,
+    job: string,
+    build?: Task,
+  ) => {
+    let reason = "Interrupted main repair. Reassess the incident.";
+    if (!managedRepair(q, project, root)) {
+      if (!build) return false;
+      try {
+        checkExportReservation(q, build);
+        return false;
+      } catch {
+        reason = "Cannot confirm original assignment controls for export";
+      }
+    }
     if (
       !q.db
         .prepare(
@@ -304,7 +320,7 @@ export function interruptedExport(q: Queue, load = sealedPatch) {
         "UPDATE deliveries SET stage='held',updated=? WHERE root=? AND job=? AND stage='repairing'",
       )
       .run(Date.now(), root, job);
-    q.notice(job, "Interrupted main repair. Reassess the incident.");
+    q.notice(job, reason);
     return true;
   };
   // Before the new export exists, only the last sealed predecessor
@@ -323,7 +339,7 @@ export function interruptedExport(q: Queue, load = sealedPatch) {
   if (abandoned)
     q.tx(() => {
       if (
-        holdRepair(
+        holdInterrupted(
           String(abandoned.project),
           String(abandoned.root),
           String(abandoned.job),
@@ -362,7 +378,11 @@ export function interruptedExport(q: Queue, load = sealedPatch) {
   if (!row) return;
   const t: Task = JSON.parse(String(row.task));
   try {
-    if (q.tx(() => holdRepair(t.project, flow(q, t)?.root ?? t.id, t.id)))
+    if (
+      q.tx(() =>
+        holdInterrupted(t.project, flow(q, t)?.root ?? t.id, t.id, t),
+      )
+    )
       return;
     const saved = JSON.parse(String(row.value));
     checkIntent(q, t);

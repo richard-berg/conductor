@@ -22,6 +22,7 @@ import {
 } from "./inflight.ts";
 import { directedBuild, permitsDraftReplay, pinPilot } from "./pilot-scope.ts";
 import { recoveryRestrictions } from "./recovery-restrictions.ts";
+import { checkExportReservation } from "./preflight.ts";
 import { checkDraftReplay, verifiedDraft } from "./live-draft.ts";
 import { reviewedPilotBase } from "./pilot-review.ts";
 import { compatibleBase, engineImages } from "./intake.ts";
@@ -324,6 +325,7 @@ export async function reconcile(
     // A restart may inherit refresh or image-wait from an older supervisor.
     // Validate both the saved source and the destination before any replay.
     checkRepairOwner(previous, previous.id);
+    checkExportReservation(q, previous);
     const base = (targetBase = runtime.trustedTip(previous.project));
     if (managed) checkRepairTip(q, previous, f.root, () => base);
     const revised = revisedDraft(q, previous, replaying);
@@ -513,6 +515,7 @@ export async function reconcile(
     };
     const register = () => {
       checkRepairOwner(t, previous.id);
+      checkExportReservation(q, previous);
       if (sameDraft) {
         checkInterruptedDraft(q, previous, previous, f.digest!);
         if (
