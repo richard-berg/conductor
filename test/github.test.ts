@@ -2,7 +2,7 @@ import { projects, spec, validateConfig } from "../src/registry.ts";
 import { queueProblem } from "../src/queue-policy.ts";
 import { configuredRoute } from "../src/native-queue.ts";
 import { verifyCandidate } from "../src/integration.ts";
-import { personalOnions } from "./scenario.ts";
+import { personalOnions, personalTactus } from "./scenario.ts";
 import { publisherApp } from "../src/identity.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -135,6 +135,7 @@ test("Python requires the shared app lock, pinned actions and up-to-date protect
 });
 test("ordinary admin exemption belongs only to the branch lock", (t) => {
   personalOnions(t);
+  personalTactus(t);
   const snapshot = fixture();
   assert.deepEqual(checkBranchRules("tactus", snapshot), []);
   assert.ok(

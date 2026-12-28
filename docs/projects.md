@@ -104,8 +104,9 @@ local image across main revisions if both requirements files have identical
 Git entries. Changed dependency inputs require a new reviewed image.
 
 [Honest Onions](https://github.com/honest-onions/honest-onions/rules/30337307)
-uses [Forking Renovate](https://github.com/apps/forking-renovate). Dependency
-PRs come from a fork. The working branch lock covers local `renovate/**` refs.
+and [Tactus](https://github.com/tactus-project/tactus/rules/30337313)
+require dependency PRs from a fork. Use [Forking Renovate](https://github.com/apps/forking-renovate).
+The working branch lock covers local `renovate/**` refs.
 It excludes only `refs/heads/main` and `refs/heads/gh-readonly-queue/main/pr-*`
 so GitHub can create temporary refs and land a passing queue entry. Treat
 temporary refs as untrusted. Any writer can use those names. Keep repository
@@ -113,8 +114,7 @@ write access limited to Richard and the publisher App. Review new writers
 and Apps before granting access because they could enqueue eligible PRs.
 The diagnostic checks effective branch rules. Audit writers separately.
 
-The app restrictions in [Tactus](https://github.com/richard-berg/tactus/rules/30337313),
-[MondaySync](https://github.com/richard-berg/monday-to-azure/rules/30410760),
+The app restrictions in [MondaySync](https://github.com/richard-berg/monday-to-azure/rules/30410760),
 [Cantori](https://github.com/richard-berg/cantori-attendance/rules/30410768)
 and [Beancount Household](https://github.com/richard-berg/beancount-household/rules/30513733)
 cover branch creation, updates and deletion outside the existing

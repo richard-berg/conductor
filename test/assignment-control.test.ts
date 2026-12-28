@@ -703,7 +703,7 @@ test("no grant on changed issue, different bytes, veto or competing assignment a
 
 test("offline CLI and authenticated protocol, URL preview, lost acknowledgement and retry key lookup without a server", async (t) => {
   const { q } = managed(t);
-  const args = ["https://github.com/richard-berg/tactus/pull/22"];
+  const args = ["https://github.com/tactus-project/tactus/pull/22"];
   await assert.rejects(
     assignmentClient(
       args,
@@ -739,7 +739,7 @@ test("offline CLI and authenticated protocol, URL preview, lost acknowledgement 
     };
     await assignmentApi(
       q,
-      path.replace("richard-berg/", ""),
+      path.replace("tactus-project/", ""),
       req as unknown as IncomingMessage,
       res as unknown as ServerResponse,
       nonce,

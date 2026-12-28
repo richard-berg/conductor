@@ -40,7 +40,14 @@ test("Only the qualified Honest Onions target selects the native queue", () => {
     assert.notEqual(configuredRoute(other)?.mode, "native");
   assert.throws(() => publisherPin(project, personal), /Missing/);
   assert.equal(publisherPin(project, app).id, 11);
-  assert.equal(configuredRoute("tactus")?.mode, "managed");
+});
+
+test("Tactus pins its organization and keeps the personal board without selecting a queue", () => {
+  assert.equal(spec("tactus").repository, "tactus-project/tactus");
+  assert.equal(spec("tactus").board, 1);
+  assert.equal(configuredRoute("tactus"), undefined);
+  assert.throws(() => publisherPin("tactus", personal), /Missing/);
+  assert.equal(publisherPin("tactus", app).id, 12);
 });
 
 test("decision URLs preserve the owner and reject malformed selectors", () => {

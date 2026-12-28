@@ -996,7 +996,7 @@ test("board snapshots exclude unrelated items and keep incomplete blocker lists 
       number: 1,
       title: "title",
       state: "OPEN",
-      repository: { nameWithOwner: "richard-berg/tactus" },
+      repository: { nameWithOwner: "tactus-project/tactus" },
       blockedBy: { totalCount: 0, nodes: [] },
     },
   };

@@ -1124,7 +1124,7 @@ qualified and configured. Never reuse the old route after a transfer.
 Run `node src/main.ts check-github` as the operator. This read-only diagnostic
 checks effective rules for `main`, `conductor/health-check` and
 `renovate/all-minor-patch` in registered projects. It also checks a temporary
-queue branch name for Honest Onions. It reads matching
+queue branch name for Honest Onions and Tactus. It reads matching
 rulesets and classic approval requirements. The queue diagnostic checks the
 registered route against the effective merge queue rule. Managed queues
 require strict up-to-date protection for every configured Actions context.

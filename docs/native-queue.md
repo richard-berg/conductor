@@ -9,12 +9,14 @@ resolution. Only the scoped publisher can request queue writes through this
 route. Activation requires a separate deployment and reconciliation of held
 work. Never resubmit a held PR solely because the route changed.
 
-Beancount Household, Cantori Attendance,
-Monday to Azure and the personal Tactus registration use managed integration.
+Beancount Household, Cantori Attendance and Monday to Azure use managed
+integration.
 Conductor is directed and its dashboard pilot has no PR publication route.
 
-For `tactus-project/tactus`, verify the same working-branch restrictions as
-Honest Onions with Forking Renovate. Preserve required review thread resolution,
+Tactus is registered as `tactus-project/tactus` with its original repository
+and workflow IDs and Richard's personal board 1. Its [GitHub queue](https://github.com/tactus-project/tactus/rules/30678497)
+requires separate live qualification before Conductor can submit to it.
+Verify the working branch restrictions and Forking Renovate. Keep thread resolution,
 the six registered CI checks, E2E, both CodeQL jobs, dependency review and
 the separate `license/cla` status. Verify all four shards behind the aggregate
 test job. A passing push alone does not exercise dependency review. Confirm

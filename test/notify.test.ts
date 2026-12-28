@@ -259,7 +259,7 @@ test("one durable decision across 500+ symptoms, failed transport, restart, revi
   assert.equal(sent.length, 4);
   assert.deepEqual(active(), [554]);
   const legacy =
-    "Green PR requires operator approval and merge https://github.com/richard-berg/tactus/pull/56";
+    "Green PR requires operator approval and merge https://github.com/tactus-project/tactus/pull/56";
   s.q.notice(build.id, legacy);
   s.q.notice("challenge", "Independent test failed. Inspect challenge.log");
   s.q.notice("interrupted", "Interrupted job held");
@@ -330,7 +330,7 @@ test("a migrated draft keeps a single handoff and retired links remain searchabl
     .run(build.id, head, sensitive);
   q.notice(
     build.id,
-    "Green PR requires operator approval and merge https://github.com/richard-berg/tactus/pull/55",
+    "Green PR requires operator approval and merge https://github.com/tactus-project/tactus/pull/55",
   );
   const messages: unknown[] = [];
   const poll = () =>
@@ -380,7 +380,7 @@ test("a migrated draft keeps a single handoff and retired links remain searchabl
     1,
   );
   assert.equal(
-    inboxPage(rows, ["all", "--search", "richard-berg/tactus"], s.now).total,
+    inboxPage(rows, ["all", "--search", "tactus-project/tactus"], s.now).total,
     1,
   );
   assert.equal(messages.length, 3);
@@ -624,7 +624,7 @@ test("recorded review symptoms stay in history without hiding independent warnin
   add.run("reviewer", warning, s.now);
   add.run(build.id, warning, s.now);
   const handoff =
-    "Draft reviewed. Operator controls readiness and merge. https://github.com/richard-berg/tactus/pull/55";
+    "Draft reviewed. Operator controls readiness and merge. https://github.com/tactus-project/tactus/pull/55";
   add.run(build.id, handoff, s.now);
   add.run(build.id, handoff + " Inspect separately.", s.now);
   const pending = () =>
