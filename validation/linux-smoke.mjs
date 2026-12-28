@@ -68,7 +68,9 @@ async function paused(crash) {
     const listen = Server.prototype.listen;
     Server.prototype.listen = function(port, host) {
       if (port !== 0 || host !== "127.0.0.1") throw Error("unexpected listener");
-      this.once("listening", () => process.send(this.address().port, () => process.disconnect()));
+      process.once("disconnect", () => process.exit(1));
+      process.channel.unref();
+      this.once("listening", () => process.send(this.address().port));
       return listen.call(this, port, host);
     };
     await import("./src/supervisor.ts");
@@ -117,7 +119,7 @@ async function proof() {
     (p) => p.startsWith("/") && !p.startsWith("/mnt/"),
   );
   for (const path of [home, root, repo, join(data, "runs", id)])
-    mkdirSync(path, { recursive: true });
+    mkdirSync(path, { recursive: true, mode: 0o700 });
   // Isolate Docker, Git and Dev Container CLI configuration even when invoked
   // from an enrolled operator shell. Only the local default engine is supported.
   for (const key of Object.keys(process.env)) delete process.env[key];
@@ -381,32 +383,38 @@ async function proof() {
     // A lost launch response can leave a container even without a returned ID.
     // Match our random synthetic commit tag and pinned image, never the shared
     // image ID alone. Leave unfamiliar resources untouched.
-    for (const id of docker(
-      "ps",
-      "-q",
-      "--no-trunc",
-      "--filter",
-      "label=conductor.session",
-    )
-      .split("\n")
-      .filter(Boolean)) {
-      const ref = docker(
-        "inspect",
-        "--format",
-        "{{.Config.Image}} {{.Image}}",
-        id,
-      );
-      if (ref === tag + " " + image) docker("stop", "--timeout", "2", id);
-    }
-    const current = lookup();
-    if (current) {
-      assert.equal(
-        current,
-        image,
-        "fixture image tag moved, inspect before cleanup",
-      );
-      requireExistingTag();
-      docker("image", "rm", tag);
+    try {
+      for (const id of docker(
+        "ps",
+        "-q",
+        "--no-trunc",
+        "--filter",
+        "label=conductor.session",
+      )
+        .split("\n")
+        .filter(Boolean)) {
+        let ref;
+        try {
+          ref = docker("inspect", "--format", "{{.Config.Image}} {{.Image}}", id);
+        } catch (error) {
+          // An unrelated auto-removed guest can exit during inspection.
+          if (!docker("ps", "-aq", "--no-trunc", "--filter", "id=" + id))
+            continue;
+          throw error;
+        }
+        if (ref === tag + " " + image) docker("stop", "--timeout", "2", id);
+      }
+    } finally {
+      const current = lookup();
+      if (current) {
+        assert.equal(
+          current,
+          image,
+          "fixture image tag moved, inspect before cleanup",
+        );
+        requireExistingTag();
+        docker("image", "rm", tag);
+      }
     }
   }
 }
