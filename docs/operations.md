@@ -894,11 +894,20 @@ Repeat required review and CI on the new head. If continuing the original
 PR is unsafe or impractical, explain why in the replacement PR, link the
 original and close it as superseded only when authorized.
 
-**Conductor deliveries.** A GitHub merge conflict holds only the affected
-PR. The supervisor cancels queued reviews of the obsolete patch, preserves
-the published branch and repair budget and continues other CI. Leave the
-branch intact for operator investigation. If the original head becomes
-mergeable again, inspect Assignment controls for an eligible retry.
+**Conductor deliveries.** When main advances after low-risk review of a
+board issue, Conductor can replay its own PR's verified patch. A worker
+can resolve ordinary content conflicts only in the files selected by the
+host. The supervisor verifies the combined
+candidate offline and obtains independent review before returning the PR
+to draft and updating the branch. It checks GitHub ownership and the
+recorded head before each write, then advances the same branch with a
+two-parent merge commit.
+GitHub must still see the exact old head. Conductor checks the resulting
+commit, tree and both parents before fresh verification, review and CI.
+
+Unreviewed or sensitive changes, deletions, competing assignments, operator
+restrictions and uncertain writes stay held. A hold leaves other PRs free
+to progress. Inspect the branch and the specific hold before any retry.
 An operator chat inspecting a Conductor delivery does not own its branch.
 
 ### Following an issue
@@ -950,7 +959,7 @@ appear only for matching unpublished work and never authorize execution,
 publication or merge. Invalid entries fall back to the default guidance.
 
 Conductor retries a moving base with a delay of up to five minutes. Clean
-and three-way replays repeat verification and review. For unpublished
+and three-way replays repeat verification and review. For eligible
 conflicts, a worker can resolve the conflicting files and retry once after
 failed verification. The limits are two conflict turns per base, six per
 delivery, and 12 replay attempts within six hours. Code corrections retain

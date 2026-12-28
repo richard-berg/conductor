@@ -79,7 +79,7 @@ import {
   staleBuild,
 } from "./inflight.ts";
 import { readBrief } from "./projects.ts";
-import { flow } from "./delivery.ts";
+import { flow, deferPublishedConflict } from "./delivery.ts";
 import {
   writeFileSync,
   existsSync,
@@ -570,12 +570,24 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
           retryConflict(db, t, message)
         )
           return;
-        if (conflicts && !launched && message.startsWith("Base changed.")) {
+        if (
+          conflicts &&
+          (!launched || stale) &&
+          message.startsWith("Base changed.")
+        ) {
           const f = flow(db, t);
           const source = db.db
             .prepare("SELECT previous,digest FROM integrations WHERE job=?")
             .get(t.id);
-          if (f && source && f.stage === "repairing" && !f.pr && !f.head) {
+          if (f?.pr && deferPublishedConflict(db, t, f)) return;
+          if (
+            !launched &&
+            f &&
+            source &&
+            f.stage === "repairing" &&
+            !f.pr &&
+            !f.head
+          ) {
             deferRefresh(db, f.root, Date.now());
             db.db
               .prepare(

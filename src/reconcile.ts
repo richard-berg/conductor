@@ -52,6 +52,7 @@ import {
 } from "./projects.ts";
 import {
   carryRepair,
+  conflictSource,
   revisedDraft,
   holdConflict,
   control,
@@ -188,7 +189,14 @@ const replayIO = {
     live?: () => void,
   ) {
     materialize();
-    return verifyBuild(t, engineImages(q, t), undefined, undefined, record, live);
+    return verifyBuild(
+      t,
+      engineImages(q, t),
+      undefined,
+      undefined,
+      record,
+      live,
+    );
   },
 };
 
@@ -286,7 +294,9 @@ export async function reconcile(
       !active() ||
       q.paused(f.project) ||
       !q.db
-        .prepare("SELECT 1 FROM deliveries WHERE root=? AND project=? AND job=?")
+        .prepare(
+          "SELECT 1 FROM deliveries WHERE root=? AND project=? AND job=?",
+        )
         .get(f.root, f.project, job)
     )
       throw Error("Main repair reservation changed");
@@ -420,17 +430,20 @@ export async function reconcile(
       else (io.assertCurrent ?? assertCurrent)(t);
     };
     gate();
-    if (
+    const owned = () =>
       f.pr &&
+      base !== previous.base &&
+      conflictSource(q, previous, replaying)?.source.id === previous.id;
+    const dirty =
+      !!f.pr &&
       conflicting(
         io.inspect(
           target(q, t, f),
           io.github(t.project, active),
           previous.base,
         ),
-      )
-    )
-      return holdConflict(q, replaying);
+      );
+    if (dirty && !owned()) return holdConflict(q, replaying);
     const original = host
       ? host.load(previous, f.digest!)
       : io.sealedPatch(previous, f.digest!);
@@ -478,6 +491,7 @@ export async function reconcile(
       (host?.work ?? work)(previous.id),
     );
     const clean = !files.length;
+    if (dirty && clean) return holdConflict(q, replaying);
     if (revised && (!clean || patch !== original))
       throw Error(
         "Revised draft replay conflicts or changes the sealed patch. Inspect the original PR.",
@@ -489,8 +503,19 @@ export async function reconcile(
         previous.id,
         "Content conflict in " + files.join(", ") + " on " + base.slice(0, 12),
       );
-      if (f.pr) return holdConflict(q, replaying, files);
-      if (f.head) throw Error("Unexpected unpublished branch head");
+      if (f.pr) {
+        if (!owned() || files.some((path) => previous.create?.includes(path)))
+          return holdConflict(q, replaying, files);
+        const snapshot = inspectSnapshot(previous);
+        if (snapshot.tree !== f.tree || snapshot.patch !== original)
+          throw Error("Published candidate changed");
+        gate();
+        io.inspect(
+          target(q, t, f),
+          io.github(t.project, active),
+          previous.base,
+        );
+      } else if (f.head) throw Error("Unexpected unpublished branch head");
     }
     const materialize = () => {
       if (host) return host.materialize(previous, t, patch);
@@ -541,6 +566,8 @@ export async function reconcile(
         .run(Date.now(), previous.id, previous.id, previous.id);
 
       if (!clean) {
+        if (f.pr && !owned())
+          throw Error("Published conflict authority changed");
         reserveConflict(q, f.root, t, files, Date.now());
         if (feedback)
           q.db
