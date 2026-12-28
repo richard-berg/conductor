@@ -59,11 +59,20 @@ and user unit, reloads the user manager and enables the unit. It never selects
 a release, starts the service or creates an approval. A missing state directory
 on first install gets an initialized queue with no jobs and STOP present.
 If the directory already exists it must contain a regular, single-link
-Conductor database. The installer and bootstrap check SQLite integrity and
-all baseline queue tables and columns read-only, including before each supervisor
-launch. They never initialize or migrate an existing database. Inspect any
-unexpected binding, bootstrap or unit change. Stop if an existing state
-directory has a missing, empty, damaged or unrelated database.
+Conductor database. The installer and bootstrap check SQLite integrity and the
+schema read-only, including before each supervisor launch. They never initialize
+or migrate an existing database. The bootstrap pins the table and index
+declarations from a fresh queue, including all three outcome tables. Positional
+writes require the original column order. A missing outcome table could otherwise
+be recreated empty, hiding lost history. Additional optional tables are allowed.
+Extra unique indexes on baseline tables are refused because they can change
+which rows a write replaces. The pending notices view must expose the expected
+columns, though its definition can vary with project registrations.
+
+Inspect any unexpected binding, bootstrap or unit change. Stop if an existing
+state directory has a missing, empty, damaged or incompatible database. Even
+equivalent SQL written differently can fail the declaration check. Review schema
+changes and update the trusted bootstrap independently before cutover.
 Recover partial setup under operator control. Never point a second supervisor
 at active state or delete a binding to make a migration pass.
 
@@ -108,8 +117,11 @@ archive under the lock. The [final rechecks](release-continuity.md#selection-and
 include the loaded user service and installed bootstrap. The selector binds
 state to the absolute installation path, records a pending receipt, replaces
 `current.txt` atomically and finalizes the receipt. It requests an idempotent
-service start. An active bootstrap waits for the prior supervisor to yield
-the dashboard and verifies the next selection before launching it.
+service start. An active bootstrap waits for the prior scheduler to release
+the dashboard, then verifies the next selection before launching it. The Linux
+supervisor forwards that release over IPC and stays alive until its scheduler
+and outstanding watchdogs finish. Verify this support in every selected release,
+including rollback targets.
 
 The lock covers confirmation of the **writable** dashboard at
 `http://127.0.0.1:43127/state?minutes=60` with the selected version and exact
@@ -117,6 +129,14 @@ commit. Independently check those fields and the pause before any separately
 authorized resumption. Selection leaves STOP in place.
 
 ## Operator recovery
+
+With `KillMode=mixed`, systemd can kill remaining processes when the bootstrap
+exits. If verification rejects a replacement, the new supervisor exits, or the
+service receives a stop request, the bootstrap waits for surviving supervisors
+before exiting. A stop request goes to the active supervisor and prevents a new
+launch. The journal reports the wait. The service can still appear active
+without a writable dashboard, and failure restart waits for the drain. The
+unit's 100-minute stop timeout still applies to a service stop.
 
 Keep dispatch paused. Inspect `systemctl --user status conductor.service`,
 `journalctl --user -u conductor.service`, surviving processes, the binding,

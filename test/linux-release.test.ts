@@ -18,6 +18,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   bootstrapFiles,
   checkUnit,
@@ -28,6 +29,7 @@ import {
   selectedFolder,
   supervise,
   verifiedRelease,
+  verifyQueue,
 } from "../src/linux-launch.ts";
 import { releaseDrained } from "../src/release-check.ts";
 
@@ -125,7 +127,7 @@ async function installed(t: TestContext) {
   await installation(home, true);
   writeFileSync(owner, base);
   const log = join(home, "log");
-  function release(version: string, body: string) {
+  function release(version: string, body: string, scheduler = false) {
     const folder = join(base, "releases", version);
     mkdirSync(join(folder, "src"), { recursive: true });
     const commit = "a".repeat(40);
@@ -138,11 +140,21 @@ async function installed(t: TestContext) {
     const code = `import {appendFileSync, writeFileSync} from "node:fs";
       appendFileSync(${JSON.stringify(log)}, "${version}");\n${body}`;
     writeFileSync(join(folder, "release.json"), manifest);
-    writeFileSync(join(folder, "src/supervisor.ts"), code);
-    const inventory = JSON.stringify({
-      "release.json": sha(manifest),
-      [join("src", "supervisor.ts")]: sha(code),
-    });
+    const files: Record<string, string> = { "supervisor.ts": code };
+    if (scheduler) {
+      files["scheduler.ts"] = code;
+      for (const name of ["supervisor.ts", "writer.ts", "queue-file.ts"])
+        files[name] = readFileSync(
+          join(import.meta.dirname, "../src", name),
+          "utf8",
+        );
+    }
+    const hashes: Record<string, string> = { "release.json": sha(manifest) };
+    for (const [name, source] of Object.entries(files)) {
+      writeFileSync(join(folder, "src", name), source);
+      hashes[join("src", name)] = sha(source);
+    }
+    const inventory = JSON.stringify(hashes);
     writeFileSync(join(folder, "inventory.json"), inventory);
     const receipt = join(base, "selected-" + version + ".json");
     writeFileSync(
@@ -192,6 +204,70 @@ test("Linux bootstrap verifies the selected receipt and follows a supervisor han
   linkSync(pointer, join(home, "alias"));
   assert.throws(() => selectedFolder(home), /Unsafe control/);
 });
+
+// Exercise the real IPC relay on Linux. Elsewhere simulate that relay
+// directly, without changing how the Windows supervisor detaches.
+for (const failure of ["rejected receipt", "failed replacement", "stop"]) {
+  test(`Linux bootstrap drains surviving work after a ${failure}`, async (t) => {
+    const { home, pointer, release, log } = await installed(t);
+    const rejected = failure === "rejected receipt";
+    const stopping = failure === "stop";
+    const { receipt } = release(
+      next,
+      stopping ? "setTimeout(() => {}, 15000);" : "process.exitCode = 7;",
+    );
+    if (rejected) writeFileSync(receipt, "{}");
+
+    // Hold prior work until the bootstrap has reached its final wait.
+    // Neither validation nor launching the replacement may need that exit.
+    const finish = join(home, "finish");
+    t.mock.method(console, "error", (message: string) => {
+      assert.match(message, /supervisors to drain/);
+      writeFileSync(finish, "");
+    });
+    release(
+      first,
+      `import {existsSync} from "node:fs";
+       import {setTimeout as delay} from "node:timers/promises";
+       writeFileSync(${JSON.stringify(pointer)}, "${next}");
+       process.send("released");
+       for (let i = 0; i < 500; i++) {
+         if (existsSync(${JSON.stringify(finish)})) {
+           appendFileSync(${JSON.stringify(log)}, "drained");
+           break;
+         }
+         await delay(20);
+       }`,
+      process.platform === "linux",
+    );
+    writeFileSync(pointer, first);
+    const before = process.listeners("SIGTERM");
+    const result = supervise(home);
+    if (rejected) {
+      await assert.rejects(result, /Invalid isolated selection receipt/);
+    } else if (stopping) {
+      const stop = process
+        .listeners("SIGTERM")
+        .find((listener) => !before.includes(listener));
+      assert.ok(stop);
+      for (let i = 0; i < 500; i++) {
+        if (existsSync(log) && readFileSync(log, "utf8") === first + next)
+          break;
+        await delay(20);
+      }
+      // Invoke only this fixture's handler, never signal the test runner.
+      stop.call(process, "SIGTERM");
+      await result;
+    } else {
+      assert.equal(await result, 7);
+    }
+    assert.deepEqual(process.listeners("SIGTERM"), before);
+    assert.equal(
+      readFileSync(log, "utf8"),
+      first + (rejected ? "" : next) + "drained",
+    );
+  });
+}
 
 test("Linux rollback refuses duplicate, hardlinked and unselected pending receipts", async (t) => {
   const { base, storage, pointer, release } = await installed(t);
@@ -278,6 +354,76 @@ test("Linux refuses damaged and unrelated queues without starting a supervisor o
   assert.equal(readFileSync(log, "utf8"), first);
 });
 
+test("Linux checks every persistent object created on a fresh queue and accepts optional tables", async (t) => {
+  const { home, storage } = fixture(t);
+  await installation(home, true);
+  const queue = join(storage, "conductor.sqlite");
+  const fresh = new DatabaseSync(queue);
+  let objects;
+  try {
+    objects = fresh
+      .prepare(
+        "SELECT type,name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' AND sql IS NOT NULL",
+      )
+      .all();
+  } finally {
+    fresh.close();
+  }
+  const valid = readFileSync(queue);
+  for (const { type, name } of objects) {
+    const db = new DatabaseSync(queue);
+    try {
+      db.exec(`DROP ${type} "${name}"`);
+    } finally {
+      db.close();
+    }
+    assert.throws(() => verifyQueue(storage), Error, String(name));
+    writeFileSync(queue, valid);
+  }
+  const extended = new DatabaseSync(queue);
+  try {
+    extended.exec("CREATE TABLE optional_notes(id TEXT PRIMARY KEY)");
+  } finally {
+    extended.close();
+  }
+  await installation(home, false);
+});
+
+test("Linux refuses changed positional writes and keys without recreating outcome history", async (t) => {
+  const { home, storage, pointer, queue, release, log } = await installed(t);
+  release(first, "");
+  writeFileSync(pointer, first);
+  const valid = readFileSync(queue);
+  for (const change of [
+    "DROP TABLE controls; CREATE TABLE controls(value TEXT,name TEXT PRIMARY KEY)",
+    "DROP TABLE controls; CREATE TABLE controls(name TEXT,value TEXT)",
+    "ALTER TABLE controls ADD COLUMN extra TEXT",
+    "CREATE UNIQUE INDEX extra_key ON controls(value)",
+    "DROP INDEX current_alert; CREATE UNIQUE INDEX current_alert ON inbox_alerts(item) WHERE current=0",
+    "DROP INDEX merge_entry_pr; CREATE UNIQUE INDEX merge_entry_pr ON merge_entries(project)",
+    "ALTER TABLE outcome_events_v1 RENAME TO saved_events",
+    "ALTER TABLE outcome_bindings_v1 RENAME COLUMN attempt TO obsolete",
+    "DROP TABLE outcome_capacity_v1; CREATE TABLE outcome_capacity_v1(job TEXT)",
+  ]) {
+    const db = new DatabaseSync(queue);
+    try {
+      db.exec(`INSERT INTO outcome_events_v1(project,stream,sequence,id)
+        VALUES ('project','stream',1,'event'); ${change}`);
+    } finally {
+      db.close();
+    }
+    const before = readFileSync(queue);
+    const files = readdirSync(storage);
+    await assert.rejects(installation(home, true), /queue (schema|index)/);
+    await assert.rejects(installation(home, false), /queue (schema|index)/);
+    await assert.rejects(supervise(home), /queue (schema|index)/);
+    assert.ok(!existsSync(log), change);
+    assert.deepEqual(readdirSync(storage), files);
+    assert.deepEqual(readFileSync(queue), before);
+    writeFileSync(queue, valid);
+  }
+});
+
 test("Linux startup sees committed schema changes in an active WAL", async (t) => {
   const { home, pointer, log, release, queue } = await installed(t);
   release(first, "");
@@ -287,7 +433,7 @@ test("Linux startup sees committed schema changes in an active WAL", async (t) =
     const main = readFileSync(queue);
     db.exec("ALTER TABLE controls RENAME COLUMN value TO obsolete");
     const wal = readFileSync(queue + "-wal");
-    await assert.rejects(supervise(home), /no such column: value/);
+    await assert.rejects(supervise(home), /queue schema: controls/);
     assert.ok(!existsSync(log));
     assert.deepEqual(readFileSync(queue), main);
     assert.deepEqual(readFileSync(queue + "-wal"), wal);

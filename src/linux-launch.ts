@@ -42,6 +42,123 @@ function read(file: string) {
   return readFileSync(file, "utf8");
 }
 
+// Pin sqlite_schema from a fresh, synthetic Queue in the trusted tools.
+// Check the full declarations: positional writes depend on column order,
+// and table_xinfo alone misses UNIQUE, collations and conflict clauses.
+// Index SQL also pins predicates and expressions that index_info omits.
+const baseline = {
+  controls: "CREATE TABLE controls(name TEXT PRIMARY KEY,value TEXT)",
+  deliveries:
+    "CREATE TABLE deliveries(root TEXT PRIMARY KEY,project TEXT NOT NULL,job TEXT UNIQUE NOT NULL,stage TEXT NOT NULL,attempt INTEGER DEFAULT 0,branch TEXT UNIQUE NOT NULL,pr INTEGER,head TEXT,tree TEXT,digest TEXT,feedback TEXT,updated INTEGER NOT NULL)",
+  discussion:
+    "CREATE TABLE discussion(root TEXT,head TEXT,kind TEXT,id INTEGER,actor INTEGER,hash TEXT,body TEXT,outcome TEXT,PRIMARY KEY(root,kind,id))",
+  events: "CREATE TABLE events(time INTEGER,job TEXT,detail TEXT)",
+  external_merges:
+    "CREATE TABLE external_merges(job TEXT PRIMARY KEY, repository TEXT NOT NULL, target TEXT NOT NULL, pr INTEGER NOT NULL, recorded_head TEXT NOT NULL, merged_head TEXT NOT NULL, merge_commit TEXT NOT NULL, merged_at INTEGER NOT NULL)",
+  feedback_clearances:
+    "CREATE TABLE feedback_clearances(version INTEGER NOT NULL,source TEXT NOT NULL,actor INTEGER NOT NULL,at INTEGER NOT NULL,head TEXT NOT NULL,PRIMARY KEY(version,source))",
+  feedback_requests:
+    "CREATE TABLE feedback_requests(root TEXT NOT NULL,review INTEGER NOT NULL,head TEXT NOT NULL,phase TEXT NOT NULL,reason TEXT,writer TEXT,corrected TEXT,PRIMARY KEY(root,review))",
+  feedback_versions:
+    "CREATE TABLE feedback_versions(version INTEGER PRIMARY KEY,root TEXT NOT NULL,item TEXT NOT NULL,head TEXT NOT NULL,observed INTEGER NOT NULL,evidence TEXT NOT NULL)",
+  history: "CREATE TABLE history(job TEXT,phase TEXT,at INTEGER)",
+  inbox_alerts:
+    "CREATE TABLE inbox_alerts(notice INTEGER PRIMARY KEY,item TEXT NOT NULL,signature TEXT NOT NULL,current INTEGER NOT NULL DEFAULT 1,retry INTEGER NOT NULL DEFAULT 0)",
+  integrations:
+    "CREATE TABLE integrations(job TEXT PRIMARY KEY,previous TEXT,digest TEXT,mode TEXT)",
+  issue_impact:
+    "CREATE TABLE issue_impact(project TEXT NOT NULL,issue INTEGER NOT NULL,downstream INTEGER NOT NULL,PRIMARY KEY(project,issue))",
+  jobs:
+    "CREATE TABLE jobs(id TEXT PRIMARY KEY,project TEXT NOT NULL,task TEXT NOT NULL,priority INTEGER NOT NULL,status TEXT NOT NULL, lane TEXT,started INTEGER,ended INTEGER,reason TEXT,tokens INTEGER,weekly REAL,short REAL)",
+  merge_entries:
+    "CREATE TABLE merge_entries( project TEXT NOT NULL, job TEXT PRIMARY KEY NOT NULL, payload TEXT NOT NULL)",
+  meter_status:
+    "CREATE TABLE meter_status(lane TEXT PRIMARY KEY, verified INTEGER, checked INTEGER NOT NULL, problem TEXT)",
+  native_routes:
+    "CREATE TABLE native_routes(lane TEXT PRIMARY KEY REFERENCES workers(lane), enabled INTEGER NOT NULL)",
+  notices:
+    "CREATE TABLE notices(id INTEGER PRIMARY KEY,job TEXT,detail TEXT,time INTEGER,seen INTEGER DEFAULT 0,notified INTEGER DEFAULT 0)",
+  outcome_bindings_v1:
+    "CREATE TABLE outcome_bindings_v1( job TEXT PRIMARY KEY, project TEXT, stream TEXT, work TEXT, issue INTEGER, assignment TEXT, attempt TEXT, role TEXT)",
+  outcome_capacity_v1:
+    "CREATE TABLE outcome_capacity_v1(job TEXT PRIMARY KEY)",
+  outcome_events_v1:
+    "CREATE TABLE outcome_events_v1( version INTEGER, project TEXT, stream TEXT, sequence INTEGER, id TEXT UNIQUE, occurred INTEGER, recorded INTEGER, release TEXT, work TEXT, issue INTEGER, assignment TEXT, attempt TEXT, job TEXT, role TEXT, kind TEXT, code TEXT, actor TEXT, link TEXT, candidate TEXT, pr INTEGER, started INTEGER, PRIMARY KEY(project,stream,sequence))",
+  panel_results:
+    "CREATE TABLE panel_results(job TEXT PRIMARY KEY,subject TEXT,role TEXT,decision TEXT,report TEXT)",
+  paused_projects: "CREATE TABLE paused_projects(project TEXT PRIMARY KEY)",
+  profile_homes:
+    "CREATE TABLE profile_homes(lane TEXT PRIMARY KEY, home TEXT NOT NULL UNIQUE)",
+  proposals:
+    "CREATE TABLE proposals(id TEXT PRIMARY KEY,project TEXT,base TEXT,plan TEXT,state TEXT,created INTEGER)",
+  pull_status:
+    "CREATE TABLE pull_status(job TEXT PRIMARY KEY, checked INTEGER NOT NULL, state TEXT NOT NULL, verified INTEGER)",
+  pulses:
+    "CREATE TABLE pulses(id TEXT PRIMARY KEY,at INTEGER,phase TEXT,pid INTEGER)",
+  refresh_budget:
+    "CREATE TABLE refresh_budget(root TEXT PRIMARY KEY,started INTEGER NOT NULL,tries INTEGER NOT NULL,turns INTEGER NOT NULL,due INTEGER NOT NULL)",
+  refresh_conflicts:
+    "CREATE TABLE refresh_conflicts(job TEXT PRIMARY KEY,root TEXT NOT NULL,base TEXT NOT NULL,files TEXT NOT NULL)",
+  revisions:
+    "CREATE TABLE revisions(root TEXT,job TEXT,head TEXT,base TEXT,tree TEXT,pr INTEGER,created INTEGER,PRIMARY KEY(root,head))",
+  superseded_predecessors:
+    "CREATE TABLE superseded_predecessors(job TEXT PRIMARY KEY, successor TEXT NOT NULL REFERENCES external_merges(job))",
+  usage_floors:
+    "CREATE TABLE usage_floors(lane TEXT NOT NULL, minutes INTEGER NOT NULL, reset INTEGER NOT NULL, expires INTEGER NOT NULL, used REAL NOT NULL, PRIMARY KEY(lane,minutes))",
+  usage_turns:
+    "CREATE TABLE usage_turns(job TEXT NOT NULL,lane TEXT NOT NULL,minutes INTEGER NOT NULL,reset INTEGER NOT NULL,expires INTEGER NOT NULL,observed REAL NOT NULL,estimate REAL NOT NULL,released INTEGER NOT NULL DEFAULT 0)",
+  workers:
+    "CREATE TABLE workers(lane TEXT PRIMARY KEY,owner TEXT NOT NULL UNIQUE,reading TEXT NOT NULL)",
+  current_alert:
+    "CREATE UNIQUE INDEX current_alert ON inbox_alerts(item) WHERE current=1",
+  feedback_item:
+    "CREATE INDEX feedback_item ON feedback_versions(root,item,version)",
+  job_history: "CREATE INDEX job_history ON history(job,phase,at)",
+  job_status: "CREATE INDEX job_status ON jobs(status,priority)",
+  merge_entry_pr:
+    "CREATE UNIQUE INDEX merge_entry_pr ON merge_entries( project,json_extract(payload,'$.pr'))",
+  notice_source_time: "CREATE INDEX notice_source_time ON notices(job,time)",
+  project_turn: "CREATE INDEX project_turn ON jobs(project,priority,started)",
+  revision_job: "CREATE INDEX revision_job ON revisions(job)",
+  running_profile:
+    "CREATE INDEX running_profile ON jobs(lane) WHERE status='running'",
+};
+
+function verifySchema(db: DatabaseSync) {
+  const definition = db.prepare(
+    "SELECT sql FROM main.sqlite_schema WHERE name=? AND type IN ('table','index')",
+  );
+  for (const [name, expected] of Object.entries(baseline)) {
+    const sql = definition.get(name)?.sql;
+    if (typeof sql !== "string" || sql.replace(/[ \t\r\n]+/g, " ") !== expected)
+      throw Error("Missing or incompatible queue schema: " + name);
+    if (!expected.startsWith("CREATE TABLE ")) continue;
+    // An extra unique index can change which rows REPLACE deletes.
+    for (const index of db.prepare(`PRAGMA main.index_list(${name})`).all())
+      if (
+        index.unique &&
+        index.origin === "c" &&
+        !Object.hasOwn(baseline, String(index.name))
+      )
+        throw Error("Unexpected unique queue index on " + name);
+  }
+
+  // The view body varies with registered repositories.
+  if (
+    !db
+      .prepare(
+        "SELECT 1 FROM main.sqlite_schema WHERE name='pending_notices' AND type='view'",
+      )
+      .get() ||
+    db
+      .prepare("PRAGMA main.table_xinfo(pending_notices)")
+      .all()
+      .map((column) => column.name)
+      .join(",") !== "id,job,detail,time,seen,notified"
+  )
+    throw Error("Missing or incompatible queue view: pending_notices");
+}
+
 // Never load the candidate or open a Queue writer to identify existing state.
 // A read-only SQLite connection can create WAL sidecars even on a failed
 // check. Only use immutable mode for a standalone database, never over a WAL.
@@ -67,48 +184,7 @@ export function verifyQueue(storage: string) {
     db.exec("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN");
     if (db.prepare("PRAGMA quick_check").get()?.quick_check !== "ok")
       throw Error("Queue integrity failed");
-    // Require ordinary tables and the core scheduler and delivery columns.
-    // Include every table created on a fresh install. Recreating one empty
-    // could silently undo a project pause, review decision or pending write.
-    const table = db.prepare(
-      "SELECT 1 FROM pragma_table_list WHERE schema='main' AND type='table' AND name=?",
-    );
-    for (const [name, columns] of Object.entries({
-      jobs: "id,project,task,priority,status,lane,started,ended,reason,tokens,weekly,short",
-      workers: "lane,owner,reading",
-      paused_projects: "project",
-      meter_status: "lane,verified,checked,problem",
-      pull_status: "job,checked,state,verified",
-      external_merges: "job,repository,target,pr,recorded_head,merged_head,merge_commit,merged_at",
-      superseded_predecessors: "job,successor",
-      native_routes: "lane,enabled",
-      profile_homes: "lane,home",
-      usage_floors: "lane,minutes,reset,expires,used",
-      usage_turns: "job,lane,minutes,reset,expires,observed,estimate,released",
-      proposals: "id,project,base,plan,state,created",
-      issue_impact: "project,issue,downstream",
-      refresh_budget: "root,started,tries,turns,due",
-      refresh_conflicts: "job,root,base,files",
-      panel_results: "job,subject,role,decision,report",
-      revisions: "root,job,head,base,tree,pr,created",
-      discussion: "root,head,kind,id,actor,hash,body,outcome",
-      feedback_versions: "version,root,item,head,observed,evidence",
-      feedback_clearances: "version,source,actor,at,head",
-      feedback_requests: "root,review,head,phase,reason,writer,corrected",
-      inbox_alerts: "notice,item,signature,current,retry",
-      controls: "name,value",
-      pulses: "id,at,phase,pid",
-      history: "job,phase,at",
-      events: "time,job,detail",
-      notices: "id,job,detail,time,seen,notified",
-      deliveries:
-        "root,project,job,stage,attempt,branch,pr,head,tree,digest,feedback,updated",
-      integrations: "job,previous,digest,mode",
-      merge_entries: "project,job,payload",
-    })) {
-      if (!table.get(name)) throw Error("Missing queue table: " + name);
-      db.prepare(`SELECT ${columns} FROM main.${name} LIMIT 0`).get();
-    }
+    verifySchema(db);
   } finally {
     db.close();
   }
@@ -191,30 +267,53 @@ export function selectedFolder(home: string) {
   return folder;
 }
 
-// Keep the systemd main process alive across handoff. The previous scheduler
-// can retain its child watchdogs after yielding the dashboard and launcher.
+// With KillMode=mixed, exiting the main process can kill every remaining
+// watchdog in the service. Dashboard release permits the next launch, but
+// only process closure removes a supervisor from the drain set.
 export async function supervise(home: string) {
   const pointer = join(linuxPaths(home).base, "current.txt");
-  for (;;) {
-    const cwd = selectedFolder(home);
-    const version = basename(cwd);
-    if (read(pointer).trim() !== version) continue;
-    const child = spawn(process.execPath, ["src/supervisor.ts"], {
-      cwd,
-      stdio: ["ignore", "inherit", "inherit"],
-    });
-    let stopping = false;
-    const stop = () => {
-      stopping = true;
-      child.kill("SIGTERM");
-    };
-    process.once("SIGTERM", stop);
-    const code = await new Promise<number>((resolve, reject) => {
-      child.once("error", reject);
-      child.once("exit", (status) => resolve(status ?? 1));
-    });
+  const drains = new Set<Promise<number>>();
+  let active: ReturnType<typeof spawn> | undefined;
+  let stopping = false;
+  const stop = () => {
+    if (stopping) return;
+    stopping = true;
+    active?.kill("SIGTERM");
+  };
+  process.on("SIGTERM", stop);
+  try {
+    for (;;) {
+      const cwd = selectedFolder(home);
+      const version = basename(cwd);
+      if (read(pointer).trim() !== version) continue;
+      const child = spawn(
+        process.execPath,
+        ["src/supervisor.ts", "--linux-bootstrap"],
+        { cwd, stdio: ["ignore", "inherit", "inherit", "ipc"] },
+      );
+      active = child;
+      // close follows exit and also covers a failed spawn. Keep the drain
+      // non-rejecting so one failure cannot short-circuit the other waits.
+      const closed = new Promise<number>((resolve) => {
+        child.once("close", (code) => resolve(code ?? 1));
+      });
+      drains.add(closed);
+      void closed.then(() => drains.delete(closed));
+      const released = new Promise<void>((resolve, reject) => {
+        child.once("error", reject);
+        child.once("message", (message) => {
+          if (message === "released") resolve();
+        });
+      });
+      await Promise.race([closed, released]);
+      active = undefined;
+      if (stopping || read(pointer).trim() === version) return await closed;
+    }
+  } finally {
+    if (drains.size)
+      console.error("Waiting for prior Conductor supervisors to drain");
+    await Promise.all(drains);
     process.off("SIGTERM", stop);
-    if (stopping || read(pointer).trim() === version) return code;
   }
 }
 
