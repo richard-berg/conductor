@@ -813,6 +813,24 @@ test("native waiting, prior removal and disappearance require reconciliation wit
   assert.deepEqual(s.effects, []);
 });
 
+test("a recovered main cannot refresh a rejected head or block another PR", (t) => {
+  const f = fixture(t);
+  const { s, project, pulls, record, signal, bad, tip, poll } = f;
+  pulls.splice(2);
+  const n = native(f);
+  const prefix = "native-rejected:" + targetFor(project)!.repositoryId + ":";
+  const pin = s.q.db.prepare("INSERT INTO controls VALUES(?,?)");
+  pin.run(prefix + "636:" + pulls[0]!.head.sha, "rejected-job");
+  pin.run(prefix + "637:" + "a".repeat(40), "prior-job");
+  record(bad, 1, { test: signal });
+  record(tip, 2, {});
+  poll(n.api, n.route);
+  const status = (pr: number) => results(s.q, project).find((r) => r.pr === pr)?.status;
+  assert.match(String(status(636)), /rejection/);
+  assert.equal(status(637), "managed");
+  assert.deepEqual(s.effects, []);
+});
+
 test("native recovery allows a successor only for a removal attributed to the previous head", (t) => {
   const f = fixture(t);
   const { s, project, pulls, record, signal, bad, tip, poll } = f;

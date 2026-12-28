@@ -29,9 +29,32 @@ import {
   TargetHold,
 } from "../src/integration.ts";
 import { targetFor, pollMain } from "../src/watch-main.ts";
-import { route } from "../src/native-queue.ts";
+import { enqueueRefusal, route } from "../src/native-queue.ts";
 
-for (const outcome of ["ejected", "merged", "changed", "incident"])
+const denial = {
+  type: "UNPROCESSABLE",
+  path: ["enqueuePullRequest"],
+  message: "Pull request Cannot update this protected ref.",
+};
+const refusal = {
+  data: { enqueuePullRequest: null },
+  errors: [denial],
+};
+const failedGh = { status: 1, signal: null, stdout: JSON.stringify(refusal) };
+
+for (const outcome of [
+  "ejected",
+  "merged",
+  "changed",
+  "incident",
+  "rejected",
+  "rejected with entry",
+  "rejected after event",
+  "rejected after observation",
+  "rejected after local change",
+  "rejected after head change",
+  "rejected after timeout",
+])
   test(
     "native queue " + outcome + " across restart without managed fallback",
     (t) => {
@@ -126,6 +149,69 @@ for (const outcome of ["ejected", "merged", "changed", "incident"])
         if (path === "graphql") {
           if (body.query.startsWith("mutation")) {
             s.effect("enqueue", body.variables.input);
+            if (outcome.startsWith("rejected")) {
+              if (outcome === "rejected") {
+                assert.equal(
+                  enqueueRefusal({ query: "query" }, failedGh),
+                  undefined,
+                );
+                for (const error of [
+                  { ...failedGh, status: null },
+                  { ...failedGh, code: "ETIMEDOUT" },
+                  { ...failedGh, signal: "SIGTERM" },
+                  { ...failedGh, stdout: "", stderr: failedGh.stdout },
+                  { ...failedGh, stdout: failedGh.stdout.slice(0, -1) },
+                ])
+                  assert.equal(enqueueRefusal(body, error), undefined);
+                for (const result of [
+                  { ...refusal, data: null },
+                  {
+                    ...refusal,
+                    data: {
+                      enqueuePullRequest: { mergeQueueEntry: groupEntry },
+                    },
+                  },
+                  { ...refusal, errors: [denial, denial] },
+                  { ...refusal, errors: [{ ...denial, type: "FORBIDDEN" }] },
+                  {
+                    ...refusal,
+                    errors: [
+                      {
+                        ...denial,
+                        path: ["enqueuePullRequest", "mergeQueueEntry"],
+                      },
+                    ],
+                  },
+                  {
+                    ...refusal,
+                    errors: [{ ...denial, message: "Another error" }],
+                  },
+                ])
+                  assert.equal(
+                    enqueueRefusal(body, {
+                      ...failedGh,
+                      stdout: JSON.stringify(result),
+                    }),
+                    undefined,
+                  );
+              }
+              if (outcome === "rejected with entry") {
+                pr.isInMergeQueue = true;
+                pr.mergeQueueEntry = groupEntry;
+              }
+              if (outcome === "rejected after event")
+                pr.timelineItems.nodes.push(added, removed);
+              if (outcome === "rejected after observation")
+                save(s.q, "native-state:job", "waiting");
+              if (outcome === "rejected after local change")
+                s.q.db.exec(
+                  "UPDATE merge_entries SET payload=json_set(payload,'$.at',0)",
+                );
+              if (outcome === "rejected after head change") p.head.sha = base;
+              if (outcome === "rejected after timeout")
+                throw Error(denial.message);
+              return enqueueRefusal(body, failedGh) as T;
+            }
             pr.isInMergeQueue = true;
             pr.mergeQueueEntry = { id: "group", state: "AWAITING_CHECKS" };
             throw Error("timeout");
@@ -204,6 +290,71 @@ for (const outcome of ["ejected", "merged", "changed", "incident"])
         pr.timelineItems.nodes = [];
         assert.equal(entry(s.q, project), undefined);
         assert.equal(s.effects.length, 0);
+      }
+      if (outcome.startsWith("rejected")) {
+        save(s.q, "approved:review", head);
+        if (outcome !== "rejected") {
+          assert.throws(send, /conflicting|changed|protected ref/);
+          s.restart();
+          assert.ok(entry(s.q, project));
+          assert.equal(
+            s.q.db.prepare("SELECT stage FROM deliveries").get()?.stage,
+            "merging",
+          );
+          assert.equal(
+            control(s.q, "approved:review"),
+            outcome === "rejected after head change" ? undefined : head,
+          );
+          assert.equal(
+            s.q.db.prepare("SELECT count(*) n FROM notices").get()?.n,
+            0,
+          );
+          assert.equal(s.effects.length, 1);
+          return;
+        }
+        send();
+        s.restart();
+        assert.equal(entry(s.q, project), undefined);
+        assert.equal(reconcileEntry(s.q, project, api), undefined);
+        assert.equal(control(s.q, "approved:review"), undefined);
+        assert.equal(control(s.q, "ejected:review:" + head), undefined);
+        assert.equal(
+          s.q.db.prepare("SELECT stage FROM deliveries").get()?.stage,
+          "held",
+        );
+        assert.match(
+          integrationObservations(s.q).get("review")!,
+          /PR #11.*rejected by branch protection/,
+        );
+        assert.match(
+          String(s.q.db.prepare("SELECT detail FROM notices").get()?.detail),
+          /publisher App access/,
+        );
+        s.q.db.exec("UPDATE deliveries SET stage='ci'");
+        assert.throws(send, /rejected/);
+        managed = true;
+        assert.throws(
+          () =>
+            integrate(
+              s.q,
+              d,
+              api,
+              "job",
+              "digest",
+              () => true,
+              s.now,
+              undefined,
+              () => true,
+            ),
+          /rejected/,
+        );
+        assert.equal(s.effects.length, 1);
+        assert.equal(
+          s.q.db.prepare("SELECT count(*) n FROM notices").get()?.n,
+          1,
+        );
+        assert.equal(integrationObservations(s.q).has("review"), false);
+        return;
       }
       if (outcome === "incident") {
         const source = targetFor(project)!;

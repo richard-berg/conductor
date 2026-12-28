@@ -10,6 +10,7 @@ import {
   enqueue,
   confirmedRemoval,
   clearRemovalHistory,
+  rejectionKey,
   observeReceipt,
   type NativeReceipt,
 } from "./native-queue.ts";
@@ -104,6 +105,24 @@ export function integrationObservations(q: Queue) {
   if (!q.hasTable("merge_entries")) return result;
   const state = q.db.prepare("SELECT value FROM controls WHERE name=?");
   for (const row of q.db
+    .prepare(
+      `SELECT d.root,d.project,d.head,d.pr,c.name FROM controls c
+     JOIN deliveries d ON c.value=d.job
+     WHERE c.name GLOB 'native-rejected:*' AND d.stage='held'`,
+    )
+    .all()) {
+    const t = targetFor(String(row.project));
+    if (
+      t &&
+      row.name ===
+        rejectionKey(t.repositoryId, Number(row.pr), String(row.head))
+    )
+      result.set(
+        String(row.root),
+        `native queue · PR #${row.pr} · ${t.branch} · ${row.head} · rejected by branch protection`,
+      );
+  }
+  for (const row of q.db
     .prepare("SELECT DISTINCT project FROM merge_entries")
     .all()) {
     for (const { value: e, payload } of reservations(q, String(row.project))) {
@@ -195,6 +214,22 @@ function saveReceipt(
   )
     throw Error("Merge reservation changed");
 }
+function invalidateApproval(q: Queue, e: Entry, payload: string) {
+  q.tx(() => {
+    if (!owns(q, e, payload)) throw Error("Merge reservation changed");
+    q.db.prepare("DELETE FROM controls WHERE name=?").run("approved:" + e.root);
+  });
+}
+function checkRejection(q: Queue, e: Entry) {
+  if (
+    q.db
+      .prepare("SELECT 1 FROM controls WHERE name=?")
+      .get(rejectionKey(e.repository, e.pr, e.head))
+  )
+    throw Error(
+      "Queue rejected this revision. Inspect branch protection and publisher access",
+    );
+}
 function ejected(q: Queue, e: Entry) {
   return !!q.db
     .prepare("SELECT 1 FROM controls WHERE name IN (?,?)")
@@ -280,7 +315,8 @@ export function reserveIntegration(q: Queue, e: Entry, allowed: () => boolean) {
     checkTarget(q, e.project, e.root);
     if (integrationBusy(q, e.project, e.pr, e.mode))
       throw new TargetHold("Integration waiting for pending writes");
-    // A route change cannot clear an ejection of this exact revision.
+    // Switching modes cannot bypass an earlier refusal or ejection.
+    checkRejection(q, e);
     if (ejected(q, e))
       throw Error("Queue ejected this revision. Inspect before a new review");
     requireRepairProof(q, e.project, e.root, e.job, e.base, e.digest);
@@ -563,6 +599,7 @@ export function integrate(
     const node = nativeState(api, e);
     if (node.id !== live.node_id || node.isInMergeQueue)
       throw Error("Reconcile existing native queue entry");
+    checkRejection(q, e);
     if (ejected(q, e))
       throw Error("Queue ejected this revision. Inspect before a new review");
     if (!clearRemovalHistory(q, node, e.repository, e.pr))
@@ -574,9 +611,53 @@ export function integrate(
       e.base
     )
       throw Error("Main advanced");
+    const history = JSON.stringify(node.timelineItems);
     reserveSubmission(node.id);
     const payload = JSON.stringify(e);
     const ack = enqueue(api, e, node.id);
+    if (ack === "protected-ref") {
+      // An explicit refusal still cannot release a newer reservation or
+      // contradict evidence of an admission observed by another poll.
+      const remote = api<Remote>("pulls/" + e.pr);
+      same({ ...e, head: remote.head.sha }, remote);
+      if (remote.head.sha !== e.head) {
+        invalidateApproval(q, e, payload);
+        throw Error(
+          "Reviewed head changed. Inspect the original queue reservation",
+        );
+      }
+      const after = nativeState(api, e);
+      if (
+        remote.state !== "open" ||
+        remote.merged !== false ||
+        remote.node_id !== node.id ||
+        after.id !== node.id ||
+        after.isInMergeQueue ||
+        typeof after.timelineItems.pageInfo?.hasPreviousPage !== "boolean" ||
+        JSON.stringify(after.timelineItems) !== history
+      )
+        throw Error("Inspect conflicting native queue rejection");
+      q.tx(() => {
+        if (
+          q.db
+            .prepare("SELECT 1 FROM controls WHERE name=?")
+            .get("native-state:" + e.job)
+        )
+          throw Error("Inspect conflicting native queue observation");
+        release(q, e, payload, "held");
+        q.db
+          .prepare("DELETE FROM controls WHERE name=?")
+          .run("approved:" + e.root);
+        q.db
+          .prepare("INSERT INTO controls VALUES(?,?)")
+          .run(rejectionKey(e.repository, e.pr, e.head), e.job);
+        q.notice(
+          e.job,
+          `Native queue rejected PR #${e.pr} on ${e.head}. Inspect branch protection and publisher App access before reviewing a new revision. https://github.com/${spec(e.project).repository}/pull/${e.pr}`,
+        );
+      });
+      return;
+    }
     q.tx(() => saveReceipt(q, e, payload, ack));
     return;
   }
@@ -688,13 +769,7 @@ export function reconcileEntry(
       throw Error("Missing timely authenticated operator squash");
   }
   if (e.mode === "native") {
-    if (changed)
-      q.tx(() => {
-        if (!owns(q, e, payload)) throw Error("Merge reservation changed");
-        q.db
-          .prepare("DELETE FROM controls WHERE name=?")
-          .run("approved:" + e.root);
-      });
+    if (changed) invalidateApproval(q, e, payload);
     if (p.merged) {
       if (changed || p.state !== "closed" || !p.merge_commit_sha)
         throw Error("Merged PR or reviewed revision changed");
