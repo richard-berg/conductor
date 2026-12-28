@@ -615,7 +615,11 @@ export function checkEvidence(q: Queue, t: Task) {
 }
 // Bump when the host qualification rules change independently of registration.
 const reviewPolicy = (t: Task) =>
-  cantoriWork(t) ? cantoriPolicy : "review-policy-v3";
+  cantoriWork(t)
+    ? cantoriPolicy
+    : t.paths.includes("pnpm-lock.yaml")
+      ? "pnpm-floor-v1"
+      : "review-policy-v3";
 
 function cantoriSuite(t: Task, job: string) {
   try {

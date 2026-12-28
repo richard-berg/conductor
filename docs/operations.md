@@ -742,7 +742,7 @@ The normal verification, review and delivery checks still apply.
 | --- | --- |
 | Routine features, fixes, tests and refactors | Automatic PR and squash merge after independent low-risk approval and protected CI |
 | Changes to authentication, permissions, data exposure, retention, migrations, external writes or reviewer escalation | PR with mandatory human merge |
-| Eligible verification tooling, issue templates, package metadata and qualifying Python patch updates | Local until host screening, independent security and architecture review and final low-risk approval on the exact candidate, then protected CI |
+| Eligible verification tooling, issue templates, package metadata, qualifying Python patch updates and verified pnpm dev minimums | Local until host screening, independent security and architecture review and final low-risk approval on the exact candidate, then protected CI |
 | Workflow privileges, deployments, other installation inputs or governance proposals | Local pending review of CI effects, then an explicitly approved PR and human merge |
 | Live operations, spending, real credentials, production data, destructive changes or unresolved decisions | Stop and request an operator decision |
 
@@ -751,9 +751,16 @@ date formatting inside an authentication module does not change access
 policy. A new permission in an unrelated module still requires a decision.
 Ordinary changes to dependencies, documentation and tests can be proposed
 within the assignment. Changes to installation sources or hooks stay local.
-The host accepts only same-package patch upgrades on plain, exact Python
-requirement lines and description or homepage edits in package manifests
-for the routine installation path. A mixed change inherits the stricter limit.
+The routine installation path covers same-package patch upgrades on plain,
+exact Python requirement lines and package description or homepage edits.
+In Tactus and Honest Onions it also covers a private workspace raising one
+root dev dependency's patch minimum to its existing locked version. The
+host reads the sealed Git objects. It requires the same caret or tilde
+range within a nonzero major and the same minor, an exact integrity-pinned
+resolution and only the two matching specifier edits in package.json and
+pnpm-lock.yaml. Unsupported pnpm layouts and mixed changes stay local.
+This removes the separate CI approval only after the usual offline reviews.
+Existing holds, vetoes and protected CI still apply.
 Retain meaningful test coverage and check any change to expected behavior.
 
 A first-line prose comment in an existing security-sensitive TypeScript

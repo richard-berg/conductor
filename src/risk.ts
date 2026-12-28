@@ -1,4 +1,5 @@
 import type { Queue } from "./state.ts";
+import { verifiedFloor } from "./dependency-evidence.ts";
 import { elevatedPaths } from "../adapters/review.ts";
 import { localProposal, reviewedEngineering, sensitiveFile } from "./scope.ts";
 import { createHash } from "node:crypto";
@@ -363,7 +364,9 @@ export function operatorBoundary(t: Task, patch: string): boolean {
   if (
     !t.paths.length ||
     !patch ||
-    (t.paths.some(localProposal) && !reviewedEngineering(t, patch))
+    (t.paths.some(localProposal) &&
+      !reviewedEngineering(t, patch) &&
+      !verifiedFloor(t, patch))
   )
     return true;
   if (cantoriWork(t)) {
