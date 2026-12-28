@@ -1012,7 +1012,8 @@ export function repair(
     q.add(next, t.id, {
       previous: t.id,
       reason: "repair",
-      operator: !!(extra || grant || reserve),
+      operator: !!reserve,
+      assisted: !!(extra || grant),
     });
     if (t.project === "conductor" && t.brief)
       q.db

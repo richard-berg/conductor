@@ -169,6 +169,38 @@ test("only successful conflict attempts qualify and an answer before the window 
   });
 });
 
+test("applying a prior extra-repair approval counts only the grant and keeps recovery assisted", (t) => {
+  const s = scenario(t),
+    { q } = s;
+  q.add(build);
+  q.db.exec("UPDATE jobs SET status='running'");
+  recordOutcome(q.db, build.id, {
+    kind: "failed",
+    code: "offline",
+    started: s.now,
+  });
+  q.db.exec("UPDATE jobs SET status='held'");
+  recordOutcome(q.db, build.id, {
+    kind: "intervention",
+    code: "authorize-repair",
+    actor: "operator",
+  });
+  s.advance(5);
+  q.add({ ...build, id: "approved" }, undefined, {
+    previous: build.id,
+    reason: "repair",
+    assisted: true,
+  });
+  q.db.exec(
+    "UPDATE jobs SET status='running' WHERE id='approved'; UPDATE jobs SET status='verifying' WHERE id='approved'; UPDATE jobs SET status='review' WHERE id='approved'",
+  );
+  const report = (from: number) =>
+    autonomyReport(q.db, from + week, [project]).projects[0]!.activity!;
+  assert.equal(report(s.now - 5).interventions, 1);
+  assert.equal(report(s.now).interventions, 0);
+  assert.equal(report(s.now).verificationRecoveries?.assisted, 1);
+});
+
 test("missing observations stay unknown and only reported post-merge regressions count", (t) => {
   const s = scenario(t),
     db = s.q.db;

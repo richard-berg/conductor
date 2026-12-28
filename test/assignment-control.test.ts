@@ -1,3 +1,4 @@
+import { autonomyReport } from "../src/autonomy-report.ts";
 import { decision as decisionView } from "../src/decision.ts";
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
@@ -233,6 +234,12 @@ test("queued correction is private, pauses with the request and uses the existin
   assert.match(control(s.q, "writer-instruction:" + board.id)!, /Fix only/);
   assert.equal(s.q.status().length, 1);
   assert.ok(inspectionRequired(s.q, board.id));
+  assert.equal(
+    autonomyReport(s.q.db, s.now + 1, [board.project]).projects[0]!.activity!
+      .interventions,
+    3,
+    "correction, pause and resume are separate actions",
+  );
 });
 
 test("a changed Garage fixture cannot detach a queued board correction after restart", (t) => {
@@ -624,6 +631,12 @@ test("#21 directed #7, two ordinary repairs, one budget-only adjudication and on
     r.id,
   );
   processAssignments(q, context, () => assert.fail());
+  assert.equal(
+    autonomyReport(q.db, s.now + 1, [b.project]).projects[0]!.activity!
+      .interventions,
+    1,
+    "one request despite resubmission and downstream repair reservation",
+  );
   q.recover(s.now);
   interruptedExport(q, () => bytes);
   assert.equal(flow(q, b)?.stage, "refresh");

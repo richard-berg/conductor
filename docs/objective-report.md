@@ -39,7 +39,8 @@ requirements apply. This view contains counts and durations only.
 - `interventionsPer100Assignments` divides 100 times the number of distinct
   operational operator events by that assignment count. Multiple actions on
   one assignment can put the rate above 100. An assignment request counts
-  once on receipt, even across restart or resubmission. Exclude duplicate
+  once on receipt, even across restart or resubmission. Applying an extra
+  repair grant carries assistance without another intervention. Exclude duplicate
   receipts, historical assessments and objective attestations. Earlier releases
   may lack assignment request tracking. Actions outside Conductor are unseen.
 - `engineeringOnlyMs` counts the union of explicit engineering waits per

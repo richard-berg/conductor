@@ -36,6 +36,7 @@ type Event = {
 export function intervention(e: Pick<Event, "kind" | "actor" | "code">) {
   return (
     e.actor === "operator" &&
+    e.kind !== "recovery" &&
     e.kind !== "classification" &&
     e.kind !== "objective" &&
     !(
