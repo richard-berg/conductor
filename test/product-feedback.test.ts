@@ -1,3 +1,5 @@
+import { feedbackProtection } from "../src/feedback-protection.ts";
+import { configuredRoute } from "../src/native-queue.ts";
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { tmpdir } from "node:os";
@@ -6,6 +8,8 @@ import { join } from "node:path";
 import { Queue } from "../src/state.ts";
 import {
   operator,
+  activity,
+  discussionDigest,
   record,
   refreshDiscussion,
   type Activity,
@@ -36,6 +40,7 @@ import {
 } from "../src/publisher.ts";
 import {
   integrate,
+  reserveIntegration,
   entry,
   reconcileEntry,
   mergeFeedback,
@@ -682,9 +687,15 @@ for (const mode of ["native", "managed"] as const) {
       );
       late = false;
       assert.throws(() => submit(true), /unconfirmed/);
+      assert.equal(
+        entry(s.q, project)?.discussionDigest,
+        discussionDigest(activity(s.p, s.api, true)),
+      );
+      save(s.q, "approved:" + root, head);
       s.issue(10);
       s.restart();
       reconcileEntry(s.q, project, api);
+      assert.ok(!control(s.q, "approved:" + root));
       assert.equal(s.view().blocked, true);
       assert.equal(entry(s.q, project)?.head, head);
       assert.ok(control(s.q, "feedback-investigate:" + root));
@@ -692,6 +703,98 @@ for (const mode of ["native", "managed"] as const) {
       assert.equal(writes.length, 1);
     },
   );
+}
+
+for (const mode of ["native", "managed"] as const) {
+  for (const event of [
+    "added",
+    "edited",
+    "deleted",
+    "unavailable",
+    "reordered",
+  ] as const) {
+    test(
+      mode +
+        " confirms a landed PR once when discussion was " +
+        event +
+        " between polls",
+      (t) => {
+        const s = fixture(t);
+        s.issue(1);
+        s.issue(2);
+        const before = discussionDigest(activity(s.p, s.api, true));
+        reserveIntegration(
+          s.q,
+          {
+            project,
+            repository: repo.id,
+            mode,
+            root,
+            job: root,
+            branch: "main",
+            pr: 11,
+            head,
+            base,
+            tree,
+            digest: digest("patch"),
+            at: origin,
+            feedbackEnforced: true,
+            discussionDigest: before,
+          },
+          () => true,
+        );
+        assert.ok(!JSON.stringify(entry(s.q, project)).includes("Question"));
+        save(s.q, "approved:" + root, head);
+        if (event === "added") s.issue(3);
+        if (event === "edited") s.issues[0]!.body = "/conductor repair";
+        if (event === "deleted") {
+          s.issues.pop();
+          s.p.comments--;
+        }
+        if (event === "reordered") s.issues.reverse();
+        const sha = "e".repeat(40);
+        const writes: string[] = [];
+        const api: Endpoint = <T>(route: string, method?: string) => {
+          if (method && method !== "GET") writes.push(route);
+          if (route === "pulls/11")
+            return {
+              ...s.p,
+              merged: true,
+              state: "closed",
+              merge_commit_sha: sha,
+            } as T;
+          if (route === "git/commits/" + sha)
+            return { tree: { sha: tree }, parents: [{ sha: base }] } as T;
+          if (route === "compare/" + sha + "...main")
+            return { merge_base_commit: { sha } } as T;
+          if (event === "unavailable") throw Error("offline");
+          return s.api<T>(route, method);
+        };
+        s.restart();
+        assert.equal(reconcileEntry(s.q, project, api), sha);
+        assert.equal(flow(s.q, task)?.stage, "merged");
+        assert.equal(entry(s.q, project), undefined);
+        s.restart();
+        assert.equal(reconcileEntry(s.q, project, api), undefined);
+        assert.deepEqual(writes, []);
+        const alerts = s.q.db
+          .prepare(
+            "SELECT detail FROM notices WHERE job=? AND detail LIKE '%merged. Discussion%'",
+          )
+          .all(root);
+        assert.equal(alerts.length, event === "reordered" ? 0 : 1);
+        if (event !== "reordered") {
+          assert.ok(!control(s.q, "approved:" + root));
+          assert.match(
+            String(alerts[0]!.detail),
+            event === "unavailable"
+              ? /could not be verified/
+              : /changed since admission/,
+          );
+        }
+      },
+    );
+  }
 }
 
 test("historical reviews retain integrity without hiding a new correction after restart", (t) => {
@@ -1008,3 +1111,209 @@ test("a real finding alongside retired input retains the feedback gate", (t) => 
   assert.doesNotMatch(feedbackContext(s.q, task), /\/conductor hold/);
   assert.equal(mergeFeedback(s.q, root, head), true);
 });
+
+function rulesFixture(mode: "managed" | "native") {
+  const thread = {
+    type: "pull_request",
+    ruleset_id: 92,
+    ruleset_source: repo.full_name,
+    ruleset_source_type: "Repository",
+    parameters: { required_review_thread_resolution: true },
+  };
+  const rule = {
+    id: 92,
+    source: repo.full_name,
+    source_type: "Repository",
+    enforcement: "active",
+    target: "branch",
+    current_user_can_bypass: "never",
+    bypass_actors: [] as unknown[],
+    rules: [structuredClone(thread)],
+  };
+  const checks = spec(project).checks;
+  const rules = [
+    thread,
+    {
+      type: "required_status_checks",
+      parameters: {
+        strict_required_status_checks_policy: true,
+        required_status_checks: checks.map((context) => ({
+          context,
+          integration_id: 15368,
+        })),
+      },
+    },
+    ...(mode === "native" ? [{ type: "merge_queue" }] : []),
+  ];
+  const api: Endpoint = <T>(path: string) => {
+    if (path === "rules/branches/main") return rules as T;
+    if (path === "rulesets/92") return rule as T;
+    throw Error("Unexpected read");
+  };
+  return { rule, thread, api };
+}
+
+test("review resolution must be effective on this branch and enforced without bypass", () => {
+  const target = {
+    project,
+    branch: "main",
+    repository: repo.id,
+    mode: "managed" as const,
+  };
+  const allowed = (s: ReturnType<typeof rulesFixture>) =>
+    feedbackProtection(target, s.api);
+  assert.equal(allowed(rulesFixture("managed")), true);
+  assert.equal(allowed(rulesFixture("native")), false);
+  assert.equal(
+    feedbackProtection(target, () => {
+      throw Error("Offline");
+    }),
+    false,
+  );
+  for (const change of [
+    ({ thread }) =>
+      (thread.parameters.required_review_thread_resolution = false),
+    ({ thread }) => (thread.ruleset_source = "other/tactus"),
+    ({ thread }) => (thread.ruleset_source_type = "Organization"),
+    ({ rule }) => rule.bypass_actors.push({ actor_type: "Integration" }),
+    ({ rule }) => Reflect.deleteProperty(rule, "bypass_actors"),
+    ({ rule }) => (rule.current_user_can_bypass = "always"),
+    ({ rule }) => (rule.source = "other/tactus"),
+    ({ rule }) => rule.id++,
+    ({ rule }) => (rule.enforcement = "evaluate"),
+    ({ rule }) =>
+      (rule.rules[0]!.parameters.required_review_thread_resolution = false),
+  ] as ((s: ReturnType<typeof rulesFixture>) => unknown)[]) {
+    const s = rulesFixture("managed");
+    change(s);
+    assert.equal(allowed(s), false, String(change));
+  }
+});
+
+for (const mode of ["managed", "native"] as const) {
+  test(
+    mode +
+      " uses the final read for ordinary comments and keeps reviews blocking",
+    (t) => {
+      const s = fixture(t);
+      const current = configuredRoute(project)!;
+      const original = structuredClone(current);
+      const checks = spec(project).checks;
+      if (mode === "native") {
+        Object.assign(current, { mode, groupChecks: checks });
+        t.after(() => {
+          Reflect.deleteProperty(current, "groupChecks");
+          Object.assign(current, original);
+        });
+      }
+      const policy = rulesFixture(mode);
+      const writes: string[] = [];
+      s.d.legacyOwner = true;
+      s.d.discussion = () => {};
+      let merged = false;
+      const sha = "e".repeat(40);
+      const api: Endpoint = <T>(path: string, method?: string, body?: any) => {
+        if (method === "PUT" || body?.query.startsWith("mutation")) {
+          writes.push(path);
+          throw Error("lost reply");
+        }
+        if (path === "pulls/11")
+          return (
+            merged
+              ? { ...s.p, merged: true, state: "closed", merge_commit_sha: sha }
+              : s.p
+          ) as T;
+        if (path === "graphql")
+          return {
+            data: {
+              repository: {
+                databaseId: repo.id,
+                nameWithOwner: repo.full_name,
+                owner: { __typename: "Organization" },
+                pullRequest: {
+                  id: "node",
+                  headRefOid: head,
+                  baseRefName: "main",
+                  isMergeQueueEnabled: true,
+                  isInMergeQueue: writes.length > 0,
+                  mergeQueueEntry: writes.length
+                    ? { id: "entry", state: "AWAITING_CHECKS" }
+                    : null,
+                  timelineItems: {
+                    nodes: [],
+                    pageInfo: { hasPreviousPage: false },
+                  },
+                },
+              },
+            },
+          } as T;
+        if (path.startsWith("rules")) return policy.api<T>(path);
+        if (path.startsWith("compare/"))
+          return { merge_base_commit: { sha: merged ? sha : base } } as T;
+        if (path.startsWith("git/commits/"))
+          return { tree: { sha: tree }, parents: [{ sha: base }] } as T;
+        if (path === "commits/main") return { sha: base } as T;
+        if (path.includes("check-runs"))
+          return {
+            total_count: checks.length,
+            check_runs: checks.map((name) => ({
+              name,
+              head_sha: head,
+              app: { id: 15368 },
+              status: "completed",
+              conclusion: "success",
+            })),
+          } as T;
+        return s.api<T>(path, method, body);
+      };
+      const submit = () =>
+        integrate(s.q, s.d, api, root, digest("patch"), () => true, Date.now());
+      api.prepareWrite = () => s.issue(6);
+      assert.throws(submit, /feedback/);
+      assert.equal(writes.length, 0);
+      const a = feedbackPreview(s.q, root);
+      acknowledgeFeedback(
+        s.q,
+        root,
+        a.selection,
+        [a.comments[0]!.version],
+        () => true,
+      );
+      delete api.prepareWrite;
+      assert.throws(submit, /lost reply/);
+      assert.ok(entry(s.q, project)?.reviewDigest);
+      s.issue(7);
+      s.restart();
+      reconcileEntry(s.q, project, api);
+      s.restart();
+      reconcileEntry(s.q, project, api);
+      assert.ok(!control(s.q, "feedback-investigate:" + root));
+      const alerts = () =>
+        s.q.db
+          .prepare(
+            "SELECT id FROM notices WHERE detail LIKE '%comments after admission%'",
+          )
+          .all();
+      assert.equal(alerts().length, 1);
+      if (mode === "native") {
+        s.review(8, "CHANGES_REQUESTED");
+        reconcileEntry(s.q, project, api);
+        assert.ok(control(s.q, "feedback-investigate:" + root));
+        assert.ok(entry(s.q, project));
+      } else {
+        merged = true;
+        assert.equal(reconcileEntry(s.q, project, api), sha);
+        assert.equal(
+          s.q.db
+            .prepare(
+              "SELECT id FROM notices WHERE detail LIKE '%merged. Discussion%'",
+            )
+            .all().length,
+          0,
+        );
+      }
+      assert.equal(alerts().length, 1);
+      assert.equal(writes.length, 1);
+    },
+  );
+}
