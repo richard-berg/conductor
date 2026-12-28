@@ -1,7 +1,7 @@
 import { assignmentBlocked, inspectionRequired } from "./assignment-gates.ts";
 import { requireClear } from "./denials.ts";
 import { recordOutcome } from "./outcomes.ts";
-import { queueProblem, type QueueRule } from "./queue-policy.ts";
+import { admissionChecks, queueProblem, type QueueRule } from "./queue-policy.ts";
 import { author } from "./identity.ts";
 import {
   route,
@@ -242,7 +242,7 @@ export function verifyCandidate(
   e: Pick<Entry, "project" | "branch" | "mode" | "base" | "head">,
   api: Endpoint,
 ) {
-  const required = spec(e.project).checks;
+  const required = admissionChecks(e.project);
   const rules = api<QueueRule[]>(
     "rules/branches/" + encodeURIComponent(e.branch),
   );
@@ -585,7 +585,7 @@ export function integrate(
   }
   if (policy.mode === "native") {
     if (
-      spec(e.project).checks.some((name) => !policy.groupChecks.includes(name))
+      admissionChecks(e.project).some((name) => !policy.groupChecks.includes(name))
     )
       throw Error("Verify required merge_group workflows before activation");
     const live = inspect(t, api);
