@@ -61,8 +61,7 @@ operator workflow if authorized. Recheck the
 effective rules before reassessing a held candidate.
 
 On 2026-12-26 the effective checks were strict for Beancount, Cantori
-and Monday. Tactus awaits live qualification of its organization queue.
-Honest Onions uses the [native queue](native-queue.md) to test the
+and Monday. Honest Onions and Tactus use the [native queue](native-queue.md) to test the
 combined revision. A missing required protection holds the reviewed PR.
 The Conductor registration permits automatic delivery. Its directed pilot
 assignments remain local until protected PR cutover. No rule changes or

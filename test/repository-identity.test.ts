@@ -13,6 +13,7 @@ import assert from "node:assert/strict";
 import { scopedToken, checkedApp, publisherPin } from "../src/identity.ts";
 import { spec, validateConfig, projects } from "../src/registry.ts";
 import { configuredRoute } from "../src/native-queue.ts";
+import { admissionChecks } from "../src/queue-policy.ts";
 import { targetFor } from "../src/watch-main.ts";
 import { observedRows } from "../src/projects.ts";
 
@@ -27,7 +28,16 @@ const orgRepo = "honest-onions/honest-onions";
 const permissions = { contents: "write", pull_requests: "write" };
 const nativePermissions = { ...permissions, merge_queues: "write" };
 
-test("Only the qualified Honest Onions target selects the native queue", () => {
+test("Only the two qualified organization targets select the native queue", () => {
+  assert.deepEqual(
+    Object.keys(projects)
+      .filter((name) => configuredRoute(name)?.mode === "native")
+      .sort(),
+    ["honest-onions", "tactus"],
+  );
+});
+
+test("Honest Onions pins all seven group checks", () => {
   assert.equal(spec(project).repository, orgRepo);
   assert.equal(spec(project).board, 2);
   assert.equal(spec(project).branch, "main");
@@ -36,18 +46,31 @@ test("Only the qualified Honest Onions target selects the native queue", () => {
     groupChecks: spec(project).checks,
   });
   assert.equal(spec(project).checks.length, 7);
-  for (const other of Object.keys(projects).filter((p) => p !== project))
-    assert.notEqual(configuredRoute(other)?.mode, "native");
   assert.throws(() => publisherPin(project, personal), /Missing/);
   assert.equal(publisherPin(project, app).id, 11);
 });
 
-test("Tactus pins its organization and keeps the personal board without selecting a queue", () => {
-  assert.equal(spec("tactus").repository, "tactus-project/tactus");
-  assert.equal(spec("tactus").board, 1);
-  assert.equal(configuredRoute("tactus"), undefined);
+test("Tactus pins the native queue to organization main and keeps the personal board", (t) => {
+  const original = spec("tactus");
+  assert.equal(original.repository, "tactus-project/tactus");
+  assert.equal(original.board, 1);
+  assert.equal(original.branch, "main");
+  assert.deepEqual(configuredRoute("tactus"), {
+    mode: "native",
+    groupChecks: admissionChecks("tactus"),
+  });
+  assert.equal(admissionChecks("tactus").length, 10);
   assert.throws(() => publisherPin("tactus", personal), /Missing/);
   assert.equal(publisherPin("tactus", app).id, 12);
+
+  t.after(() => {
+    projects.tactus = original;
+  });
+  projects.tactus = validateConfig("tactus", {
+    ...original,
+    branch: "release",
+  });
+  assert.equal(configuredRoute("tactus"), undefined);
 });
 
 test("decision URLs preserve the owner and reject malformed selectors", () => {
@@ -293,6 +316,7 @@ test("the registered owner selects exactly one installation, repository and boar
   const cases = [
     [project, "richard-berg", 23229242, 10, 1414638260, 433243141],
     [project, "honest-onions", 374111023, 11, 1414638260, 433243141],
+    ["tactus", "richard-berg", 23229242, 10, 1413816771, 381683338],
     ["tactus", "tactus-project", 374112408, 12, 1413816771, 381683338],
     ["monday-to-azure", "richard-berg", 23229242, 10, 681437098, 466621631],
   ] as const;
@@ -300,10 +324,7 @@ test("the registered owner selects exactly one installation, repository and boar
     const repository = login + "/" + name;
     projects[name] = validateConfig(name, { ...spec(name), repository });
     if (login !== "richard-berg") {
-      assert.equal(
-        configuredRoute(name)?.mode,
-        repository === orgRepo ? "native" : undefined,
-      );
+      assert.equal(configuredRoute(name)?.mode, "native");
       assert.throws(
         () => scopedToken(name, personal, false, () => assert.fail()),
         /Missing publisher installation/,
@@ -314,7 +335,7 @@ test("the registered owner selects exactly one installation, repository and boar
     for (const issuesOnly of [true, false]) {
       const expected = issuesOnly
         ? { issues: "write" }
-        : repository === orgRepo
+        : login !== "richard-berg"
           ? nativePermissions
           : permissions;
       const calls: string[] = [];

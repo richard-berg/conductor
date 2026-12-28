@@ -1,4 +1,3 @@
-import { projects, spec, validateConfig } from "../src/registry.ts";
 import { queueProblem } from "../src/queue-policy.ts";
 import { configuredRoute } from "../src/native-queue.ts";
 import { verifyCandidate } from "../src/integration.ts";
@@ -225,15 +224,10 @@ test("Honest Onions protects local Renovate refs and permits only the main queue
   }
 });
 
-test("Tactus transfer requires the organization lock, review threads, CLA and all eleven contexts before routing", (t) => {
+test("Tactus native admission requires the organization lock, review threads and all eleven contexts", () => {
   const project = "tactus";
-  const original = spec(project);
-  t.after(() => {
-    projects[project] = original;
-  });
-  const repository = "tactus-project/tactus";
-  projects[project] = validateConfig(project, { ...original, repository });
-  assert.equal(configuredRoute(project), undefined);
+  const policy = configuredRoute(project);
+  assert.equal(policy?.mode, "native");
   const app = {
     appId: 47,
     slug: "publisher",
@@ -260,7 +254,7 @@ test("Tactus transfer requires the organization lock, review threads, CLA and al
   const required = s.main.find((r) => r.type === "required_status_checks")!
     .parameters!.required_status_checks!;
   const audit = () => checkBranchRules(project, s, app);
-  const admission = () => queueProblem(project, "native", s.main);
+  const admission = () => queueProblem(project, policy.mode, s.main);
   const extra = [
     "e2e",
     "codeql (javascript-typescript)",
@@ -316,5 +310,8 @@ test("Tactus transfer requires the organization lock, review threads, CLA and al
   assert.equal(verify().length, 10);
   runs.find((c) => c.name === "dependency-review")!.conclusion = "skipped";
   assert.throws(verify, /checks changed/);
-  assert.equal(configuredRoute(project), undefined);
+  assert.deepEqual(
+    policy.groupChecks,
+    required.filter((c) => c.integration_id === 15368).map((c) => c.context),
+  );
 });
