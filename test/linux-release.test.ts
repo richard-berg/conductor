@@ -13,6 +13,7 @@ import {
   renameSync,
   rmSync,
   symlinkSync,
+  truncateSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -33,7 +34,7 @@ import {
   verifiedRelease,
   verifyQueue,
 } from "../src/linux-launch.ts";
-import { releaseDrained } from "../src/release-check.ts";
+import { checkRelease, releaseDrained } from "../src/release-check.ts";
 
 function fixture(t: TestContext) {
   const parent =
@@ -81,13 +82,27 @@ test("Linux install leaves fresh state paused and refuses changed bindings and b
   writeFileSync(unit, "other");
   assert.throws(() => bootstrapFiles(home, true), /Bootstrap changed/);
   writeFileSync(unit, trusted);
-  const helper = join(base, "bootstrap/linux-wal.ts");
-  const walTool = readFileSync(helper);
-  writeFileSync(helper, "other");
-  assert.throws(() => bootstrapFiles(home, false), /Bootstrap changed/);
-  writeFileSync(helper, walTool);
+  for (const name of ["linux-queue.ts", "linux-wal.ts"]) {
+    const helper = join(base, "bootstrap", name);
+    const trusted = readFileSync(helper);
+    writeFileSync(helper, "other");
+    assert.throws(() => bootstrapFiles(home, false), /Bootstrap changed/);
+    writeFileSync(helper, trusted);
+  }
   writeFileSync(join(base, "bootstrap/linux-launch.ts"), "other");
   assert.throws(() => bootstrapFiles(home, false), /Bootstrap changed/);
+});
+
+test("Linux initialization refuses a queue that appears after STOP creation", async (t) => {
+  const { home, storage } = fixture(t);
+  // Installation yields to load the queue implementation after pausing.
+  const creating = installation(home, true);
+  assert.ok(existsSync(join(storage, "STOP")));
+  const queue = join(storage, "conductor.sqlite");
+  writeFileSync(queue, "", { flag: "wx" });
+  const before = storageSnapshot(storage);
+  await assert.rejects(creating, { code: "EEXIST" });
+  assert.deepEqual(storageSnapshot(storage), before);
 });
 
 test("Linux selection requires the loaded, enabled, unmodified user service and action", (t) => {
@@ -127,6 +142,7 @@ const sha = (input: string) =>
 
 const first = "20261227-010101-aaaaaaaa";
 const next = "20261227-010101-bbbbbbbb";
+const image = "sha256:" + "c".repeat(64);
 
 async function installed(t: TestContext) {
   const paths = fixture(t);
@@ -163,6 +179,10 @@ async function installed(t: TestContext) {
         );
     }
     const hashes: Record<string, string> = { "release.json": sha(manifest) };
+    const probe = join("test", "probe.test.ts");
+    mkdirSync(join(folder, "test"));
+    writeFileSync(join(folder, probe), "");
+    hashes[probe] = sha("");
     for (const [name, source] of Object.entries(files)) {
       writeFileSync(join(folder, "src", name), source);
       hashes[join("src", name)] = sha(source);
@@ -176,7 +196,7 @@ async function installed(t: TestContext) {
         version,
         commit,
         tools: "b".repeat(40),
-        image: "sha256:" + "c".repeat(64),
+        image,
         checks: "1/2",
         inventory: sha(inventory),
       }),
@@ -594,32 +614,153 @@ test("Linux verifies a running queue across WAL reuse without touching its sidec
   }
 });
 
-test("Linux verification preserves a live SQLite writer lock", async (t) => {
-  const { storage, queue } = await installed(t);
+test("Linux guest validation and drain preserve evidence of a missing WAL commit", async (t) => {
+  const { home, storage, queue, pointer, release } = await installed(t);
+  const { folder } = release(first, "");
+  writeFileSync(pointer, first);
+  const generator = join(home, "generator.sqlite");
+  copyFileSync(queue, generator);
+  const writer = new DatabaseSync(generator);
+  let boundary: number;
+  try {
+    writer.exec(`PRAGMA wal_autocheckpoint=0;
+      INSERT INTO controls VALUES ('prior','ok')`);
+    boundary = readFileSync(generator + "-wal").length;
+    writer.exec(`INSERT INTO jobs(id,project,task,priority,status)
+      VALUES ('busy','fixture','{}',1,'verifying')`);
+    for (const suffix of ["", "-wal", "-shm"])
+      copyFileSync(generator + suffix, queue + suffix);
+  } finally {
+    writer.close();
+  }
+  const wal = readFileSync(queue + "-wal");
+  const stride = 24 + wal.readUInt32BE(8);
+  assert.ok(wal.readUInt32BE(boundary - stride + 4) > 0);
+  const shm = readFileSync(queue + "-shm");
+  assert.equal(32 + shm.readUInt32LE(16) * stride, wal.length);
+  assert.ok(boundary < wal.length);
+  const validate = (guest: () => void) =>
+    checkRelease(folder, first, storage, image, guest, verifyQueue);
+  const drain = () => releaseDrained(storage, verifyQueue);
+  const before = storageSnapshot(storage);
+  assert.equal(selectedFolder(home), folder);
+  validate(() => {});
+  assert.throws(drain, /Active jobs/);
+  assert.deepEqual(storageSnapshot(storage), before);
+
+  // The prefix has a clean commit and no active job. Only the original
+  // index still records the missing transaction after guest validation.
+  assert.throws(
+    () => validate(() => truncateSync(queue + "-wal", boundary)),
+    /WAL/,
+  );
+  const unchanged = () => {
+    assert.deepEqual(readFileSync(queue + "-wal"), wal.subarray(0, boundary));
+    assert.deepEqual(readFileSync(queue + "-shm"), shm);
+  };
+  unchanged();
+  for (const check of [drain, () => selectedFolder(home)]) {
+    assert.throws(check, /WAL/);
+    unchanged();
+  }
+  if (process.platform === "linux") {
+    assert.throws(() => releaseDrained(storage), /WAL/);
+    assert.throws(
+      () => checkRelease(folder, first, storage, image, () => {}),
+      /WAL/,
+    );
+    unchanged();
+  }
+  rmSync(join(storage, "STOP"));
+  assert.throws(drain, /STOP/);
+  unchanged();
+});
+
+test("Generic release checks accept a minimal jobs table while Linux selection requires the installed schema", async (t) => {
+  const { storage, queue, release } = await installed(t);
+  const { folder } = release(first, "");
+  rmSync(queue);
   const db = new DatabaseSync(queue);
   try {
-    db.exec(`INSERT INTO controls VALUES ('p','paused');
-      BEGIN IMMEDIATE; UPDATE controls SET value='pending'`);
-    verifyQueue(storage);
-    // A raw open/close of the live SHM here can drop POSIX locks. Probe
-    // from another process, without reading any queue files in this one.
-    const contender = spawnSync(
+    db.exec(
+      "CREATE TABLE jobs(status TEXT); INSERT INTO jobs VALUES ('queued')",
+    );
+  } finally {
+    db.close();
+  }
+  releaseDrained(storage);
+  checkRelease(folder, first, storage, image, () => {});
+  assert.throws(() => releaseDrained(storage, verifyQueue), /queue schema/);
+  assert.throws(
+    () => checkRelease(folder, first, storage, image, () => {}, verifyQueue),
+    /queue schema/,
+  );
+  if (process.platform === "linux") {
+    const result = spawnSync(
       process.execPath,
       [
-        "--input-type=module",
-        "-e",
-        `import {DatabaseSync} from "node:sqlite";
+        join(import.meta.dirname, "../src/release-check.ts"),
+        "--drained",
+        storage,
+      ],
+      { encoding: "utf8" },
+    );
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /queue schema/);
+  }
+});
+
+test(
+  "Linux drain requires STOP before and after private verification",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const { storage } = await installed(t);
+    const pause = join(storage, "STOP");
+    assert.throws(
+      () =>
+        releaseDrained(storage, (path, check) => {
+          verifyQueue(path, check);
+          renameSync(pause, pause + ".old");
+          writeFileSync(pause, "");
+        }),
+      /STOP changed/,
+    );
+  },
+);
+
+test("Linux verification preserves a live SQLite writer lock", async (t) => {
+  const { storage, queue, release } = await installed(t);
+  const { folder } = release(first, "");
+  const db = new DatabaseSync(queue);
+  try {
+    db.exec("INSERT INTO controls VALUES ('p','paused')");
+    for (const mode of ["WAL", "DELETE"]) {
+      db.exec(`PRAGMA journal_mode=${mode}; BEGIN IMMEDIATE`);
+      if (mode === "WAL") db.exec("UPDATE controls SET value='pending'");
+      else assert.ok(!existsSync(queue + "-wal"));
+      verifyQueue(storage);
+      releaseDrained(storage, verifyQueue);
+      checkRelease(folder, first, storage, image, () => {}, verifyQueue);
+      // Closing either SHM or the database can drop POSIX locks. Probe
+      // from another process without reading any queue files in this one.
+      const contender = spawnSync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `import {DatabaseSync} from "node:sqlite";
          const db = new DatabaseSync(process.argv[1]);
          try { db.exec("BEGIN IMMEDIATE"); }
          catch (error) { console.log(error.errcode); }
          finally { db.close(); }`,
-        queue,
-      ],
-      { windowsHide: true, encoding: "utf8" },
-    );
-    assert.equal(contender.status, 0, contender.stderr);
-    assert.equal(contender.stdout.trim(), "5"); // SQLITE_BUSY
-    db.exec("COMMIT");
+          queue,
+        ],
+        { windowsHide: true, encoding: "utf8" },
+      );
+      assert.equal(contender.status, 0, contender.stderr);
+      assert.equal(contender.stdout.trim(), "5"); // SQLITE_BUSY
+      db.exec("COMMIT");
+    }
   } finally {
     db.close();
   }

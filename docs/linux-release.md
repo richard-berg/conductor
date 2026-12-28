@@ -82,9 +82,9 @@ columns, though its definition can vary with project registrations.
 
 SQLite can stop recovery at a damaged write-ahead log (WAL) frame and still
 report a healthy database. That can erase a project pause and its operator
-request receipt from the recovered view. When a WAL exists, the trusted helper
-copies the database and WAL into a private temporary directory in a separate
-process. Allow temporary space for both files and the recovered database's
+request receipt from the recovered view. During startup, release validation and
+drain checks, a separate process copies the database and any WAL into a
+private temporary directory. Drain checks recheck STOP after inspection. Allow temporary space for both files and the recovered database's
 growth. Only the copy undergoes SQLite recovery and checkpointing. This keeps
 verification from creating sidecars, changing shared-memory read marks or
 releasing a running writer's locks.

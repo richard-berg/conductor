@@ -10,6 +10,8 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { verifiedRelease, verifyQueue } from "./linux-launch.ts";
+import { inspectQueue } from "./linux-queue.ts";
 import { validQueueFile } from "./queue-file.ts";
 import { inventory } from "./release-inventory.ts";
 export { inventory };
@@ -50,13 +52,29 @@ export function releaseApproval(
     throw Error("Missing independent release approval");
 }
 
-export function releaseDrained(storage: string) {
-  const stop = lstatSync(join(storage, "STOP"));
-  const file = join(storage, "conductor.sqlite");
-  if (!stop.isFile() || stop.nlink !== 1 || !validQueueFile(file))
-    throw Error("Expected paused, regular release state");
-  const db = new DatabaseSync(file, { readOnly: true });
+// Generic validation can also run against a minimal SQLite fixture. The
+// Linux selector supplies verifyQueue to require the installed schema.
+function releaseQueue(storage: string, check?: (db: DatabaseSync) => void) {
+  if (process.platform === "linux") return inspectQueue(storage, check);
+  const db = new DatabaseSync(join(storage, "conductor.sqlite"), {
+    readOnly: true,
+  });
   try {
+    if (check) check(db);
+    else if (db.prepare("PRAGMA quick_check").get()?.quick_check !== "ok")
+      throw Error("State integrity failed");
+  } finally {
+    db.close();
+  }
+}
+
+export function releaseDrained(storage: string, inspect = releaseQueue) {
+  const pause = join(storage, "STOP");
+  const stop = lstatSync(pause, { bigint: true });
+  const file = join(storage, "conductor.sqlite");
+  if (!stop.isFile() || stop.nlink !== 1n || !validQueueFile(file))
+    throw Error("Expected paused, regular release state");
+  inspect(storage, (db) => {
     if (
       db
         .prepare(
@@ -65,8 +83,19 @@ export function releaseDrained(storage: string) {
         .get()
     )
       throw Error("Active jobs must finish before selection");
-  } finally {
-    db.close();
+  });
+  // A full copy and integrity check can take time. Require the original
+  // pause to still be in place before reporting a successful Linux drain.
+  if (process.platform === "linux") {
+    const after = lstatSync(pause, { bigint: true });
+    if (
+      !after.isFile() ||
+      after.nlink !== 1n ||
+      after.dev !== stop.dev ||
+      after.ino !== stop.ino ||
+      after.ctimeNs !== stop.ctimeNs
+    )
+      throw Error("STOP changed during release verification");
   }
 }
 
@@ -156,6 +185,7 @@ export function checkRelease(
   storage: string,
   image?: string,
   guest = offline,
+  inspect = releaseQueue,
 ) {
   const files = inventory(folder);
   // The Linux worker directs TMPDIR into node_modules/.tmp. Node refuses
@@ -256,16 +286,11 @@ export function checkRelease(
   const file = join(storage, "conductor.sqlite");
   if (!validQueueFile(file))
     throw Error("The queue must be a regular file with a single link");
-  const db = new DatabaseSync(file, { readOnly: true });
-  try {
-    if (db.prepare("PRAGMA quick_check").get()?.quick_check !== "ok")
-      throw Error("State integrity failed");
-  } finally {
-    db.close();
-  }
+  inspect(storage);
 }
 
 if (import.meta.main) {
+  const inspect = process.platform === "linux" ? verifyQueue : releaseQueue;
   const [version, storage, folder = process.cwd(), image] =
     process.argv.slice(2);
   if (version === "--approval") {
@@ -275,7 +300,7 @@ if (import.meta.main) {
     console.log("Approval verified");
   } else if (version === "--drained") {
     if (process.argv.length !== 4) throw Error("Incomplete drain request");
-    releaseDrained(storage!);
+    releaseDrained(storage!, inspect);
     console.log("Drain verified");
   } else if (version === "--inventory") {
     inventory(storage!);
@@ -284,11 +309,10 @@ if (import.meta.main) {
     const [base, state, target, ...extra] = process.argv.slice(3);
     if (!base || !state || !target || extra.length)
       throw Error("Incomplete rollback request");
-    const { verifiedRelease } = await import("./linux-launch.ts");
     const { record } = verifiedRelease(base, state, target);
     console.log(JSON.stringify(record));
   } else {
-    checkRelease(folder, version!, storage!, image);
+    checkRelease(folder, version!, storage!, image, offline, inspect);
     console.log("Validated release " + version);
   }
 }

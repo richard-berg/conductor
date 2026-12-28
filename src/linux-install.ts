@@ -1,13 +1,18 @@
 import { execFileSync } from "node:child_process";
 import {
+  constants,
+  copyFileSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
   realpathSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { linuxPaths, serviceHome, verifyQueue } from "./linux-launch.ts";
+import { queueFiles } from "./linux-wal.ts";
 
 const service = "conductor.service";
 
@@ -56,6 +61,7 @@ export function bootstrapFiles(home: string, install: boolean) {
   for (const name of [
     "release-inventory.ts",
     "linux-launch.ts",
+    "linux-queue.ts",
     "linux-wal.ts",
     service,
   ]) {
@@ -119,7 +125,21 @@ export async function installation(home: string, install: boolean) {
     directory(storage, false);
     writeFileSync(join(storage, "STOP"), "", { flag: "wx", mode: 0o600 });
     const { Queue } = await import("./state.ts");
-    new Queue(join(storage, "conductor.sqlite")).db.close();
+    // Initialize privately so even a file that appears during setup can
+    // never be opened or migrated by the tools' Queue constructor.
+    const dir = mkdtempSync(join(storage, "initialize-"));
+    try {
+      const fresh = join(dir, "queue.sqlite");
+      new Queue(fresh).db.close();
+      if (queueFiles(fresh).wal) throw Error("Uncheckpointed fresh queue");
+      copyFileSync(
+        fresh,
+        join(storage, "conductor.sqlite"),
+        constants.COPYFILE_EXCL,
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
   directory(storage, false);
   const owner = join(storage, "supervisor-home.txt");

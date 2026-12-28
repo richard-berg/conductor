@@ -63,15 +63,15 @@ function indexState(path: string) {
 
 function capture(file: string, copy: string) {
   const before = queueFiles(file);
-  if (!before.wal) throw Error("Missing WAL");
   const index = before.shm && indexState(file + "-shm");
-  for (const suffix of ["", "-wal"])
-    copyFileSync(file + suffix, copy + suffix, constants.COPYFILE_EXCL);
+  copyFileSync(file, copy, constants.COPYFILE_EXCL);
+  if (before.wal)
+    copyFileSync(file + "-wal", copy + "-wal", constants.COPYFILE_EXCL);
   if (
     !isDeepStrictEqual(before, queueFiles(file)) ||
     (index && !index.equals(indexState(file + "-shm")))
   )
-    throw Error("Queue changed during WAL capture");
+    throw Error("Queue changed during capture");
   return { wal: before.wal, index };
 }
 
@@ -143,6 +143,7 @@ function expectedFrames(path: string, size: number) {
 
 function recover(file: string, copy: string) {
   const { wal, index } = capture(file, copy);
+  if (!wal) return;
   const expected = expectedFrames(copy + "-wal", Number(wal.size));
   const db = new DatabaseSync(copy);
   try {

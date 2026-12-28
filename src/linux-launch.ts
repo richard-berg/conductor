@@ -1,17 +1,9 @@
-import { spawn, spawnSync } from "node:child_process";
-import {
-  lstatSync,
-  mkdtempSync,
-  readFileSync,
-  realpathSync,
-  rmSync,
-} from "node:fs";
-import { tmpdir, userInfo } from "node:os";
+import { spawn } from "node:child_process";
+import { lstatSync, readFileSync, realpathSync } from "node:fs";
+import { userInfo } from "node:os";
 import { basename, join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
-import { pathToFileURL } from "node:url";
-import { isDeepStrictEqual } from "node:util";
-import { queueFiles } from "./linux-wal.ts";
+import type { DatabaseSync } from "node:sqlite";
+import { inspectQueue } from "./linux-queue.ts";
 import { inventory } from "./release-inventory.ts";
 
 export function linuxPaths(home: string) {
@@ -167,54 +159,16 @@ function verifySchema(db: DatabaseSync) {
     throw Error("Missing or incompatible queue view: pending_notices");
 }
 
-function verifyDatabase(file: string) {
-  const db = new DatabaseSync(pathToFileURL(file).href + "?immutable=1", {
-    readOnly: true,
-  });
-  try {
-    db.exec(`PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;
-      PRAGMA temp_store=MEMORY; BEGIN`);
-    // A stale index key can hide a project pause even when quick_check passes.
-    if (db.prepare("PRAGMA integrity_check").get()?.integrity_check !== "ok")
-      throw Error("Queue integrity failed");
-    if (db.prepare("PRAGMA foreign_key_check").get())
-      throw Error("Queue foreign key violation");
+// All installed Linux checks require the pinned schema on the same
+// recovered snapshot as any additional selection checks.
+export function verifyQueue(
+  storage: string,
+  check?: (db: DatabaseSync) => void,
+) {
+  inspectQueue(storage, (db) => {
     verifySchema(db);
-  } finally {
-    db.close();
-  }
-}
-
-// Even read-only SQLite can rebuild SHM or set read marks. Copy in a
-// separate process: closing a raw descriptor in a SQLite writer's process
-// can release its POSIX locks. Never run recovery on the installed queue.
-export function verifyQueue(storage: string) {
-  const file = join(storage, "conductor.sqlite");
-  const before = queueFiles(file);
-  if (!before.wal) {
-    verifyDatabase(file);
-  } else {
-    const dir = mkdtempSync(join(tmpdir(), "conductor-queue-"));
-    try {
-      const copy = join(dir, "queue.sqlite");
-      const result = spawnSync(
-        process.execPath,
-        [join(import.meta.dirname, "linux-wal.ts"), file, copy],
-        { windowsHide: true },
-      );
-      if (result.error) throw result.error;
-      if (
-        result.status !== 0 ||
-        lstatSync(copy + "-wal", { throwIfNoEntry: false })
-      )
-        throw Error("Unverified queue WAL or changing queue");
-      verifyDatabase(copy);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  }
-  if (!isDeepStrictEqual(before, queueFiles(file)))
-    throw Error("Queue changed during startup check");
+    check?.(db);
+  });
 }
 
 function selectionReceipt(base: string, version: string) {
