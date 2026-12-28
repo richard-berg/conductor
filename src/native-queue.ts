@@ -10,6 +10,18 @@ const routes: Record<string, Route> = {
   "richard-berg/beancount-household:main": { mode: "managed" },
   "richard-berg/cantori-attendance:main": { mode: "managed" },
   "richard-berg/honest-onions:main": { mode: "managed" },
+  "honest-onions/honest-onions:main": {
+    mode: "native",
+    groupChecks: [
+      "typecheck",
+      "lint",
+      "test",
+      "fixtures",
+      "format",
+      "action-pins",
+      "docker",
+    ],
+  },
   "richard-berg/monday-to-azure:main": { mode: "managed" },
   "richard-berg/tactus:main": { mode: "managed" },
 };
