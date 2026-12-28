@@ -53,7 +53,12 @@ export function bootstrapFiles(home: string, install: boolean) {
   if (install) ensureDirectory(dirname(unit));
   if (realpathSync.native(dirname(unit)) !== dirname(unit))
     throw Error("Unexpected service directory");
-  for (const name of ["release-inventory.ts", "linux-launch.ts", service]) {
+  for (const name of [
+    "release-inventory.ts",
+    "linux-launch.ts",
+    "linux-wal.ts",
+    service,
+  ]) {
     const src = join(import.meta.dirname, name);
     const dest = name === service ? unit : join(bootstrap, name);
     const bytes = readFileSync(src);

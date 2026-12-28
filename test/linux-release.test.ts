@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  copyFileSync,
   existsSync,
   linkSync,
   mkdirSync,
@@ -80,6 +81,11 @@ test("Linux install leaves fresh state paused and refuses changed bindings and b
   writeFileSync(unit, "other");
   assert.throws(() => bootstrapFiles(home, true), /Bootstrap changed/);
   writeFileSync(unit, trusted);
+  const helper = join(base, "bootstrap/linux-wal.ts");
+  const walTool = readFileSync(helper);
+  writeFileSync(helper, "other");
+  assert.throws(() => bootstrapFiles(home, false), /Bootstrap changed/);
+  writeFileSync(helper, walTool);
   writeFileSync(join(base, "bootstrap/linux-launch.ts"), "other");
   assert.throws(() => bootstrapFiles(home, false), /Bootstrap changed/);
 });
@@ -313,7 +319,10 @@ test(
 function storageSnapshot(storage: string) {
   return readdirSync(storage)
     .sort()
-    .map((name) => [name, readFileSync(join(storage, name))]);
+    .map((name) => [
+      name,
+      createHash("sha256").update(readFileSync(join(storage, name))).digest("hex"),
+    ]);
 }
 
 test("Linux refuses damaged and unrelated queues without starting a supervisor or changing state", async (t) => {
@@ -484,6 +493,193 @@ test("Linux refuses changed positional writes and keys without recreating outcom
     assert.deepEqual(readFileSync(queue), before);
     writeFileSync(queue, valid);
   }
+});
+
+test("Linux rejects a damaged WAL before launch even when SQLite recovers a healthy prefix", async (t) => {
+  const { home, storage, queue, pointer, log, release } = await installed(t);
+  release(first, "");
+  writeFileSync(pointer, first);
+  const generator = join(home, "generator.sqlite");
+  copyFileSync(queue, generator);
+  const writer = new DatabaseSync(generator);
+  let firstFrame;
+  try {
+    writer.exec(`PRAGMA wal_autocheckpoint=0;
+      INSERT INTO controls VALUES ('prior','ok')`);
+    firstFrame = readFileSync(generator + "-wal").length;
+    writer.exec(`BEGIN;
+      INSERT INTO paused_projects VALUES ('tactus');
+      INSERT INTO controls VALUES ('project-receipt:p','paused');
+      COMMIT;
+      INSERT INTO controls VALUES ('later','ok')`);
+    for (const suffix of ["", "-wal"])
+      copyFileSync(generator + suffix, queue + suffix);
+  } finally {
+    writer.close();
+  }
+  const wal = readFileSync(queue + "-wal");
+  const stride = 24 + wal.readUInt32BE(8);
+  assert.equal(wal.readUInt32BE(firstFrame + 4), 0);
+  assert.ok(wal.readUInt32BE(wal.length - stride + 4) > 0);
+  // Damage a page, leaving its salt and all subsequent commit markers intact.
+  const damaged = Buffer.from(wal);
+  damaged.writeUInt8(damaged.readUInt8(firstFrame + 24) ^ 1, firstFrame + 24);
+  const probe = join(home, "probe.sqlite");
+  copyFileSync(queue, probe);
+  writeFileSync(probe + "-wal", damaged);
+  const db = new DatabaseSync(probe);
+  try {
+    assert.equal(
+      db.prepare("PRAGMA integrity_check").get()?.integrity_check,
+      "ok",
+    );
+    assert.equal(db.prepare("SELECT name FROM controls").get()?.name, "prior");
+    assert.equal(db.prepare("SELECT 1 FROM paused_projects").get(), undefined);
+    assert.equal(
+      db.prepare("SELECT 1 FROM controls WHERE name='project-receipt:p'").get(),
+      undefined,
+    );
+  } finally {
+    db.close();
+  }
+  const salt = Buffer.from(wal);
+  salt.writeUInt8(salt.readUInt8(firstFrame + 8) ^ 1, firstFrame + 8);
+  for (const bytes of [damaged, salt, wal.subarray(0, -1)]) {
+    writeFileSync(queue + "-wal", bytes);
+    const before = storageSnapshot(storage);
+    await assert.rejects(installation(home, true), /WAL/);
+    await assert.rejects(installation(home, false), /WAL/);
+    await assert.rejects(supervise(home), /WAL/);
+    assert.ok(!existsSync(log));
+    assert.deepEqual(storageSnapshot(storage), before);
+    assert.equal(readFileSync(pointer, "utf8"), first);
+  }
+  writeFileSync(queue + "-wal", wal);
+  const valid = storageSnapshot(storage);
+  verifyQueue(storage);
+  assert.deepEqual(storageSnapshot(storage), valid);
+});
+
+test("Linux verifies a running queue across WAL reuse without touching its sidecars", async (t) => {
+  const { storage, queue } = await installed(t);
+  const db = new DatabaseSync(queue);
+  try {
+    db.exec(`PRAGMA wal_autocheckpoint=0;
+      INSERT INTO paused_projects VALUES ('tactus');
+      INSERT INTO controls VALUES ('project-receipt:p','paused')`);
+    const original = readFileSync(queue + "-wal");
+    assert.equal(db.prepare("PRAGMA wal_checkpoint(RESTART)").get()?.busy, 0);
+    db.exec("UPDATE controls SET value='held'");
+    const reused = readFileSync(queue + "-wal");
+    assert.equal(reused.length, original.length);
+    assert.notDeepEqual(reused.subarray(16, 24), original.subarray(16, 24));
+    const stride = 24 + reused.readUInt32BE(8);
+    assert.deepEqual(reused.subarray(-stride), original.subarray(-stride));
+    const before = storageSnapshot(storage);
+    verifyQueue(storage);
+    assert.deepEqual(storageSnapshot(storage), before);
+    db.exec("UPDATE controls SET value='updated'");
+    assert.equal(db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get()?.busy, 0);
+    verifyQueue(storage);
+    db.exec("UPDATE controls SET value='fresh'");
+    verifyQueue(storage);
+  } finally {
+    db.close();
+  }
+});
+
+test("Linux verification preserves a live SQLite writer lock", async (t) => {
+  const { storage, queue } = await installed(t);
+  const db = new DatabaseSync(queue);
+  try {
+    db.exec(`INSERT INTO controls VALUES ('p','paused');
+      BEGIN IMMEDIATE; UPDATE controls SET value='pending'`);
+    verifyQueue(storage);
+    // A raw open/close of the live SHM here can drop POSIX locks. Probe
+    // from another process, without reading any queue files in this one.
+    const contender = spawnSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `import {DatabaseSync} from "node:sqlite";
+         const db = new DatabaseSync(process.argv[1]);
+         try { db.exec("BEGIN IMMEDIATE"); }
+         catch (error) { console.log(error.errcode); }
+         finally { db.close(); }`,
+        queue,
+      ],
+      { windowsHide: true, encoding: "utf8" },
+    );
+    assert.equal(contender.status, 0, contender.stderr);
+    assert.equal(contender.stdout.trim(), "5"); // SQLITE_BUSY
+    db.exec("COMMIT");
+  } finally {
+    db.close();
+  }
+});
+
+test("Linux distinguishes old WAL generations from a damaged final commit or a stale index", async (t) => {
+  const { home, storage, queue } = await installed(t);
+  const file = join(home, "generator.sqlite");
+  copyFileSync(queue, file);
+  const db = new DatabaseSync(file);
+  try {
+    db.exec(`PRAGMA wal_autocheckpoint=0;
+      INSERT INTO controls VALUES ('p','one');
+      INSERT INTO paused_projects VALUES ('tactus');
+      INSERT INTO paused_projects VALUES ('other');
+      PRAGMA wal_checkpoint(RESTART);
+      UPDATE controls SET value='two';
+      UPDATE controls SET value='three';
+      UPDATE controls SET value='four';
+      PRAGMA wal_checkpoint(RESTART);
+      UPDATE controls SET value='five';
+      UPDATE controls SET value='six'`);
+    for (const suffix of ["", "-wal", "-shm"])
+      copyFileSync(file + suffix, queue + suffix);
+  } finally {
+    db.close();
+  }
+  const wal = readFileSync(queue + "-wal");
+  const stride = 24 + wal.readUInt32BE(8);
+  const second = 32 + stride;
+  const third = second + stride;
+  const salt = (offset: number) => wal.subarray(offset + 8, offset + 16);
+  assert.deepEqual(salt(second), wal.subarray(16, 24));
+  assert.notDeepEqual(salt(second), salt(third));
+  assert.notDeepEqual(salt(third), salt(third + stride));
+  verifyQueue(storage);
+  // The first frame is a complete transaction. Only SHM discloses the
+  // missing second transaction after a cut exactly at that boundary.
+  writeFileSync(queue + "-wal", wal.subarray(0, second));
+  assert.throws(() => verifyQueue(storage), /WAL/);
+  rmSync(queue + "-shm");
+  writeFileSync(queue + "-wal", wal);
+  verifyQueue(storage);
+  // The final current commit still continues the checksum chain even
+  // when both salts are replaced by those of the genuine older tail.
+  salt(third).copy(wal, second + 8);
+  writeFileSync(queue + "-wal", wal);
+  assert.throws(() => verifyQueue(storage), /WAL/);
+});
+
+test("Linux rejects a queue foreign key violation before launch", async (t) => {
+  const { home, storage, queue, pointer, log, release } = await installed(t);
+  release(first, "");
+  writeFileSync(pointer, first);
+  const db = new DatabaseSync(queue);
+  try {
+    db.exec(
+      "PRAGMA foreign_keys=OFF; INSERT INTO native_routes VALUES ('missing',1)",
+    );
+  } finally {
+    db.close();
+  }
+  const before = storageSnapshot(storage);
+  await assert.rejects(supervise(home), /foreign key/);
+  assert.ok(!existsSync(log));
+  assert.deepEqual(storageSnapshot(storage), before);
 });
 
 test("Linux startup sees committed schema changes in an active WAL", async (t) => {

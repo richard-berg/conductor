@@ -49,7 +49,8 @@ Provision credentials and any separate project permissions independently.
 ## Install the trusted bootstrap
 
 From a clean, independently reviewed tools worktree, inspect the deploy
-script, installer, bootstrap, inventory reader and [unit](../src/conductor.service).
+script, installer, bootstrap, [WAL helper](../src/linux-wal.ts), inventory
+reader and [unit](../src/conductor.service).
 Keep the exact candidate available as Git objects in that repository.
 Check the tools checkout, account, environment and binary paths independently.
 The tools commit must differ from the release commit.
@@ -66,9 +67,10 @@ a release, starts the service or creates an approval. A missing state directory
 on first install gets an initialized queue with no jobs and STOP present.
 If the directory already exists it must contain a regular, single-link
 Conductor database. The installer and bootstrap run SQLite's full
-`PRAGMA integrity_check` and verify the schema read-only, including before
-each supervisor launch. A stale index key can hide a project pause from
-indexed lookups even when `quick_check` passes. They never initialize or
+`PRAGMA integrity_check`, `PRAGMA foreign_key_check` and read-only schema
+checks before each supervisor launch and during installation checks.
+A stale index key can hide a project pause from indexed lookups even when
+`quick_check` passes. The installer and bootstrap never initialize or
 migrate an existing database. The bootstrap pins the table and index
 declarations from a fresh queue, including all three outcome tables. Positional
 writes require the original column order. A missing outcome table could otherwise
@@ -76,6 +78,35 @@ be recreated empty, hiding lost history. Additional optional tables are allowed.
 Extra unique indexes on baseline tables are refused because they can change
 which rows a write replaces. The pending notices view must expose the expected
 columns, though its definition can vary with project registrations.
+
+### Queue recovery checks
+
+SQLite can stop recovery at a damaged write-ahead log (WAL) frame and still
+report a healthy database. That can erase a project pause and its operator
+request receipt from the recovered view. When a WAL exists, the trusted helper
+copies the database and WAL into a private temporary directory in a separate
+process. Allow temporary space for both files and the recovered database's
+growth. Only the copy undergoes SQLite recovery and checkpointing. This keeps
+verification from creating sidecars, changing shared-memory read marks or
+releasing a running writer's locks.
+
+SQLite must recover and apply all frames of the current generation. After a
+normal WAL restart, older frames can remain beyond the last commit. The helper
+checks generation order, salts, commit boundaries and checksum continuity to
+distinguish that case from a damaged current transaction. If shared memory
+exists, its two WAL index headers must agree with each other and identify the
+same committed state as independent recovery. A stable running queue can pass.
+Changes during verification, ambiguous tails, rollback journals or conflicting
+recovery evidence block startup.
+
+If verification fails, keep STOP present and preserve the database and
+sidecars together. Check for concurrent writes and available temporary space.
+Retry after writers drain if capture was unstable. Never delete, truncate or
+checkpoint a suspect WAL to pass verification. A missing WAL or a clean cut
+at a commit boundary without independent evidence can be undetectable.
+Reconcile expected pauses and receipts independently before recovery.
+The [offline importer](linux-state.md) retains its stricter requirement to
+account for every supplied frame.
 
 Inspect any unexpected binding, bootstrap or unit change. Stop if an existing
 state directory has a missing, empty, damaged or incompatible database. Even
