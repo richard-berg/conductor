@@ -111,6 +111,38 @@ test("one thread across clients and archived copies contributes only new tokens 
   assert(!JSON.stringify(report).includes("PRIVATE"));
 });
 
+test("Codex attributes POSIX checkout and worktree paths only under known Code roots", (t) => {
+  const { read, write } = fixture(t);
+  const start = meta("codex-tui");
+  start.payload.cwd = "/home/PRIVATE/Code/conductor/src";
+  const paths = [
+    "/code/conductor-" + "b".repeat(32) + "/test",
+    "/root/code/conductor",
+    "/home/PRIVATE/.conductor-sessions/" + "a".repeat(32) + "/conductor-" + "a".repeat(32),
+    "/home/PRIVATE/Code/conductor-extra",
+    "/tmp/PRIVATE/Code/conductor",
+    "/home/PRIVATE/other/conductor",
+    "/home/PRIVATE/Code/conductor/../other",
+    "/home/PRIVATE/Code/constructor",
+    "code/conductor",
+  ];
+  write(
+    "sessions/posix",
+    start,
+    event(-50, usage(1)),
+    ...paths.flatMap((cwd, i) => [
+      { type: "turn_context", payload: { cwd } },
+      event(-40 + i, usage(i + 2)),
+    ]),
+  );
+  const result = read();
+  assert.deepEqual(
+    result.entries!.map((e) => e.project),
+    ["conductor", "conductor", "conductor", "conductor", ...Array(6).fill("Other local")],
+  );
+  assert(!JSON.stringify(result).includes("PRIVATE"));
+});
+
 test("Codex respects pre-window and inherited baselines, missing counters and optional subsets", (t) => {
   const { read, write } = fixture(t);
   write(
