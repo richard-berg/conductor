@@ -1,7 +1,7 @@
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { scenario } from "./scenario.ts";
 import { refreshBrief } from "../src/intake.ts";
@@ -152,7 +152,11 @@ const ordinary: Task = {
 
 // Exercise the actual grant, incident and tip checks without installing a
 // policy or starting any guest. Each case gets private module instances.
-async function isolatedRepair(folder: string, policy: Authority) {
+async function isolatedRepair(
+  folder: string,
+  policy: Authority,
+  queue?: ReturnType<typeof scenario>["q"],
+) {
   const source = (file: string) =>
     new URL(
       "../src/" + file + ".ts?" + encodeURIComponent(folder),
@@ -163,6 +167,7 @@ async function isolatedRepair(folder: string, policy: Authority) {
   const replay = source("reconcile");
   const recovery = source("recovery");
   const projects = source("projects");
+  const main = source("main");
   const stub = "data:text/javascript," + encodeURIComponent(`
     export const live = { folder: ${JSON.stringify(folder)} };
     export const installedRecovery = () => live.policy;
@@ -173,8 +178,11 @@ async function isolatedRepair(folder: string, policy: Authority) {
     export const assertScope = t => t.paths;
     export const snapshots = () => ({read: () => live.patch});
     export const inWorker = (_, ready) => live.run(ready);
-    export const execFileSync = () => { throw Error("Unexpected guest command") };
-    export const engineImages = () => undefined;
+    export const execFileSync = (_, args) => live.guest(args);
+    export const engineImages = () => live.images?.();
+    export const checkout = () => live.checkout();
+    export const assertCurrent = () => {};
+    export const refreshBrief = () => {};
     export const dispatchImages = () => { live.images(); return {}; };
     export const current = () => {};
     export const data = live.folder, root = data, env = () => ({});
@@ -198,6 +206,9 @@ async function isolatedRepair(folder: string, policy: Authority) {
       patch: string;
       paths: string[];
       images: () => void;
+      checkout: () => void;
+      guest: (args: string[]) => string;
+      queue?: ReturnType<typeof scenario>["q"];
       restore: () => void;
       executed?: boolean;
       run: (
@@ -207,24 +218,48 @@ async function isolatedRepair(folder: string, policy: Authority) {
   };
   live.policy = policy;
   live.tip = next;
+  if (queue) live.queue = queue;
+  const overrides = new Map([
+    [main + "./intake.ts", "refreshBrief,engineImages"],
+    [main + "./projects.ts", "assertCurrent,checkout"],
+    [main + "./linux.ts", "inWorker"],
+    [main + "./delivery.ts", "enabled"],
+    [recovery + "./delivery.ts", "current"],
+    [projects + "./linux.ts", "copyCandidate,inWorker"],
+  ]);
   const hooks = registerHooks({
+    load(url, context, load) {
+      if (url !== main) return load(url, context);
+      // Exercise execute without running the CLI or opening its database.
+      const code = readFileSync(new URL(url), "utf8");
+      const cli = code.indexOf("if (process.argv");
+      const start = code.indexOf("async function execute(");
+      const end = code.indexOf("function inboxContext(");
+      assert.ok(cli > 0 && start > cli && end > start);
+      return {
+        format: "module-typescript",
+        shortCircuit: true,
+        source:
+          code.slice(0, cli) +
+          `import { live } from "${stub}";
+           const db = live.queue, command = "cycle";
+           export ` +
+          code.slice(start, end),
+      };
+    },
     resolve(name, context, resolve) {
       const parent = context.parentURL;
       if (
-        (parent === quality || parent === replay || parent === recovery) &&
+        [quality, replay, recovery, main].includes(parent ?? "") &&
         name === "./main-repair.ts"
       )
         return { url: repair, shortCircuit: true };
       if (parent === recovery && name === "./projects.ts")
         return { url: projects, shortCircuit: true };
-      if (
-        (parent === recovery && name === "./delivery.ts") ||
-        (parent === projects && name === "./linux.ts")
-      ) {
+      const names = overrides.get(parent + name);
+      if (names) {
         const real = resolve(name, context);
-        const code = `export * from "${real.url}"; export {
-          ${parent === recovery ? "current" : "copyCandidate,inWorker"}
-        } from "${stub}";`;
+        const code = `export * from "${real.url}"; export { ${names} } from "${stub}";`;
         return {
           url: "data:text/javascript," + encodeURIComponent(code),
           shortCircuit: true,
@@ -264,6 +299,7 @@ async function isolatedRepair(folder: string, policy: Authority) {
       await import(repair);
     return {
       live,
+      execute: queue ? (await import(main)).execute : undefined,
       challenge,
       reconcile,
       reverifySaved,
@@ -608,6 +644,29 @@ for (const source of ["commissioned", "selected"]) {
     });
   }
 
+  for (const phase of ["images", "checkout"]) {
+    test(source + " withdrawal during " + phase + " prevents worker launch", async (t) => {
+      const { s, task, policy } = assigned(t);
+      const { live, execute } = await isolatedRepair(s.root, policy, s.q);
+      s.q.db.exec("UPDATE jobs SET status='running',lane='premium-1'");
+      live.images = () => {
+        s.effect("images", task.id);
+        if (phase === "images") live.policy = undefined;
+      };
+      live.checkout = () => {
+        s.effect("checkout", task.id);
+        if (phase === "checkout") live.policy = undefined;
+      };
+      live.run = () => assert.fail("Unexpected worker launch");
+      const meter = { owner: "premium-1", at: s.now, windows: [] };
+      await assert.rejects(
+        execute(task, "premium-1", meter, () => false),
+        /permission/,
+      );
+      assert.deepEqual(s.effects.map((e) => e.kind), ["images", "checkout"]);
+      assert.equal(s.q.status()[0]?.status, "held");
+    });
+  }
   for (const phase of ["meter", "images", "provisioning", "result"] as const) {
     test(source + " verification loses authority during " + phase, async (t) => {
       const { s, task, root, policy } = assigned(t);
@@ -667,6 +726,7 @@ for (const source of ["commissioned", "selected"]) {
     ["expiry", 0],
     ["tip", 0],
     ["provisioning", 1],
+    ["copy", 3],
     ["withdrawal", 1],
     ["expiry", 2],
     ["tip", 3],
@@ -697,12 +757,19 @@ for (const source of ["commissioned", "selected"]) {
         if (change === "tip") live.tip = fixed;
       };
       if (!after) invalidate();
+      live.guest = (args) => {
+        assert.ok(args.includes("challenge"), "Unexpected test execution");
+        s.effect("copy", specialist.id);
+        live.policy = undefined;
+        return "";
+      };
       live.run = (ready) => {
         if (++launches === after) invalidate();
         if (change === "provisioning") {
           live.policy = undefined;
           return ready("synthetic");
         }
+        if (launches === 3 && change === "copy") return ready("synthetic");
         if (launches === 3) return { status: 0, log: "Tests 1 passed" };
         const failed = launches === 1;
         return {
@@ -733,6 +800,7 @@ for (const source of ["commissioned", "selected"]) {
       else
         await assert.rejects(challenge(s.q, specialist), /permission|authorized/);
       assert.equal(launches, after);
+      if (change === "copy") assert.equal(s.effects.length, 1);
       const receipt = s.q.db.prepare("SELECT 1 FROM controls WHERE name=?");
       assert.equal(!!receipt.get("main-probe:" + specialist.id), after > 0);
       assert.equal(!!receipt.get("main-proof:" + task.id), change === "none");

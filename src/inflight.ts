@@ -7,6 +7,7 @@ import { control, flow, onOutcome, save } from "./delivery.ts";
 import { bindFiles, discoveryAllowed } from "./scope.ts";
 import { deferRefresh } from "./replay.ts";
 import { managedRepair } from "./main-repair.ts";
+import { ceiling } from "./repair-budget.ts";
 import { recoveryRestrictions } from "./recovery-restrictions.ts";
 
 function authority(q: Queue, t: Task) {
@@ -44,17 +45,52 @@ function authority(q: Queue, t: Task) {
     pilot: pilot ? digest(pilot) : null,
   };
 }
+// A preflight repin can change the base, never the correction's scope or
+// authority. Return both counts so only preflight can prove a legacy refund.
+export function retainedRepair(q: Queue, t: Task) {
+  const entry = control(q, "intent:" + t.id);
+  if (entry === undefined) return;
+  const { task, attempt, root } = JSON.parse(entry);
+  const f = flow(q, t);
+  if (!f && attempt === 0 && root === t.id) return;
+  const original = { ...t, base: task.base };
+  const { pin } = dispatchIntent(q, original);
+  if (
+    !f ||
+    f.project !== t.project ||
+    !Number.isSafeInteger(f.attempt) ||
+    !Number.isSafeInteger(attempt) ||
+    attempt < 0 ||
+    attempt > ceiling ||
+    !/^[a-f0-9]{40}$/.test(task.base) ||
+    JSON.stringify(task) !== JSON.stringify(original) ||
+    JSON.stringify(pin) !== JSON.stringify({ ...authority(q, t), attempt })
+  )
+    throw Error(
+      "Dispatch scope or permission changed. Inspect repair reservation.",
+    );
+  return { reserved: Number(attempt), base: task.base, delivery: f };
+}
+
 // Durable before checkout. The worker can bind output paths but cannot
 // alter the brief, scope envelope, delivery restrictions or repair count.
 export function rememberBuild(q: Queue, t: Task) {
   checkTask(t);
-  const row = q.db
-    .prepare(
-      "SELECT task FROM jobs WHERE id=? AND status IN ('running','verifying','held')",
-    )
-    .get(t.id);
-  if (row?.task !== JSON.stringify(t)) throw Error("Build reservation changed");
-  save(q, "intent:" + t.id, JSON.stringify({ task: t, ...authority(q, t) }));
+  const remember = () => {
+    const row = q.db
+      .prepare(
+        "SELECT task FROM jobs WHERE id=? AND status IN ('running','verifying','held')",
+      )
+      .get(t.id);
+    if (row?.task !== JSON.stringify(t))
+      throw Error("Build reservation changed");
+    const prior = retainedRepair(q, t);
+    if (prior && prior.delivery.attempt !== prior.reserved)
+      throw Error("Repair reservation changed");
+    save(q, "intent:" + t.id, JSON.stringify({ task: t, ...authority(q, t) }));
+  };
+  if (q.db.isTransaction) remember();
+  else q.tx(remember);
 }
 // Product repairs inherit the prior file list as context. A successful
 // writer still reports its entire change, including any new regression

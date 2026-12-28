@@ -382,12 +382,9 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
     };
     if (t.kind === "build") {
       try {
-        await inWorker(
-          t,
-          executeModel,
-          conflicts ? seedConflict(db, t, conflicts) : [],
-          images,
-        );
+        const seed = conflicts ? seedConflict(db, t, conflicts) : [];
+        verifyRepair?.();
+        await inWorker(t, executeModel, seed, images);
       } finally {
         provisioned?.(false);
       }

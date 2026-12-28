@@ -10,7 +10,7 @@ import {
   inspectionRequired,
   requireInspection,
 } from "../src/assignment-gates.ts";
-import { rememberBuild } from "../src/inflight.ts";
+import { checkIntent, rememberBuild } from "../src/inflight.ts";
 import {
   buildContext,
   flow,
@@ -538,14 +538,15 @@ function retries(
   task: Task,
   count: number,
   queued: boolean,
+  attempt = 1,
 ) {
   const s = scenario(t);
   s.q.add(task);
   s.q.db
     .prepare(
-      "INSERT INTO deliveries(root,project,job,stage,attempt,branch,updated) VALUES(?,?,?,'repairing',1,'branch',?)",
+      "INSERT INTO deliveries(root,project,job,stage,attempt,branch,updated) VALUES(?,?,?,'repairing',?,'branch',?)",
     )
-    .run(task.id, task.project, task.id, s.now);
+    .run(task.id, task.project, task.id, attempt, s.now);
   const jobs = [task];
   for (let n = 0; n < count; n++) {
     const prior = jobs[n]!;
@@ -563,8 +564,8 @@ function retries(
   return { s, jobs, job: jobs[count]! };
 }
 
-test("a refunded legacy correction resumes only at its original recorded effort", (t) => {
-  const { s, job } = retries(t, engine, 2, true);
+function refunded(t: test.TestContext, depth: number, previous = 2) {
+  const { s, job } = retries(t, engine, depth, true, previous);
   s.q.db
     .prepare("UPDATE jobs SET status='held',reason=? WHERE id=?")
     .run(stale, job.id);
@@ -572,7 +573,13 @@ test("a refunded legacy correction resumes only at its original recorded effort"
     "UPDATE deliveries SET attempt=2,feedback='Correct the heading'",
   );
   rememberBuild(s.q, job);
-  s.q.db.exec("UPDATE deliveries SET stage='held',attempt=1,root='unrelated'");
+  s.q.db.exec("UPDATE deliveries SET stage='held',attempt=1");
+  return { s, job };
+}
+
+test("a refunded legacy correction resumes only at its original recorded effort", (t) => {
+  const { s, job } = refunded(t, 2);
+  s.q.db.exec("UPDATE deliveries SET root='unrelated'");
   s.restart();
   assert.throws(
     () => resumeUnstarted(s.q, job.id, live),
@@ -585,6 +592,137 @@ test("a refunded legacy correction resumes only at its original recorded effort"
   assert.equal(flow(s.q, job)?.attempt, 2);
   assert.equal(modelEffort(s.q, job), "max");
   assert.equal(s.q.status().length, 3);
+});
+
+test("a held refund cannot override a conflicting predecessor count", (t) => {
+  const { s, job } = refunded(t, 2, 1);
+  assert.throws(() => resumeUnstarted(s.q, job.id, live), /reservation/);
+  assert.equal(flow(s.q, job)?.attempt, 1);
+  assert.equal(flow(s.q, job)?.stage, "held");
+});
+
+function legacyResume(t: test.TestContext, depth: number, previous = 2) {
+  const { s, job } = refunded(t, depth, previous);
+  const next = { ...job, base: live.trustedTip() };
+  // The old resume repinned and requeued without restoring the charge.
+  s.q.db.exec("UPDATE deliveries SET stage='repairing'");
+  s.q.db
+    .prepare("UPDATE jobs SET status='queued',reason=NULL,task=? WHERE id=?")
+    .run(JSON.stringify(next), job.id);
+  s.q.event(
+    job.id,
+    "Preflight recovered on " + next.base + " without charging another repair",
+  );
+  return { s, job: next };
+}
+
+function connect(s: ReturnType<typeof scenario>) {
+  const lane = "premium-1" as const;
+  const m = {
+    owner: lane,
+    at: s.now,
+    windows: [
+      {
+        windowDurationMins: 10080,
+        usedPercent: 5,
+        resetsAt: s.now / 1000 + 86400,
+      },
+    ],
+  };
+  s.q.connect(lane, m, s.now);
+  return [{ lane, m }];
+}
+
+function claim(s: ReturnType<typeof scenario>, id?: string) {
+  return s.q.route(connect(s), s.now, id);
+}
+
+for (const impact of [false, true]) {
+  for (const mode of ["waiting", "queued", "once", "direct"]) {
+    const label = (impact ? "impact " : "baseline ") + mode;
+    test(label + " restores a proven legacy refund before dispatch", (t) => {
+      const { s, job } = legacyResume(t, mode === "direct" ? 0 : 2);
+      s.q.setImpactScheduling(impact);
+      if (mode === "waiting")
+        s.q.db.prepare("UPDATE jobs SET status='waiting' WHERE id=?").run(job.id);
+      s.restart();
+      if (mode === "waiting") {
+        wakeRetries(s.q, s.now);
+        assert.equal(flow(s.q, job)?.attempt, 2);
+        s.restart();
+      } else {
+        connect(s);
+        s.q.db.exec("PRAGMA query_only=ON");
+        assert.ok(s.q.preview(s.now)[0]!.proposed);
+        s.q.db.exec("PRAGMA query_only=OFF");
+        assert.equal(flow(s.q, job)?.attempt, 1);
+      }
+      const id = mode === "once" ? job.id : undefined;
+      assert.equal(claim(s, id)?.task.id, job.id);
+      assert.equal(flow(s.q, job)?.attempt, 2);
+      assert.equal(modelEffort(s.q, job), "max");
+      rememberBuild(s.q, job);
+      checkIntent(s.q, job);
+    });
+
+    test(label + " holds a conflicting reservation before charging usage", async (t) => {
+      const { s, job } = legacyResume(t, mode === "direct" ? 0 : 2, 1);
+      s.q.setImpactScheduling(impact);
+      if (mode === "direct") s.q.db.exec("UPDATE deliveries SET attempt=3");
+      if (mode === "waiting")
+        s.q.db.prepare("UPDATE jobs SET status='waiting' WHERE id=?").run(job.id);
+      s.restart();
+      if (mode === "waiting") wakeRetries(s.q, s.now);
+      else {
+        s.q.db.exec("PRAGMA query_only=ON");
+        assert.equal(s.q.preview(s.now)[0]!.proposed, null);
+        s.q.db.exec("PRAGMA query_only=OFF");
+        if (mode === "once") assert.equal(claim(s, job.id), undefined);
+        else await s.workers(1);
+      }
+      assert.equal(s.q.status()[0]?.status, "held");
+      assert.equal(flow(s.q, job)?.stage, "held");
+      assert.equal(flow(s.q, job)?.attempt, mode === "direct" ? 3 : 1);
+      assert.deepEqual(s.effects, []);
+      assert.equal(s.q.db.prepare("SELECT 1 FROM usage_turns").get(), undefined);
+    });
+  }
+}
+
+test("a refund without a recorded resume stays held for inspection", (t) => {
+  const { s, job } = legacyResume(t, 2);
+  s.q.db.prepare("DELETE FROM events WHERE job=?").run(job.id);
+  assert.equal(claim(s), undefined);
+  assert.equal(flow(s.q, job)?.attempt, 1);
+  assert.equal(flow(s.q, job)?.stage, "held");
+});
+
+test("a failed claim rolls back restoration of a legacy refund", (t) => {
+  const { s, job } = legacyResume(t, 2);
+  s.q.db.exec(`CREATE TEMP TRIGGER reject_claim BEFORE UPDATE OF status ON jobs
+    WHEN NEW.status='running' BEGIN SELECT raise(ABORT,'Lost claim'); END`);
+  assert.throws(() => claim(s), /Lost claim/);
+  assert.equal(flow(s.q, job)?.attempt, 1);
+  assert.equal(s.q.status()[0]?.status, "queued");
+  assert.equal(s.q.db.prepare("SELECT 1 FROM usage_turns").get(), undefined);
+});
+
+test("a changed charge after claim cannot replace intent or trigger another refund", (t) => {
+  const { s, job } = legacyResume(t, 2);
+  assert.ok(claim(s, job.id));
+  const intent = () =>
+    s.q.db
+      .prepare("SELECT value FROM controls WHERE name=?")
+      .get("intent:" + job.id)!.value;
+  const original = intent();
+  s.q.db.exec("UPDATE deliveries SET attempt=1");
+  assert.throws(() => rememberBuild(s.q, job), /reservation/);
+  assert.equal(intent(), original);
+  assert.equal(
+    s.q.tx(() => deferInfrastructure(s.q, job, "Repair reservation changed")),
+    false,
+  );
+  assert.equal(flow(s.q, job)?.attempt, 1);
 });
 
 const launcher = "Command failed: pwsh -File C:\\host\\validation\\start.ps1";
@@ -636,22 +774,8 @@ for (const task of [engine, onions]) {
         assert.equal(row.proposed, null);
         s.q.db.exec("PRAGMA query_only=OFF");
         assert.equal(s.q.status()[0]?.status, "queued");
-        if (mode === "once") {
-          const lane = "premium-1";
-          const m = {
-            owner: lane,
-            at: s.now,
-            windows: [
-              {
-                windowDurationMins: 10080,
-                usedPercent: 5,
-                resetsAt: s.now / 1000 + 86400,
-              },
-            ],
-          };
-          s.q.connect(lane, m, s.now);
-          assert.equal(s.q.route([{ lane, m }], s.now, job.id), undefined);
-        } else {
+        if (mode === "once") assert.equal(claim(s, job.id), undefined);
+        else {
           s.q.setImpactScheduling(true);
           await s.workers(1);
         }

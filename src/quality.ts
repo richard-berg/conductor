@@ -460,11 +460,15 @@ export async function challenge(q: Queue, t: Task) {
           });
         const testFile = tracked ?? file;
         const structured = !!tracked && !python && spec(b.project).legacy;
-        if (!tracked)
+        if (!tracked) {
           docker(
             ["sh", "-ec", 'set -C; cat > "$1"', "challenge", file],
             source,
           );
+          // Copying can outlast the grant. Keep revocation outside the
+          // catch that interprets a failed command as a test result.
+          checkChallenge();
+        }
         let log = "";
 
         try {

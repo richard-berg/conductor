@@ -12,8 +12,7 @@ import { directedBuild } from "./pilot-scope.ts";
 import { CommandDeclined, InterruptedTurn } from "./host.ts";
 import { guestUnavailable, type prewarm } from "./linux.ts";
 import { managedRepair, pinnedRepair } from "./main-repair.ts";
-import { checkIntent, dispatchIntent } from "./inflight.ts";
-import { ceiling } from "./repair-budget.ts";
+import { dispatchIntent, retainedRepair } from "./inflight.ts";
 import { repin, trustedTip } from "./intake.ts";
 
 // An unpublished successor can own the assignment without a delivery.
@@ -34,6 +33,8 @@ const recoverable = new Set([
   "Base changed. Reassess against latest main.",
   "needs reviewed validation image",
 ]);
+const recovered = (base: string) =>
+  "Preflight recovered on " + base + " without charging another repair";
 
 export function resumeUnstarted(
   q: Queue,
@@ -60,32 +61,9 @@ export function resumeUnstarted(
   const next = live.repin(q, t, live.trustedTip(t.project));
   q.tx(() => {
     if (superseded(q, id)) throw Error("Build already superseded");
-    const d = q.db
-      .prepare(
-        "SELECT d.attempt,c.value AS intent FROM deliveries d LEFT JOIN controls c ON c.name='intent:'||d.job WHERE d.job=?",
-      )
-      .get(id);
-    // Older supervisors refunded one attempt even on resumable holds.
-    // Restore only that exact reservation and validate the entire intent
-    // against the original task before committing the repin.
-    if (d && d.intent !== null) {
-      const reserved = JSON.parse(String(d.intent)).attempt;
-      if (reserved !== d.attempt) {
-        if (
-          !Number.isSafeInteger(reserved) ||
-          reserved < 1 ||
-          reserved > ceiling ||
-          reserved !== Number(d.attempt) + 1
-        )
-          throw Error("Repair reservation changed");
-        q.db
-          .prepare("UPDATE deliveries SET attempt=? WHERE job=?")
-          .run(reserved, id);
-        checkIntent(q, t);
-      }
-    }
+    checkReservation(q, t, "resume");
     if (
-      d &&
+      q.db.prepare("SELECT 1 FROM deliveries WHERE job=?").get(id) &&
       !q.db
         .prepare(
           "UPDATE deliveries SET stage='repairing',updated=? WHERE job=? AND stage='held' AND pr IS NULL AND head IS NULL AND digest IS NULL AND feedback IS NOT NULL",
@@ -102,12 +80,7 @@ export function resumeUnstarted(
     )
       throw Error("Reservation changed");
     q.record(id, "queued");
-    q.event(
-      id,
-      "Preflight recovered on " +
-        next.base +
-        " without charging another repair",
-    );
+    q.event(id, recovered(next.base));
   });
 }
 
@@ -236,12 +209,19 @@ export function deferInfrastructure(q: Queue, t: Task, message: string) {
   )
     return false;
   const binding = retryBinding(q, t.project, t.id);
+  // A failed dispatch check is not a new preflight failure to refund.
+  try {
+    const prior = retainedRepair(q, t);
+    if (prior && prior.delivery.attempt !== prior.reserved) return false;
+  } catch {
+    return false;
+  }
   if (
     !binding ||
     (message === "Base changed. Reassess against latest main." &&
       managedRepair(q, t.project, binding.root ?? t.id)) ||
     losesBinding(q, t.project, t.id, binding.root) ||
-    !intactReservation(q, t, binding.root)
+    !intactReservation(q, t, binding.root, binding.attempt)
   )
     return false;
   const count = Number(
@@ -339,7 +319,7 @@ function intactBoard(q: Queue, t: Task, id: string, root?: string) {
 
 // A restart can inherit either backoff or an already awakened successor.
 // Walk to the first build, including a possible board resume beneath it.
-function intactReservation(q: Queue, t: Task, root?: string) {
+function intactReservation(q: Queue, t: Task, root?: string, attempt?: number) {
   let id = t.id;
   if (!retryJob.test(id)) return intactBoard(q, t, id, root);
   if (t.boardDigest && !root) return false;
@@ -347,7 +327,7 @@ function intactReservation(q: Queue, t: Task, root?: string) {
   const count = counter.get("preflight:" + id)?.value;
   if (count !== "1" && count !== "2") return false;
   const previous = q.db.prepare(
-    `SELECT DISTINCT j.id,j.task,j.reason,c.value FROM events e JOIN jobs j ON j.id=e.job
+    `SELECT DISTINCT j.id,j.task,j.reason,c.value,i.value AS intent FROM events e JOIN jobs j ON j.id=e.job
      LEFT JOIN controls c ON c.name='preflight:'||j.id
      LEFT JOIN controls i ON i.name='intent:'||j.id
      WHERE e.detail=? AND j.project=? AND j.status='held'
@@ -374,6 +354,9 @@ function intactReservation(q: Queue, t: Task, root?: string) {
       retryJob.test(prior.id) !== (remaining === 2) ||
       retryId(prior.id) !== id ||
       !assignment ||
+      (attempt !== undefined &&
+        prior.intent !== null &&
+        JSON.parse(String(prior.intent)).attempt !== attempt) ||
       q.maintenanceHold(assignment) ||
       losesBinding(q, t.project, prior.id, root) ||
       !transientFailure(prior.reason)
@@ -410,6 +393,62 @@ export function unprovenRetryRoot(q: Queue, project: string, root: string) {
   }
 }
 
+// An older supervisor could refund a resumable hold and even requeue it
+// before upgrade. Require the original intent, a recorded resume for an
+// already repinned job, and agreement across the retry chain before writing.
+function checkReservation(q: Queue, t: Task, at: number | "preview" | "resume") {
+  const prior = retainedRepair(q, t);
+  const restoring = prior && prior.delivery.attempt !== prior.reserved;
+  if (at === "resume" && !prior) return;
+  if (
+    prior &&
+    (prior.base !== t.base || (restoring && at !== "resume")) &&
+    !q.db
+      .prepare("SELECT 1 FROM events WHERE job=? AND detail=?")
+      .get(t.id, recovered(t.base))
+  )
+    throw Error("Unconfirmed preflight resume");
+  if (retryJob.test(t.id) || boardResume.test(t.id)) {
+    const binding =
+      at === "resume" ? prior?.delivery : retryBinding(q, t.project, t.id);
+    if (
+      !binding ||
+      !intactReservation(q, t, binding.root, prior?.reserved ?? binding.attempt)
+    )
+      throw Error("Retry reservation changed");
+  }
+  if (!restoring) return;
+  const { delivery, reserved } = prior;
+  if (
+    reserved < 1 ||
+    reserved !== delivery.attempt + 1 ||
+    delivery.stage !== (at === "resume" ? "held" : "repairing") ||
+    delivery.feedback === null ||
+    delivery.pr !== null ||
+    delivery.head !== null ||
+    delivery.tree !== null ||
+    delivery.digest !== null ||
+    existsSync(work(t.id)) ||
+    existsSync(reports(t.id)) ||
+    q.db
+      .prepare(
+        `SELECT 1 FROM jobs WHERE id=? AND coalesce(tokens,0)<>0
+         UNION ALL SELECT 1 FROM history WHERE job=? AND phase='model'
+         UNION ALL SELECT 1 FROM controls WHERE name IN (?,?)`,
+      )
+      .get(t.id, t.id, "binding:" + t.id, "export:" + t.id)
+  )
+    throw Error("Repair reservation changed");
+  if (at === "preview") return;
+  if (
+    !q.db.isTransaction ||
+    !q.db
+      .prepare("UPDATE deliveries SET attempt=? WHERE job=? AND attempt=?")
+      .run(reserved, t.id, delivery.attempt).changes
+  )
+    throw Error("Repair reservation changed");
+}
+
 // Check the same durable evidence at wake and inside the claim transaction.
 // A previous supervisor may already have queued the successor.
 export function queuedReservationRestriction(
@@ -424,6 +463,16 @@ export function queuedReservationRestriction(
   // and other follow-ups can share the prefix without being retries.
   if (retryJob.test(t.id) || boardResume.test(t.id))
     return reservationRestriction(q, t.project, t.id, at);
+  try {
+    checkReservation(q, t, at);
+  } catch {
+    return holdReservation(
+      q,
+      t.id,
+      at,
+      "Cannot confirm repair reservation. Inspect before dispatch",
+    );
+  }
 }
 
 function reservationRestriction(
@@ -432,7 +481,6 @@ function reservationRestriction(
   id: string,
   at: number | "preview",
 ) {
-  const binding = retryBinding(q, project, id);
   const row = q.db
     .prepare("SELECT task FROM jobs WHERE id=? AND project=?")
     .get(id, project);
@@ -441,11 +489,14 @@ function reservationRestriction(
     task?.id === id &&
     task.project === project &&
     task.kind === "build" &&
-    (retryJob.test(id) || boardResume.test(id)) &&
-    binding &&
-    intactReservation(q, task, binding.root)
-  )
-    return;
+    (retryJob.test(id) || boardResume.test(id))
+  ) {
+    try {
+      return checkReservation(q, task, at);
+    } catch {
+      // Hold the job and its delivery together below.
+    }
+  }
   const reason = boardResume.test(id)
     ? "Cannot confirm original assignment controls for board resume"
     : "Cannot confirm original assignment controls or preflight safety for retry";
