@@ -1,4 +1,5 @@
 import { recordOutcome } from "./outcomes.ts";
+import { changedPaths, type ChangedFile } from "./github.ts";
 import {
   checkRecovered,
   type RetestInputs,
@@ -1145,12 +1146,12 @@ function competing(
       return reason;
     }
     if (item.pull_request) {
-      const files = api<{ filename: string }[]>(
+      const files = api<ChangedFile[]>(
         "pulls/" + item.number + "/files?per_page=100",
       );
       if (
         files.length >= 100 ||
-        files.some((f) => g.paths.includes(f.filename))
+        files.flatMap(changedPaths).some((path) => g.paths.includes(path))
       )
         return "Inspect competing PR #" + item.number;
     }

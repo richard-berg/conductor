@@ -363,11 +363,15 @@ export function replaceBoard(
 export function reusableFiles(
   prior: Task,
   t: Task,
-  draft: { paths: string[]; patch: string },
+  draft: { paths: string[]; patch: string; remove?: string[] },
   tree = treeAt,
   cwd = work(t.id),
 ) {
-  const names = draft.paths.map((path) => ({ path, before: "", after: "" }));
+  const names = draft.paths.map((path) => ({
+    path,
+    before: draft.remove?.includes(path) ? "DELETE" : "",
+    after: "",
+  }));
   if (
     draft.paths.some(localProposal) ||
     prior.project !== t.project ||
@@ -384,9 +388,9 @@ export function reusableFiles(
       .filter((entry) => draft.paths.includes(entry.split("\t")[1]!));
   if (JSON.stringify(scoped(oldTree)) !== JSON.stringify(scoped(nextTree)))
     throw Error("Draft conflicts with changed source. Preview a rebuild.");
-  const { additions } = candidate(bound, draft.patch, cwd);
+  const { additions, deletions = [] } = candidate(bound, draft.patch, cwd);
   if (
-    additions.length !== draft.paths.length ||
+    additions.length + deletions.length !== draft.paths.length ||
     additions.some((a) => !draft.paths.includes(a.path))
   )
     throw Error("Partial draft conflicts. Preview a rebuild.");

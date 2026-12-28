@@ -16,6 +16,28 @@ export const checks = Object.fromEntries(
 ) as Record<Product, string[]>;
 export type ProtectedProject = keyof typeof checks;
 type Project = ProtectedProject;
+
+export type ChangedFile = {
+  filename: string;
+  status?: string;
+  previous_filename?: string | null;
+};
+// The GitHub API counts a rename once. Check completeness before expanding
+// its two endpoints for competing assignments and watched paths.
+export function changedPaths(file: ChangedFile) {
+  if (
+    typeof file.filename !== "string" ||
+    !file.filename ||
+    (file.status === "renamed" && !file.previous_filename) ||
+    (file.previous_filename != null &&
+      typeof file.previous_filename !== "string")
+  )
+    throw Error("Incomplete GitHub file change");
+  return file.previous_filename
+    ? [file.previous_filename, file.filename]
+    : [file.filename];
+}
+
 type Rule = {
   type: string;
   ruleset_id: number;

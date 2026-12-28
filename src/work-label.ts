@@ -36,7 +36,11 @@ function assignment(t: Task): Record<string, unknown> | undefined {
 export function workDetails(t: Task) {
   const files = t.paths
     .filter(productFile)
-    .map((path) => ({ path, created: creates(t, path) }));
+    .map((path) => ({
+      path,
+      created: creates(t, path),
+      ...(t.remove?.includes(path) ? { removed: true } : {}),
+    }));
   if (t.planning) {
     const summary = t.id.startsWith("reserve-")
       ? "Check the backlog, code and tests for up to four independent maintenance tasks. Skip work already underway."

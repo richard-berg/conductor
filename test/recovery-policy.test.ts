@@ -207,6 +207,7 @@ for (const race of [
   "stale health",
   "cached expiry",
   "reservation expiry",
+  "competing rename",
 ]) {
   test(
     "production recovery dispatch checks repair authority at reservation: " +
@@ -264,8 +265,23 @@ for (const race of [
         race === "cached expiry" && name === project ? cached : cycle(name);
       const api: Endpoint = <T>(url: string, method?: string): T => {
         assert.ok(!method || method === "GET");
+        if (
+          race === "competing rename" &&
+          url === "pulls/87/files?per_page=100"
+        )
+          return [
+            {
+              status: "renamed",
+              filename: "elsewhere.ts",
+              previous_filename: path,
+            },
+          ] as T;
         assert.equal(url, "issues?state=open&per_page=100");
         reads++;
+        if (race === "competing rename")
+          return [
+            { number: 87, title: "Move test", body: null, pull_request: {} },
+          ] as T;
         return [] as T;
       };
       let reservationReads = 0;
@@ -315,7 +331,9 @@ for (const race of [
       ].includes(race)
         ? 0
         : 1;
-      assert.equal(prepared, expected);
+      if (race === "competing rename")
+        assert.equal(effort(s.q, project)?.reason, "Inspect competing PR #87");
+      assert.equal(prepared, race === "competing rename" ? 0 : expected);
       assert.equal(reads, expected);
       if (race === "reservation expiry") {
         assert.ok(reservationReads >= 2);
