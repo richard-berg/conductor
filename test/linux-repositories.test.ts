@@ -48,7 +48,7 @@ function temporary(t: TestContext) {
   return path;
 }
 
-function fixture(t: TestContext, { intentToAdd = false } = {}) {
+function fixture(t: TestContext, { intentToAdd = false, cruft = false } = {}) {
   const root = temporary(t);
   const backup = join(root, "backup");
   const stage = join(root, "private stage");
@@ -79,6 +79,7 @@ function fixture(t: TestContext, { intentToAdd = false } = {}) {
   const orphan = commit("unreachable\n", base.sha);
   rmSync(join(repo, "index"));
   git(repo, "-c", "core.hideDotFiles=false", "worktree", "add", "--detach", work, detached.sha);
+  if (cruft) git(repo, "repack", "--cruft", "-d");
   if (intentToAdd) {
     git(work, "rm", "--cached", "--", "tracked");
     git(work, "add", "-N", "--", "tracked");
@@ -89,6 +90,19 @@ function fixture(t: TestContext, { intentToAdd = false } = {}) {
   return { root, backup, stage, repo, work, admin, base, build, partial, detached, orphan };
 }
 
+function cruftFixture(t: TestContext) {
+  const data = fixture(t, { cruft: true });
+  const packs = join(data.repo, "objects", "pack");
+  const names = readdirSync(packs).filter((name) => name.endsWith(".mtimes"));
+  assert.equal(names.length, 1);
+  const name = names[0]!;
+  const stem = join(packs, name.slice(0, -".mtimes".length));
+  const listing = git(data.repo, "verify-pack", "-v", stem + ".idx");
+  assert.ok(listing.includes(data.orphan.sha));
+  assert.ok(!existsSync(join(data.repo, "objects", data.orphan.sha.slice(0, 2), data.orphan.sha.slice(2))));
+  return { ...data, packs, name, stem };
+}
+
 function inventory(root: string): string[] {
   return readdirSync(root, { recursive: true, withFileTypes: true })
     .filter((entry) => entry.isFile())
@@ -97,6 +111,142 @@ function inventory(root: string): string[] {
       return file + ":" + digest(readFileSync(file));
     }).sort();
 }
+
+// Independent full walk and prefix filter for the documented digest format.
+function referenceDigest(root: string, include = (_path: string) => true) {
+  const rows: string[] = [];
+  function visit(path: string) {
+    const file = join(root, path);
+    const stat = statSync(file);
+    if (include(path)) {
+      const row = stat.isDirectory() ? [path, "", 0, 0] :
+        [path, digest(readFileSync(file)), stat.size, stat.mode & 0o100];
+      rows.push(JSON.stringify(row) + "\n");
+    }
+    if (stat.isDirectory())
+      for (const name of readdirSync(file).sort()) visit(path + "/" + name);
+  }
+  visit("repos");
+  visit("work");
+  return digest(rows.join(""));
+}
+
+test("preserves a real cruft pack and recovers its unreachable commit and blob", (t) => {
+  const { backup, stage, repo, name, stem, orphan } = cruftFixture(t);
+  writeFileSync(join(repo, "config"), "[broken\n");
+  const before = inventory(backup);
+  const report = stageRepositories(backup, stage);
+  assert.deepEqual(report.holds, []);
+  assert.equal(report.status, "staged");
+  assert.deepEqual(inventory(backup), before);
+  assert.ok(existsSync(join(stage, "STOP")));
+  const mirror = join(stage, "repos", "sample.git");
+  const staged = join(mirror, "objects", "pack", name.slice(0, -".mtimes".length));
+  for (const ext of [".mtimes", ".idx", ".pack"])
+    assert.deepEqual(readFileSync(staged + ext), readFileSync(stem + ext));
+  assert.equal(report.sourceSha256, referenceDigest(backup));
+  assert.equal(report.repositories[0]!.filesSha256, referenceDigest(backup, (path) =>
+    path.startsWith("repos/sample.git/") && existsSync(join(stage, path)) &&
+    !/^repos\/sample\.git\/(config|worktrees)(\/|$)/.test(path)));
+  assert.equal(git(mirror, "cat-file", "-t", orphan.sha).trim(), "commit");
+  assert.equal(git(mirror, "show", orphan.sha + ":tracked"), "unreachable\n");
+});
+
+test("directory ranges preserve digest order, exact identities and administration holds", (t) => {
+  const { backup, stage, repo, admin, work } = fixture(t);
+  // DFS visits a/z before a-b. Full path sorting would reverse the two.
+  mkdirSync(join(work, "a"));
+  writeFileSync(join(work, "a", "z"), "nested");
+  writeFileSync(join(work, "a-b"), "sibling");
+  for (const id of ["trial1", "trial-2", "trial-1"]) {
+    const dir = join(backup, "work", id);
+    mkdirSync(dir);
+    writeFileSync(join(dir, "tracked"), readFileSync(join(work, "tracked")));
+    const key = id === "trial1" ? "trial" : id;
+    writeFileSync(join(dir, ".git"), "gitdir: C:/old/data/repos/sample.git/worktrees/" + key + "\n");
+    if (key === "trial") continue; // A second claimant for the first registration.
+    const registration = join(repo, "worktrees", key);
+    mkdirSync(registration);
+    writeFileSync(join(registration, "gitdir"), "C:/old/data/work/" + id + "/.git\n");
+    for (const file of ["commondir", "HEAD", "index"])
+      writeFileSync(join(registration, file), readFileSync(join(admin, file)));
+    const refs = join(registration, "refs", "private");
+    mkdirSync(refs, { recursive: true });
+    if (id === "trial-2") writeFileSync(join(refs, "pin"), "state");
+  }
+  const report = stageRepositories(backup, stage, referenceDigest(backup));
+  assert.deepEqual(report.worktrees.map((w) => [w.id, w.linked?.admin]), [
+    ["trial", "trial"], ["trial-1", "trial-1"], ["trial-2", undefined], ["trial1", undefined],
+  ]);
+  for (const item of report.worktrees) {
+    const prefix = "work/" + item.id + "/";
+    assert.equal(item.filesSha256, referenceDigest(backup, (path) =>
+      path.startsWith(prefix) && path !== prefix + ".git"));
+    assert.equal(existsSync(join(stage, prefix, ".git")), !!item.linked);
+  }
+  assert.deepEqual(report.holds, [
+    { target: "work/trial", reason: "Index or worktree differs from HEAD" },
+    { target: "work/trial-2", reason: "Additional worktree administration state" },
+    { target: "work/trial1", reason: "Invalid worktree pointer" },
+    { target: "repos/sample.git/worktrees/trial-2", reason: "Unmatched worktree registration" },
+  ]);
+});
+
+test("holds orphan, malformed and inconsistent cruft evidence without relinking", (t) => {
+  const { backup, stage, packs, stem } = cruftFixture(t);
+  let run = 0;
+  function held(reason: RegExp) {
+    const before = inventory(backup);
+    const output = stage + "-" + run++;
+    const report = stageRepositories(backup, output);
+    assert.equal(report.status, "held");
+    assert.deepEqual(report.repositories, []);
+    assert.equal(report.holds[0]!.target, "repos/sample.git");
+    assert.match(report.holds[0]!.reason, reason);
+    assert.ok(existsSync(join(output, "STOP")));
+    assert.ok(!existsSync(join(output, "work", "trial", ".git")));
+    assert.deepEqual(inventory(backup), before);
+  }
+  const path = stem + ".mtimes";
+  const original = readFileSync(path);
+  for (const name of ["pack-bad.mtimes", "pack-" + "0".repeat(40) + ".mtimes"]) {
+    const extra = join(packs, name);
+    writeFileSync(extra, original);
+    held(name.includes("bad") ? /Unsupported repository metadata/ : /Incomplete pack/);
+    rmSync(extra);
+  }
+  for (const ext of [".idx", ".pack"]) {
+    const bytes = readFileSync(stem + ext);
+    rmSync(stem + ext);
+    held(/Incomplete pack/);
+    writeFileSync(stem + ext, bytes);
+  }
+  rmSync(path); // Git may create read-only pack files. Replace the fixture copy.
+  for (const data of [original.subarray(0, -4), Buffer.concat([original, Buffer.alloc(4)])]) {
+    writeFileSync(path, data);
+    held(/mtimes length/);
+  }
+  // Re-sign the bad header and pack ID so a checksum-only check cannot pass.
+  for (const offset of [0, 7, 11, original.length - 40, 12, original.length - 1]) {
+    const bytes = Buffer.from(original);
+    bytes[offset] = bytes[offset]! ^ 1;
+    if (offset < 12 || offset === original.length - 40)
+      createHash("sha1").update(bytes.subarray(0, -20)).digest().copy(bytes, bytes.length - 20);
+    writeFileSync(path, bytes);
+    held(offset < 12 ? /mtimes header/ : /mtimes checksum/);
+  }
+  writeFileSync(path, original);
+  const pack = readFileSync(stem + ".pack");
+  pack[pack.length - 1] = pack.at(-1)! ^ 1;
+  writeFileSync(stem + ".pack", pack);
+  held(/Invalid cruft pack/);
+  pack[pack.length - 1] = pack.at(-1)! ^ 1;
+  writeFileSync(stem + ".pack", pack);
+  const other = readdirSync(packs).find((f) => f.endsWith(".idx") && join(packs, f) !== stem + ".idx");
+  assert.ok(other);
+  writeFileSync(stem + ".idx", readFileSync(join(packs, other)));
+  held(/index-pack/);
+});
 
 test("stages packed, loose, detached and unreachable objects without using old config or pointers", (t) => {
   const { backup, stage, repo, base, build, partial, detached, orphan } = fixture(t);
