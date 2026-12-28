@@ -82,6 +82,7 @@ export function schedulePanel(q: Queue, t: Task) {
         : {}),
       ...(t.work ? { work: t.work, create: t.create ?? [] } : {}),
       ...(t.remove ? { remove: t.remove } : {}),
+      ...(t.remove?.length && t.proposal ? { proposal: t.proposal } : {}),
       ...(t.finding ? { finding: t.finding } : {}),
       subject: t.id,
       project: t.project,
@@ -108,6 +109,7 @@ export function subject(q: Queue, t: Task): Task {
     b.manual !== t.manual ||
     JSON.stringify(b.create) !== JSON.stringify(t.create) ||
     JSON.stringify(b.remove) !== JSON.stringify(t.remove) ||
+    (b.remove?.length && b.proposal !== t.proposal) ||
     JSON.stringify(b.paths) !== JSON.stringify(t.paths)
   )
     throw Error("Specialist scope mismatch");

@@ -34,6 +34,8 @@ export function replayPatch(
     )
       throw Error("Replay deletion inventory changed");
     if (next.remove?.length) {
+      if (previous.work !== next.work || previous.proposal !== next.proposal)
+        throw Error("Replay deletion authority changed");
       // Never discard edits from main, even if applying the old patch would
       // produce a clean deletion or a conflict that a worker could resolve.
       const entries = (ref: string) =>

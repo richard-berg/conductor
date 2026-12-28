@@ -16,6 +16,7 @@ import {
   localProposal,
   validateFiles,
   productFile,
+  permitsRemoval,
   removableProductFile,
 } from "./scope.ts";
 import { roles, risk, type Role } from "./risk.ts";
@@ -120,8 +121,7 @@ export function checkTask(t: Task) {
     throw Error("Invalid finding binding");
   if (
     t.remove !== undefined &&
-    (!t.work ||
-      t.work === "goal" ||
+    (!permitsRemoval(t) ||
       !Array.isArray(t.remove) ||
       new Set(t.remove).size !== t.remove.length ||
       t.remove.some(

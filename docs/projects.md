@@ -136,8 +136,10 @@ a write to the destination. A missing file alone never authorizes removal.
 The host checks the pinned regular file, the guest's deletion and the complete
 Git patch. Verification repeats the removal in a fresh environment. Reviewers
 see the old and new paths separately. A changed source on main stops replay.
-This protocol excludes migrations, tests, sensitive controls, manual jobs and
-main recovery. See [the eligibility check](../src/scope.ts).
+Managed operator goals need a planner-assigned proposal ID. Main recovery,
+including an existing assignment selected for recovery, cannot remove files.
+This protocol also excludes migrations, tests, sensitive controls and manual
+jobs. See [the eligibility check](../src/scope.ts).
 
 ## Validation environments
 

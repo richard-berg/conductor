@@ -111,6 +111,20 @@ export function sensitiveFile(project: Project, p: string, created: boolean) {
   );
 }
 
+// Only planner-created goal assignments carry the operator's proposal ID.
+// Other goals include onboarding trials and host-reserved main repairs.
+export function permitsRemoval(t: Task) {
+  return (
+    !!t.work &&
+    (t.work !== "goal" ||
+      (typeof t.proposal === "string" &&
+        /^[a-z][a-z0-9-]{1,36}$/.test(t.proposal) &&
+        ![t.id, t.parent, t.subject, t.lineage].some((id) =>
+          id?.startsWith("main-fix-"),
+        )))
+  );
+}
+
 // A deletion can retire ordinary product code or documentation. Keep executable
 // controls, tests, data contracts and migrations outside this authority even if
 // a future delivery policy permits routine edits to them.
@@ -172,7 +186,7 @@ export function bindFiles(t: Task, edits: unknown, tree: string): Task {
     const line = entries.get(p.toLowerCase());
     if (
       remove.includes(p) &&
-      (t.work === "goal" ||
+      (!permitsRemoval(t) ||
         !removableProductFile(t.project, p) ||
         !line ||
         !/^100644 blob [a-f0-9]{40}\t/.test(line))

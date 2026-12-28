@@ -25,6 +25,7 @@ import { snapshots } from "../src/candidates.ts";
 import { replayPatch } from "../src/replay.ts";
 import { reusableFiles } from "../src/replacement.ts";
 import { Queue } from "../src/state.ts";
+import { propose } from "../src/planner.ts";
 import { rememberBuild, checkIntent, bindOutput } from "../src/inflight.ts";
 import { schedulePanel, subject } from "../src/quality.ts";
 import { captureBlocked, inspectPartial } from "../src/partial.ts";
@@ -163,6 +164,64 @@ test("intent survives independent review and cannot be changed after dispatch", 
     assert.deepEqual(subject(q, audit).remove, [old]);
     assert.throws(() => subject(q, { ...audit, remove: [] }));
   }
+});
+test("planned goals bind deletion authority to the proposal through review and replay", (ctx) => {
+  const { cwd, original, tree } = workspace(ctx);
+  const [goal] = propose(
+    {
+      id: "retire-helper",
+      project: original.project,
+      objective: original.objective,
+      limit: 1,
+      publish: true,
+    },
+    original.base,
+    JSON.stringify([
+      { acceptance: "Remove the obsolete helper from the source tree." },
+    ]),
+  );
+  assert.ok(goal);
+  const q = new Queue(":memory:");
+  ctx.after(() => q.db.close());
+  q.add(goal);
+  q.db.exec("UPDATE jobs SET status='running'");
+  rememberBuild(q, goal);
+  const selected = "main-assignment:" + goal.project + ":" + goal.id;
+  q.db.prepare("INSERT INTO controls VALUES(?,?)").run(selected, "incident");
+  assert.throws(
+    () => bindOutput(q, goal, [removal(old)], tree()),
+    /authority changed/,
+  );
+  q.db.prepare("DELETE FROM controls WHERE name=?").run(selected);
+  const bound = bindOutput(q, goal, [removal(old)], tree());
+  checkTask(bound);
+  checkIntent(q, bound);
+  const reserved = { ...bound };
+  delete reserved.proposal;
+  assert.throws(() => checkTask(reserved));
+  assert.throws(() => checkTask({ ...bound, lineage: "main-fix-001" }));
+  assert.throws(() =>
+    bindFiles({ ...goal, id: "main-fix-001" }, [removal(old)], tree()),
+  );
+  q.db.exec("UPDATE jobs SET status='review'");
+  schedulePanel(q, bound);
+  const audits = q.db
+    .prepare("SELECT task FROM jobs WHERE id<>?")
+    .all(bound.id);
+  assert.ok(audits.length);
+  for (const row of audits) {
+    const audit: Task = JSON.parse(String(row.task));
+    checkTask(audit);
+    assert.equal(audit.proposal, goal.proposal);
+    assert.deepEqual(subject(q, audit).remove, [old]);
+    assert.throws(() => subject(q, { ...audit, proposal: "unrelated" }));
+  }
+  unlinkSync(join(cwd, old));
+  const { patch } = saveDraft(bound, cwd);
+  assert.throws(
+    () => replayPatch(bound, { ...bound, proposal: "unrelated" }, patch, cwd),
+    /authority changed/,
+  );
 });
 test("a rename exports deletion and creation separately, verifies the exact tree and refuses to erase changed upstream bytes", (ctx) => {
   const { cwd, git, put, commit, original, tree } = workspace(ctx);
