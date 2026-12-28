@@ -8,10 +8,22 @@ import { autonomy, spec, type Project } from "./registry.ts";
 import { identities, accountFor, owner } from "./repository-identity.ts";
 import { configuredRoute } from "./native-queue.ts";
 import { env, root } from "./host.ts";
+import {
+  conductorHome,
+  linuxCredentialDirectory,
+  privateFile,
+} from "./host-paths.ts";
 
 export const operator = 23229242;
-const folder = join(process.env.LOCALAPPDATA ?? "", "Conductor", "publisher");
-const file = join(folder, "app.json");
+const linux = process.platform === "linux";
+const windowsPublisher = linux
+  ? undefined
+  : join(process.env.LOCALAPPDATA ?? "", "Conductor", "publisher");
+function publisherFolder() {
+  if (!linux) return windowsPublisher;
+  const base = conductorHome();
+  return base && join(base, "publisher");
+}
 type Installation = {
   appId: number;
   installationId: number;
@@ -41,8 +53,39 @@ export function checkedApp(a: Installation) {
   return a;
 }
 export function publisherApp(): Installation | undefined {
-  if (!existsSync(file)) return;
-  return checkedApp(JSON.parse(readFileSync(file, "utf8")));
+  const folder = publisherFolder();
+  if (!folder) return;
+  const file = join(folder, "app.json");
+  if (!linux) {
+    if (!existsSync(file)) return;
+    return checkedApp(JSON.parse(readFileSync(file, "utf8")));
+  }
+  try {
+    if (!lstatSync(file, { throwIfNoEntry: false })) return;
+    linuxCredentialDirectory(folder);
+    if (!privateFile(file)) return;
+    const { appId, installationId, slug, organizations } = checkedApp(
+      JSON.parse(readFileSync(file, "utf8")),
+    );
+    // Only pins may enter a receipt. Never propagate extra configuration
+    // fields or JSON parser diagnostics from an operator's private file.
+    const pins =
+      organizations &&
+      Object.fromEntries(
+        Object.entries(organizations).map(([name, id]) => [
+          name,
+          positive(id) ? id : null,
+        ]),
+      );
+    return {
+      appId,
+      installationId,
+      slug,
+      ...(pins && { organizations: pins }),
+    };
+  } catch {
+    throw Error("Invalid publisher settings");
+  }
 }
 export function author(app = publisherApp()) {
   return app ? app.slug + "[bot]" : "richard-berg";
@@ -51,8 +94,8 @@ export function publisherEnvironment(project: Project, issuesOnly = false) {
   const app = publisherApp();
   if (!app) throw Error("GitHub App required for automated writes");
   try {
-    const key = join(folder, "private-key.pem");
-    if (!lstatSync(key).isFile()) throw Error();
+    const key = join(publisherFolder()!, "private-key.pem");
+    if (linux ? !privateFile(key) : !lstatSync(key).isFile()) throw Error();
     const now = Math.floor(Date.now() / 1000);
     const encode = (value: object) =>
       Buffer.from(JSON.stringify(value)).toString("base64url");

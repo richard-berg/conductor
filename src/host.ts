@@ -12,7 +12,12 @@ import {
   readFileSync,
   writeFileSync,
 } from "node:fs";
-import { resolve, dirname } from "node:path";
+import { resolve, dirname, join } from "node:path";
+import {
+  conductorHome,
+  linuxCredentialDirectory,
+  privateFile,
+} from "./host-paths.ts";
 import { createInterface } from "node:readline";
 import { createHash } from "node:crypto";
 import {
@@ -31,12 +36,36 @@ import { root, data } from "./writer.ts";
 export { root, data };
 export const stopFile = resolve(data, "STOP");
 export const node = realpathSync(process.execPath);
-export const codex = resolve(
-  process.env.LOCALAPPDATA ?? "",
-  "Programs/OpenAI/Codex/bin/codex.exe",
-);
+const linux = process.platform === "linux";
+export const codex = linux
+  ? "codex"
+  : resolve(
+      process.env.LOCALAPPDATA ?? "",
+      "Programs/OpenAI/Codex/bin/codex.exe",
+    );
+// Linux validates the lane's auth.json. Override keyring or auto selection
+// on every invocation, including commands that read the profile config.
+export function codexCommand(
+  command: "login" | "status" | "app-server" | "exec",
+  platform = process.platform,
+) {
+  const store =
+    platform === "linux" ? ["-c", 'cli_auth_credentials_store="file"'] : [];
+  if (command === "exec") return ["exec", ...store];
+  if (command === "app-server")
+    return [...store, "app-server", "--forced-login-method", "chatgpt"];
+  return [...store, "login", ...(command === "status" ? ["status"] : [])];
+}
 export function env() {
   const environment = sanitizedEnv();
+  if (linux) {
+    if (!environment.HOME) throw Error("Missing Linux service home");
+    const bin = dirname(node);
+    if (bin.includes(":")) throw Error("Invalid Node executable directory");
+    const paths = new Set([bin, ...environment.PATH!.split(":")]);
+    environment.PATH = [...paths].join(":");
+    return environment;
+  }
   const key =
     Object.keys(environment).find((k) => k.toLowerCase() === "path") ?? "Path";
   environment[key] = dirname(node) + ";" + environment[key];
@@ -46,14 +75,25 @@ export function env() {
 export function nativeEnv(lane?: Lane): NodeJS.ProcessEnv {
   const e = env();
   if (lane !== undefined) {
-    if (!lanes.includes(lane) || !process.env.LOCALAPPDATA)
+    const base = conductorHome();
+    if (!lanes.includes(lane) || !base)
       throw Error("Missing native profile location");
-    e.CODEX_HOME = resolve(
-      process.env.LOCALAPPDATA,
-      "Conductor",
-      "codex",
-      lane,
-    );
+    e.CODEX_HOME = resolve(base, "codex", lane);
+  }
+  return e;
+}
+// Enrollment may create a profile. Work and probes must never fall through
+// to a default login, an API key or an unrelated desktop credential store.
+function signedInEnv(profile?: Lane) {
+  const e = nativeEnv(profile);
+  if (linux) {
+    try {
+      if (!e.CODEX_HOME) throw Error();
+      linuxCredentialDirectory(e.CODEX_HOME);
+      if (!privateFile(join(e.CODEX_HOME, "auth.json"))) throw Error();
+    } catch {
+      throw Error("Sign-in required");
+    }
   }
   return e;
 }
@@ -84,7 +124,13 @@ export function parseMeter(
   now: number,
 ): Meter {
   if (account?.type !== "chatgpt") throw Error("Expected a ChatGPT login");
-  if (!account.email || !account.workspaceName)
+  if (
+    !account.email ||
+    !account.workspaceName ||
+    (linux &&
+      (typeof account.email !== "string" ||
+        typeof account.workspaceName !== "string"))
+  )
     throw Error("Missing account email or workspace name");
   if (
     !["business", "team", "self_serve_business_prolite"].includes(
@@ -102,9 +148,25 @@ export function parseMeter(
     (w): w is Window => !!w,
   );
   if (!windows.length) throw Error("No live quota");
+  if (
+    linux &&
+    windows.some(
+      (w) =>
+        !Number.isFinite(w.windowDurationMins) ||
+        !Number.isFinite(w.usedPercent) ||
+        !Number.isFinite(w.resetsAt),
+    )
+  )
+    throw Error("Invalid usage counters");
   return {
     owner,
-    windows,
+    windows: linux
+      ? windows.map(({ windowDurationMins, usedPercent, resetsAt }) => ({
+          windowDurationMins,
+          usedPercent,
+          resetsAt,
+        }))
+      : windows,
     at: now,
     ...(limits.rateLimitReachedType ? { limited: true } : {}),
   };
@@ -115,9 +177,9 @@ export function probe(
   display?: (email: string, workspace: string) => void,
 ): Promise<Meter> {
   return new Promise((ok, fail) => {
-    const p = spawn(codex, ["app-server", "--forced-login-method", "chatgpt"], {
+    const p = spawn(codex, codexCommand("app-server"), {
       cwd: root,
-      env: nativeEnv(profile),
+      env: signedInEnv(profile),
       windowsHide: true,
       stdio: ["pipe", "pipe", "ignore"],
     });
@@ -187,7 +249,12 @@ export function probe(
         }
       } catch (e) {
         p.kill();
-        fail(e);
+        // Parser and protocol type errors can quote the original message.
+        fail(
+          linux && (e instanceof SyntaxError || e instanceof TypeError)
+            ? Error("Usage read failed")
+            : e,
+        );
       }
     });
     send("initialize", 1, {
@@ -249,7 +316,7 @@ export function jobPrompt(t: Task, cwd: string, context: string) {
         ? "You may use only the source tool for bounded read-only exploration of the pinned base. No shell or workflow instructions. Return empty edits. Support findings with file and line numbers."
         : "All required source is supplied inline. Use NO tools or shell commands. The supervisor handles tests. Return empty edits. Give concise findings backed by file and line references, prioritization, and testable next steps. No generic suggestions.",
     t.kind === "review" && t.work
-      ? "Independently review the entire exported patch and observed checks against the assignment. Reject incomplete scope, untested behavior, unrelated edits or weakened coverage. Choose approve / low-risk for safe routine work, approve / manual-pr for a sound proposal requiring human merge, changes / repair for concrete corrections, changes / operator for uncertainty or unsafe changes. An isolated local proposal affecting CI or installation requires separate host authorization to open a PR."
+      ? "Independently review the entire exported patch and observed checks against the assignment. Reject incomplete scope, untested behavior, unrelated edits or weakened coverage. Choose approve / low-risk for safe routine work, approve / manual-pr for a sound proposal requiring human merge, changes / repair for concrete corrections, changes / operator for uncertainty or unsafe changes. The host checks execution and installation inputs before opening a PR."
       : t.kind === "review"
         ? "Independently review the proposed diff and verification. Choose verdict approve or changes. Disposition defaults to operator. Choose low-risk ONLY for a complete, correct, narrow approval safe for automatic publication and merge. Choose repair ONLY for changes with a concrete fix within the existing files and requirements. Use manual-pr only if the change is correct and safe to submit for mandatory human review but is not appropriate for automatic merge. Always choose operator for ambiguous scope, unresolved architecture or contract decisions, unapproved security, privacy, credential, sensitive data, deployment, dependency or permission changes, suspicious code, test bypasses or uncertainty. Explicitly authorized controlled proposals may receive manual-pr only after verifying that the proposal is safe for human review. Explain the reason."
         : t.specialist && t.specialist !== "challenge"
@@ -296,8 +363,9 @@ export function jobPrompt(t: Task, cwd: string, context: string) {
       : []),
     ...(t.work
       ? [
-          "Work within the objective across necessary files. Local proposals may touch protected paths. Never weaken checks, remove coverage, grant authority or execute external actions. Inspect the actual patch, callers, test integrity, CI side effects and evidence. Require regression evidence for fixes. Repair concrete engineering defects within scope, including across product files. Escalate unresolved product, architecture, contract or trust decisions, spending, live operations, destructive effects and uncertainty to operator. Never approve exposure of secrets or unsafe CI.",
-          "Explain the consequential decision or changed capability for any human handoff. Use manual-pr for otherwise sound proposals changing access, authentication, tenant isolation, private data exposure or retention, security policy, migrations, external writes, infrastructure, dependencies, governance or CI. A file location, specialist review, or mention of sensitive data alone does not require a person. Complete, verified engineering work preserving those boundaries can qualify for low-risk, including scoped regression tests, documentation of settled decisions, defensive validation, redaction and concurrency fixes. Check the actual behavior and preserve explicit vetoes.",
+          "Conductor owns assignment, isolation, review and integration. For managed work this policy supersedes historical repository driver procedures and requests for permission solely to edit a path. Preserve product decisions, privacy, licensing, verification, isolation and limits on external actions. Existing operator holds remain binding.",
+          "Work within the objective across necessary files. Local proposals may touch protected paths. Never weaken checks, remove coverage, grant authority or execute external actions. Inspect the actual patch, callers, test integrity, CI side effects and evidence. Require regression evidence for fixes. Repair concrete engineering defects within scope, including across product files. Resolve ordinary engineering choices, stale symbols, architecture, dependency selection and test maintenance using existing requirements and evidence. Evaluate licensing, maintenance, supply chain, cost and compatibility. Escalate unsettled product decisions, changes in trust or authority, external effects, material commitments and uncertainty about those boundaries to the operator. Never approve exposure of secrets or unsafe CI.",
+          "Explain the consequential decision or changed capability for any human handoff. Use manual-pr for otherwise sound proposals changing access policy, tenant isolation, data exposure or retention, security policy, external writes, licensing, breaking contracts or irreversible migrations. Inspect infrastructure, dependencies, governance and CI for changes in execution privileges, effective verification, credentials and side effects. A file location, specialist review, or mention of sensitive data alone does not require a person. Complete, verified engineering work preserving those boundaries can qualify for low-risk, including scoped regression tests, documentation of settled decisions, defensive validation, redaction and concurrency fixes. Check the actual behavior and preserve explicit vetoes.",
         ]
       : []),
     t.objective,
@@ -439,7 +507,7 @@ export function runCodex(
   return new Promise((ok, fail) => {
     const child = spawn(codex, args, {
       cwd: root,
-      env: nativeEnv(profile),
+      env: signedInEnv(profile),
       windowsHide: true,
       stdio: "pipe",
     });
@@ -451,9 +519,11 @@ export function runCodex(
     const timer = setTimeout(() => child.kill(), 40 * 60000);
     child.on("error", fail);
     child.stdin.on("error", fail);
-    child.stderr.on("data", (d) => {
-      errors = (errors + d.toString()).slice(-1800);
-    });
+    if (linux) child.stderr.resume();
+    else
+      child.stderr.on("data", (d) => {
+        errors = (errors + d.toString()).slice(-1800);
+      });
     createInterface({ input: child.stdout }).on("line", (s) => {
       bytes += s.length;
       try {
@@ -467,7 +537,8 @@ export function runCodex(
           completed = true;
           usage.add(event.usage);
         }
-        if (event.type === "error") errors = String(event.message).slice(-500);
+        if (!linux && event.type === "error")
+          errors = String(event.message).slice(-500);
       } catch {
         /* Ignore non-protocol messages. */
       }
@@ -495,7 +566,9 @@ export function runCodex(
       if (code !== 0 || !answered) {
         writeFileSync(
           resolve(dir, "failure.txt"),
-          errors.replace(/(?:sk-|ghp_|eyJ)[\w.-]+/g, "[redacted]"),
+          linux
+            ? "Codex did not return a successful answer."
+            : errors.replace(/(?:sk-|ghp_|eyJ)[\w.-]+/g, "[redacted]"),
         );
         const message = "Local Codex failed, inspect " + dir;
         fail(
@@ -525,7 +598,7 @@ export function codexArgs(
   if (worker !== undefined && (kind !== "build" || !worker))
     throw Error("Only a build can use a Linux worker");
   return [
-    "exec",
+    ...codexCommand("exec"),
     "--ignore-user-config",
     "--skip-git-repo-check",
     ...(worker ? ["-c", linuxConfig(worker)] : []),

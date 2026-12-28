@@ -716,8 +716,19 @@ The normal verification, review and delivery checks still apply.
 | --- | --- |
 | Routine features, fixes, tests and refactors | Automatic PR and squash merge after independent low-risk approval and protected CI |
 | Changes to authentication, permissions, data exposure, retention, migrations, external writes or reviewer escalation | PR with mandatory human merge |
-| Workflow, infrastructure, install input or governance proposal | Local pending review of CI effects, then an explicitly approved PR and human merge |
+| Eligible verification tooling, issue templates, package metadata and qualifying Python patch updates | Local until host screening, independent security and architecture review and final low-risk approval on the exact candidate, then protected CI |
+| Workflow privileges, deployments, other installation inputs or governance proposals | Local pending review of CI effects, then an explicitly approved PR and human merge |
 | Live operations, spending, real credentials, production data, destructive changes or unresolved decisions | Stop and request an operator decision |
+
+Review the effect of a change. Updating an authentication test or fixing
+date formatting inside an authentication module does not change access
+policy. A new permission in an unrelated module still requires a decision.
+Ordinary changes to dependencies, documentation and tests can be proposed
+within the assignment. Changes to installation sources or hooks stay local.
+The host accepts only same-package patch upgrades on plain, exact Python
+requirement lines and description or homepage edits in package manifests
+for the routine installation path. A mixed change inherits the stricter limit.
+Retain meaningful test coverage and check any change to expected behavior.
 
 Sensitive areas still require security review. A scoped test, defensive fix or
 record of a settled decision can proceed when the host and independent
@@ -1109,9 +1120,8 @@ For an authorized publication, use an ordinary topic branch and a PR. After
 reviewing the final head and green checks, use a normal squash merge with
 [`--match-head-commit`](https://cli.github.com/manual/gh_pr_merge) set to the
 reviewed PR head SHA. The pinned base in Conductor is a different commit.
-Avoid the legacy merge helpers in both TypeScript repos that pass `--admin`. If a merge is
-blocked, inspect the PR checks, conversations and rule evaluations rather
-than forcing it. Verify the first green merge in ruleset insights. A passing
+If a merge is blocked, inspect PR checks, conversations and rule evaluations.
+Never bypass branch protection. Verify the first green merge in ruleset insights. A passing
 diagnostic alone doesn't exercise a merge.
 
 ### Automatic board builds

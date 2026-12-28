@@ -1404,6 +1404,7 @@ export async function inbox(
   context: Context,
   now = Date.now(),
   readImpact = boardImpact,
+  active = () => true,
 ) {
   // Only a writable supervisor scan can retain observations. Dashboard
   // readers and read-only CLI queries never open a write transaction.
@@ -1424,7 +1425,7 @@ export async function inbox(
     q.tx(() => {
       // Never replace observations with the result of a scan that raced
       // another writer or a change on the supervisor connection.
-      if (JSON.stringify(version.get()) !== before) return;
+      if (!active() || JSON.stringify(version.get()) !== before) return;
       q.db
         .prepare(
           "INSERT INTO controls(name,value) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value",

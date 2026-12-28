@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { projectNames, spec, autonomy, maintenance } from "./registry.ts";
+import { conductorHome } from "./host-paths.ts";
 
 const fields = [
   "mode",
@@ -65,10 +66,9 @@ export function compareRollout(
 // Compare a known release to the local dashboard. Never print the full
 // response, job contents, release paths or other private operator data.
 async function live(expected: string) {
-  const local = process.env.LOCALAPPDATA;
-  if (!local || !/^[a-f0-9]{40}$/.test(expected))
+  const base = conductorHome();
+  if (!base || !/^[a-f0-9]{40}$/.test(expected))
     throw Error("Expected a local installation and full commit SHA");
-  const base = join(local, "Conductor");
   const selected = () => readFileSync(join(base, "current.txt"), "utf8").trim();
   const version = selected();
   if (!/^\d{8}-\d{6}-[a-f0-9]{8}$/.test(version))

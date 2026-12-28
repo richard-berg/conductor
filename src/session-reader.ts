@@ -103,6 +103,32 @@ export function sessionFiles(dir: string, since: number) {
   return files;
 }
 
+// Only registered checkout names (including Start-Agent worktrees) can
+// become labels. Never report an unrecognized directory from a session.
+export function localProject(
+  folder: string | undefined,
+  aliases: Record<string, string>,
+) {
+  const name = folder?.toLowerCase().replace(/-[0-9a-f]{32}$/, "");
+  return name && Object.hasOwn(aliases, name) ? aliases[name]! : "Other local";
+}
+
+function folderProject(folder: string, aliases: Record<string, string>) {
+  const windows = /^(?:--)?c--code-([\w.-]+?)(?:--)?$/.exec(folder)?.[1];
+  if (windows)
+    return Object.hasOwn(aliases, windows) ? aliases[windows]! : "Other local";
+  // Claude flattens /home/user/Code/repo to -home-user-Code-repo.
+  // Pi wraps the same components in double hyphens.
+  const path =
+    folder.startsWith("--") && folder.endsWith("--")
+      ? folder.slice(1, -2)
+      : folder;
+  const posix =
+    /^-(?:home-\w[\w.-]{0,31}?-|root-)?code-([\w.-]+)$/.exec(path)?.[1];
+  const session = /^-home-\w[\w.-]{0,31}?-[.-]conductor-sessions-([a-f0-9]{32})-([\w.-]+)-\1$/.exec(path);
+  return localProject(posix ?? session?.[2], aliases);
+}
+
 export function scan(
   dir: string,
   source: Source,
@@ -113,15 +139,12 @@ export function scan(
 ) {
   const since = now - 30 * 86400000;
   const files = sessionFiles(dir, since);
-  const fingerprint = hash(JSON.stringify([files, aliases]));
+  const fingerprint = hash(JSON.stringify(["posix", files, aliases]));
   if (prior === fingerprint) return { fingerprint, entries: null };
   const entries = new Map<string, Entry>();
   for (const f of files) {
     const folder = f.name.split(/[\\/]/)[0]?.toLowerCase() ?? "";
-    const local = /^(?:--)?c--code-([\w.-]+?)(?:--)?$/.exec(folder)?.[1] ?? "";
-    const name =
-      project ||
-      (Object.hasOwn(aliases, local) ? aliases[local]! : "Other local");
+    const name = project || folderProject(folder, aliases);
     const session = hash(f.name).slice(0, 12);
     for (const line of readFileSync(f.path, "utf8").split("\n")) {
       const entry = response(line, source, name, session);

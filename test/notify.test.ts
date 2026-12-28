@@ -658,7 +658,7 @@ test("recorded review symptoms stay in history without hiding independent warnin
   assert.deepEqual(s.effects, []);
 });
 
-test("default Windows submission handles silence, disabled delivery, timeout and retry without leaking evidence", async (t) => {
+test("default desktop delivery stays inbox-only on Linux and retries Windows failures without leaking evidence", async (t) => {
   const s = scenario(t);
   s.q.db
     .prepare("INSERT INTO proposals VALUES(?,?,?,?,?,?)")
@@ -726,6 +726,24 @@ test("default Windows submission handles silence, disabled delivery, timeout and
   assert.equal(calls.length, 0);
   assert.equal(state().retry, 0);
   await poll();
+  if (process.platform === "linux") {
+    s.restart();
+    s.advance(900000);
+    await poll();
+    assert.equal(calls.length, 0);
+    assert.equal(state().retry, 0);
+    assert.equal(state().seen, 0);
+    assert.equal(state().notified, 0);
+    assert.equal(
+      s.q.db.prepare("SELECT count(*) n FROM pending_notices").get()!.n,
+      1,
+    );
+    assert.deepEqual(
+      s.q.db.prepare("SELECT detail FROM events WHERE job='inbox'").all(),
+      [],
+    );
+    return;
+  }
   assert.equal(calls.length, 1);
   assert.equal(state().notified, 0);
   assert.equal(state().retry, s.now + 900000);

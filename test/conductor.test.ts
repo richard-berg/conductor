@@ -1065,7 +1065,10 @@ test("child processes do not inherit provider keys or GitHub tokens", () => {
     GH_TOKEN: "no",
     Path: "yes",
   });
-  assert.equal(e.Path, "yes");
+  if (process.platform === "linux") {
+    assert.equal(e.Path, undefined);
+    assert(e.PATH?.includes("/usr/bin"));
+  } else assert.equal(e.Path, "yes");
   assert(!Object.values(e).includes("no"));
 });
 test("blocked output cannot count as success. Apply changes only after checking every replacement", () => {
