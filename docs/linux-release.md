@@ -1,0 +1,130 @@
+# Linux installation and release selection
+
+Use a dedicated unprivileged Linux account with a private, canonical home
+directory (mode 0700, simple absolute path without spaces), a local filesystem
+with working locks and atomic renames, and a persistent systemd user manager.
+An administrator must provision the account and arrange lingering if the
+service must run after logout. Run the following procedure in that account's
+own login session. Use its default user unit search path and a clean, trusted
+environment. Do not override HOME, the session bus, Node startup options or
+the systemd configuration directories.
+
+| Purpose | Path under the account's home |
+| --- | --- |
+| Installation, release lock, pointers, approvals and receipts | `.local/share/Conductor` |
+| Trusted bootstrap and inventoried releases | `.local/share/Conductor/{bootstrap,releases}` |
+| Reviewed local guides | `.local/share/Conductor/instructions` |
+| Private Codex lanes and GitHub App configuration | `.local/share/Conductor/{codex,publisher}` |
+| Queue, STOP, artifacts and supervisor-home.txt | `.local/state/Conductor` |
+| User service | `.config/systemd/user/conductor.service` |
+
+Keep these directories outside all worktrees and inaccessible to workers.
+The service account, its user manager and host tools are trusted. Anyone
+with that account's privileges can replace an approval. Protect the Docker
+engine and its credentials accordingly. Use PowerShell Core 7.4 or newer,
+Node 24.21.0 at `/usr/bin/node`, Git, operator-authenticated GitHub CLI,
+tar and an independently reviewed local Docker engine and immutable validation
+image. Provide the supervisor's tools on `/usr/local/bin:/usr/bin:/bin`.
+Provision credentials and any separate project permissions independently.
+
+## Install the trusted bootstrap
+
+From a clean, independently reviewed tools worktree, inspect the deploy
+script, installer, bootstrap, inventory reader and [unit](../src/conductor.service).
+Keep the exact candidate available as Git objects in that repository.
+Check the tools checkout, account, environment and binary paths independently.
+The tools commit must differ from the release commit.
+
+```sh
+umask 077
+pwsh -NoProfile -NonInteractive -File ./deploy.ps1 -Install
+```
+
+This Linux-only installation step takes the same `deploy.lock` as selection.
+It creates private installation directories, installs the reviewed bootstrap
+and user unit, reloads the user manager and enables the unit. It never selects
+a release, starts the service or creates an approval. A missing state directory
+on first install gets a new empty queue with STOP present. If the directory
+already exists it must contain a regular, single-link queue. The installer
+never opens an existing database for migration. A foreign binding, missing
+queue in existing state, or changed bootstrap or unit requires inspection.
+Recover partial setup under operator control. Never point a second supervisor
+at active state or delete a binding to make a migration pass.
+
+For migration, separately rehearse an authorized consistent offline transfer,
+including path and schema compatibility in both directions. Keep the original
+writers fenced. This procedure does not translate Windows state or credentials,
+move worktrees, or transfer ownership of an existing bound queue.
+
+Copy each reviewed local guide specified by the trusted registrations into
+the private instructions directory. Verify its name and SHA-256 against both
+registrations. The installer supplies no profiles, App keys or guide content.
+
+## Stage and select
+
+Follow the [independent approval procedure](release-continuity.md#independent-approval).
+The Linux approval file is `$HOME/.local/share/Conductor/release-approval.txt`.
+The operator writes one exact line for the intended action. Use full lowercase
+hashes and the successful main push run ID and attempt.
+
+```text
+stage 1511736007 main TOOLS_SHA MAIN_SHA sha256:IMAGE_DIGEST RUN_ID/ATTEMPT
+```
+
+From the same trusted worktree, with the reviewed SHA and immutable image ID
+in shell variables, run
+
+```sh
+pwsh -NoProfile -NonInteractive -File ./deploy.ps1 -ApprovedCommit "$MAIN_SHA" -ImageId "$IMAGE_ID" -StageOnly
+```
+
+Staging checks published main, workflow evidence, approval, raw Git blobs,
+verification inputs and guide pins. Tests run offline in the pinned guest.
+The host checks inventory and queue integrity. Staging grants no rollback
+eligibility and leaves the binding, service and current selection untouched.
+Linux rejects ordinary host validation, including for legacy rollbacks.
+
+Keep STOP present and wait for running and verifying jobs to finish. Inspect
+other writers, watchdogs and integration reservations. After independent
+activation approval replace `stage` with `activate` for the exact reviewed tuple.
+Run the command again without `-StageOnly`. It builds and validates a new
+archive under the lock. The [final rechecks](release-continuity.md#selection-and-recovery)
+include the loaded user service and installed bootstrap. The selector binds
+state to the absolute installation path, records a pending receipt, replaces
+`current.txt` atomically and finalizes the receipt. It requests an idempotent
+service start. An active bootstrap waits for the prior supervisor to yield
+the dashboard and verifies the next selection before launching it.
+
+The lock covers confirmation of the **writable** dashboard at
+`http://127.0.0.1:43127/state?minutes=60` with the selected version and exact
+commit. Independently check those fields and the pause before any separately
+authorized resumption. Selection leaves STOP in place.
+
+## Operator recovery
+
+Keep dispatch paused. Inspect `systemctl --user status conductor.service`,
+`journalctl --user -u conductor.service`, surviving processes, the binding,
+pointer, manifest, inventory and receipts. If a unit has failed, investigate
+and correct the cause before resetting its failed state. Do not restart the
+unit during handoff, manually edit the pointer or promote a pending receipt.
+Only a matching current pointer proves replacement. If dashboard confirmation
+fails the new selection can already be in effect.
+
+Only the operator may reselect the interrupted version or roll back to a
+compatible previously selected isolated release. Validate first, then select
+using the same trusted tools and the exact recorded image available locally.
+
+```sh
+pwsh -NoProfile -NonInteractive -File ./deploy.ps1 -Rollback "$VERSION" -StageOnly
+pwsh -NoProfile -NonInteractive -File ./deploy.ps1 -Rollback "$VERSION"
+```
+
+The selector completes a matching interrupted receipt on a selecting invocation,
+revalidates the recorded inventory and isolation evidence and checks drain and
+handoff again. Rollback preserves the queue and external results. Never restore
+an older queue to reconcile an interrupted release.
+
+The synthetic tests in `test/linux-release.test.ts` and
+`test/release-isolation.test.ts` exercise local controls with simulated remote,
+guest and service responses. Before cutover exercise the actual user manager,
+guest, restart, drain, recovery and dashboard on disposable Linux infrastructure.

@@ -1,8 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import {
   lstatSync,
-  readdirSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -13,6 +11,8 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { validQueueFile } from "./queue-file.ts";
+import { inventory } from "./release-inventory.ts";
+export { inventory };
 
 // The operator provisions this record in the protected installation directory.
 // Neither the archive nor a successful workflow can supply it.
@@ -144,47 +144,6 @@ function offline(cwd: string, image: string) {
     timeout: 930000,
     stdio: ["pipe", "ignore", "ignore"],
   });
-}
-
-export function inventory(folder: string) {
-  if (!lstatSync(folder).isDirectory()) throw Error("Unsafe release directory");
-  const paths = new Set<string>();
-  function walk(dir: string) {
-    for (const file of readdirSync(join(folder, dir))) {
-      const name = join(dir, file);
-      const stat = lstatSync(join(folder, name));
-      if (stat.isDirectory()) walk(name);
-      else if (!stat.isFile() || stat.nlink !== 1)
-        throw Error("Unsafe release file");
-      else if (name !== "inventory.json") paths.add(name);
-    }
-  }
-  walk("");
-  const files: Record<string, string> = JSON.parse(
-    readFileSync(join(folder, "inventory.json"), "utf8"),
-  );
-  const verified = new Map<string, Buffer>();
-  for (const [name, hash] of Object.entries(files)) {
-    if (
-      !paths.delete(name) ||
-      name
-        .split(/[\\/]/)
-        .some(
-          (part) =>
-            !part || part === "." || part === ".." || part.includes(":"),
-        )
-    )
-      throw Error("Invalid release path");
-    const bytes = readFileSync(join(folder, name));
-    if (
-      createHash("sha256").update(bytes).digest("hex") !==
-      String(hash).toLowerCase()
-    )
-      throw Error("Release checksum mismatch");
-    verified.set(name, bytes);
-  }
-  if (paths.size) throw Error("Unlisted release file");
-  return verified;
 }
 
 // The launcher needs the real data path even while a release is being
