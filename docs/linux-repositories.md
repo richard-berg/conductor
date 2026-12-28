@@ -53,7 +53,9 @@ if needed. There is no activation, binding or rollback step in this tool.
   SHA-256, byte count and owner execute bit, one per line. Directories use
   an empty hash and two zeroes. Each imported file is hashed again on disk.
   Per-repository and per-worktree `filesSha256` values cover the respective
-  copied input subsets, excluding freshly generated metadata.
+  copied input subsets, excluding freshly generated metadata. The inventory
+  records each directory's range in that same walk. Staging scans only the
+  relevant subtrees for each mirror, checkout and registration.
 - For every mirror compare the project, bare HEAD, shallow boundaries and
   refs with the independent backup inventory. For `refs/conductor/builds/ID`
   and `refs/conductor/partial/ID` compare the reported base, commit, tree and
@@ -95,6 +97,15 @@ ends at its recorded boundaries. Disconnected objects remain subject to
 future Git pruning. Keep the immutable backup and avoid maintenance on staged
 evidence.
 
+For Git cruft packs the tool copies `objects/pack/pack-<40 lowercase hex>.mtimes`
+byte for byte alongside its matching `.idx` and `.pack`. All three contribute
+to the mirror digest. It checks the version 1 SHA-1 header, one timestamp per
+packed object, the pack name and checksum, and the sidecar checksum. It runs
+`git index-pack --verify` on the staged pack to check the index against the
+objects. An orphaned, malformed or inconsistent set holds the mirror and
+prevents relinking its worktrees. These checks cannot establish the historical
+accuracy of the timestamps. Keep the original backup even after a clean run.
+
 Git runs only against rebuilt bare metadata with an isolated environment,
 disabled hooks and transports, and no source config. Remote definitions,
 credentials, hooks, reflogs, auxiliary caches and old administrative files
@@ -114,7 +125,8 @@ hold the run. Plan disk
 space for a full private copy and memory for the inventory. Use a trusted
 patched Git and OS isolation when inspecting untrusted backups.
 
-Run the focused synthetic tests with `node --test test/linux-repositories.test.ts`.
+Run the focused synthetic tests with `node --test test/linux-repositories.test.ts`
+using Git with `repack --cruft` support.
 The CLI requires Linux. The tests can exercise the staging functions with
 disposable repositories on Windows using Git for Windows in its default
 Program Files location. Repeat on Linux before relying on a rehearsal.
