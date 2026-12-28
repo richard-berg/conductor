@@ -158,7 +158,33 @@ export function tracked(q: Queue, t: Target) {
       throw Error("Operator correction requires reconciliation");
   };
 }
+// Compare the published contents, including edits and deletions, without
+// saving comment text in the integration reservation. Page order is immaterial.
+// Only ordinary issue comments have an admission cutoff. A command or
+// a review (including an inline comment) still needs immediate inspection.
+export function reviewDigest(items: Activity[]) {
+  return discussionDigest(
+    items.filter(({ kind, c }) => kind !== "issue" || commandOnly(c.body)),
+  );
+}
+
+export function discussionDigest(items: Activity[]) {
+  return digest(
+    JSON.stringify(
+      items
+        .map(({ kind, c }) =>
+          JSON.stringify([kind, c.id, c.updated_at, hash(c)]),
+        )
+        .sort(),
+    ),
+  );
+}
+
 export function refreshDiscussion(q: Queue, t: Target, p: Pull, api: Endpoint) {
+  return inspectDiscussion(q, t, p, api).fresh;
+}
+
+export function inspectDiscussion(q: Queue, t: Target, p: Pull, api: Endpoint) {
   try {
     const items = activity(p, api, true);
     // Keep legacy command and App receipts under their original integrity
@@ -181,7 +207,7 @@ export function refreshDiscussion(q: Queue, t: Target, p: Pull, api: Endpoint) {
       items.filter((i) => !product.includes(i)),
     );
     observeFeedback(q, t, p, api, product, known);
-    return fresh;
+    return { fresh, items };
   } catch (error) {
     incompleteFeedback(q, t.root);
     throw error;
@@ -275,7 +301,7 @@ export function postReview(
   expectedAuthor?: string,
 ) {
   if (!notes.length) return;
-  inspect(t, api,undefined,expectedAuthor);
+  inspect(t, api, undefined, expectedAuthor);
   const comments = notes.filter((n) => n.path);
   const body = [
     summary,
