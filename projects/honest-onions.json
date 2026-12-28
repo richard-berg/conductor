@@ -1,5 +1,5 @@
 {
-  "repository": "richard-berg/honest-onions",
+  "repository": "honest-onions/honest-onions",
   "branch": "main",
   "adapter": "typescript",
   "verification": "workspace-all",

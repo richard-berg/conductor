@@ -619,7 +619,7 @@ test("the real dashboard script and CLI attach distinct client keys to one priva
   assert.equal(s.effects.length, 0);
   const result = await decisionCli(
     [
-      "https://github.com/richard-berg/honest-onions/issues/637",
+      "https://github.com/honest-onions/honest-onions/issues/637",
       "--reverify",
       "--port",
       new URL(api.origin).port,

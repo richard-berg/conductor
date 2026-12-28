@@ -1,6 +1,6 @@
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { scenario } from "./scenario.ts";
+import { personalOnions, scenario } from "./scenario.ts";
 import { finishSync, flow, requiresHuman } from "../src/delivery.ts";
 import { recoverTargets, dispatchRecovery } from "../src/main-repair.ts";
 import { recoveryCycle } from "../src/recovery-policy.ts";
@@ -22,6 +22,7 @@ const runExit = {
 };
 
 function fixture(t: TestContext) {
+  personalOnions(t);
   const s = scenario(t),
     project = "honest-onions",
     target = targetFor(project)!;

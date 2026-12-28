@@ -26,6 +26,15 @@ const project = "honest-onions";
 const orgRepo = "honest-onions/honest-onions";
 const permissions = { contents: "write", pull_requests: "write" };
 
+test("Honest Onions requires its own installation and awaits queue qualification", () => {
+  assert.equal(spec(project).repository, orgRepo);
+  assert.equal(spec(project).board, 2);
+  assert.equal(configuredRoute(project), undefined);
+  assert.throws(() => publisherPin(project, personal), /Missing/);
+  assert.equal(publisherPin(project, app).id, 11);
+  assert.equal(configuredRoute("tactus")?.mode, "managed");
+});
+
 test("decision URLs preserve the owner and reject malformed selectors", () => {
   for (const repo of [personalRepo, orgRepo, "tactus-project/tactus"]) {
     for (const kind of ["issues", "pull"]) {

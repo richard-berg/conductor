@@ -1,3 +1,4 @@
+import { personalOnions } from "./scenario.ts";
 import { publisherApp } from "../src/identity.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -128,7 +129,8 @@ test("Python requires the shared app lock, pinned actions and up-to-date protect
     assert.ok(checkBranchRules(project, s).length);
   }
 });
-test("ordinary admin exemption belongs only to the branch lock", () => {
+test("ordinary admin exemption belongs only to the branch lock", (t) => {
+  personalOnions(t);
   const snapshot = fixture();
   assert.deepEqual(checkBranchRules("tactus", snapshot), []);
   assert.ok(
@@ -169,5 +171,51 @@ test("ordinary admin exemption belongs only to the branch lock", () => {
     const changed = fixture();
     mutate(changed);
     assert.ok(checkBranchRules("tactus", changed).length, String(mutate));
+  }
+});
+
+test("Honest Onions protects local Renovate refs and permits only the main queue pattern", () => {
+  const project = "honest-onions";
+  const s = fixture();
+  const lock = s.sets.get(1)!;
+  lock.conditions.ref_name.exclude = [
+    "refs/heads/main",
+    "refs/heads/gh-readonly-queue/main/pr-*",
+  ];
+  s.renovate = [...s.work];
+  s.queueBranch = [];
+  s.main = s.main.filter((r) => r.ruleset_id !== 1);
+  s.main.push({ type: "merge_queue", ruleset_id: 4 });
+  s.sets.set(4, structuredClone(s.sets.get(2)!));
+  const required = s.main.find(
+    (r) => r.type === "required_status_checks",
+  )!.parameters!;
+  required.required_status_checks!.push(
+    { context: "fixtures", integration_id: 15368 },
+    { context: "docker", integration_id: 15368 },
+    { context: "license/cla", integration_id: 0 },
+  );
+  assert.deepEqual(checkBranchRules(project, s), []);
+  for (const mutate of [
+    (v: Snapshot) =>
+      v.sets.get(1)!.conditions.ref_name.exclude.push("refs/heads/renovate/**"),
+    (v: Snapshot) =>
+      (v.sets.get(1)!.conditions.ref_name.exclude[1] =
+        "refs/heads/gh-readonly-queue/**"),
+    (v: Snapshot) => (v.renovate = []),
+    (v: Snapshot) => (v.queueBranch = v.work),
+    (v: Snapshot) => delete v.queueBranch,
+    (v: Snapshot) => v.main.push(...v.work),
+    (v: Snapshot) => (v.main = v.main.filter((r) => r.type !== "merge_queue")),
+    (v: Snapshot) =>
+      (v.sets.get(4)!.bypass_actors = v.sets.get(1)!.bypass_actors!),
+    (v: Snapshot) =>
+      v.main
+        .find((r) => r.type === "required_status_checks")!
+        .parameters!.required_status_checks!.pop(),
+  ]) {
+    const changed = structuredClone(s);
+    mutate(changed);
+    assert.ok(checkBranchRules(project, changed).length, String(mutate));
   }
 });
