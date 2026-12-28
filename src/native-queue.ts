@@ -246,15 +246,65 @@ export function nativeState(
     throw Error("Native queue capability or reviewed revision changed");
   return p;
 }
+const enqueueQuery =
+  "mutation($input:EnqueuePullRequestInput!){enqueuePullRequest(input:$input){mergeQueueEntry{" +
+  receiptFields +
+  "}}}";
+type EnqueueResponse = {
+  errors?: { type?: string; path?: string[]; message?: string }[];
+  data?: { enqueuePullRequest?: { mergeQueueEntry?: QueueEntry } | null };
+};
+
+// Only recognize the protected-ref denial on the mutation itself. A nested
+// field can fail after a successful enqueue. Do not infer refusal from prose,
+// status codes, or an empty queue.
+function denied(result: EnqueueResponse) {
+  const error = result?.errors?.[0];
+  return (
+    result?.data?.enqueuePullRequest === null &&
+    Object.keys(result.data).length === 1 &&
+    Array.isArray(result.errors) &&
+    result.errors.length === 1 &&
+    error?.type === "UNPROCESSABLE" &&
+    Array.isArray(error.path) &&
+    error.path.length === 1 &&
+    error.path[0] === "enqueuePullRequest" &&
+    error.message === "Pull request Cannot update this protected ref."
+  );
+}
+
+// gh api exits 1 even for a complete GraphQL refusal. Preserve just that
+// response for enqueue(), never stderr or an arbitrary failed request.
+export function enqueueRefusal(body: unknown, failure: unknown) {
+  const err = failure as {
+    status?: number;
+    code?: string;
+    signal?: string | null;
+    stdout?: string;
+  };
+  if (
+    (body as { query?: string })?.query !== enqueueQuery ||
+    err?.status !== 1 ||
+    err.code !== undefined ||
+    err.signal !== null ||
+    typeof err.stdout !== "string"
+  )
+    return;
+  try {
+    const response: EnqueueResponse = JSON.parse(err.stdout);
+    if (denied(response)) return response;
+  } catch {
+    // A partial response remains ambiguous.
+  }
+}
+
+export function rejectionKey(repository: number, pr: number, head: string) {
+  return "native-rejected:" + repository + ":" + pr + ":" + head;
+}
+
 export function enqueue(api: Endpoint, e: Entry, id: string) {
-  const result = api<{
-    errors?: unknown[];
-    data?: { enqueuePullRequest?: { mergeQueueEntry?: QueueEntry } };
-  }>("graphql", "POST", {
-    query:
-      "mutation($input:EnqueuePullRequestInput!){enqueuePullRequest(input:$input){mergeQueueEntry{" +
-      receiptFields +
-      "}}}",
+  const result = api<EnqueueResponse>("graphql", "POST", {
+    query: enqueueQuery,
     variables: {
       input: {
         pullRequestId: id,
@@ -264,6 +314,7 @@ export function enqueue(api: Endpoint, e: Entry, id: string) {
       },
     },
   });
+  if (denied(result)) return "protected-ref" as const;
   if (
     result.errors?.length ||
     !result.data?.enqueuePullRequest?.mergeQueueEntry?.id

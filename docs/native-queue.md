@@ -42,6 +42,13 @@ receipt to the first addition and removal after the recorded prior event.
 A later queue attempt, an unknown prior removal or incomplete evidence
 needs inspection. Never treat a missing entry as proof of ejection.
 
+GitHub can reject an enqueue before creating an entry. For the explicit
+protected-ref refusal on enqueuePullRequest, confirm the same open PR,
+head and unchanged queue history, with no entry or intervening observation.
+Hold that revision, clear approval and inspect the publisher App's access
+and branch rules. A CI retry or route change cannot resubmit it. Other
+errors, a lost response or conflicting evidence keep the reservation.
+
 A missing outcome stays reserved. An ejection keeps the branch
 and requires reassessment. A CI recheck alone cannot resubmit an ejected
 head. A separately verified and reviewed replacement must pass admission
@@ -59,4 +66,7 @@ three discussion lists, even when the counters are zero. A conflict or
 unprocessed feedback stops submission. An incomplete removal record needs
 inspection. Switching modes cannot clear a recorded ejection. The final
 read cannot exclude feedback arriving before GitHub accepts the mutation.
-Verify enforcement of that interval before unattended rollout.
+Even if all required checks and review threads pass, an ordinary PR
+comment could arrive then or while the PR waits in the queue. Until an
+installed provider can enforce that condition through integration, keep
+unattended admission disabled. Use the [operator handoff](integration.md).

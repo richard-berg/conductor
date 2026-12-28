@@ -1,5 +1,11 @@
 import { assignmentBlocked, inspectionRequired } from "./assignment-gates.ts";
-import { route, nativeState, clearRemovalHistory, type Route } from "./native-queue.ts";
+import {
+  route,
+  nativeState,
+  clearRemovalHistory,
+  rejectionKey,
+  type Route,
+} from "./native-queue.ts";
 import type { Queue } from "./state.ts";
 import { health, targetKey, type Incident } from "./main-health.ts";
 import { targetFor } from "./watch-main.ts";
@@ -539,6 +545,17 @@ export function retest(
       return;
     }
     const queueClear = () => {
+      if (
+        q.db
+          .prepare("SELECT 1 FROM controls WHERE name=?")
+          .get(rejectionKey(t.repositoryId, pr, head))
+      ) {
+        save(
+          "Inspect queue rejection and publisher access before refreshing",
+          true,
+        );
+        return false;
+      }
       if (queue.mode !== "native") return true;
       let node;
       try {

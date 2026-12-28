@@ -1,3 +1,4 @@
+import { enqueueRefusal } from "./native-queue.ts";
 import { ciExceptions } from "../adapters/review.ts";
 export { rescanWarning } from "../adapters/review.ts";
 import { assertFixture, checkPythonChanges } from "../adapters/historical.ts";
@@ -362,7 +363,11 @@ export function github(
           },
         ),
       );
-    } catch {
+    } catch (error) {
+      if (path === "graphql" && method === "POST") {
+        const refusal = enqueueRefusal(body, error);
+        if (refusal) return refusal as T;
+      }
       throw Error(
         "GitHub " + method + " failed; inspect remote state before retrying",
       );
