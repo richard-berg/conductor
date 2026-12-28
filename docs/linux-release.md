@@ -32,7 +32,6 @@ the systemd configuration directories.
 | --- | --- |
 | Installation, release lock, pointers, approvals and receipts | `.local/share/Conductor` |
 | Trusted bootstrap and inventoried releases | `.local/share/Conductor/{bootstrap,releases}` |
-| Reviewed local guides | `.local/share/Conductor/instructions` |
 | Private Codex lanes and GitHub App configuration | `.local/share/Conductor/{codex,publisher}` |
 | Queue, STOP, artifacts and supervisor-home.txt | `.local/state/Conductor` |
 | User service | `.config/systemd/user/conductor.service` |
@@ -120,9 +119,8 @@ including path and schema compatibility in both directions. Keep the original
 writers fenced. This procedure does not translate Windows state or credentials,
 move worktrees, or transfer ownership of an existing bound queue.
 
-Copy each reviewed local guide specified by the trusted registrations into
-the private instructions directory. Verify its name and SHA-256 against both
-registrations. The installer supplies no profiles, App keys or guide content.
+Verify registered project guidance against the approved revisions. The
+installer supplies no profiles, App keys or local guidance overrides.
 
 ## Stage and select
 
@@ -143,7 +141,7 @@ pwsh -NoProfile -NonInteractive -File ./deploy.ps1 -ApprovedCommit "$MAIN_SHA" -
 ```
 
 Staging checks published main, workflow evidence, approval, raw Git blobs,
-verification inputs and guide pins. Tests run offline in the pinned guest.
+and verification inputs. Tests run offline in the pinned guest.
 The host checks inventory and queue integrity. Staging grants no rollback
 eligibility and leaves the binding, service and current selection untouched.
 Linux rejects ordinary host validation, including for legacy rollbacks.

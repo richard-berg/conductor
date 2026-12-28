@@ -110,7 +110,6 @@ export async function installation(home: string, install: boolean) {
   const { base, storage } = linuxPaths(home);
   directory(base, false);
   directory(join(base, "releases"), install);
-  directory(join(base, "instructions"), install);
   const pointer = regular(join(base, "current.txt"));
   if (install && !pointer && !lstatSync(storage, { throwIfNoEntry: false })) {
     // Exclusive creation only. Never open or migrate an existing operator

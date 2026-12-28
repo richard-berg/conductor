@@ -19,25 +19,9 @@ function New-ReleaseArchive($folder, $commit, $isolated, $toolsCommit) {
     } else {
       # Existing operator workflow for an already trusted main checkout.
       & $node node_modules/typescript/bin/tsc --noEmit
-      git archive --format=tar $commit -- src projects adapters validation instructions test package.json result.schema.json AGENTS.md | tar -xf - -C $folder
+      git archive --format=tar $commit -- src projects adapters validation test package.json result.schema.json AGENTS.md | tar -xf - -C $folder
     }
     if (Get-ChildItem -LiteralPath $folder -Recurse -Force -Attributes ReparsePoint) {throw 'Unexpected link in release'}
-    foreach ($project in Get-ChildItem -LiteralPath "$folder/projects" -Filter '*.json') {
-      foreach ($guide in (Get-Content -Raw -LiteralPath $project.FullName | ConvertFrom-Json).guidance) {
-        if (!$guide.scoped) {continue}
-        if ($guide.scoped -isnot [string] -or $guide.scoped -cnotmatch '\A[a-z0-9-]+\.md\z' -or
-            $guide.scopedSha256 -isnot [string] -or $guide.scopedSha256 -notmatch '\A[a-f0-9]{64}\z') {throw 'Invalid local guide name or digest'}
-        if ($isolated) {
-          $trusted = Get-Content -Raw -LiteralPath (Join-Path "$PSScriptRoot/projects" $project.Name) | ConvertFrom-Json
-          if (!($trusted.guidance | Where-Object { $_.scoped -ceq $guide.scoped -and $_.scopedSha256 -ceq $guide.scopedSha256 })) {
-            throw 'Review changed local guide pins separately'
-          }
-        }
-        $destination = Join-Path "$folder/instructions" $guide.scoped
-        Copy-Item -LiteralPath (Join-Path "$homeTree/instructions" $guide.scoped) -Destination $destination
-        if ((Get-FileHash -LiteralPath $destination).Hash -ne $guide.scopedSha256) {throw 'Unreviewed local guide'}
-      }
-    }
   }finally{Pop-Location}
 }
 
@@ -47,8 +31,7 @@ if ($IsLinux) {
   return
 }
 
-# The linked source tree is disposable. State and pinned local compatibility
-# guides live alongside the common Git directory, outside the release input.
+# Keep state outside the disposable linked source tree.
 $common = git -C $PSScriptRoot rev-parse --path-format=absolute --git-common-dir
 $homeTree = [IO.Path]::GetDirectoryName($common)
 $storage = Join-Path $homeTree 'data'

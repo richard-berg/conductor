@@ -7,25 +7,11 @@ import { spec, type Guide } from "./registry.ts";
 export const guideHash = (s: string) =>
   createHash("sha256").update(s.replaceAll("\r\n", "\n")).digest("hex");
 
-export function checkedGuide(
-  g: Guide,
-  text: string,
-  directory = join(import.meta.dirname, "../instructions"),
-) {
+export function checkedGuide(g: Guide, text: string) {
   const raw = text.replaceAll("\r\n", "\n");
-  const hash = guideHash(raw);
-  if (g.scoped && hash === g.scopedSha256) return raw;
-  if (!g.sha256.includes(hash))
+  if (!g.sha256.includes(guideHash(raw)))
     throw Error("Review changed product guidance before dispatch: " + g.path);
-  if (!g.scoped) return raw;
-  // Older upstream guides still need the reviewed local replacement.
-  const file = join(directory, g.scoped);
-  if (!lstatSync(file, { throwIfNoEntry: false })?.isFile())
-    throw Error("Missing local guide in instructions/: " + g.scoped);
-  const scoped = readFileSync(file, "utf8").replaceAll("\r\n", "\n");
-  if (guideHash(scoped) !== g.scopedSha256)
-    throw Error("Review changed local guide before dispatch: " + g.scoped);
-  return scoped;
+  return raw;
 }
 export function productGuidance(
   { project, kind, base }: Pick<Task, "project" | "kind" | "base">,
@@ -50,15 +36,15 @@ export function productGuidance(
       if (!lstatSync(path).isFile() || lstatSync(path).size > 240000)
         throw Error("Expected regular guide");
       const name =
-        g.scoped?.slice(0, -3) ?? (g.path === "AGENTS.md" ? project : g.path);
+        g.path === "AGENTS.md"
+          ? project
+          : (/^\.agents\/skills\/([^/]+)\/SKILL\.md$/.exec(g.path)?.[1] ??
+            g.path);
       return (
         "PRODUCT GUIDE " +
         name +
         "\n" +
-        checkedGuide(g, readFileSync(path, "utf8")).replace(
-          "Other sessions may share the checkout.",
-          "Stay in your assigned isolated worktree.",
-        )
+        checkedGuide(g, readFileSync(path, "utf8"))
       );
     })
     .join("\n\n");

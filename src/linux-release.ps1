@@ -33,7 +33,6 @@ function Invoke-LinuxRelease {
   $node = '/usr/bin/node'
   $base = Join-Path $env:HOME '.local/share/Conductor'
   $storage = Join-Path $env:HOME '.local/state/Conductor'
-  $homeTree = $base # Operator-pinned local guides in installation/instructions.
   if ($Install) {
     if ($StageOnly -or $Rollback -or $ApprovedCommit -or $ImageId) {
       throw 'Install the trusted Linux bootstrap separately from release selection'

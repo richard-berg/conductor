@@ -4,8 +4,8 @@ import { creates, type Task } from "../src/policy.ts";
 
 export type CandidateScope = { task: Task; paths: string[] };
 
-// The board and the host bind scope independently of the log. A path in the
-// issue can only narrow the set of existing test files eligible for review.
+// Historical verifier receipts retain their original named-file requirement.
+// The current verifier uses the actual host export instead of text in the issue.
 function namedTests(task: Task, tests: string[]) {
   if (
     task.project !== "honest-onions" ||
@@ -30,6 +30,60 @@ function namedTests(task: Task, tests: string[]) {
   const names = new Set(issue.body.split(/[\s`"'()[\]{},:;]|\.(?=\s|$)/));
   return tests.every(
     (p) => task.paths.includes(p) && names.has(p) && /\.test\.tsx?$/.test(p),
+  );
+}
+
+// The clean guest has tracked modifications followed by untracked files.
+// The host determines both membership and creation status from the pinned
+// tree. The notice prompts review and cannot confer edit permission.
+function currentEvidence(prefix: string[], scope?: CandidateScope) {
+  const notice = prefix.findIndex((line) =>
+    line.startsWith("GOLDEN FILES CHANGED"),
+  );
+  if (!scope) return notice < 0 ? "" : undefined;
+  const { task, paths } = scope;
+  if (
+    task.project !== "honest-onions" ||
+    paths.some((p) => !task.paths.includes(p)) ||
+    new Set(paths).size !== paths.length
+  )
+    return;
+  const tracked: string[] = [],
+    added: string[] = [];
+  for (const path of paths) {
+    const fresh = creates(task, path);
+    if (
+      /^(fixtures|packages\/reference-data)\//.test(path) ||
+      (!fresh && /^(apps|packages)\/[^/]+\/test\//.test(path))
+    ) {
+      (fresh ? added : tracked).push(path);
+    }
+  }
+  const files = [...tracked.sort(), ...added.sort()];
+  if (!files.length) return notice < 0 ? "" : undefined;
+  if (
+    !task.work ||
+    !task.create ||
+    notice < 0 ||
+    prefix[notice] !==
+      "GOLDEN FILES CHANGED (vs origin/main). Check changed expectations against the domain contract:" ||
+    prefix.length !== notice + files.length + 2 ||
+    prefix.at(-1) !== ""
+  )
+    return;
+  for (const [i, path] of files.entries()) {
+    const row = prefix[notice + 1 + i];
+    if (
+      i < tracked.length
+        ? row !== "  M " + path
+        : row !== "  ? " + path && row !== "  A " + path
+    )
+      return;
+  }
+  return (
+    " Check that the changes to " +
+    files.join(", ") +
+    " preserve the domain contract and meaningful coverage."
   );
 }
 
@@ -81,18 +135,21 @@ export function workspaceEvidence(
         "action pins",
       ];
   const lines = log.trim().split(/\r\n|[\r\n\u2028\u2029]/);
+  const current =
+    project === "honest-onions" &&
+    lines.at(-1) === "verify: all checks passed (no source formatting).";
   const success = tactus
     ? "verify: all checks passed (changed since origin/main)."
     : "verify: all checks passed (CI's set, nothing written).";
   if (
-    lines.at(-1) !== success ||
+    (!current && lines.at(-1) !== success) ||
     !steps.every(
       (name, i) => lines.at(i - steps.length - 1) === "PASS  " + name,
     ) ||
     /^FAIL /m.test(log)
   )
     return;
-  const golden = goldenEvidence(
+  const golden = (current ? currentEvidence : goldenEvidence)(
     lines.slice(0, -steps.length - 1),
     project === "honest-onions" ? scope : undefined,
   );

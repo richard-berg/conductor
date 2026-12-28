@@ -12,8 +12,9 @@ validates registrations before scheduling. The local `folder` labels
 session usage. Workers use separate bare mirrors and disposable worktrees.
 Product decisions belong in the product repository. Review any proposed
 `AGENTS.md`, roadmap or requirements guide before accepting its hash.
-Guide checks normalize CRLF. New projects can use pinned Markdown guides
-without adding a scoped compatibility copy.
+Guide checks normalize CRLF. All projects use the reviewed upstream Markdown
+directly. Pin each guide from the reviewed Git blob. A worktree copy or local
+replacement cannot substitute for a different upstream guide.
 
 | Layout | Image inputs | Verification |
 | --- | --- | --- |

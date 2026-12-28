@@ -44,7 +44,7 @@ function Get-MainChecks {
   return '42/3'
 }
 function New-ReleaseArchive($Folder, $Commit, $Isolated, $ToolsCommit) {
-  if (!$Isolated -or $Commit -cne $target -or $ToolsCommit -cne $tools -or $homeTree -cne $installationPath) {
+  if (!$Isolated -or $Commit -cne $target -or $ToolsCommit -cne $tools -or $base -cne $installationPath -or $storage -cne $statePath) {
     throw 'Unexpected archive request'
   }
   [IO.Directory]::CreateDirectory("$Folder/src") | Out-Null
