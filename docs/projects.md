@@ -127,6 +127,18 @@ for exempt actors. Keep this ruleset separate from the `main` rulesets.
 Those still require a PR, checks from GitHub Actions and linear history, and
 prevent deletion and force pushes. They have no bypass list.
 
+## File removal in managed work
+
+For in-scope source or documentation removal, a builder reports the original path
+with `before` set to `DELETE` and `after` empty. A rename pairs that removal with
+a write to the destination. A missing file alone never authorizes removal.
+
+The host checks the pinned regular file, the guest's deletion and the complete
+Git patch. Verification repeats the removal in a fresh environment. Reviewers
+see the old and new paths separately. A changed source on main stops replay.
+This protocol excludes migrations, tests, sensitive controls, manual jobs and
+main recovery. See [the eligibility check](../src/scope.ts).
+
 ## Validation environments
 
 - [Python devcontainers](../validation/python/README.md) support offline development

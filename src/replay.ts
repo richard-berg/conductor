@@ -28,6 +28,19 @@ export function replayPatch(
     };
     const git = (...args: string[]) =>
       execFileSync("git", args, { ...options, stdio: "pipe" });
+    if (
+      JSON.stringify(previous.remove ?? []) !==
+      JSON.stringify(next.remove ?? [])
+    )
+      throw Error("Replay deletion inventory changed");
+    if (next.remove?.length) {
+      // Never discard edits from main, even if applying the old patch would
+      // produce a clean deletion or a conflict that a worker could resolve.
+      const entries = (ref: string) =>
+        git("ls-tree", "-rz", ref, "--", ...next.remove!);
+      if (entries(previous.base) !== entries(next.base))
+        throw Error("Deletion target changed on main");
+    }
     git("read-tree", next.base);
     const apply = (input: string, ...args: string[]) =>
       spawnSync(
@@ -72,9 +85,14 @@ export function replayPatch(
         "--no-ext-diff",
         "--no-renames",
         "--no-color",
-        "--diff-filter=AM",
+        "--diff-filter=AMD",
         next.base,
       );
+      if (
+        next.remove?.length &&
+        (!partial || files.some((p) => next.remove!.includes(p)))
+      )
+        throw Error("Conflicting deletion");
       if (partial) checkPartialReplay(next, partial, cwd, files);
       return { patch, files, partial };
     }

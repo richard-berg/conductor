@@ -732,7 +732,7 @@
           line.append(
             file.created
               ? el("span", file.path + " (new)")
-              : github.source(repo, file.path, ref.base, file.path),
+              : github.source(repo, file.path, ref.base, file.path + (file.removed ? " (removed)" : "")),
           );
           files.append(line);
         }

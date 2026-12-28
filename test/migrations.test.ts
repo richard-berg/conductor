@@ -184,7 +184,7 @@ test("an unmerged journal permits a scoped SQL replay but no partial candidate",
   let conflict = journal;
   let pinned = tree;
   let written = 0;
-  // Model Git's unmerged index. The AM diff omits the conflicted journal.
+  // The clean diff includes removals and omits the conflicted journal.
   const temp = fs.mkdtempSync;
   ctx.mock.method(fs, "mkdtempSync", (prefix: string) =>
     prefix.endsWith("conductor-index-") ? "unused" : temp(prefix),
@@ -214,7 +214,7 @@ test("an unmerged journal permits a scoped SQL replay but no partial candidate",
         return Buffer.from("3".repeat(40));
       case "diff":
         if (args.includes("--diff-filter=U")) return conflict + "\0";
-        return args.includes("--diff-filter=AM") ? "SQL only" : "full";
+        return args.includes("--diff-filter=AMD") ? "SQL only" : "full";
       default:
         assert.fail("Unexpected Git command");
     }

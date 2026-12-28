@@ -1,0 +1,352 @@
+import assert from "node:assert/strict";
+import processes, { execFileSync } from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
+import { exportWorker } from "../src/linux.ts";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { bindFiles } from "../src/scope.ts";
+import { checkTask, type Task } from "../src/policy.ts";
+import {
+  assertCandidateBytes,
+  assertScope,
+  saveDraft,
+} from "../src/projects.ts";
+import { candidate } from "../src/publisher.ts";
+import { snapshots } from "../src/candidates.ts";
+import { replayPatch } from "../src/replay.ts";
+import { reusableFiles } from "../src/replacement.ts";
+import { Queue } from "../src/state.ts";
+import { rememberBuild, checkIntent, bindOutput } from "../src/inflight.ts";
+import { schedulePanel, subject } from "../src/quality.ts";
+import { captureBlocked, inspectPartial } from "../src/partial.ts";
+import { WorkerBlocker } from "../src/response.ts";
+
+const task: Task = {
+  id: "board-beancount-household-500",
+  work: "issue",
+  issue: 500,
+  kind: "build",
+  priority: 1,
+  base: "a".repeat(40),
+  boardDigest: "b".repeat(64),
+  project: "beancount-household",
+  paths: [],
+  objective: "Move the helper and retain the old output",
+};
+const old = "src/old.py",
+  next = "src/new.py";
+const removal = (path: string) => ({ path, before: "DELETE", after: "" });
+const write = (path: string) => ({ path, before: "", after: "" });
+const entry = (path: string) => "100644 blob " + task.base + "\t" + path + "\0";
+test("a worker names exact tracked removals, never a file class, a new path or a privileged action", () => {
+  const t = bindFiles(task, [removal(old), write(next)], entry(old));
+  assert.deepEqual(t.remove, [old]);
+  assert.deepEqual(t.create, [next]);
+  checkTask(t);
+  for (const path of [
+    "AGENTS.md",
+    "docs/decisions/report.md",
+    "docs/technical-design.md",
+    "src/test_util.py",
+    "src/tool.test.ts",
+    "src/auth/session.ts",
+    "setup_webhooks.py",
+    "fake_cloud.py",
+    "scripts/verify.ts",
+    "src/deploy.py",
+    "src/migrations/step.py",
+    ".github/workflows/ci.yml",
+    "src/link",
+    "src/testdata.json",
+    "src/.env.py",
+    "src/../x.py",
+  ]) {
+    assert.throws(() => bindFiles(task, [removal(path)], entry(path)), path);
+    assert.throws(
+      () => checkTask({ ...t, paths: [path], create: [], remove: [path] }),
+      path,
+    );
+  }
+  for (const tree of [
+    "",
+    entry(old.toUpperCase()),
+    entry(old) + entry(old.toUpperCase()),
+    entry(old).replace("100644", "120000"),
+    entry(old).replace("100644", "100755"),
+  ]) {
+    assert.throws(() => bindFiles(task, [removal(old)], tree));
+  }
+  assert.throws(() =>
+    bindFiles(task, [removal(old), write(old.toUpperCase())], entry(old)),
+  );
+  assert.throws(() =>
+    bindFiles(task, [{ ...removal(old), after: "text" }], entry(old)),
+  );
+  assert.throws(() =>
+    bindFiles({ ...task, work: "goal" }, [removal(old)], entry(old)),
+  );
+  assert.throws(() =>
+    bindFiles({ ...task, project: "conductor" }, [removal(old)], entry(old)),
+  );
+  assert.throws(() => checkTask({ ...t, remove: [next] }));
+  assert.throws(() => checkTask({ ...t, remove: [old, old] }));
+  const legacy = { ...t };
+  delete legacy.work;
+  assert.throws(() => checkTask(legacy));
+});
+function workspace(
+  ctx: test.TestContext,
+  bytes: string | Buffer = "print(1)\n",
+) {
+  const cwd = mkdtempSync(join(tmpdir(), "managed-removal-"));
+  ctx.after(() => rmSync(cwd, { recursive: true, force: true, maxRetries: 3 }));
+  const git = (...args: string[]) =>
+    execFileSync("git", args, {
+      cwd,
+      encoding: "utf8",
+      stdio: "pipe",
+      windowsHide: true,
+    });
+  const put = (path: string, content: string | Buffer) =>
+    writeFileSync(join(cwd, path), content);
+  const commit = () => {
+    git("add", "--all");
+    git(
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.invalid",
+      "commit",
+      "-qm",
+      "base",
+    );
+    return git("rev-parse", "HEAD").trim();
+  };
+  git("init", "-q");
+  git("config", "core.autocrlf", "false");
+  git("config", "commit.gpgsign", "false");
+  mkdirSync(join(cwd, "src"));
+  put(old, bytes);
+  put("keep.py", "original\n");
+  const original = { ...task, base: commit() };
+  const tree = () => git("ls-tree", "-rz", "HEAD");
+  return { cwd, git, commit, put, original, tree };
+}
+test("intent survives independent review and cannot be changed after dispatch", (ctx) => {
+  const { original, tree } = workspace(ctx);
+  const q = new Queue(":memory:");
+  ctx.after(() => q.db.close());
+  q.add(original);
+  q.db.exec("UPDATE jobs SET status='running'");
+  rememberBuild(q, original);
+  const bound = bindOutput(q, original, [removal(old)], tree());
+  checkIntent(q, bound);
+  assert.throws(() => checkIntent(q, { ...bound, remove: [] }));
+  q.db.exec("UPDATE jobs SET status='review'");
+  schedulePanel(q, bound);
+  const audits = q.db
+    .prepare("SELECT task FROM jobs WHERE id<>?")
+    .all(bound.id);
+  assert.ok(audits.length);
+  for (const row of audits) {
+    const audit: Task = JSON.parse(String(row.task));
+    checkTask(audit);
+    assert.deepEqual(subject(q, audit).remove, [old]);
+    assert.throws(() => subject(q, { ...audit, remove: [] }));
+  }
+});
+test("a rename exports deletion and creation separately, verifies the exact tree and refuses to erase changed upstream bytes", (ctx) => {
+  const { cwd, git, put, commit, original, tree } = workspace(ctx);
+  const bound = bindFiles(original, [removal(old), write(next)], tree());
+  unlinkSync(join(cwd, old));
+  assert.throws(() => assertScope(bound, cwd), /inventory/);
+  put(next, "print(1)\n");
+  assert.throws(() => assertScope({ ...bound, remove: [] }, cwd), /inventory/);
+  const { patch, paths } = saveDraft(bound, cwd);
+  assert.deepEqual(paths, [next, old]);
+  assert.match(patch, /deleted file mode 100644/);
+  assert.match(patch, /new file mode 100644/);
+  assert.doesNotMatch(patch, /rename from/);
+  assert.equal(git("diff", "--cached"), "");
+  assert.equal(snapshots(bound, true, cwd).read(), patch);
+  const result = candidate(bound, patch, cwd);
+  assert.deepEqual(result.deletions, [{ path: old }]);
+  assert.deepEqual(
+    result.additions.map((f) => f.path),
+    [next],
+  );
+  assert.equal(git("show", result.tree + ":" + next), "print(1)\n");
+  assert.equal(git("ls-tree", result.tree, "--", old), "");
+  const [onlyWrite, onlyDelete] = patch.split(/(?=^diff --git )/m);
+  assert.throws(() => candidate(bound, onlyWrite!, cwd), /Incomplete deletion/);
+  assert.throws(() => candidate(bound, onlyDelete!, cwd), /Missing new file/);
+  assert.throws(
+    () => candidate({ ...bound, remove: [] }, patch, cwd),
+    /Unapproved deletion/,
+  );
+  git("restore", "--staged", "--", next);
+  unlinkSync(join(cwd, next));
+  git("restore", "--", old);
+  put("other.py", "pass\n");
+  const refreshed = { ...bound, base: commit() };
+  assert.equal(replayPatch(bound, refreshed, patch, cwd).patch, patch);
+  put(old, "print(2)\n");
+  assert.throws(
+    () => replayPatch(bound, { ...bound, base: commit() }, patch, cwd),
+    /target changed/,
+  );
+});
+test("an approved worker export preserves a clean rename through an unrelated content conflict", (ctx) => {
+  const { cwd, git, put, commit, original, tree } = workspace(ctx);
+  const bound = bindFiles(
+    original,
+    [removal(old), write(next), write("keep.py")],
+    tree(),
+  );
+  // Simulate the worker transport only. The host still applies actual bytes
+  // and produces, checks and replays the snapshot through Git.
+  const dir = mkdtempSync(join(tmpdir(), "removal-export-"));
+  ctx.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, "src"));
+  writeFileSync(
+    join(dir, "base.txt"),
+    "conductor-" + bound.project + ":" + bound.base,
+  );
+  writeFileSync(join(dir, next), "print(1)\n");
+  writeFileSync(join(dir, "keep.py"), "modified\n");
+  const invoke = processes.execFileSync;
+  ctx.mock.method(
+    processes,
+    "execFileSync",
+    (cmd: string, args: string[], opts: object) => {
+      if (cmd !== "pwsh") return invoke(cmd, args, opts);
+      assert.equal(args[args.indexOf("-Files") + 1], bound.paths.join(","));
+      assert.equal(args[args.indexOf("-Removals") + 1], old);
+      assert.ok(args.includes("-Manual"));
+      return dir;
+    },
+  );
+  syncBuiltinESMExports();
+  try {
+    exportWorker(bound, cwd, "d".repeat(64));
+  } finally {
+    ctx.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+  const { patch } = saveDraft(bound, cwd);
+  assert.match(patch, /deleted file mode 100644/);
+  git("restore", "--staged", "--", next);
+  unlinkSync(join(cwd, next));
+  git("restore", "--", old, "keep.py");
+  put("keep.py", "other edit\n");
+  const refresh = { ...bound, id: "refresh", base: commit() };
+  const replay = replayPatch(bound, refresh, patch, cwd);
+  assert.deepEqual(replay.files, ["keep.py"]);
+  assert.match(replay.partial!, /deleted file mode 100644/);
+  assert.match(replay.partial!, /new file mode 100644/);
+  execFileSync("git", ["apply", "--intent-to-add", "--whitespace=error", "-"], {
+    cwd,
+    input: replay.partial!,
+  });
+  put("keep.py", "combined\n");
+  const resolved = saveDraft(refresh, cwd);
+  assert.deepEqual(candidate(refresh, resolved.patch, cwd).deletions, [
+    { path: old },
+  ]);
+  put(old, "surprise\n");
+  assert.throws(() => assertScope(refresh, cwd), /inventory/);
+});
+test("blocked removals remain private and can only seed an independently rebound draft", (ctx) => {
+  const { cwd, original, tree } = workspace(ctx);
+  const q = new Queue(":memory:");
+  ctx.after(() => q.db.close());
+  q.add(original);
+  q.db.exec("UPDATE jobs SET status='running'");
+  captureBlocked(
+    q,
+    original,
+    "e".repeat(64),
+    new WorkerBlocker([removal(old)]),
+    undefined,
+    cwd,
+    (bound) => {
+      assert.deepEqual(bound.remove, [old]);
+      unlinkSync(join(cwd, old));
+    },
+  );
+  const draft = inspectPartial(q, original, cwd);
+  assert.equal(draft.state, "partial");
+  assert.deepEqual(draft.remove, [old]);
+  const { bound, files } = reusableFiles(original, original, draft, tree, cwd);
+  assert.deepEqual(bound.remove, [old]);
+  assert.equal(files.size, 0);
+  assert.throws(
+    () =>
+      reusableFiles(original, original, { ...draft, remove: [] }, tree, cwd),
+    /Unapproved deletion/,
+  );
+});
+test("binary deletion cannot become a published candidate", (ctx) => {
+  const { cwd, git, original, tree } = workspace(ctx, Buffer.from([0, 42]));
+  const bound = bindFiles(original, [removal(old)], tree());
+  unlinkSync(join(cwd, old));
+  assert.throws(() => candidate(bound, git("diff", "--binary"), cwd), /UTF-8/);
+});
+test("a clean deletion needs an absence receipt, including after tests", (ctx) => {
+  const { cwd } = workspace(ctx);
+  unlinkSync(join(cwd, old));
+  assertCandidateBytes(
+    "a".repeat(64),
+    cwd,
+    [old],
+    (cmd, args) => {
+      assert.equal(cmd, "docker");
+      assert.deepEqual(args.slice(-2), ["absent", old]);
+      return "verified 1";
+    },
+    [old],
+  );
+  assert.throws(
+    () =>
+      assertCandidateBytes("a".repeat(64), cwd, [old], () => "verified 0", [
+        old,
+      ]),
+    /mismatch/,
+  );
+});
+
+test(
+  "Linux guest checks reject stale files, links and missing remove targets",
+  { skip: process.platform !== "linux" },
+  (ctx) => {
+    const { cwd, git } = workspace(ctx);
+    const script = readFileSync(
+      join(import.meta.dirname, "../validation/removals.py"),
+      "utf8",
+    );
+    const call = (...args: string[]) =>
+      execFileSync("python3", ["-I", "-c", script, ...args], {
+        cwd,
+        stdio: "pipe",
+        encoding: "utf8",
+      }).trim();
+    assert.throws(() => call("absent", old));
+    assert.equal(call("remove", old), "verified 1");
+    assert.equal(call("absent", old), "verified 1");
+    assert.throws(() => call("remove", old));
+    git("restore", "--", old);
+    execFileSync("ln", ["-s", "src", "alias"], { cwd });
+    assert.throws(() => call("remove", "alias/old.py"));
+    assert.throws(() => call("absent", "alias/missing.py"));
+    assert.equal(readFileSync(join(cwd, old), "utf8"), "print(1)\n");
+  },
+);

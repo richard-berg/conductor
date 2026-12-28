@@ -91,7 +91,12 @@ export function checkIntent(q: Queue, t: Task) {
   const binding = control(q, "binding:" + t.id);
   const bound =
     t.work && (binding || !task.paths.length)
-      ? { ...task, paths: t.paths, ...(t.create ? { create: t.create } : {}) }
+      ? {
+          ...task,
+          paths: t.paths,
+          ...(t.create ? { create: t.create } : {}),
+          ...(binding && t.remove ? { remove: t.remove } : {}),
+        }
       : task;
   if (
     (binding && binding !== digest(JSON.stringify(t))) ||
