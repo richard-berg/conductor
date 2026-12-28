@@ -21,7 +21,7 @@ const restricted =
 export function restrictedEffect(t: Task) {
   const hit = restricted.exec(t.objective)?.[0].toLowerCase();
   if (
-    hit !== "live credentials" ||
+    (hit && hit !== "live credentials") ||
     t.work !== "issue" ||
     !t.boardDigest ||
     t.manual
@@ -35,21 +35,33 @@ export function restrictedEffect(t: Task) {
     return hit;
   try {
     const issue = JSON.parse(raw);
-    const rule = /\r?\n\r?\nNever use live credentials\.(?:\r?\n)?$/.exec(
-      issue.body,
-    )?.[0];
     if (
       issue.number !== t.issue ||
       typeof issue.body !== "string" ||
-      !rule ||
+      typeof issue.title !== "string" ||
+      !Array.isArray(issue.labels) ||
+      !issue.labels.every((x: unknown) => typeof x === "string") ||
       JSON.stringify(issue) !== raw
     )
       return hit;
-    issue.body = issue.body.slice(0, -rule.length);
-    if (!issue.body.trim()) return hit;
-    return restricted
-      .exec(t.objective.slice(0, i) + JSON.stringify(issue))?.[0]
-      .toLowerCase();
+    const rule = /\r?\n\r?\nNever use live credentials\.(?:\r?\n)?$/.exec(
+      issue.body,
+    )?.[0];
+    if (rule && issue.body.slice(0, -rule.length).trim())
+      issue.body = issue.body.slice(0, -rule.length);
+    // A serialized newline ends in the letter n. Scan decoded fields
+    // separately so word boundaries survive line breaks.
+    for (const field of [
+      t.objective.slice(0, i),
+      issue.title,
+      issue.body,
+      ...issue.labels,
+      JSON.stringify(issue),
+    ]) {
+      const found = restricted.exec(field);
+      if (found) return found[0].toLowerCase();
+    }
+    return undefined;
   } catch {
     return hit;
   }

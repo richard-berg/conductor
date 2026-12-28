@@ -662,6 +662,14 @@ test("intake distinguishes malformed pins, offline safeguards and requested live
     /Operator/,
   );
   for (const edits of [
+    {
+      body: "Test the parser.\nDeploy to production.\n\nNever use live credentials.",
+    },
+    {
+      body: "Test the parser.\r\nDeploy to production.\r\n\r\nNever use live credentials.",
+    },
+    { body: "Test the parser.\nDeploy to production." },
+    { title: "One\nDeploy to production", body },
     { body: "Use live credentials." },
     { body: "Never use live credentials except on retry." },
     { body: "Grant production access.\n\nNever use live credentials." },
