@@ -46,8 +46,9 @@ operator workflow if authorized. A retry alone cannot enable unattended
 integration. A newer observation or candidate needs a fresh assessment.
 
 On 2026-12-26 the effective checks were strict for Beancount, Cantori
-and Monday. Honest Onions and Tactus need strict checks before deploying
-this path for unattended merges. Otherwise the reviewed PR is held.
+and Monday. Personal Tactus still needs strict checks for unattended managed
+merges. Honest Onions uses the [native queue](native-queue.md) to test the
+combined revision. A missing required protection holds the reviewed PR.
 The Conductor registration permits automatic delivery. Its directed pilot
 assignments remain local until protected PR cutover. No rule changes or
 transfers are part of this implementation.

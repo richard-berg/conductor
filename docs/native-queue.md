@@ -1,8 +1,15 @@
 # Native queue rollout
 
-Honest Onions uses GitHub's native queue with operator-controlled admission.
-Its [pilot results](https://github.com/richard-berg/conductor/issues/1#issuecomment-8136253339)
-do not enable a Conductor route. Beancount Household, Cantori Attendance,
+Conductor selects GitHub's native queue for `honest-onions/honest-onions:main`
+after the [paired pilot](https://github.com/richard-berg/conductor/issues/1#issuecomment-8136253339)
+and [ejection rehearsal](https://github.com/richard-berg/conductor/issues/1#issuecomment-8138832197).
+The seven group jobs are typecheck, lint, test, fixtures, format, action-pins
+and docker. Keep the separate `license/cla` status and required review thread
+resolution. Only the scoped publisher can request queue writes through this
+route. Activation requires a separate deployment and reconciliation of held
+work. Never resubmit a held PR solely because the route changed.
+
+Beancount Household, Cantori Attendance,
 Monday to Azure and the personal Tactus registration use managed integration.
 Conductor is directed and its dashboard pilot has no PR publication route.
 
