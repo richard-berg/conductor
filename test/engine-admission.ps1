@@ -1,0 +1,128 @@
+#Requires -Version 7.4
+param([Parameter(Mandatory)][string]$Validation)
+# Exercise the real worker and KVM admission scripts with no external commands.
+$ErrorActionPreference = 'Stop'
+$fixture = @{}
+$fixture.baseSha = 'a' * 40
+$fixture.worker = '1' * 64
+$fixture.launcher = '2' * 64
+$fixture.approvedWorker = 'sha256:' + ('3' * 64)
+$fixture.approvedEngine = 'sha256:' + ('4' * 64)
+$fixture.moved = 'sha256:' + ('5' * 64)
+$fixture.workerTag = "conductor-tactus:$($fixture.baseSha)"
+$fixture.engineTag = 'conductor-engine:pg-garage-' + ('6' * 64)
+$fixture.runs = [Collections.Generic.List[string]]::new()
+$LASTEXITCODE = 0
+
+function node {
+  if ($args[0] -eq '--input-type=module' -and $args[-2] -eq 'synthetic.ts') { return }
+  if ($args[0] -like '*describe.ts') {
+    return '{"adapter":"typescript","engine":true,"branch":"main"}'
+  }
+  if ($args[0] -like '*engine.ts') {
+    return (@{tag=$fixture.engineTag; postgresRef='pg'; garageRef='garage'} | ConvertTo-Json)
+  }
+  throw "Unexpected adapter $args"
+}
+
+function git {
+  if ($args -contains '--git-common-dir') { return $repo }
+  if ($args -contains 'rev-parse') { return $fixture.baseSha }
+  if ($args[2] -in 'diff','archive') { return }
+  throw "Unexpected source operation $args"
+}
+
+function devcontainer {
+  if ($env:CONDUCTOR_WORKER_IMAGE -cne $fixture.approvedWorker) {
+    throw 'Mutable worker launch'
+  }
+  # The tag can change while the worker starts, before KVM admission.
+  if ($scenario -eq 'worker-retag') { $fixture.currentWorker = $fixture.moved }
+  if ($scenario -eq 'engine-retag') { $fixture.currentEngine = $fixture.moved }
+  return (@{outcome='success'; containerId=$fixture.worker} | ConvertTo-Json)
+}
+
+function docker {
+  switch ($args[0]) {
+    'image' {
+      if ($args[-1] -ceq $fixture.workerTag) { return $fixture.currentWorker }
+      if ($args[-1] -ceq $fixture.approvedWorker) { return 'linux' }
+      if ($args[-1] -ceq $fixture.engineTag) {
+        $observed = $fixture.currentEngine
+        # Losing the tag after this final check must not redirect either run.
+        $fixture.currentEngine = $fixture.moved
+        return $observed
+      }
+    }
+    'inspect' {
+      $actual = if ($scenario -eq 'wrong-worker') { $fixture.moved } else { $fixture.approvedWorker }
+      return (@{
+        Image=$actual
+        Config=@{Image=$fixture.approvedWorker; User='nobody'; Labels=@{'conductor.session'=('a' * 32)}}
+        HostConfig=@{NetworkMode='none'; Privileged=$false; ReadonlyRootfs=$true; Devices=@()}
+        Mounts=@()
+      } | ConvertTo-Json -Depth 4)
+    }
+    'run' {
+      if ($args -notcontains '--device=/dev/kvm:/dev/kvm:rw' -or $args -notcontains '--pull=never') {
+        throw 'Unexpected device or pull policy'
+      }
+      if ($args -contains '--entrypoint') {
+        $fixture.runs.Add($args[-4])
+        return '42'
+      }
+      $fixture.runs.Add($args[-1])
+      return $fixture.launcher
+    }
+    'exec' {
+      if ($args[-1] -eq 'synthetic.ts') { return 'synthetic content' }
+      return
+    }
+    'stop' { return }
+  }
+  throw "Unexpected container operation $args"
+}
+
+foreach ($scenario in 'missing','worker-retag','engine-retag','wrong-worker','late-retag') {
+  $fixture.currentWorker = $fixture.approvedWorker
+  $fixture.currentEngine = $fixture.approvedEngine
+  $fixture.runs.Clear()
+  $pins = @{}
+  if ($scenario -ne 'missing') {
+    $pins = @{ImageId=$fixture.approvedWorker; EngineId=$fixture.approvedEngine}
+  }
+  $expected = switch ($scenario) {
+    'missing' { 'Missing approved worker and engine identities' }
+    'wrong-worker' { 'Unexpected container isolation settings' }
+    'late-retag' { $null }
+    default { 'Unexpected engine or worker image' }
+  }
+  try {
+    $result = & "$Validation/start.ps1" -Project tactus -Worktree synthetic -Base $fixture.baseSha @pins
+  } catch {
+    if (!$expected -or $_.Exception.Message -cne $expected -or $fixture.runs.Count) { throw }
+    continue
+  }
+  if ($expected -or $result -cne $fixture.worker -or $fixture.currentEngine -cne $fixture.moved -or
+      ($fixture.runs -join ',') -cne "$($fixture.approvedEngine),$($fixture.approvedEngine)") {
+    throw "Unexpected KVM admission in $scenario"
+  }
+}
+
+# An ID-launched worker still exports the original project and base.
+$export = @{
+  Container=$fixture.worker; WorkerTag=$fixture.workerTag
+  ImageId=$fixture.approvedWorker; Files='synthetic.ts'
+}
+$folder = & "$Validation/save.ps1" @export
+if ((Get-Content -LiteralPath "$folder/base.txt") -cne $fixture.workerTag -or
+    (Get-Content -LiteralPath "$folder/synthetic.ts") -cne 'synthetic content') {
+  throw 'Lost worker export identity'
+}
+$fixture.currentWorker = $fixture.moved
+try {
+  & "$Validation/save.ps1" @export
+  throw 'Accepted a moved worker tag at export'
+} catch {
+  if ($_.Exception.Message -cne 'Unexpected worker image') { throw }
+}

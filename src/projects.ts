@@ -513,8 +513,19 @@ export async function verify(
       (t.work !== "issue" && !diagnostic)
     )
       throw Error("Expected a saved board candidate or draft diagnostic");
-    checkGuestImages(t, images);
   }
+  return verifyBuild(t, images, expectedPatch, warm, saved);
+}
+
+export async function verifyBuild(
+  t: Task,
+  images: GuestImages | undefined,
+  expectedPatch?: string,
+  warm?: ReturnType<typeof prewarm>,
+  saved?: (patch: string, snapshot: SnapshotExport) => void,
+) {
+  checkTask(t);
+  if (images) checkGuestImages(t, images);
   const cwd = work(t.id);
   const paths = assertScope(t);
   if (t.kind !== "build") throw Error("No verification adapter");
@@ -531,8 +542,8 @@ export async function verify(
     // Separate one-use guests let the baseline and candidate run concurrently.
     // Always wait for teardown of both, even on the first failure.
     const checks = await Promise.allSettled([
-      verifyTypeScriptRegression(t, paths, warm),
-      validate(t, paths),
+      verifyTypeScriptRegression(t, paths, warm, images),
+      validate(t, paths, images),
     ]);
     for (const check of checks)
       if (check.status === "rejected") throw check.reason;
@@ -726,6 +737,7 @@ async function verifyTypeScriptRegression(
   t: Task,
   paths: string[],
   warm?: ReturnType<typeof prewarm>,
+  images?: GuestImages,
 ) {
   const tests = paths.filter(newTestFile);
   if (!tests.length || tests.length === paths.length)
@@ -751,7 +763,7 @@ async function verifyTypeScriptRegression(
     await warm.use(async (id) => {
       output = await execute(id);
     });
-  else output = await inWorker(t, execute, paths);
+  else output = await inWorker(t, execute, paths, images);
   const { status, log } = output!;
   writeFileSync(join(reports(t.id), "before.log"), log);
   if (status !== 1 || !regressionEvidence(t.project, log, paths))

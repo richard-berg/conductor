@@ -26,7 +26,7 @@ import {
 } from "./policy.ts";
 import type { Queue } from "./state.ts";
 import { offlineLoad, prerequisites, linkedWork } from "./prerequisites.ts";
-import { imageReady } from "./linux.ts";
+import { checkGuestImages, imageReady } from "./linux.ts";
 import { productHold } from "./product-policy.ts";
 
 export const intakeFlag = join(data, "board-builds");
@@ -456,7 +456,8 @@ export function prepare(
   const tree = treeAt(project, base);
   const invalid = scopeError(t, tree);
   if (invalid) return invalid;
-  return prepareImage(q, t, tree, live, observed);
+  const result = reviewedImage(q, t, tree, live, observed);
+  return typeof result === "string" ? result : "eligible";
 }
 export function scopeError(t: Task, tree: string) {
   if (!t.work && tree.includes("\tspecs/" + t.issue + "/"))
@@ -478,14 +479,27 @@ function pinError(project: Project, base: string, tree: string) {
 // Reuse a reviewed Linux image after a merge only for identical inputs.
 export function dispatchImageReady(q: Queue, t: Task) {
   try {
-    const tree = treeAt(t.project, t.base);
-    return (
-      !pinError(t.project, t.base, tree) &&
-      prepareImage(q, t, tree, true) === "eligible"
-    );
+    dispatchImages(q, t);
+    return true;
   } catch {
     return false;
   }
+}
+
+// Scheduler readiness is cached and a single-job launch can skip the probe.
+// Admit the actual build against its current base and keep both IDs for
+// every guest in this attempt, even when the tags change during a model turn.
+export function engineImages(q: Queue, t: Task) {
+  if (isolatedEngine(t.project)) return dispatchImages(q, t);
+}
+
+export function dispatchImages(q: Queue, t: Task) {
+  const tree = treeAt(t.project, t.base);
+  const invalid = pinError(t.project, t.base, tree);
+  if (invalid) throw Error(invalid);
+  const result = reviewedImage(q, t, tree, true);
+  if (typeof result === "string") throw Error(result);
+  return result;
 }
 // Git archive applies export-ignore and export-subst. Hash the actual install
 // context, fixing mtime and removing only the global PAX commit comment.
@@ -593,14 +607,14 @@ function waitSummary(
   if (waits.size)
     return "Prerequisite • " + [...waits.values()].join(" ").slice(0, 600);
 }
-function prepareImage(
+function reviewedImage(
   q: Queue,
   t: Task,
   tree: string,
   live: boolean,
   observed?: Map<string, string>,
 ) {
-  const result = checkImage(
+  return checkImage(
     t,
     tree,
     live,
@@ -608,7 +622,6 @@ function prepareImage(
       q.db.prepare("SELECT value FROM controls WHERE name=?").get(key)?.value,
     observed,
   );
-  return typeof result === "string" ? result : "eligible";
 }
 
 // Reverify can check the approved image and probe offline dependencies, but
@@ -660,6 +673,7 @@ function checkImage(
   const row = approval(fingerprint(project, base, tree));
   if (!row) return "needs reviewed validation image";
   const expected: { id: string; engine: string } = JSON.parse(String(row));
+  if (isolatedEngine(project)) checkGuestImages(t, expected);
   if (
     engine(project) !== expected.engine ||
     imageId(expected.id) !== expected.id

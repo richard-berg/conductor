@@ -2,6 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { execFileSync } from "node:child_process";
 import { mkdirSync } from "node:fs";
 import { env } from "./host.ts";
+import { preGarageBase } from "../adapters/legacy-images.ts";
 import { checkTask, type Task } from "./policy.ts";
 import type { Queue } from "./state.ts";
 import {
@@ -29,10 +30,17 @@ import {
   assertBoardCurrent,
 } from "./intake.ts";
 import { checkGuestImages, type GuestImages } from "./linux.ts";
-import { spec } from "./registry.ts";
+import { isolatedEngine, spec } from "./registry.ts";
 import { recoveryRestrictions } from "./recovery-restrictions.ts";
 import { checkIntent } from "./inflight.ts";
-import { checkout, verify, work, reports, assertCurrent } from "./projects.ts";
+import {
+  checkout,
+  verify,
+  verifyBuild,
+  work,
+  reports,
+  assertCurrent,
+} from "./projects.ts";
 import { snapshots } from "./candidates.ts";
 import { discoveryAllowed } from "./scope.ts";
 
@@ -83,7 +91,7 @@ export function replayBytes(db: DatabaseSync, t: Task, load = read) {
 
 // Only a fresh offline diagnostic can replace the install fingerprint. Keep
 // compatibleBase's exact scope, policy, workflow and config comparisons.
-// Legacy regression runs also launch a baseline and cannot pin both guests.
+// Legacy regression runs still require identical installation inputs.
 export function replayInputs(
   q: Queue,
   t: Task,
@@ -91,10 +99,15 @@ export function replayInputs(
   existing: boolean,
   host = { treeAt, fingerprint, prepare, checkSavedImage },
 ) {
-  const keys = new Map<string, string>();
+  const keys = new Map<string, string | null>();
   const guides = new Set(spec(t.project).guidance.map((g) => g.path));
   compatibleBase(t, next.base, host.treeAt, (project, base, tree) => {
-    keys.set(base, host.fingerprint(project, base, tree));
+    keys.set(
+      base,
+      base === t.base && base !== next.base && preGarageBase(project, tree)
+        ? null
+        : host.fingerprint(project, base, tree),
+    );
     // Compare registered guidance as well. Installation inputs are checked
     // separately against their own reviewed image on the requested tip.
     return JSON.stringify(
@@ -103,11 +116,12 @@ export function replayInputs(
   });
   const previous = keys.get(t.base);
   const key = keys.get(next.base);
-  if (!previous || !key) throw Error("Missing installation fingerprint");
-  const pinnable = !t.regression && (t.manual || t.work === "issue");
-  if (previous !== key && !pinnable)
+  if (previous === undefined || previous === "" || !key)
+    throw Error("Missing installation fingerprint");
+  const canChangeInstall = !t.regression && (t.manual || t.work === "issue");
+  if (previous !== key && !canChangeInstall)
     throw Error(
-      "Installation inputs changed. Cannot pin every verification guest.",
+      "Installation inputs changed. This replay requires the original inputs.",
     );
   const approval = control(q, key);
   if (!approval) throw Error("Current inputs need a reviewed validation image");
@@ -123,7 +137,12 @@ export function replayInputs(
     const ready = host.prepare(q, next, true);
     if (ready !== "eligible") throw Error(ready);
   }
-  return { key, approval, images: pinnable ? images : undefined };
+  return {
+    key,
+    approval,
+    images:
+      canChangeInstall || isolatedEngine(next.project) ? images : undefined,
+  };
 }
 
 const checks = {
@@ -162,7 +181,9 @@ const checks = {
       windowsHide: true,
       stdio: "pipe",
     });
-    return await verify(t, bytes, undefined, undefined, images);
+    if (t.regression || (!t.manual && t.work !== "issue"))
+      return verifyBuild(t, images, bytes);
+    return verify(t, bytes, undefined, undefined, images);
   },
 };
 

@@ -23,6 +23,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join, basename } from "node:path";
 import { env, root } from "./host.ts";
 import { inWorker } from "./linux.ts";
+import { engineImages } from "./intake.ts";
 import {
   archiveInterrupted,
   assertScope,
@@ -416,6 +417,7 @@ export async function challenge(q: Queue, t: Task) {
   const paths = assertScope(b);
   const code = testCode(readFileSync(join(reports(t.id), "result.md"), "utf8"));
   const python = file.endsWith(".py");
+  const images = engineImages(q, b);
   const execute = (
     side: "base" | "candidate",
     source: string,
@@ -488,6 +490,7 @@ export async function challenge(q: Queue, t: Task) {
         return { status: 0, log: structured ? log : log.slice(-32000) };
       },
       side === "base" ? [] : paths,
+      images,
     );
   const binding = () => {
     const live = subject(q, t);

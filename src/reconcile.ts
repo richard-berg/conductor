@@ -16,7 +16,7 @@ import { directedBuild, permitsDraftReplay, pinPilot } from "./pilot-scope.ts";
 import { recoveryRestrictions } from "./recovery-restrictions.ts";
 import { checkDraftReplay, verifiedDraft } from "./live-draft.ts";
 import { reviewedPilotBase } from "./pilot-review.ts";
-import { compatibleBase } from "./intake.ts";
+import { compatibleBase, engineImages } from "./intake.ts";
 import { restored } from "./recovery.ts";
 import { execFileSync } from "node:child_process";
 import { readFileSync, mkdirSync, existsSync, writeFileSync } from "node:fs";
@@ -34,7 +34,13 @@ import {
   inspect,
   github,
 } from "./publisher.ts";
-import { assertCurrent, reports, work, verify, checkout } from "./projects.ts";
+import {
+  assertCurrent,
+  reports,
+  work,
+  verifyBuild,
+  checkout,
+} from "./projects.ts";
 import {
   carryRepair,
   revisedDraft,
@@ -167,9 +173,10 @@ const replayIO = {
       bytes: string,
       snapshot?: import("./candidates.ts").SnapshotExport,
     ) => void,
+    q: Queue,
   ) {
     materialize();
-    return verify(t, undefined, undefined, record);
+    return verifyBuild(t, engineImages(q, t), undefined, undefined, record);
   },
 };
 
@@ -561,7 +568,7 @@ export async function reconcile(
             materialize();
             actual = await host.verify(t, exported);
           } else {
-            actual = await io.verify(t, materialize, exported);
+            actual = await io.verify(t, materialize, exported, q);
           }
           if ((inflight || directed) && actual !== original)
             throw Error("Replayed patch changed. Inspect the original export.");

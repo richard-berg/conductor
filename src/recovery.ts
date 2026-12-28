@@ -1,18 +1,28 @@
 import { snapshots } from "./candidates.ts";
 import { candidate, digest } from "./publisher.ts";
 import { current, flow, onOutcome, registerBuildReview } from "./delivery.ts";
-import { dispatchImageReady } from "./intake.ts";
-import { verify } from "./projects.ts";
+import { dispatchImages } from "./intake.ts";
+import { isolatedEngine } from "./registry.ts";
+import { verifyBuild } from "./projects.ts";
 import { checkTask, type Task } from "./policy.ts";
 
 import type { Queue } from "./state.ts";
 
 async function verifySaved(q: Queue, t: Task) {
   const patch = snapshots(t).read();
-  if (!patch || !dispatchImageReady(q, t))
-    throw Error("Missing patch or verification image");
+  let images;
+  try {
+    if (patch) images = dispatchImages(q, t);
+  } catch {
+    // Keep command output out of the saved verification result.
+  }
+  if (!patch || !images) throw Error("Missing patch or verification image");
   current(q, t);
-  const verified = await verify(t, patch);
+  const verified = await verifyBuild(
+    t,
+    isolatedEngine(t.project) ? images : undefined,
+    patch,
+  );
   current(q, t);
   return verified;
 }

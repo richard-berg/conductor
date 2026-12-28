@@ -34,6 +34,55 @@ export function enginePins(
   };
 }
 
+// Consume whole strings before looking for another comment opener. A URL
+// or escaped quote in an unrelated literal must not hide the rest of a line.
+function imageRefs(source: string) {
+  const refs: string[] = [];
+  const image = /^(?:postgres|dxflrs\/garage):/;
+  // Template expressions contain code, including other quoted literals.
+  const expressions: number[] = [];
+  let depth = 0;
+  for (let i = 0; i < source.length; ) {
+    if (source.startsWith("//", i)) {
+      while (i < source.length && !/[\r\n\u2028\u2029]/.test(source[i]!)) i++;
+    } else if (source.startsWith("/*", i)) {
+      const end = source.indexOf("*/", i + 2);
+      if (end < 0) return;
+      i = end + 2;
+    } else {
+      let quote = source[i++];
+      if (quote === "{") depth++;
+      const continuation = quote === "}" && expressions.at(-1) === depth;
+      if (quote === "}") {
+        if (continuation) {
+          expressions.pop();
+          quote = "`";
+        }
+        depth--;
+      }
+      if (quote !== "'" && quote !== '"' && quote !== "`") continue;
+      const start = i;
+      while (i < source.length && source[i] !== quote) {
+        if (quote === "`" && source.startsWith("${", i)) break;
+        if (source[i] === "\\") i++;
+        i++;
+      }
+      if (i >= source.length) return;
+      const value = source.slice(start, i);
+      if (continuation && image.test(value)) return;
+      if (source[i] === "$") {
+        if (image.test(value)) return;
+        expressions.push(++depth);
+        i += 2;
+      } else {
+        if (image.test(value)) refs.push(value);
+        i++;
+      }
+    }
+  }
+  if (!expressions.length) return refs;
+}
+
 // Review the exact quoted image literals without evaluating project code.
 export function fixtureError(
   tree: string,
@@ -48,11 +97,8 @@ export function fixtureError(
     const entry = entries.find((line) => line.endsWith("\t" + path));
     if (!entry || !/^100(?:644|755) blob [a-f0-9]{40}\t/.test(entry))
       return "needs " + name + " pin review";
-    const matches = read(path)
-      .replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, "")
-      .matchAll(/(['"`])((?:postgres|dxflrs\/garage):[^'"`\r\n]*)\1/g);
-    const refs = [...matches].map((match) => match[2]);
-    if (refs.length !== 1 || refs[0] !== ref)
+    const refs = imageRefs(read(path));
+    if (refs?.length !== 1 || refs[0] !== ref)
       return "needs " + name + " pin review";
   }
 }

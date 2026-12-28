@@ -29,14 +29,17 @@ $sha = git -C $dir rev-parse HEAD
 if ($Base -and $Base -ne $sha) { throw 'Unexpected worktree revision' }
 $image = "conductor-${Project}:$sha"
 $enginePins = @{}
-if ($ImageId) {
-  if (!$Base -or !$Candidate -or !$Manual -or $Test -or
-      [bool]$EngineId -ne $workerProfile.engine) { throw 'Invalid saved verification inputs' }
-  if ($EngineId) { $enginePins = @{ WorkerTag = $image; EngineId = $EngineId } }
-  # Reverify launches the approved immutable image even if a tag moves
-  # between the board check and devcontainer up.
-  $image = $ImageId
-} elseif ($EngineId) { throw 'Missing worker image pin' }
+if ($workerProfile.engine) {
+  if (!$Base -or !$ImageId -or !$EngineId -or $Test) { throw 'Missing approved worker and engine identities' }
+  $enginePins = @{ WorkerTag = $image; ImageId = $ImageId; EngineId = $EngineId }
+  if ((docker image inspect --format '{{.Id}}' $image) -cne $ImageId) {
+    throw 'Unexpected worker image'
+  }
+} elseif ($EngineId) { throw 'Unexpected engine pin' }
+elseif ($ImageId -and (!$Base -or !$Candidate -or !$Manual -or $Test)) {
+  throw 'Invalid saved verification inputs'
+}
+if ($ImageId) { $image = $ImageId }
 docker image inspect --format '{{.Os}}' $image | Out-Null
 # Only tracked source edits may override the committed snapshot. No .git,
 # ignored local settings, secrets, untracked files or host dependency trees.

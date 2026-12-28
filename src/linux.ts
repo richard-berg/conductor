@@ -66,6 +66,8 @@ export async function inWorker<T>(
   if (task.kind !== "build") throw Error("Expected a build");
   if (candidate.some((file) => !task.paths.includes(file)))
     throw Error("Unapproved candidate");
+  if (isolatedEngine(task.project) && !images)
+    throw Error("Missing approved worker and engine identities");
   if (images) checkGuestImages(task, images);
   let id: string;
   try {
@@ -151,6 +153,7 @@ export function exportWorker(
   cwd: string,
   id: string,
   files = task.paths,
+  images?: GuestImages,
 ) {
   checkTask(task);
   if (
@@ -160,20 +163,20 @@ export function exportWorker(
     !/^[a-f0-9]{64}$/.test(id)
   )
     throw Error("Expected a build worker");
+  if (images) checkGuestImages(task, images);
+  const tag = "conductor-" + task.project + ":" + task.base;
   const folder = run("pwsh", [
     "-NoProfile",
     "-File",
     join(root, "validation/save.ps1"),
     "-Container",
     id,
+    ...(images ? ["-ImageId", images.id, "-WorkerTag", tag] : []),
     "-Files",
     files.join(","),
     ...(task.manual || task.work ? ["-Manual"] : []),
   ]);
-  if (
-    readFileSync(join(folder, "base.txt"), "utf8").trim() !==
-    "conductor-" + task.project + ":" + task.base
-  )
+  if (readFileSync(join(folder, "base.txt"), "utf8").trim() !== tag)
     throw Error("Worker revision mismatch");
   const edits = files.map((file) => {
     const dest = sourceDestination(cwd, file, creates(task, file));
@@ -214,15 +217,20 @@ export function sourceDestination(
 }
 // A verification guest is prepared during the build. It receives only exact
 // candidate bytes, is used once and is torn down even on cancellation.
-export function prewarm(t: Task) {
+export function prewarm(t: Task, images?: GuestImages) {
   let resume!: (value: ((id: string) => Promise<void>) | undefined) => void;
   const gate = new Promise<((id: string) => Promise<void>) | undefined>((r) => {
     resume = r;
   });
-  const ready = inWorker(t, async (id) => {
-    const fn = await gate;
-    if (fn) await fn(id);
-  });
+  const ready = inWorker(
+    t,
+    async (id) => {
+      const fn = await gate;
+      if (fn) await fn(id);
+    },
+    [],
+    images,
+  );
   ready.catch(() => {}); // consumed on use or cancellation
   return {
     async use(fn: (id: string) => Promise<void>) {

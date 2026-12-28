@@ -307,7 +307,7 @@ async function offlineBackfill() {
     "./replay.ts":
       "export const replayPatch = () => ({files: [], patch: 'replay'})",
     "./projects.ts":
-      "export function checkout() {} export const verify = async () => 'second edit\\nthird edit'",
+      "export function checkout() {} export const verifyBuild = async () => 'second edit\\nthird edit'",
   };
   const hooks = registerHooks({
     resolve(specifier, context, next) {

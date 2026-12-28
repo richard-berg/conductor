@@ -9,19 +9,28 @@ for Testcontainers.
 ## Prepare and test
 
 Review the pinned Tactus revision and dependencies in the local bare cache.
-Run the following from Conductor. The build uses the network to fetch the
-toolchain, Linux packages, npm dependencies, PostgreSQL and Garage. The smoke test
-uses the existing audit worktree for this revision and makes no model calls.
+Use an isolated Conductor trial workspace with its own cache and queue.
+The build uses the network to fetch the toolchain, Linux packages, npm
+dependencies, PostgreSQL and Garage. Review the resulting worker and
+launcher before recording approval in that workspace.
 
 ```powershell
-$worktree = 'watch-tactus-bc0bd10f4f73981a'
+$worktree = 'watch-tactus-<first 16 hex digits of the reviewed revision>'
 $sha = git -C "data/work/$worktree" rev-parse HEAD
 node adapters/engine.ts
 ./validation/build.ps1 -Project tactus -Base $sha
+# After reviewing both images
+node src/main.ts approve-image tactus $sha
 node validation/engine/smoke.ts $worktree
 ```
 
-The build and intake check each quoted image reference in the pinned Tactus tree.
+The smoke test uses the existing audit worktree and opens the trial queue
+read-only to check the approval. It cannot create or repair a tag, queue
+work or approve an image for production. It makes no model calls.
+
+The build and intake require one exact quoted image reference per fixture
+in the pinned Tactus tree. Comments are ignored. A URL inside a string
+cannot hide another reference on the same line.
 
 | Tactus fixture | Image | Local digest |
 | --- | --- | --- |
@@ -74,8 +83,12 @@ orders. For routine onboarding use the [local trial](../../docs/operations.md#on
 For a newer verified main, automatic intake can reuse a reviewed image only
 if the install inputs, applicable archive attributes, both fixture blobs and
 engine inputs match. [Image approval](../../docs/operations.md) records the
-immutable worker and combined launcher IDs. A missing or moved launcher
-tag blocks dispatch and saved verification.
+immutable worker and combined launcher IDs. Builds, baseline checks,
+candidate verification and challenges launch workers by the approved ID.
+Before granting KVM, the supervisor checks the running worker against that
+ID and checks both tags against the approved pair. A mismatch stops startup.
+Both the device group probe and the VM use the approved launcher ID, so
+a later tag change cannot redirect either command.
 
 With `regression` enabled, Conductor starts a second worker, restores the
 original source in that worker and runs only the new tests. A failed assertion

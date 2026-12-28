@@ -1,17 +1,27 @@
 import assert from "node:assert/strict";
 import child from "node:child_process";
-import { readFileSync } from "node:fs";
+import {
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+} from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { promisify } from "node:util";
 import { enginePins, fixtureError, fixtures } from "../adapters/engine.ts";
 import {
   approveImage,
   checkSavedImage,
   dispatchImageReady,
+  engineImages,
 } from "../src/intake.ts";
-import { imageReady } from "../src/linux.ts";
+import { imageReady, inWorker, prewarm, UncertainGuest } from "../src/linux.ts";
 import type { Task } from "../src/policy.ts";
+import { verifyBuild } from "../src/projects.ts";
 import { Queue } from "../src/state.ts";
 
 const pins = enginePins();
@@ -56,17 +66,47 @@ test("both fixture files need an unambiguous exact image reference", () => {
   assert.equal(fixtureError(tree, setup), undefined);
   for (const path of Object.values(fixtures)) {
     const good = setup(path);
+    const ref = path === fixtures.postgres ? pins.postgresRef : pins.garageRef;
     for (const bad of [
       "/* " + good + " */",
       good.replace("@sha256:", "@sha256:f"),
       good.replace("@sha256:", "-other@sha256:"),
       good + "\n" + good.replace(/@sha256:\w+/, ""),
+      "`${prefix}" + ref + "`",
     ]) {
       const read = (p: string) => (p === path ? bad : setup(p));
       assert.match(fixtureError(tree, read)!, /pin review/);
     }
     assert.match(
       fixtureError(tree.replace(path, "missing"), setup)!,
+      /pin review/,
+    );
+  }
+});
+
+test("quoted URLs and comment delimiters cannot hide conflicting image literals", () => {
+  for (const path of Object.values(fixtures)) {
+    const good = setup(path);
+    const conflict = good.replace(/@sha256:\w+/, "").replace("\n", " ");
+    const check = (source: string) =>
+      fixtureError(tree, (p) => (p === path ? source : setup(p)));
+    for (const prefix of [
+      'const url = "http://localhost"; ',
+      "const url = 'https://localhost'; ",
+      'const url = `http://localhost`; ',
+      'const url = `http://${host}:${port}`; ',
+      String.raw`const url = "escaped \" http://localhost"; `,
+      'const marker = "/*"; ',
+    ]) {
+      assert.equal(check(prefix + good), undefined);
+      assert.match(check(good + "; " + prefix + conflict)!, /pin review/);
+    }
+    assert.equal(
+      check("/* " + conflict + " */ " + good + " // " + conflict),
+      undefined,
+    );
+    assert.match(
+      check(good + '; const value = `http://${get("postgres:latest")}`;')!,
       /pin review/,
     );
   }
@@ -93,7 +133,91 @@ test("the guest packages both pinned repositories for local digest imports", () 
   }
 });
 
-test("approval, dispatch and saved verification require the combined engine identity", (ctx) => {
+test("retagging after preflight cannot redirect either KVM launch", (ctx) => {
+  const root = mkdtempSync(join(tmpdir(), "engine-admission-"));
+  ctx.after(() => rmSync(root, { recursive: true, force: true }));
+  const validation = join(root, "validation");
+  mkdirSync(join(validation, "engine"), { recursive: true });
+  for (const file of ["start.ps1", "source.ps1", "engine/start.ps1", "save.ps1"])
+    copyFileSync(
+      join(import.meta.dirname, "../validation", file),
+      join(validation, file),
+    );
+  const result = child.spawnSync(
+    "pwsh",
+    [
+      "-NoProfile",
+      "-NonInteractive",
+      "-File",
+      join(import.meta.dirname, "engine-admission.ps1"),
+      "-Validation",
+      validation,
+    ],
+    { encoding: "utf8", windowsHide: true, timeout: 30000 },
+  );
+  if (
+    process.platform === "linux" &&
+    (result.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT"
+  )
+    return ctx.skip("PowerShell is absent in the offline Linux worker");
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+});
+
+test("ordinary build, warm baseline and verification all pass both approved IDs", async (ctx) => {
+  const path = "packages/db/src/bootstrap.ts";
+  const t: Task = {
+    project: "tactus",
+    id: "synthetic",
+    kind: "build",
+    base,
+    priority: 1,
+    objective: "Exercise pinned admission",
+    work: "goal",
+    paths: [path],
+    create: [],
+  };
+  const images = {
+    id: "sha256:" + "1".repeat(64),
+    engine: "sha256:" + "2".repeat(64),
+  };
+  const launches: string[][] = [];
+  const original = child.execFile;
+  const launch = async (cmd: string, args: string[]) => {
+    assert.equal(cmd, "pwsh");
+    launches.push(args);
+    throw Error("Stop at the launch boundary");
+  };
+  child.execFile = Object.assign(() => {}, {
+    [promisify.custom]: launch,
+  }) as unknown as typeof original;
+  ctx.mock.method(child, "execFileSync", (cmd: string, args: string[]) => {
+    assert.equal(cmd, "git");
+    if (args[0] === "rev-parse") return base;
+    if (args.includes("--no-renames")) return path;
+    return "";
+  });
+  ctx.mock.method(child, "spawnSync", () => ({ status: 0, stdout: "patch" }));
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(inWorker(t, async () => {}, [], images), UncertainGuest);
+    await assert.rejects(prewarm(t, images).use(async () => {}), UncertainGuest);
+    await assert.rejects(verifyBuild(t, images, "patch"), UncertainGuest);
+    assert.equal(launches.length, 3);
+    for (const args of launches) {
+      assert.equal(args[args.indexOf("-ImageId") + 1], images.id);
+      assert.equal(args[args.indexOf("-EngineId") + 1], images.engine);
+    }
+    const candidate = launches[2]!;
+    assert.equal(candidate[candidate.indexOf("-Candidate") + 1], path);
+  } finally {
+    child.execFile = original;
+    ctx.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});
+
+test("approval, dispatch and saved verification require the combined engine identity", async (ctx) => {
   const q = new Queue(":memory:");
   const task: Task = {
     project: "tactus",
@@ -135,6 +259,8 @@ test("approval, dispatch and saved verification require the combined engine iden
   syncBuiltinESMExports();
   try {
     const approve = () => approveImage(q, task.project, base);
+    assert.throws(() => engineImages(q, task), /needs reviewed/);
+    await assert.rejects(inWorker(task, async () => {}), /Missing approved/);
     const key = approve();
     const receipt = String(
       q.db.prepare("SELECT value FROM controls WHERE name=?").get(key)?.value,
@@ -143,7 +269,10 @@ test("approval, dispatch and saved verification require the combined engine iden
     assert.deepEqual(JSON.parse(receipt), { id, engine, base });
     assert.deepEqual(saved(), { id, engine });
     assert.equal(dispatchImageReady(q, task), true);
+    const admitted = engineImages(q, task);
     current = "sha256:" + "3".repeat(64);
+    assert.deepEqual(admitted, { id, engine });
+    assert.throws(() => engineImages(q, task), /identity changed/);
     assert.throws(saved, /identity changed/);
     assert.equal(dispatchImageReady(q, task), false);
     current = "";

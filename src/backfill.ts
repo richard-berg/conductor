@@ -2,9 +2,9 @@ import { requireClear, guardedWrites } from "./denials.ts";
 import { execFileSync } from "node:child_process";
 import { mkdirSync } from "node:fs";
 import { replayPatch } from "./replay.ts";
-import { prepare, trustedTip } from "./intake.ts";
+import { engineImages, prepare, trustedTip } from "./intake.ts";
 import { env } from "./host.ts";
-import { work, checkout, verify, reports } from "./projects.ts";
+import { work, checkout, verifyBuild, reports } from "./projects.ts";
 import { publisherApp } from "./identity.ts";
 import { operator, publicFindings } from "./discussion.ts";
 
@@ -80,7 +80,7 @@ export async function recheckHeld(q: Queue, id: string, active: () => boolean) {
         stdio: "pipe",
         windowsHide: true,
       });
-      hash = digest(await verify(t));
+      hash = digest(await verifyBuild(t, engineImages(q, t)));
       gate(t, { ...f, job: t.id });
       if (!active() || q.paused(t.project)) throw Error("Backfill paused");
     },

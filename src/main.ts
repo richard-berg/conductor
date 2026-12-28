@@ -126,7 +126,7 @@ import {
   archiveInterrupted,
   scan,
   work,
-  verify,
+  verifyBuild,
   reviewContext,
   reports,
 } from "./projects.ts";
@@ -137,6 +137,7 @@ import {
   approveImage,
   trustedTip,
   dispatchImageReady,
+  engineImages,
   intake,
   intakeFlag,
   refreshBrief,
@@ -280,6 +281,7 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
       if (!t.boardDigest) assertCurrent(t);
       requireRecovery();
     });
+    const images = t.kind === "build" ? engineImages(db, t) : undefined;
     measure(db.db, t.id, "checkout", () => checkout(t));
     const provisioned =
       t.kind === "build" ? timer(db.db, t.id, "provisioning") : undefined;
@@ -305,7 +307,7 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
       )
         throw Error("Stopped or reading expired before dispatch");
       if (worker && t.regression && !pythonProject(t.project))
-        warm = prewarm(t);
+        warm = prewarm(t, images);
       requireRecovery();
       launched = true;
       db.record(t.id, "model");
@@ -342,7 +344,7 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
           checkRepairPaths(db, t.project, recovery, t.paths, t.base);
           if (managedRepair(db, t.project, recovery) && t.create?.length)
             throw Error("Main repair cannot create files");
-          exportWorker(t, work(t.id), worker, conflicts);
+          exportWorker(t, work(t.id), worker, conflicts, images);
         });
     };
     if (t.kind === "build") {
@@ -351,6 +353,7 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
           t,
           executeModel,
           conflicts ? seedConflict(db, t, conflicts) : [],
+          images,
         );
       } finally {
         provisioned?.(false);
@@ -385,7 +388,7 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
     let outcome: "complete" | "review" | "ready" | "held" = "complete";
     if (t.kind === "build") {
       patch = await measureAsync(db.db, t.id, "offline", () =>
-        verify(t, undefined, warm, (bytes, snapshot) =>
+        verifyBuild(t, images, undefined, warm, (bytes, snapshot) =>
           recordExport(db, t, bytes, snapshot),
         ),
       );

@@ -19,7 +19,25 @@ export function dependencyInputs(
       })
       .join("\0");
   }
-  const setup = isolatedEngine(project) ? Object.values(fixtures) : [];
+  return workspaceInputs(
+    tree,
+    isolatedEngine(project) ? Object.values(fixtures) : [],
+  );
+}
+
+// Diagnostic comparison only. A pre-Garage tree is always a different
+// install and can never supply a key for an image approval.
+export function preGarageBase(project: Project, tree: string) {
+  if (
+    project !== "tactus" ||
+    tree.split("\0").some((line) => line.endsWith("\t" + fixtures.garage))
+  )
+    return false;
+  workspaceInputs(tree, [fixtures.postgres]);
+  return true;
+}
+
+function workspaceInputs(tree: string, setup: string[]) {
   const inputs = tree
     .split("\0")
     .filter(
