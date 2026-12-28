@@ -463,8 +463,18 @@ export function assertScope(t: Task, cwd = work(t.id)) {
     git(cwd, "diff", "--cached", "--name-only")
   )
     throw Error("Unexpected Git writes");
+  const removed: string[] = [];
+  const tracked = git(cwd, "diff", "--name-status", "--no-renames")
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .map((line) => {
+      if (!/^[AMD]\t/.test(line)) throw Error("Unexpected Git change type");
+      const path = line.slice(2);
+      if (line.startsWith("D")) removed.push(path);
+      return path;
+    });
   const paths = candidatePaths(
-    git(cwd, "diff", "--name-only", "--no-renames"),
+    tracked.join("\n"),
     git(cwd, "ls-files", "--others", "--exclude-standard"),
   );
   if (
@@ -472,21 +482,13 @@ export function assertScope(t: Task, cwd = work(t.id)) {
     (t.kind !== "build" && paths.length)
   )
     throw Error("Out-of-scope changes held");
-  if (t.kind === "build" && !paths.length) throw Error("No edits to verify");
-  const removed = git(
-    cwd,
-    "diff",
-    "--name-only",
-    "--no-renames",
-    "--diff-filter=D",
-    "HEAD",
-    "--",
-  )
-    .split(/\r?\n/)
-    .filter(Boolean)
-    .sort();
+  // Review and specialist checkouts must stay clean. The deletion inventory
+  // on these tasks describes the separate build checkout they are reviewing.
+  if (t.kind !== "build") return paths;
+  if (!paths.length) throw Error("No edits to verify");
   if (
-    JSON.stringify(removed) !== JSON.stringify([...(t.remove ?? [])].sort()) ||
+    JSON.stringify(removed.sort()) !==
+      JSON.stringify([...(t.remove ?? [])].sort()) ||
     (removed.length && t.create?.some((p) => !paths.includes(p)))
   )
     throw Error("Candidate deletion inventory changed");

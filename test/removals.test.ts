@@ -26,6 +26,7 @@ import { replayPatch } from "../src/replay.ts";
 import { reusableFiles } from "../src/replacement.ts";
 import { Queue } from "../src/state.ts";
 import { propose } from "../src/planner.ts";
+import { qualifiesCantoriReview } from "../src/risk.ts";
 import { rememberBuild, checkIntent, bindOutput } from "../src/inflight.ts";
 import { schedulePanel, subject } from "../src/quality.ts";
 import { captureBlocked, inspectPartial } from "../src/partial.ts";
@@ -143,7 +144,7 @@ function workspace(
   return { cwd, git, commit, put, original, tree };
 }
 test("intent survives independent review and cannot be changed after dispatch", (ctx) => {
-  const { original, tree } = workspace(ctx);
+  const { cwd, original, tree } = workspace(ctx);
   const q = new Queue(":memory:");
   ctx.after(() => q.db.close());
   q.add(original);
@@ -163,7 +164,18 @@ test("intent survives independent review and cannot be changed after dispatch", 
     checkTask(audit);
     assert.deepEqual(subject(q, audit).remove, [old]);
     assert.throws(() => subject(q, { ...audit, remove: [] }));
+    assert.deepEqual(assertScope(audit, cwd), []);
   }
+  const review: Task = {
+    ...bound,
+    kind: "review",
+    parent: bound.id,
+    id: bound.id + "-review",
+  };
+  checkTask(review);
+  assert.deepEqual(assertScope(review, cwd), []);
+  unlinkSync(join(cwd, old));
+  assert.throws(() => assertScope(review, cwd), /Out-of-scope/);
 });
 test("planned goals bind deletion authority to the proposal through review and replay", (ctx) => {
   const { cwd, original, tree } = workspace(ctx);
@@ -352,6 +364,46 @@ test("blocked removals remain private and can only seed an independently rebound
     () =>
       reusableFiles(original, original, { ...draft, remove: [] }, tree, cwd),
     /Unapproved deletion/,
+  );
+});
+test("Cantori screens both halves of renames but requires review evidence on an addition", (ctx) => {
+  const { cwd, original, tree, put } = workspace(ctx);
+  const bound = bindFiles(
+    { ...original, project: "cantori-attendance" },
+    [removal(old), write(next)],
+    tree(),
+  );
+  unlinkSync(join(cwd, old));
+  put(next, "print(1)\n");
+  const { patch } = saveDraft(bound, cwd);
+  const suite = "Unit tests passed. Ran 100 tests in 0.5s";
+  const review = (path: string, diff = patch) =>
+    qualifiesCantoriReview(
+      bound,
+      diff,
+      {
+        rule: "unaffected",
+        path,
+        line: 1,
+        audienceEvidence: {
+          before: "unaffected",
+          after: "unaffected",
+          boundary: "unchanged",
+        },
+        verification: "verified",
+        verificationEvidence: suite,
+      },
+      suite,
+    );
+  assert.equal(review(next), true);
+  assert.equal(review(old), false);
+  assert.equal(
+    review(next, patch.replace("-print(1)", "-send_email(member)")),
+    false,
+  );
+  assert.equal(
+    review(next, patch.replace("+++ /dev/null", "+++ b/" + old)),
+    false,
   );
 });
 test("binary deletion cannot become a published candidate", (ctx) => {

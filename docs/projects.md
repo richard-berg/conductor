@@ -139,7 +139,8 @@ see the old and new paths separately. A changed source on main stops replay.
 Managed operator goals need a planner-assigned proposal ID. Main recovery,
 including an existing assignment selected for recovery, cannot remove files.
 This protocol also excludes migrations, tests, sensitive controls and manual
-jobs. See [the eligibility check](../src/scope.ts).
+jobs. Cantori still requires audience evidence on an added line, so a deletion
+without additions cannot qualify. See [the eligibility check](../src/scope.ts).
 
 ## Validation environments
 

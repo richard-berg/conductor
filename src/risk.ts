@@ -122,7 +122,21 @@ function cantoriExport(t: Task, patch: string) {
       line = 0,
       hunk = false,
       changed = false;
-    for (const row of section.split("\n").slice(1)) {
+    const rows = section.split("\n").slice(1);
+    if (t.remove?.includes(path)) {
+      // Retain every removed statement in the audience screen. Approval
+      // evidence must still point to a real addition in another file.
+      if (
+        rows[0] !== "deleted file mode 100644" ||
+        !/^index [a-f0-9]+\.\.0+$/.test(rows[1] ?? "") ||
+        rows[2] !== "--- a/" + path ||
+        rows[3] !== "+++ /dev/null" ||
+        !/^@@ -1(?:,\d+)? \+0,0 @@/.test(rows[4] ?? "")
+      )
+        return;
+      rows.splice(0, 4);
+    }
+    for (const row of rows) {
       const header = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(row);
       if (header) {
         if (before || after) return;
