@@ -3,6 +3,8 @@
 Use Node 24.12 or later in a trusted tools checkout. Keep the output private.
 Leave both `STOP` files in place on every outcome. A match grants no authority
 to start services, run jobs, act on operator requests, retry writes or publish.
+Every report has `paused: true` and `authority: "none"`. Even a matched backup
+can contain work that Conductor would refuse to admit.
 
 1. Stop and drain writers and replays. Preserve independent backups from
    one point in time. Complete [state validation](linux-state.md) and
@@ -35,12 +37,15 @@ findings, including overlapping reasons. Only the first 100 appear in
 details. Preserve failures and repeat staging from verified backups in new
 directories if evidence is missing or inconsistent.
 
+## Repository and job evidence
+
 The command checks mirror projects, detached worktrees and both directions
 of the candidate and partial ref inventory. Published PR heads identify
 revision records. A repair can retain a predecessor's published tree.
 Local commit and tree comparisons use the available export, review snapshot
-and revision pins. `digestOnly` counts snapshots with a patch pin but no
-independent SQLite tree or commit pin, including legacy partials. For builds
+and revision pins. `digestOnly` counts present snapshots with a patch pin but
+no independent SQLite tree or commit pin, including legacy partials. Missing
+refs contribute to `expectedSnapshots` and produce holds. For builds
 in `ready` or `review`, a legacy partial alone yields `missing-candidate-record`
 even when its patch matches the local delivery digest. The command still
 compares the partial ref separately. Empty receipts expect no partial ref.
@@ -55,12 +60,32 @@ Queued and waiting jobs need no checkout. Saved snapshots and completed or
 reviewed jobs normally do. Recorded predecessors and terminal deliveries
 can lack one (`historicalWithoutCheckout`). Historical refs still count.
 Inspect `archive/` separately. Quota archives hold the result because their
-checkouts are outside companion coverage. Job and `@supervisor` pulses newer
-than 90 seconds hold the result. Active work, paused projects, recorded stops,
-ambiguous writes, merge reservations and unresolved delivery effects remain
-held, including effects inherited from predecessors. Either `feedback-stop:`
-or `feedback-incomplete:` alone requires review, as do review stop and
-inspection controls.
+checkouts are outside companion coverage.
+
+## Persisted restrictions checked offline
+
+The following checks use only the pinned backup. A finding requests private
+review. It neither changes a restriction nor queues work.
+
+| Evidence | When it holds the comparison |
+| --- | --- |
+| Job and project state | A job is `running`, `verifying` or `held`, a job or `@supervisor` pulse is newer than 90 seconds, or a project is paused. |
+| Validation image | A queued build has a `blocked:<job>` control, even without a delivery. A stale control on a waiting or finished job does not count. No image is probed. |
+| Delivery and filing | A delivery is `held`, `image-wait`, `replaying`, `publishing`, `merging` or `sync`, a proposal is `filing`, or a merge reservation remains. |
+| Unconfirmed effects | `ambiguous` or `ambiguous-notice` exists. Uncertainty from these controls, reservations and unconfirmed publication, merge or sync propagates to recorded successors. |
+| Stop controls | Any `freeze`, `veto`, `rejected`, `review-hold`, `review-stop`, `maintenance-hold`, `ci-stop`, `feedback-stop`, `feedback-incomplete`, `assignment-pause`, `assignment-cancel`, `assignment-pending` or `inspection` control exists. This conservative check does not evaluate review exceptions or inspection confirmations. |
+| Head feedback | `feedback:<root>` equals that delivery's recorded PR head. A previous head alone does not count. |
+| Discussion feedback | For the same delivery root, a discussion outcome is `feedback` and either the kind is `review` or the actor is the operator. This survives head changes. Publisher receipts, approvals and commands do not qualify. The comparison skips comment bodies. |
+
+Each `external-denial` represents one open incident. The command replays
+`decision_events_v1` by assignment and sequence for supervisor `merge-denied`
+observations, then reads `denial-event:<root>:<id>` controls in SQLite rowid
+order. A `clearance checked` receipt must identify an open incident for the
+same project, root and operation. It removes only that incident from the
+comparison. A new attempt, head or PR approval clears none. This also covers
+issue publication before a job exists. Inconsistent histories fail the
+comparison. Findings identify the root without printing incident IDs,
+reasons or receipt payloads.
 
 An `outstanding-retest` identifies a project and PR even without a delivery.
 Inspect `submitted`, `pending`, `managed`, `queued` and
@@ -68,6 +93,22 @@ Inspect `submitted`, `pending`, `managed`, `queued` and
 `submitted` before requesting an operator branch update. Expiry releases
 capacity while the outcome can remain unknown. Verify the remote outcome
 separately before considering any retry.
+
+`jobs`, `controls` and `deliveries` are required. Older schemas can lack the
+other tables, including `discussion` and `decision_events_v1`. Missing optional
+tables supply no evidence. A present table must expose the stored columns
+used by its checks. A clearance with no corresponding incident still fails.
+
+## Limits
+
+Assess live eligibility separately. Only the listed restrictions affect this
+comparison. In particular, decision replay uses `product-question` and
+`image-missing` entries for journal consistency without deciding whether they
+block an attempt. The command does not reconstruct versioned product feedback
+and its clearances, review findings, approvals, repair budgets, recovery
+permissions (including `single` and `replace-wait`), queue rejections or
+ejections, or current policy, capacity and remote checks. It does not
+authenticate receipts or verify external clearance.
 
 This is a bounded record comparison. It reads SQLite with `mode=ro&immutable=1`
 and checks both pins again afterward. It cannot prove shutdown, backup

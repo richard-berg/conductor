@@ -13,6 +13,8 @@ import {
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
+import { replay, type Entry } from "./decision-history.ts";
+import { effects as operations, reasons } from "./denials.ts";
 
 const MiB = 1024 * 1024;
 const windows = process.platform === "win32";
@@ -317,16 +319,17 @@ function reader(db: DatabaseSync) {
       );
       return;
     }
+    const schema = db.prepare("PRAGMA main.table_xinfo([" + table + "])").all();
+    // Denial clearances refer to earlier controls in insertion order.
+    const ordered = table === "controls";
+    if (ordered)
+      check(!schema.some((c) => String(c.name).toLowerCase() === "rowid"));
     const stored = new Set(
-      db
-        .prepare("PRAGMA main.table_xinfo([" + table + "])")
-        .all()
-        .filter((c) => c.hidden === 0)
-        .map((c) => c.name),
+      schema.filter((c) => c.hidden === 0).map((c) => c.name),
     );
     check(columns.every((k) => stored.has(k)));
     const fields = columns.map((k) => {
-      const numeric = ["pr", "attempt", "at"].includes(k);
+      const numeric = ["pr", "attempt", "at", "actor", "sequence"].includes(k);
       return `CASE WHEN [${k}] IS NULL THEN NULL
         WHEN typeof([${k}])='${numeric ? "integer" : "text"}'
         AND octet_length([${k}])<=4194304 THEN CAST([${k}] AS BLOB)
@@ -334,7 +337,12 @@ function reader(db: DatabaseSync) {
     });
     for (const row of db
       .prepare(
-        "SELECT " + fields.join(",") + " FROM main.[" + table + "] NOT INDEXED",
+        "SELECT " +
+          fields.join(",") +
+          " FROM main.[" +
+          table +
+          "] NOT INDEXED" +
+          (ordered ? " ORDER BY rowid" : ""),
       )
       .iterate()) {
       check(--remaining >= 0);
@@ -409,6 +417,97 @@ const outstandingRetests = new Set([
   "queued",
   "Inspect uncertain refresh or missing checks",
 ]);
+
+// Mirror denialState using the bounded reader. No Queue or per-root SQL.
+// A proposal can have an issue denial before any job or delivery exists.
+function denialLedger(rows: ReturnType<typeof reader>, jobs: Map<string, Job>) {
+  const target = /^[-a-z0-9]{1,80}$/;
+  const roots = new Map<
+    string,
+    { project: string; open: Map<string, string> }
+  >();
+  function incidents(root: string, name: string) {
+    const prior = roots.get(root);
+    if (prior) {
+      check(prior.project === name);
+      return prior.open;
+    }
+    check(!jobs.has(root) || jobs.get(root)?.project === name);
+    const open = new Map<string, string>();
+    roots.set(root, { project: name, open });
+    return open;
+  }
+
+  const streams = new Map<string, Entry[]>();
+  const ids = new Set<string>();
+  for (const r of rows(
+    "decision_events_v1",
+    "project",
+    "root",
+    "sequence",
+    "id",
+    "record",
+  )) {
+    const root = string(r.root, target);
+    const id = string(r.id, target);
+    const entry = parse(string(r.record));
+    const { event, topic } = object(entry);
+    const e = object(event);
+    string(object(topic).key, target);
+    check(
+      !ids.has(id) &&
+        e.id === id &&
+        e.root === root &&
+        e.project === string(r.project, project) &&
+        e.sequence === count(Number(string(r.sequence))),
+    );
+    ids.add(id);
+    const stream = streams.get(root) ?? [];
+    stream.push(entry as Entry);
+    streams.set(root, stream);
+  }
+  // Validate against all trusted observations before restricting to current ones.
+  const retired = new Set<string>();
+  for (const [root, stream] of streams) {
+    const journal = replay(stream);
+    const current = new Set(journal.current.map(({ event }) => event.id));
+    for (const { event } of journal.history) {
+      if (event.reason !== "merge-denied") continue;
+      incidents(root, event.project).set(event.id, "merge");
+      if (!current.has(event.id)) retired.add(root + ":" + event.id);
+    }
+  }
+
+  function record(key: string, raw: string | null) {
+    const e = object(parse(string(raw)));
+    const root = string(e.root, target);
+    const id = string(e.id, target);
+    const operation = string(e.operation);
+    check(
+      (e.protocol === undefined || e.protocol === 1) &&
+        key === "denial-event:" + root + ":" + id &&
+        Object.hasOwn(operations, operation) &&
+        Object.hasOwn(reasons, string(e.reason)),
+    );
+    const open = incidents(root, string(e.project, project));
+    if (e.outcome === "reported") {
+      check(e.supersedes === null && !open.has(id));
+      open.set(id, operation);
+    } else {
+      const previous = string(e.supersedes, target);
+      check(
+        e.outcome === "clearance checked" && open.get(previous) === operation,
+      );
+      open.delete(previous);
+    }
+  }
+  function report(hold: Hold) {
+    for (const [root, { open }] of roots)
+      for (const id of open.keys())
+        if (!retired.has(root + ":" + id)) hold("external-denial", root);
+  }
+  return { record, report };
+}
 
 // Propagate uncertainty only forward. A cycle makes the recorded history
 // unusable, even if none of its jobs currently has an ambiguity control.
@@ -596,6 +695,7 @@ function compare(
     }
   }
 
+  const denials = denialLedger(rows, jobs);
   const controls = new Set<string>();
   for (const r of rows("controls", "name", "value")) {
     const name = string(r.name);
@@ -603,9 +703,14 @@ function compare(
     controls.add(name);
     const colon = name.indexOf(":");
     const type = colon < 0 ? name : name.slice(0, colon);
+    if (type === "denial-event") {
+      denials.record(name, r.value);
+      continue;
+    }
     if (
       !blocked.has(type) &&
       ![
+        "feedback",
         "ambiguous",
         "ambiguous-notice",
         "superseded",
@@ -617,6 +722,10 @@ function compare(
       continue;
     check(colon > 0);
     const id = string(name.slice(colon + 1), job);
+    if (type === "feedback") {
+      if (published.has(id + ":" + r.value)) hold("feedback", id);
+      continue;
+    }
     if (blocked.has(type)) {
       hold(type, id);
       continue;
@@ -704,6 +813,22 @@ function compare(
       expect(id, "partial", { patch });
     }
   }
+
+  denials.report(hold);
+
+  // mergeFeedback retains these outcomes across heads. Mirror the operator
+  // ID in identity.ts without loading the host or reading discussion bodies.
+  const operator = "23229242";
+  const discussion = new Set<string>();
+  for (const r of rows("discussion", "root", "kind", "actor", "outcome")) {
+    if (
+      r.outcome !== "feedback" ||
+      (r.kind !== "review" && r.actor !== operator)
+    )
+      continue;
+    if (r.root && current.has(r.root)) discussion.add(r.root);
+  }
+  for (const root of discussion) hold("discussion-feedback", root);
 
   // Legacy deliveries and revisions can describe a draft. Compare those
   // pins independently of the complete candidate required by job status.
@@ -800,11 +925,17 @@ function compare(
           hold("snapshot-" + field, id);
     }
     if (!pin.patch) hold("missing-patch-pin", id);
-    else if (!pin.commit && !pin.tree) digestOnly++;
+    else if (snap && !pin.commit && !pin.tree) digestOnly++;
   }
   for (const ref of git.refs.keys())
     if (!pins.has(ref)) hold("surplus-ref", ref);
   for (const [id, t] of jobs) {
+    if (
+      t.kind === "build" &&
+      t.status === "queued" &&
+      controls.has("blocked:" + id)
+    )
+      hold("image-wait", id);
     const candidate = pins.has(t.project + "/refs/conductor/builds/" + id);
     if (controls.has("review-snapshot:" + id) && !controls.has("export:" + id))
       hold("missing-export", id);

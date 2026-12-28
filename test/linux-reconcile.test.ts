@@ -17,6 +17,8 @@ import {
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
+import type { Entry } from "../src/decision-history.ts";
+import type { DenialEvent, Effect } from "../src/denials.ts";
 import { reconcileLinux } from "../src/linux-reconcile.ts";
 import type { Task } from "../src/policy.ts";
 import { Queue } from "../src/state.ts";
@@ -292,7 +294,13 @@ test("partial receipts bind the exact task, paths, state and distinct ref namesp
     UPDATE jobs SET status='held';
     UPDATE deliveries SET stage='held', digest=NULL;
     INSERT INTO controls VALUES('partial:one','${patch}')`);
-  f.held("held-job", "held-delivery", "missing-partial", "surplus-ref");
+  const missing = f.held(
+    "held-job",
+    "held-delivery",
+    "missing-partial",
+    "surplus-ref",
+  );
+  assert.equal(missing.counts.digestOnly, 0);
   f.repo.refs = { [draft.ref]: commit };
   f.repo.snapshots = [draft];
   f.sql(`UPDATE deliveries SET digest='${patch}'`);
@@ -362,6 +370,13 @@ test("published history belongs to the earlier job, not the repair or its local 
   const result = f.run();
   assert.equal(result.status, "matched");
   assert.equal(result.counts.historicalWithoutCheckout, 1);
+  f.sql(`INSERT INTO controls VALUES ('feedback:two','${head}')`);
+  assert.equal(f.run().status, "matched");
+  f.sql("UPDATE controls SET name='feedback:one' WHERE name='feedback:two'");
+  assert.deepEqual(f.held("feedback").findings, [
+    { reason: "feedback", target: "one" },
+  ]);
+  f.sql("DELETE FROM controls WHERE name='feedback:one'");
   f.sql(`UPDATE revisions SET tree='${head}'`);
   f.held("published-revision", "conflicting-tree", "snapshot-tree");
   f.sql("DELETE FROM revisions");
@@ -407,7 +422,7 @@ test("traces effects through old revisions, integrations and superseded predeces
   );
 });
 
-test("fresh Queue schema accepts an aged supervisor pulse and holds a recent one", (t) => {
+function publishedFixture(t: TestContext) {
   const now = Date.now();
   t.mock.method(Date, "now", () => now);
   const build: Task = {
@@ -443,6 +458,11 @@ test("fresh Queue schema accepts an aged supervisor pulse and holds a recent one
   });
   f.repo.project = build.project;
   f.report.worktrees[0]!.linked.project = build.project;
+  return f;
+}
+
+test("fresh Queue schema accepts an aged supervisor pulse and holds a recent one", (t) => {
+  const f = publishedFixture(t);
   assert.equal(f.run().status, "matched");
   f.sql("UPDATE pulses SET at=at+1");
   assert.deepEqual(f.held("recent-pulse").findings, [
@@ -452,6 +472,216 @@ test("fresh Queue schema accepts an aged supervisor pulse and holds a recent one
     f.sql(`UPDATE pulses SET id='${id}'`);
     assert.throws(f.run);
   }
+});
+
+function denial(
+  id: string,
+  operation: Effect,
+  supersedes: string | null = null,
+  root = "one",
+) {
+  const issue = operation === "publishIssue";
+  const event: DenialEvent = {
+    protocol: 1,
+    id,
+    project: "tactus",
+    root,
+    attempt: root,
+    base,
+    pr: issue ? null : 42,
+    head: issue ? null : head,
+    tree: issue ? null : tree,
+    patch: issue ? null : patch,
+    scope: sha("scope"),
+    revision: sha("revision"),
+    release: "synthetic",
+    source: "cli",
+    actor: "operator",
+    reviewer: "external (operator reported)",
+    at: 1,
+    operation,
+    reason: "policy",
+    supersedes,
+    outcome: supersedes ? "clearance checked" : "reported",
+    next: "PRIVATE-REMEDY",
+  };
+  return `INSERT INTO controls VALUES ('denial-event:${root}:${id}','${JSON.stringify(event)}');`;
+}
+
+test("external denials survive a head change, with ordered incident-specific clearance and no decision table", (t) => {
+  const f = publishedFixture(t);
+  const incident = "f".repeat(64),
+    clearance = "1".repeat(64);
+  f.sql(denial(incident, "merge"));
+  f.sql(`INSERT INTO controls VALUES ('denial-notice:one:${incident}','1'),
+    ('denial-receipt:${incident}','PRIVATE-LINK');
+    UPDATE deliveries SET head='${commit}';
+    INSERT INTO revisions VALUES ('one','one','${commit}','${base}','${tree}',42,2)`);
+  const result = f.held("external-denial");
+  assert.deepEqual(result.findings, [
+    { reason: "external-denial", target: "one" },
+  ]);
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE|f{64}|policy/);
+  // Clearance sorts before the report by name. Row order is authoritative.
+  const other = sha("draft");
+  f.sql(denial(other, "publishDraft") + denial(clearance, "merge", incident));
+  assert.equal(f.held("external-denial").holds, 1);
+  f.sql(denial(sha("draft cleared"), "publishDraft", other));
+  assert.equal(f.run().status, "matched");
+  f.sql(denial(sha("duplicate"), "merge", incident));
+  assert.throws(f.run);
+});
+
+test("an issue denial can precede a job and delivery", (t) => {
+  const f = publishedFixture(t);
+  const root = "finding-" + "e".repeat(30),
+    incident = sha("issue");
+  f.sql(
+    `INSERT INTO proposals(id,project,state) VALUES('${root}','tactus','awaiting issue');` +
+      denial(incident, "publishIssue", null, root),
+  );
+  assert.deepEqual(f.held("external-denial").findings, [
+    { reason: "external-denial", target: root },
+  ]);
+  f.sql(denial(sha("issue cleared"), "publishIssue", incident, root));
+  assert.equal(f.run().status, "matched");
+});
+
+test("a denial clearance cannot precede its report or cross a root or project", (t) => {
+  const f = publishedFixture(t);
+  const id = sha("refusal"),
+    clear = sha("clear");
+  f.sql(denial(clear, "ready", id) + denial(id, "ready"));
+  assert.throws(f.run);
+  f.sql(
+    `DELETE FROM controls WHERE name='denial-event:one:${clear}';` +
+      denial(clear, "ready", id, "other"),
+  );
+  assert.throws(f.run);
+  f.sql(
+    `DELETE FROM controls WHERE name='denial-event:other:${clear}';` +
+      denial(clear, "ready", id),
+  );
+  assert.equal(f.run().status, "matched");
+  f.sql(`UPDATE controls SET value=json_set(value,'$.project','other')
+    WHERE name='denial-event:one:${clear}'`);
+  assert.throws(f.run);
+});
+
+test("trusted merge observations require a matching clearance even alongside other decisions", (t) => {
+  const f = publishedFixture(t);
+  function observation(
+    id: string,
+    sequence: number,
+    reason: Entry["event"]["reason"],
+  ) {
+    const entry: Entry = {
+      event: {
+        version: 1,
+        project: "tactus",
+        root: "one",
+        attempt: "one",
+        id,
+        sequence,
+        patch,
+        scope: sha("scope"),
+        revision: sha("revision"),
+        release: "synthetic",
+        occurred: 1,
+        recorded: 1,
+        actor: "supervisor",
+        reason,
+        outcome: "opened",
+        supersedes: null,
+      },
+      topic: {
+        key: id,
+        behavior: "PRIVATE",
+        assumptions: "PRIVATE",
+        audience: "PRIVATE",
+      },
+      rationale: "PRIVATE merge-denied",
+      source: "PRIVATE",
+    };
+    return `INSERT INTO decision_events_v1 VALUES('tactus','one',${sequence},'${id}','${sha(id)}','${JSON.stringify(entry)}');`;
+  }
+  f.sql(
+    `CREATE TABLE decision_events_v1(
+    project TEXT NOT NULL, root TEXT NOT NULL, sequence INTEGER NOT NULL,
+    id TEXT UNIQUE NOT NULL, fingerprint TEXT NOT NULL, record TEXT NOT NULL,
+    PRIMARY KEY(project,root,sequence));` +
+      observation("question", 1, "product-question"),
+  );
+  assert.equal(f.run().status, "matched");
+  f.sql(observation("trusted-refusal", 2, "merge-denied"));
+  const result = f.held("external-denial");
+  assert.equal(result.holds, 1);
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE|trusted-refusal/);
+  const key = sha("clear observation");
+  f.sql(denial(key, "ready", "trusted-refusal"));
+  assert.throws(f.run);
+  f.sql(
+    `DELETE FROM controls WHERE name='denial-event:one:${key}';` +
+      denial(key, "merge", "trusted-refusal"),
+  );
+  assert.equal(f.run().status, "matched");
+  f.sql("UPDATE decision_events_v1 SET id='other' WHERE sequence=2");
+  assert.throws(f.run);
+  f.sql("DROP TABLE decision_events_v1");
+  assert.throws(f.run);
+});
+
+test("only current-head controls and inherited review or operator feedback hold the delivery root", (t) => {
+  const f = publishedFixture(t);
+  f.sql(`INSERT INTO discussion(root,head,kind,id,actor,body,outcome) VALUES
+    ('one','${base}','review',1,999,'PRIVATE','published'),
+    ('one','${base}','issue',2,23229242,'PRIVATE','approval recorded'),
+    ('one','${base}','inline',3,999,'PRIVATE','feedback'),
+    ('other','${head}','review',4,999,'PRIVATE','feedback');
+    INSERT INTO controls VALUES ('feedback:one','${base}'), ('feedback:other','${head}')`);
+  assert.equal(f.run().status, "matched");
+  f.sql(`UPDATE controls SET value='${head}' WHERE name='feedback:one'`);
+  assert.deepEqual(f.held("feedback").findings, [
+    { reason: "feedback", target: "one" },
+  ]);
+  f.sql(`UPDATE deliveries SET head='${commit}';
+    INSERT INTO revisions VALUES ('one','one','${commit}','${base}','${tree}',42,2)`);
+  assert.equal(f.run().status, "matched");
+  for (const [kind, actor] of [
+    ["review", 999],
+    ["inline", 23229242],
+    ["issue", 23229242],
+  ] as const) {
+    f.sql(`INSERT INTO discussion(root,head,kind,id,actor,body,outcome)
+      VALUES ('one','${head}','${kind}',5,${actor},'PRIVATE','feedback')`);
+    const result = f.held("discussion-feedback");
+    assert.deepEqual(result.findings, [
+      { reason: "discussion-feedback", target: "one" },
+    ]);
+    assert.doesNotMatch(JSON.stringify(result), /PRIVATE|23229242/);
+    f.sql("DELETE FROM discussion WHERE id=5");
+    assert.equal(f.run().status, "matched");
+  }
+});
+
+test("only queued builds inherit the image wait, including without a delivery", (t) => {
+  const f = fixture(t);
+  f.sql(`DELETE FROM deliveries;
+    INSERT INTO jobs VALUES ('pending','demo','${task("pending")}','queued');
+    INSERT INTO jobs VALUES ('audit','demo',json_set('${task("audit")}','$.kind','audit'),'queued');
+    INSERT INTO controls VALUES ('blocked:one','old'), ('blocked:audit','old'), ('blocked:pending','PRIVATE-IMAGE')`);
+  const result = f.held("image-wait");
+  assert.equal(result.counts.deliveries, 0);
+  assert.deepEqual(result.findings, [
+    { reason: "image-wait", target: "pending" },
+  ]);
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE/);
+  f.sql("UPDATE jobs SET status='waiting' WHERE id='pending'");
+  assert.equal(f.run().status, "matched");
+  f.sql("UPDATE jobs SET status='queued' WHERE id='pending'");
+  f.held("image-wait");
+  f.sql("DELETE FROM controls WHERE name='blocked:pending'");
+  assert.equal(f.run().status, "matched");
 });
 
 test("each feedback control holds independently", (t) => {
@@ -588,6 +818,13 @@ test("refuses oversized reports and computed evidence, compares older digest-onl
   const result = f.run();
   assert.equal(result.status, "matched");
   assert.equal(result.counts.digestOnly, 1);
+  f.repo.snapshots = [];
+  delete f.repo.refs[candidate("one").ref];
+  const missing = f.held("missing-candidate");
+  assert.equal(missing.counts.expectedSnapshots, 1);
+  assert.equal(missing.counts.digestOnly, 0);
+  f.repo.snapshots = [candidate("one")];
+  f.repo.refs[candidate("one").ref] = commit;
   f.sql(`UPDATE deliveries SET digest='${sha("wrong")}'`);
   f.held("conflicting-patch");
   f.sql(`ALTER TABLE jobs RENAME COLUMN status TO previous;
