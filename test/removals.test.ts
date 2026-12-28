@@ -23,6 +23,7 @@ import {
 } from "../src/projects.ts";
 import { candidate } from "../src/publisher.ts";
 import { runTests } from "../src/python-verification.ts";
+import { watchedChange } from "../src/watch.ts";
 import { snapshots } from "../src/candidates.ts";
 import { replayPatch } from "../src/replay.ts";
 import { reusableFiles } from "../src/replacement.ts";
@@ -234,6 +235,21 @@ test("planned goals bind deletion authority to the proposal through review and r
     assert.equal(audit.proposal, goal.proposal);
     assert.deepEqual(subject(q, audit).remove, [old]);
     assert.throws(() => subject(q, { ...audit, proposal: "unrelated" }));
+  }
+  const repair = bindFiles({ ...bound, id: "repair" }, [write(old)], tree());
+  assert.deepEqual(repair.remove, []);
+  q.add(repair);
+  q.db.prepare("UPDATE jobs SET status='review' WHERE id=?").run(repair.id);
+  schedulePanel(q, repair);
+  const revised = q.db
+    .prepare("SELECT task FROM jobs WHERE json_extract(task,'$.subject')=?")
+    .all(repair.id);
+  assert.ok(revised.length);
+  for (const row of revised) {
+    const audit: Task = JSON.parse(String(row.task));
+    checkTask(audit);
+    assert.equal(audit.proposal, goal.proposal);
+    assert.deepEqual(subject(q, audit).remove, []);
   }
   unlinkSync(join(cwd, old));
   const { patch } = saveDraft(bound, cwd);
@@ -465,6 +481,23 @@ test("the isolated Linux Python stream excludes only approved, absent index entr
   assert.equal(launched, 0);
   assert.equal(run(index).status, 0);
   assert.equal(launched, 1);
+});
+test("watch detects a rename out of scope and counts GitHub records before expansion", () => {
+  const file = {
+    filename: "unwatched/new.ts",
+    previous_filename: "packages/synthetic/src/old.ts",
+    status: "renamed",
+  };
+  const watch = (files: (typeof file)[]) =>
+    watchedChange("tactus", { status: "ahead", files });
+  assert.equal(watch([{ ...file, previous_filename: "outside.ts" }]), false);
+  assert.equal(watch([file]), true);
+  assert.equal(watch(Array(299).fill(file)), true);
+  assert.throws(() => watch(Array(300).fill(file)), /Incomplete comparison/);
+  assert.throws(
+    () => watch([{ ...file, previous_filename: "" }]),
+    /Incomplete GitHub/,
+  );
 });
 test("binary deletion cannot become a published candidate", (ctx) => {
   const { cwd, git, original, tree } = workspace(ctx, Buffer.from([0, 42]));
