@@ -1,6 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { scenario } from "./scenario.ts";
+import { deferInfrastructure, wakeRetries } from "../src/preflight.ts";
+import { guestUnavailable } from "../src/linux.ts";
+import { digest } from "../src/publisher.ts";
 import { flow, onOutcome, repair, nextPublished } from "../src/delivery.ts";
 import { regressionPair } from "../src/quality.ts";
 import { panel } from "../src/risk.ts";
@@ -126,6 +129,66 @@ const ordinary: Task = {
   create: [],
   objective: "Cover search pagination",
 };
+for (const source of ["commissioned", "selected"]) {
+  test(source + " repair stays held when authority is withdrawn", (t) => {
+    const s = scenario(t);
+    const commission = confirmFailure(s);
+    const grant: Authority = {
+      protect: true,
+      repair: { ...permission.repair!, assignment: ordinary.id },
+    };
+    if (source === "commissioned") commission();
+    else {
+      s.q.add({
+        ...ordinary,
+        paths: grant.repair!.paths,
+        publish: true,
+        proposal: "repair-draft",
+        objective: `Repair https://github.com/${target.repo}/actions/runs/3`,
+      });
+      coordinate(s.q, project, grant, s.now, () => undefined, () => true);
+    }
+    const root = recoveryRoot(s.q, project)!;
+    assert.ok(root);
+    const task: Task = JSON.parse(
+      String(s.q.db.prepare("SELECT task FROM jobs WHERE id=?").get(root)?.task),
+    );
+    const policy = source === "commissioned" ? permission : grant;
+    assert.equal(blocked(s.q, project, root, policy), false);
+    s.q.db.exec("UPDATE jobs SET status='held'");
+    assert.equal(
+      s.q.tx(() => deferInfrastructure(s.q, task, guestUnavailable)),
+      false,
+    );
+    s.restart();
+    wakeRetries(s.q, s.now + 600000);
+    assert.equal(blocked(s.q, project, root, policy), false);
+    assert.equal(blocked(s.q, project, root, { protect: false }), true);
+    assert.deepEqual(
+      s.q.status().map((j) => [j.id, j.status]),
+      [[root, "held"]],
+    );
+    assert.throws(
+      () => requireRepairProof(s.q, project, root, root, next, signal),
+      /before\/after/,
+    );
+    // An older release could already have reserved this detached successor.
+    const id = "retry-" + digest(root).slice(0, 28);
+    s.q.add({ ...task, id }, root);
+    s.q.db.prepare("UPDATE jobs SET status='waiting' WHERE id=?").run(id);
+    s.q.db
+      .prepare("INSERT INTO controls VALUES(?,'1'),(?,'1')")
+      .run("preflight:" + id, "after:" + id);
+    s.q.event(
+      root,
+      "Infrastructure retry " + id + " reserved without another repair",
+    );
+    s.restart();
+    wakeRetries(s.q, s.now);
+    assert.equal(s.q.status().find((j) => j.id === id)?.status, "held");
+  });
+}
+
 test("an approved repair dispatches ahead of an unrelated queued build after restart", async (t) => {
   const s = scenario(t);
   s.q.add(ordinary);

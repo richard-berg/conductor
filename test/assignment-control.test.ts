@@ -16,6 +16,9 @@ import {
   taskBlocked,
 } from "../src/assignment-gates.ts";
 import { processAssignments } from "../src/assignment-execution.ts";
+import { guestUnavailable } from "../src/linux.ts";
+import { deferInfrastructure, wakeRetries } from "../src/preflight.ts";
+import { setReviewStop } from "../src/review-stop.ts";
 import { assignmentClient } from "../src/assignment-cli.ts";
 import { compareAssignment } from "../src/command-transition.ts";
 import { assignmentApi } from "../src/assignment-api.ts";
@@ -221,6 +224,54 @@ test("queued correction is private, pauses with the request and uses the existin
   assert.equal(s.q.status().length, 1);
   assert.ok(inspectionRequired(s.q, board.id));
 });
+
+for (const restriction of ["correction", "inspection", "review-stop"]) {
+  test("initial goal keeps its " + restriction + " after restart", (t) => {
+    const s = scenario(t);
+    const goal: Task = {
+      id: "goal-heading",
+      project: "tactus",
+      kind: "build",
+      work: "goal",
+      priority: 1,
+      objective: "Repair headings",
+      publish: true,
+      paths: [],
+      base,
+    };
+    s.q.add(goal);
+    if (restriction === "correction") {
+      const r = act(s.q, goal.id, "changes", "Fix only the heading");
+      processAssignments(s.q, context, () => assert.fail());
+      assert.equal(lookupAssignment(s.q, r.id)?.state, "applied");
+    } else if (restriction === "inspection") {
+      requireInspection(s.q, goal.id, "request");
+    } else s.q.tx(() => setReviewStop(s.q, goal.id));
+    assert.equal(taskBlocked(s.q, goal), false);
+    s.q.db.exec("UPDATE jobs SET status='held'");
+    assert.equal(
+      s.q.tx(() => deferInfrastructure(s.q, goal, guestUnavailable)),
+      false,
+    );
+    s.restart();
+    wakeRetries(s.q, s.now + 600000);
+    assert.deepEqual(
+      s.q.status().map((j) => [j.id, j.status]),
+      [[goal.id, "held"]],
+    );
+    const view = decisionView(s.q, goal.id, context())!;
+    assert.equal(view.scheduled, false);
+    if (restriction === "correction")
+      assert.match(control(s.q, "writer-instruction:" + goal.id)!, /Fix only/);
+    else
+      for (const operation of ["ready", "merge"])
+        assert.ok(
+          view.operations
+            .find((o) => o.operation === operation)
+            ?.reasons.includes(restriction),
+        );
+  });
+}
 
 test("cancel during stalled preflight supersedes one durable request, no redraft or extra charge", (t) => {
   for (const failed of [false, true]) {

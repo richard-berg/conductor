@@ -9,7 +9,7 @@ export { dependencyInputs } from "../adapters/legacy-images.ts";
 import { isolatedEngine, spec, pythonProject } from "./registry.ts";
 import { imageKey } from "../adapters/images.ts";
 import { discoveryAllowed } from "./scope.ts";
-import { execFileSync } from "node:child_process";
+import { execFileSync, type SpawnSyncReturns } from "node:child_process";
 import { author } from "./identity.ts";
 import { jobLimit } from "./risk.ts";
 import { createHash } from "node:crypto";
@@ -26,7 +26,7 @@ import {
 } from "./policy.ts";
 import type { Queue } from "./state.ts";
 import { offlineLoad, prerequisites, linkedWork } from "./prerequisites.ts";
-import { checkGuestImages, imageReady } from "./linux.ts";
+import { checkGuestImages } from "./linux.ts";
 import { productHold } from "./product-policy.ts";
 
 export const intakeFlag = join(data, "board-builds");
@@ -579,6 +579,29 @@ function imageId(name: string) {
     throw Error("Expected a Linux validation image");
   return value.slice(6);
 }
+// Only an explicit absence of this exact tag permits recreation. A failed
+// daemon probe or malformed response says nothing about the current owner.
+function validationTagId(tag: string) {
+  try {
+    return imageId(tag);
+  } catch (error) {
+    const result = error as Partial<SpawnSyncReturns<string>>;
+    if (
+      error instanceof Error &&
+      result.status === 1 &&
+      result.signal === null &&
+      typeof result.stdout === "string" &&
+      !result.stdout.trim() &&
+      typeof result.stderr === "string" &&
+      [
+        "Error: No such image: " + tag,
+        "Error response from daemon: No such image: " + tag,
+      ].includes(result.stderr.trim())
+    )
+      return undefined;
+    throw error;
+  }
+}
 function engine(project: Project) {
   return isolatedEngine(project) ? imageId(enginePins().tag) : "";
 }
@@ -690,14 +713,21 @@ function checkImage(
       observed,
     );
     if (wait) return wait;
+    // The offline probe can outlast a change to the engine tag.
+    if (engine(project) !== expected.engine)
+      return "reviewed image identity changed";
   }
+  checkTask(t);
+  if (t.kind !== "build") throw Error("Expected a build");
   const tag = "conductor-" + project + ":" + base;
-  if (!imageReady(t)) {
+  let current = validationTagId(tag);
+  if (current === undefined) {
     if (!live) return "eligible with matching local dependencies";
     if (live === "existing") return "approved validation tag unavailable";
     run("docker", ["image", "tag", expected.id, tag]);
+    current = imageId(tag);
   }
-  return imageId(tag) === expected.id
+  return current === expected.id
     ? { id: expected.id, engine: expected.engine }
     : "image tag differs from approved image";
 }

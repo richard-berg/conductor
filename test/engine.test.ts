@@ -18,6 +18,7 @@ import {
   checkSavedImage,
   dispatchImageReady,
   engineImages,
+  prepare,
 } from "../src/intake.ts";
 import { imageReady, inWorker, prewarm, UncertainGuest } from "../src/linux.ts";
 import type { Task } from "../src/policy.ts";
@@ -206,6 +207,7 @@ test("ordinary build, warm baseline and verification all pass both approved IDs"
   ctx.mock.method(child, "execFileSync", (cmd: string, args: string[]) => {
     assert.equal(cmd, "git");
     if (args[0] === "rev-parse") return base;
+    if (args.includes("--name-status")) return "M\t" + path;
     if (args.includes("--no-renames")) return path;
     return "";
   });
@@ -261,6 +263,10 @@ test("approval, dispatch and saved verification require the combined engine iden
   };
   const id = "sha256:" + "1".repeat(64);
   const engine = "sha256:" + "2".repeat(64);
+  const tag = "conductor-tactus:" + base;
+  let tagResult: string | Error = "linux " + id;
+  let tagged = id;
+  let tags = 0;
   let current = engine;
   let garage = setup(fixtures.garage);
   const archive = Buffer.alloc(2048);
@@ -277,14 +283,22 @@ test("approval, dispatch and saved verification require the combined engine iden
         : setup(fixtures.postgres);
     }
     assert.equal(cmd, "docker");
+    if (args[1] === "tag") {
+      assert.deepEqual(args, ["image", "tag", id, tag]);
+      tags++;
+      tagResult = "linux " + tagged;
+      return "";
+    }
     assert.deepEqual(args.slice(0, 3), ["image", "inspect", "--format"]);
     const name = args.at(-1);
     if (name === pins.tag) {
       if (!current) throw Error("missing combined tag");
       return args[3] === "{{.Os}}" ? "linux" : "linux " + current;
     }
-    assert.ok(name === id || name === "conductor-tactus:" + base);
-    return args[3] === "{{.Os}}" ? "linux" : "linux " + id;
+    assert.ok(name === id || name === tag);
+    const result = name === tag ? tagResult : "linux " + id;
+    if (result instanceof Error) throw result;
+    return args[3] === "{{.Os}}" ? result.split(" ")[0] : result;
   });
   syncBuiltinESMExports();
   try {
@@ -308,6 +322,40 @@ test("approval, dispatch and saved verification require the combined engine iden
     current = "";
     assert.equal(imageReady(task), false);
     current = engine;
+    const missing = "Error response from daemon: No such image: " + tag;
+    const failure = (stderr: string, status: number | null = 1) =>
+      Object.assign(Error("inspect failed"), {
+        stderr: stderr + "\r\n",
+        stdout: "",
+        status,
+        signal: null,
+      });
+    for (const result of [
+      failure("access denied"),
+      failure(missing + "-other"),
+      failure(missing, null),
+      failure(missing + "\nconnection lost"),
+      "windows " + id,
+      "linux invalid",
+      "linux " + engine,
+    ]) {
+      tagResult = result;
+      assert.equal(dispatchImageReady(q, task), false);
+      assert.equal(tags, 0);
+    }
+    tagResult = failure(missing);
+    assert.throws(saved, /approved validation tag unavailable/);
+    assert.equal(
+      prepare(q, task, false),
+      "eligible with matching local dependencies",
+    );
+    assert.equal(tags, 0);
+    assert.deepEqual(engineImages(q, task), { id, engine });
+    assert.equal(tags, 1);
+    tagResult = failure("Error: No such image: " + tag);
+    tagged = engine;
+    assert.throws(() => engineImages(q, task), /differs from approved image/);
+    assert.equal(tags, 2);
     garage = "const IMAGE = 'dxflrs/garage:latest';";
     assert.throws(approve, /Garage pin review/);
     assert.throws(saved, /Garage pin review/);
