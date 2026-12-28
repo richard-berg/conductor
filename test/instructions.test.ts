@@ -191,6 +191,8 @@ test("Tactus prompts do not inherit Cantori audience policy", (ctx) => {
     dir,
     "",
   );
+  assert.match(prompt,/Conductor owns assignment, isolation, review and integration/);
+  assert.match(prompt,/Existing operator holds remain binding/);
   assert.doesNotMatch(
     prompt,
     /Cantori privacy|authorized internal operators|cantori assessment/,
