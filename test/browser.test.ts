@@ -134,6 +134,14 @@ test("private browser enrollment separates the operator, observer and anonymous 
   const config = browserConfig()!;
   const q = new Queue(":memory:");
   let selected: string | undefined = "test";
+  assert.throws(
+    () =>
+      dashboard(q, 0, () => selected, undefined, {
+        ...config,
+        bind: "10.0.0.5",
+      }),
+    /isolated supervisor/,
+  );
   const local = dashboard(q, 0, () => selected, undefined, config);
   t.after(() => {
     if (local.listening) local.close();

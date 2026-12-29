@@ -1,6 +1,5 @@
 import { projectNames, spec, sessionAliases } from "./registry.ts";
 import { execFileSync } from "node:child_process";
-import { homedir } from "node:os";
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { env, root, data } from "./host.ts";
@@ -12,9 +11,8 @@ import type { Workspace } from "./openrouter.ts";
 const image =
   "sha256:98f9bb5782a822b7a796239bc6f7d3d649566e92eaa07bdd0ba0abbd7539b634";
 const cache = join(data, "session-usage.json");
-const local = process.platform === "linux" ? "Linux" : "Windows";
+const local = "Linux";
 function sessionHome() {
-  if (local === "Windows") return homedir();
   const home = serviceHome(process.env);
   if (!home) throw Error("Missing Linux service home");
   return home;
@@ -69,7 +67,6 @@ function collect(
     );
   const volume = location + (claude ? "-claude-home" : "-pi-home");
   const options = {
-    windowsHide: true,
     env: env(),
     timeout: 20000,
     encoding: "utf8",
@@ -184,14 +181,9 @@ export function sessionReport(
   >();
   // Keep historical Windows counters distinct after migration. Only current
   // host inputs are collected or counted as current collection checks.
-  const history =
-    local === "Linux"
-      ? inputs
-          .filter(
-            (i) => i.location === local && snapshot["Windows · " + i.source],
-          )
-          .map(({ source }) => ({ source, location: "Windows" }))
-      : [];
+  const history = inputs
+    .filter((i) => i.location === local && snapshot["Windows · " + i.source])
+    .map(({ source }) => ({ source, location: "Windows" }));
   const checks = [...inputs, ...history].map(({ source, location }) => {
     const name = location + " · " + source,
       result = snapshot[name];
@@ -209,7 +201,9 @@ export function sessionReport(
       if (match) remote.delete(e.key);
       const model = match?.model ?? e.model;
       const environment =
-        location === local || location === "Windows" ? location : "Devcontainer";
+        location === local || location === "Windows"
+          ? location
+          : "Devcontainer";
       const client = e.client ?? source;
       const key = [name, client, e.job, e.provider, model, e.project].join("|");
       if (!runs.has(key))

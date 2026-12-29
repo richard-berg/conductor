@@ -1,6 +1,6 @@
 import { observer, isolatedEngine, pythonProject } from "./registry.ts";
 // Single-purpose MCP stdio server. The supervisor fixes the container at
-// launch. No client-controlled command text reaches a Windows shell.
+// launch. No client-controlled command text reaches a host shell.
 import { spawnSync } from "node:child_process";
 import { appendFileSync } from "node:fs";
 import { join } from "node:path";
@@ -15,7 +15,6 @@ function inspect(...args: string[]) {
   const result = spawnSync("docker", args, {
     env,
     encoding: "utf8",
-    windowsHide: true,
     timeout: 10000,
   });
   if (result.error || result.status !== 0) throw Error("Worker unavailable");
@@ -90,7 +89,6 @@ function call(script: string) {
     ],
     {
       env,
-      windowsHide: true,
       input: script + "\n",
       encoding: "utf8",
       timeout: (seconds + 10) * 1000,

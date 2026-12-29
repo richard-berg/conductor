@@ -65,7 +65,7 @@ test("Linux tool lookup excludes inherited search paths, home overrides and toke
   );
   for (const HOME of ["", "/", ".", "../home", "/tmp/../home", "C:\\Users"])
     assert.equal(sanitizedEnv({ HOME }, "linux").HOME, undefined);
-  assert.equal(sanitizedEnv({ Path: "C:\\tools" }, "win32").Path, "C:\\tools");
+  assert.throws(() => sanitizedEnv({}, "win32"), /Linux/);
 });
 
 test("Linux forwards only exact offline Git and PowerShell restrictions", () => {
@@ -82,7 +82,6 @@ test("Linux forwards only exact offline Git and PowerShell restrictions", () => 
     const offline = sanitizedEnv({ ...base, ...limits }, "linux");
     assert.deepEqual(offline, { ...clean, ...limits });
     assert.deepEqual(sanitizedEnv(offline, "linux"), offline);
-    assert.equal(sanitizedEnv(limits, "win32").GIT_ALLOW_PROTOCOL, undefined);
   }
   assert.equal(clean.GIT_ALLOW_PROTOCOL, undefined);
   for (const [key, value] of Object.entries(restricted)) {
@@ -90,34 +89,29 @@ test("Linux forwards only exact offline Git and PowerShell restrictions", () => 
       if (key === "GIT_ALLOW_PROTOCOL" && bad === "") continue;
       assert.deepEqual(sanitizedEnv({ ...base, [key]: bad }, "linux"), clean);
     }
-    assert.equal(sanitizedEnv(restricted, "win32")[key], undefined);
   }
 });
 
 const fileStore = ["-c", 'cli_auth_credentials_store="file"'];
 test("Codex enrollment, status, probe and exec agree on Linux credential storage", () => {
-  for (const platform of ["linux", "win32"] as const) {
-    const config = platform === "linux" ? fileStore : [];
-    assert.deepEqual(codexCommand("login", platform), [...config, "login"]);
-    assert.deepEqual(codexCommand("status", platform), [
-      ...config,
-      "login",
-      "status",
-    ]);
-    assert.deepEqual(codexCommand("app-server", platform), [
+  {
+    const config = fileStore;
+    assert.deepEqual(codexCommand("login"), [...config, "login"]);
+    assert.deepEqual(codexCommand("status"), [...config, "login", "status"]);
+    assert.deepEqual(codexCommand("app-server"), [
       ...config,
       "app-server",
       "--forced-login-method",
       "chatgpt",
     ]);
-    assert.deepEqual(codexCommand("exec", platform), ["exec", ...config]);
+    assert.deepEqual(codexCommand("exec"), ["exec", ...config]);
   }
   const args = codexArgs("review", "out", undefined, Date.now());
   assert(args.includes("--ignore-user-config"));
   assert(args.includes('forced_login_method="chatgpt"'));
   assert.equal(
     args.filter((arg) => arg.includes("cli_auth_credentials_store")).length,
-    process.platform === "linux" ? 1 : 0,
+    1,
   );
 });
 

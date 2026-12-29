@@ -43,9 +43,8 @@ function simulate(
       assert.deepEqual(options, {
         cwd: "fixture",
         env: {},
-        windowsHide: true,
         stdio: "ignore",
-        detached: platform === "linux",
+        detached: true,
       });
       return child;
     },
@@ -94,7 +93,10 @@ test("Linux timeout kills once and delays command release until the group exits"
   t.mock.timers.tick(50);
   assert.deepEqual(closed, [[null, false]]);
   t.mock.timers.tick(10000);
-  assert.deepEqual(signals.slice(1), [[-pid, 0], [-pid, 0]]);
+  assert.deepEqual(signals.slice(1), [
+    [-pid, 0],
+    [-pid, 0],
+  ]);
   assert.equal(child.kill.mock.callCount(), 0);
 });
 
@@ -155,16 +157,9 @@ test("normal exit disarms the watchdog even before close", (t) => {
   assert.deepEqual(closed, [[3, false]]);
 });
 
-test("Windows retains direct child timeout and immediate close handling", (t) => {
-  const { child, timeout, signals, closed } = simulate(t, "win32");
-  t.mock.timers.tick(1000);
-  child.emit("close", null);
-  assert.deepEqual(signals, []);
-  assert.equal(timeout.mock.callCount(), 1);
-  assert.deepEqual(child.kill.mock.calls[0]?.arguments, []);
-  assert.deepEqual(closed, [[null, false]]);
+test("unsupported hosts never spawn unsupervised children", (t) => {
+  assert.throws(() => simulate(t, "win32"), /Linux process groups/);
 });
-
 test(
   "Linux kills a TERM-resistant command and grandchild but spares a sibling",
   { skip: process.platform !== "linux", timeout: 30000 },
@@ -247,9 +242,11 @@ test(
     try {
       assert.match(stat(descendant).state!, /^[ZX]$/);
     } catch (error) {
-      if (
-        !(error instanceof Error && "code" in error && error.code === "ENOENT")
-      )
+      if (!(
+        error instanceof Error &&
+        "code" in error &&
+        error.code === "ENOENT"
+      ))
         throw error;
     }
     assert.equal(sibling.exitCode, null);

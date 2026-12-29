@@ -23,7 +23,7 @@ import {
 import { DatabaseSync } from "node:sqlite";
 // Validate the installed service environment before any writable queue open,
 // including during a paused start that won't launch children immediately.
-const serviceEnv = installed && process.platform === "linux" ? env() : undefined;
+const serviceEnv = installed ? env() : undefined;
 if (serviceEnv) linuxServiceHome(serviceEnv);
 const lease = acquireSupervisorLease();
 const q = new Queue(join(data, "conductor.sqlite"));
@@ -243,7 +243,8 @@ function step() {
       .prepare(
         "SELECT 1 FROM deliveries WHERE stage IN ('held','closed') AND pr IS NOT NULL LIMIT 1",
       )
-      .get() || pilotObservationDue(q)
+      .get() ||
+    pilotObservationDue(q)
   )
     launch("handoffs", "handoffs", 60000, 2);
   launch("integration", "integrate", 45000, 12);

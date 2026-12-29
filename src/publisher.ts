@@ -49,7 +49,6 @@ function reconstruct(t: Task, patch: string, cwd: string) {
     execFileSync("git", args, {
       cwd,
       env: variables,
-      windowsHide: true,
       stdio: "pipe",
       input,
       maxBuffer: 2000000,
@@ -416,7 +415,6 @@ export function github(
             encoding: "utf8",
             input: body ? JSON.stringify(body) : undefined,
             stdio: "pipe",
-            windowsHide: true,
             timeout: 30000,
             maxBuffer: 4000000,
           },

@@ -7,14 +7,14 @@ import { currentAlert, dailySummary, inbox } from "./inbox.ts";
 import { projectNames } from "./registry.ts";
 
 type Policy = {
-  windows: "urgent" | "silent";
+  alerts: "urgent" | "silent";
   showProject: boolean;
   link: boolean;
   reminderHours: number;
   summaryHour: number | null;
 };
 const defaults: Policy = {
-  windows: "urgent",
+  alerts: "urgent",
   showProject: true,
   link: false,
   reminderHours: 0,
@@ -32,7 +32,7 @@ export function notificationPolicy(folder = data): Policy {
       typeof raw !== "object" ||
       Array.isArray(raw) ||
       Object.keys(raw).some((k) => !Object.hasOwn(defaults, k)) ||
-      !["urgent", "silent"].includes(p.windows) ||
+      !["urgent", "silent"].includes(p.alerts) ||
       typeof p.showProject !== "boolean" ||
       typeof p.link !== "boolean" ||
       !Number.isInteger(p.reminderHours) ||
@@ -50,7 +50,7 @@ export function notificationPolicy(folder = data): Policy {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return defaults;
     // A malformed preference must not accidentally enable desktop delivery.
-    return { ...defaults, windows: "silent", summaryHour: null };
+    return { ...defaults, alerts: "silent", summaryHour: null };
   }
 }
 
@@ -169,7 +169,7 @@ export async function notify(
         if (old.seen || old.notified || Number(old.retry) > now) continue;
         notice = Number(old.notice);
       }
-      if (!send || policy.windows === "silent" || due.length >= 4) continue;
+      if (!send || policy.alerts === "silent" || due.length >= 4) continue;
       // One durable claim even across concurrent polls and a failed child.
       q.db
         .prepare("UPDATE inbox_alerts SET retry=? WHERE notice=?")
@@ -208,7 +208,7 @@ export async function notify(
     else
       q.event(
         "inbox",
-        "Windows notification unavailable. Decision retained in the inbox.",
+        "Notification unavailable. Decision retained in the inbox.",
       );
   }
 }

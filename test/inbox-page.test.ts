@@ -591,3 +591,80 @@ test("standalone dependency cards expose waiting age and explain unavailable ass
   get("age").onchange!();
   assert.equal(results.children.length, 0);
 });
+
+test("tab alerts require opt-in, omit private content and leave old notices alone", async () => {
+  const elements = new Map<string, Element>();
+  const get = (id: string) => {
+    if (!elements.has(id)) elements.set(id, new Element());
+    return elements.get(id)!;
+  };
+  let number = 10;
+  const sent: unknown[] = [];
+  let poll = async () => {};
+  class Notification {
+    static requestPermission = async () => "granted";
+    constructor(...args: unknown[]) {
+      sent.push(args);
+    }
+  }
+  runInNewContext(
+    readFileSync(new URL("../src/inbox.js", import.meta.url), "utf8"),
+    {
+      window: { Notification, isSecureContext: true },
+      location: { hash: "" },
+      AbortSignal,
+      Option: Element,
+      document: {
+        getElementById: get,
+        currentScript: { nonce: "fixture" },
+        createElement: () => new Element(),
+      },
+      setInterval(fn: typeof poll) {
+        poll = fn;
+      },
+      fetch: async () => ({
+        ok: true,
+        json: async () => ({
+          now: 1000,
+          repositories: { one: "org/repo" },
+          rows: [
+            {
+              id: "main-one",
+              project: "one",
+              category: "Investigate",
+              source: "Target health",
+              title: "Failing push",
+              stage: "Open incident",
+              schedule: "Due",
+              unread: 1,
+              next: { owner: "operator", action: "Inspect" },
+              evidence: [],
+              history: [
+                {
+                  notice: number,
+                  alert: "private",
+                  text: "private",
+                  at: 1,
+                  unread: true,
+                },
+              ],
+            },
+          ],
+        }),
+      }),
+    },
+  );
+  await setImmediate();
+  await get("alerts").onclick!();
+  await poll();
+  assert.equal(sent.length, 0);
+  number++;
+  await poll();
+  await poll();
+  assert.equal(sent.length, 1);
+  assert.doesNotMatch(JSON.stringify(sent), /private|Failing|main-one/);
+  await get("alerts").onclick!();
+  number++;
+  await poll();
+  assert.equal(sent.length, 1);
+});

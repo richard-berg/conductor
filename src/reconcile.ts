@@ -535,7 +535,6 @@ export async function reconcile(
         env: env(),
         input: patch,
         stdio: "pipe",
-        windowsHide: true,
       });
     };
     const register = () => {

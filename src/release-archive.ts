@@ -116,7 +116,6 @@ if (import.meta.main)
         cwd: root,
         input,
         maxBuffer: 64 * 1024 * 1024,
-        windowsHide: true,
       }),
     process.argv[4]!,
   );

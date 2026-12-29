@@ -27,7 +27,6 @@ function tracked(checkout: string) {
     env: env(),
     timeout: 60000,
     maxBuffer: 16000000,
-    windowsHide: true,
   });
 }
 
@@ -126,7 +125,6 @@ function docker(args: string[], input?: Buffer) {
     encoding: "utf8",
     timeout: 600000,
     maxBuffer: 16000000,
-    windowsHide: true,
   });
 }
 
@@ -136,15 +134,17 @@ export function runTests(
   images?: GuestImages,
   source = checkout,
   host: {
-    platform: NodeJS.Platform;
     tracked: (checkout: string) => Buffer;
-    docker: (args: string[], input?: Buffer) => {
+    docker: (
+      args: string[],
+      input?: Buffer,
+    ) => {
       status: number | null;
       stdout: string;
       stderr: string;
       error?: Error | undefined;
     };
-  } = { platform: process.platform, tracked, docker },
+  } = { tracked, docker },
   live?: () => void,
 ) {
   if (!pythonProject(t.project)) throw Error("No runner for this project");
@@ -164,41 +164,39 @@ export function runTests(
     "--tmpfs",
     "/tmp:rw,nosuid,nodev,size=128m",
   ];
-  let input: Buffer | undefined;
-  if (host.platform === "linux") {
-    if (!lstatSync(checkout).isDirectory() || !lstatSync(source).isDirectory())
-      throw Error("Invalid verification directory");
-    if (t.remove?.length) checkTask(t);
-    input = verificationInput(
-      source,
-      host.tracked(checkout),
-      source === checkout ? (t.remove ?? []) : [],
-    );
-    args.push(
-      "-i",
-      "--user=65534:65534",
-      "--tmpfs",
-      "/source:rw,nosuid,nodev,noexec,size=256m,uid=65534,gid=65534,mode=0700",
-      "--workdir=/source",
-      // Keep Docker client proxy settings out of the guest.
-      ...["HTTP_PROXY", "HTTPS_PROXY", "FTP_PROXY", "ALL_PROXY", "NO_PROXY"].flatMap(
-        (key) => ["--env=" + key + "=", "--env=" + key.toLowerCase() + "="],
-      ),
-      "--entrypoint=python",
-      image,
-      "-I",
-      "-S",
-      "-c",
-      unpack,
-    );
-  } else {
-    args.push(
-      "--mount",
-      "type=bind,source=" + source + ",target=/source,readonly",
-      image,
-    );
-  }
-  // Both platforms launch and execute in one call, after input preparation.
+
+  if (!lstatSync(checkout).isDirectory() || !lstatSync(source).isDirectory())
+    throw Error("Invalid verification directory");
+  if (t.remove?.length) checkTask(t);
+  const input = verificationInput(
+    source,
+    host.tracked(checkout),
+    source === checkout ? (t.remove ?? []) : [],
+  );
+  args.push(
+    "-i",
+    "--user=65534:65534",
+    "--tmpfs",
+    "/source:rw,nosuid,nodev,noexec,size=256m,uid=65534,gid=65534,mode=0700",
+    "--workdir=/source",
+    // Keep Docker client proxy settings out of the guest.
+    ...[
+      "HTTP_PROXY",
+      "HTTPS_PROXY",
+      "FTP_PROXY",
+      "ALL_PROXY",
+      "NO_PROXY",
+    ].flatMap((key) => [
+      "--env=" + key + "=",
+      "--env=" + key.toLowerCase() + "=",
+    ]),
+    "--entrypoint=python",
+    image,
+    "-I",
+    "-S",
+    "-c",
+    unpack,
+  );
   live?.();
   const result = host.docker(args, input);
   if (

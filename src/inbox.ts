@@ -379,9 +379,9 @@ function sources(q: Queue) {
         ? {
             alert: String(n.signature),
             delivery: n.notified
-              ? "Submitted to Windows"
+              ? "Alert submitted"
               : n.retry
-                ? "Windows delivery unconfirmed"
+                ? "Alert delivery unconfirmed"
                 : "Inbox only",
           }
         : {}),

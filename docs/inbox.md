@@ -130,3 +130,9 @@ The supervisor keeps notices in the private inbox. Reading a notification
 does not clear its underlying hold or grant approval. The optional
 `summaryHour` in `data/manifests/notifications.json` controls the local
 daily summary. Use an integer hour from 0 to 23 or null to disable it.
+
+In a secure browser tab, **Enable tab alerts** requests the browser's
+notification permission. While the inbox stays open, new unread decision
+notices can trigger one generic alert per refresh. No project names, issue
+text or links appear on the desktop. Closing or reloading the tab resets
+the preference. Dismissing an alert leaves the notice unread.

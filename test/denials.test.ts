@@ -181,7 +181,7 @@ test("duplicate incidents and restart fence both integration modes without block
     await notify(s.q, context, {
       now: s.now,
       policy: {
-        windows: "urgent",
+        alerts: "urgent",
         showProject: true,
         link: true,
         reminderHours: 0,

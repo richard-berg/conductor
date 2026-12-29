@@ -1,7 +1,7 @@
 # Offline Tactus PostgreSQL and Garage tests
 
-Use Docker Desktop in Linux mode on x86-64 with working KVM in the Linux
-backend, PowerShell 7.4+, Git, tar, Node and the Dev Container CLI. The
+Use a dedicated Linux Docker Engine on x86-64 with working KVM,
+PowerShell Core 7.4+, Git, tar, Node and the Dev Container CLI. The
 worker and launcher have separate memory limits of 10 GiB and 5 GiB. The
 VM has 4 GiB and four virtual CPUs. There is no fallback to a desktop daemon
 for Testcontainers.
@@ -55,7 +55,7 @@ The Node image uses the frozen workspace lockfile with install scripts disabled.
 
 The unprivileged devcontainer receives only a Git archive, preinstalled
 dependencies, and approved candidate files. It has no external network,
-Docker Desktop socket, KVM device, credentials or host bind mounts. The
+host Docker socket, KVM device, credentials or host bind mounts. The
 supervisor starts a separate, read-only QEMU launcher in that worker's
 network namespace. Only the trusted launcher receives `/dev/kvm`.
 

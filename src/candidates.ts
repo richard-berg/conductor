@@ -26,7 +26,6 @@ export function snapshots(
   const git = (args: string[], input?: string, index?: string) =>
     execFileSync("git", args, {
       cwd,
-      windowsHide: true,
       encoding: "utf8",
       input,
       env: {

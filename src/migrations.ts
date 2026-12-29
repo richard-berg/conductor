@@ -15,7 +15,6 @@ function migrationGit(cwd: string) {
     execFileSync("git", args, {
       cwd,
       env: env(),
-      windowsHide: true,
       stdio: "pipe",
       maxBuffer: 16000000,
     });

@@ -1,7 +1,7 @@
 // Only the trusted publisher receives short-lived repository credentials.
 // All reads and governance checks continue to use the operator's gh identity.
 import { sign } from "node:crypto";
-import { existsSync, readFileSync, lstatSync } from "node:fs";
+import { readFileSync, lstatSync } from "node:fs";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { autonomy, spec, type Project } from "./registry.ts";
@@ -15,12 +15,7 @@ import {
 } from "./host-paths.ts";
 
 export const operator = 23229242;
-const linux = process.platform === "linux";
-const windowsPublisher = linux
-  ? undefined
-  : join(process.env.LOCALAPPDATA ?? "", "Conductor", "publisher");
 function publisherFolder() {
-  if (!linux) return windowsPublisher;
   const base = conductorHome();
   return base && join(base, "publisher");
 }
@@ -56,10 +51,6 @@ export function publisherApp(): Installation | undefined {
   const folder = publisherFolder();
   if (!folder) return;
   const file = join(folder, "app.json");
-  if (!linux) {
-    if (!existsSync(file)) return;
-    return checkedApp(JSON.parse(readFileSync(file, "utf8")));
-  }
   try {
     if (!lstatSync(file, { throwIfNoEntry: false })) return;
     linuxCredentialDirectory(folder);
@@ -95,7 +86,7 @@ export function publisherEnvironment(project: Project, issuesOnly = false) {
   if (!app) throw Error("GitHub App required for automated writes");
   try {
     const key = join(publisherFolder()!, "private-key.pem");
-    if (linux ? !privateFile(key) : !lstatSync(key).isFile()) throw Error();
+    if (!privateFile(key)) throw Error();
     const now = Math.floor(Date.now() / 1000);
     const encode = (value: object) =>
       Buffer.from(JSON.stringify(value)).toString("base64url");
@@ -115,7 +106,6 @@ export function publisherEnvironment(project: Project, issuesOnly = false) {
           env: env(),
           cwd: root,
           input: JSON.stringify({ path, jwt, body }),
-          windowsHide: true,
           stdio: "pipe",
           encoding: "utf8",
           timeout: 20000,

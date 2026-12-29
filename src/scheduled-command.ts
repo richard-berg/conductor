@@ -41,12 +41,12 @@ export function spawnScheduled(
   onTimeout: () => void,
   onClose: (code: number | null, cleanupUnconfirmed: boolean) => void,
 ) {
-  const linux = process.platform === "linux";
+  if (process.platform !== "linux")
+    throw Error("Linux process groups required");
   const child = spawn(file, args, {
     ...options,
-    windowsHide: true,
     stdio: "ignore",
-    detached: linux,
+    detached: true,
   });
   const pid = child.pid;
   let start: string | null | undefined;
@@ -57,7 +57,7 @@ export function spawnScheduled(
     Number.isSafeInteger(pid) &&
     pid > 1 &&
     pid !== process.pid;
-  if (linux && validPid)
+  if (validPid)
     child.once("spawn", () => {
       start = leaderStart(pid);
     });
@@ -70,8 +70,7 @@ export function spawnScheduled(
       child.signalCode != null
     )
       return;
-    if (!linux) child.kill();
-    else if (start === null || (start && leaderStart(pid) !== start)) {
+    if (start === null || (start && leaderStart(pid) !== start)) {
       // Once we have an identity, losing it also rules out a direct kill.
       unconfirmed = true;
     } else {

@@ -453,7 +453,6 @@ export async function challenge(q: Queue, t: Task) {
             input,
             env: env(),
             cwd: root,
-            windowsHide: true,
             encoding: "utf8",
             timeout: 150000,
             stdio: "pipe",
