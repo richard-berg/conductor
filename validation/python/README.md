@@ -1,6 +1,6 @@
 # Disposable Python devcontainers
 
-Use PowerShell 7.4+, Docker Desktop in Linux mode, Git, tar and the Dev Container CLI.
+Use PowerShell Core 7.4+, a dedicated Linux Docker Engine, Git, tar and the Dev Container CLI.
 The launcher expects a trusted Conductor worktree under `data/work` and the existing
 validation image tagged with that exact commit. It never builds or pulls an image.
 Run the launcher as the owner of the worktree. Reject unexpected Git ownership.
@@ -32,13 +32,13 @@ Run the existing read-only verification on the reviewed candidate before integra
 Once the export is confirmed, run `docker stop --timeout 2 $id`. Stopping destroys
 all edits in the session. No automatic publication or recovery is provided.
 
-The trusted Windows supervisor runs these commands. Keep Docker control and model
+The trusted Linux supervisor runs these commands. Keep Docker control and model
 credentials outside the worker. Native builds launch the same environment with
 a dedicated MCP stdio server. Its only tool sends scripts over stdin to a fixed
 Linux container. The server refuses non-isolated containers. For each enrolled
 Python build, Conductor supplies a temporary Codex CLI configuration that approves
 only `worker.linux_shell`. It grants no approval to other tools or sessions. The
-Windows shell and unified execution tools stay disabled. Command text goes to
+host shell and unified execution tools stay disabled. Command text goes to
 the fixed container over stdin. Only session IDs, times and exit status are
 recorded in `data/linux-worker.jsonl`. Scripts and output are omitted from that log.
 
@@ -71,4 +71,3 @@ File contents are limited to 128 MiB in total. The guest needs a 256 MiB
 tmpfs at `/source` owned by UID and GID 65534. The guest can change the
 permissions of its own disposable copy. No host checkout is mounted.
 Output beyond the 16 MB capture limit cannot establish verification.
-Windows verification retains its read-only bind mount.

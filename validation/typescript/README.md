@@ -3,7 +3,7 @@
 For routine validation use the [onboarding trial](../../docs/operations.md#onboarding-a-project).
 The focused isolation test below uses an existing local audit worktree.
 
-Use PowerShell 7.4+, Docker Desktop in Linux mode, Git, tar and the Dev Container
+Use PowerShell Core 7.4+, a dedicated Linux Docker Engine, Git, tar and the Dev Container
 CLI. Run the following from Conductor after reviewing the dependency changes.
 
 ```powershell

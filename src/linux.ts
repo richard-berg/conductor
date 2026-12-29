@@ -15,7 +15,7 @@ import { env, run, root } from "./host.ts";
 import { checkMigrationExport } from "./migrations.ts";
 import { checkTask, creates, newTestFile, type Task } from "./policy.ts";
 
-// Docker Desktop may still be starting when the login trigger fires.
+// The local engine may still be starting when the supervisor starts.
 // Check the exact local image without pulling or executing it.
 export function imageReady(task: Task) {
   checkTask(task);

@@ -28,7 +28,6 @@ await inWorker(task, async (id) => {
     {
       env: { ...env(), CODEX_HOME: tmp },
       encoding: "utf8",
-      windowsHide: true,
     },
   );
   assert.equal(config.status, 0);
@@ -73,7 +72,6 @@ await inWorker(task, async (id) => {
     encoding: "utf8",
     input,
     timeout: 155000,
-    windowsHide: true,
   });
   assert.equal(r.status, 0, r.stderr);
   const [, list, bad, run] = r.stdout
