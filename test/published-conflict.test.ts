@@ -533,25 +533,14 @@ test("a ready PR stays untouched until the private resolution has independent ap
   save(approved.q, "draft:" + task.id, "no");
   approved.pull.draft = false;
   const writes: string[] = [];
-  approved.run(<T>(url: string, method?: string, body?: unknown) => {
-    if (url === "graphql") {
-      assert.equal(method, "POST");
-      assert.match(
-        (body as { query: string }).query,
-        /convertPullRequestToDraft/,
-      );
-      writes.push(url);
-      return {
-        data: {
-          convertPullRequestToDraft: {
-            pullRequest: { isDraft: true, headRefOid: head },
-          },
-        },
-      } as T;
-    }
-    return approved.remote<T>(url, method, body);
-  });
-  assert.deepEqual(writes, ["graphql"]);
+  approved.remote.redraftAtHead = (node, expected) => {
+    assert.equal(node, "PR");
+    assert.equal(expected, head);
+    writes.push(expected);
+    return { isDraft: true, headRefOid: expected };
+  };
+  approved.run();
+  assert.deepEqual(writes, [head]);
   assert.equal(flow(approved.q, approved.next)?.stage, "publish");
   assert.equal(control(approved.q, "draft:" + task.id), "yes");
   assert.equal(flow(approved.q, approved.next)?.head, head);
@@ -612,28 +601,13 @@ test("a clean ready PR on a stale base still uses the normal draft conversion an
   q.db.exec("UPDATE deliveries SET stage='ci'");
   save(q, "draft:" + task.id, "no");
   const writes: string[] = [];
-  const remote: Endpoint = <T>(
-    url: string,
-    method?: string,
-    body?: unknown,
-  ) => {
-    if (url === "graphql") {
-      assert.equal(method, "POST");
-      assert.match(
-        (body as { query: string }).query,
-        /convertPullRequestToDraft/,
-      );
-      writes.push(url);
-      pull.draft = true;
-      return {
-        data: {
-          convertPullRequestToDraft: {
-            pullRequest: { isDraft: true, headRefOid: head },
-          },
-        },
-      } as T;
-    }
-    return api<T>(url, method, body);
+  const remote = api;
+  remote.redraftAtHead = (node, expected) => {
+    assert.equal(node, "PR");
+    assert.equal(expected, head);
+    writes.push(expected);
+    pull.draft = true;
+    return { isDraft: true, headRefOid: expected };
   };
   advance(q, () => true, Infinity, false, {
     ...io,
@@ -648,7 +622,7 @@ test("a clean ready PR on a stale base still uses the normal draft conversion an
       throw Error("no sync during redraft");
     },
   });
-  assert.deepEqual(writes, ["graphql"]);
+  assert.deepEqual(writes, [head]);
   assert.equal(flow(q, task)?.stage, "refresh");
   assert.equal(control(q, "draft:" + task.id), "yes");
   await reconcile(q, () => true, {
@@ -664,6 +638,18 @@ test("a clean ready PR on a stale base still uses the normal draft conversion an
   assert.equal(flow(q, next)?.stage, "draft");
   assert.equal(conflictFiles(q, next.id), undefined);
   assert.equal(flow(q, next)?.pr, 73);
-  assert.deepEqual(writes, ["graphql"]);
+  assert.deepEqual(writes, [head]);
   q.db.close();
+});
+
+test("without an atomic head comparison even a reviewed conflict stays held before conversion", async () => {
+  const v = await verified();
+  save(v.q, "draft:" + task.id, "no");
+  v.pull.draft = false;
+  v.run();
+  assert.equal(flow(v.q, v.next)?.stage, "held");
+  assert.equal(control(v.q, "ambiguous:" + v.next.id), undefined);
+  assert.equal(control(v.q, "draft:" + task.id), "no");
+  assert.deepEqual(v.writes, []);
+  v.q.db.close();
 });

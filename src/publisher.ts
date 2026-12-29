@@ -1,4 +1,4 @@
-import {checkTestRename} from "./test-rename.ts";
+import { checkTestRename } from "./test-rename.ts";
 import { enqueueRefusal } from "./native-queue.ts";
 import { ciExceptions } from "../adapters/review.ts";
 export { rescanWarning } from "../adapters/review.ts";
@@ -142,7 +142,7 @@ function reconstruct(t: Task, patch: string, cwd: string) {
   const paths = [...additions, ...deletions].map((a) => a.path);
   const read = (path: string) =>
     Buffer.from(additions.find((a) => a.path === path)!.contents, "base64");
-  checkTestRename(t,paths,read,cwd);
+  checkTestRename(t, paths, read, cwd);
   return { git, additions, deletions, paths, read };
 }
 
@@ -365,6 +365,12 @@ export type Endpoint = {
   <T>(path: string, method?: string, body?: unknown): T;
   // Only the live GitHub transport needs to acquire credentials.
   prepareWrite?: () => void;
+  // Only a provider that atomically compares the PR head may implement this.
+  // The live GitHub transport deliberately exposes no such operation.
+  redraftAtHead?: (
+    node: string,
+    expectedHead: string,
+  ) => { isDraft: boolean; headRefOid: string };
 };
 export function github(
   project: Task["project"],

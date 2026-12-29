@@ -440,6 +440,62 @@ function assertPublicationAllowed(q: Queue, f: Flow) {
   )
     throw Error("Publication paused for operator review");
 }
+// Reads can continue during recovery. Recheck the complete ownership chain
+// immediately before reserving a write and again at the transport boundary.
+function checkRecovery(
+  q: Queue,
+  f: Flow,
+  active: () => boolean,
+  reserved = false,
+) {
+  const live = q.db.prepare("SELECT * FROM deliveries WHERE job=?").get(f.job);
+  if (
+    !active() ||
+    !live ||
+    live.stage !== (reserved ? "publishing" : f.stage) ||
+    (!reserved && live.updated !== f.updated) ||
+    (
+      [
+        "root",
+        "project",
+        "pr",
+        "branch",
+        "head",
+        "tree",
+        "digest",
+        "attempt",
+      ] as const
+    ).some((k) => live[k] !== f[k]) ||
+    recoveryRestrictions(q.db, f.project, f.root, f.job).length ||
+    control(q, "ambiguous-notice:" + f.root)
+  )
+    throw Error(
+      "Inspect assignment and predecessor restrictions before publication",
+    );
+  assertPublicationAllowed(q, f);
+  requireClear(q, f.project, f.root, "publishDraft");
+}
+
+function requireRedraft(api: Endpoint) {
+  if (!api.redraftAtHead)
+    throw Error(
+      "Cannot bind draft conversion to this head. Inspect the PR and coordinate a manual draft change with the operator.",
+    );
+}
+function redraft(
+  q: Queue,
+  f: Flow,
+  api: Endpoint,
+  active: () => boolean,
+  pull: import("./publisher.ts").Pull,
+) {
+  requireRedraft(api);
+  if (!f.head || pull.head.sha !== f.head || !pull.node_id || pull.draft)
+    throw Error("Expected the inspected ready PR");
+  checkRecovery(q, f, active, true);
+  changeDraft(pull, api, true);
+}
+
 export function stage(q: Queue, f: Flow, next: string, reason?: string) {
   const changed = q.db
     .prepare("UPDATE deliveries SET stage=?,updated=? WHERE job=? AND stage=?")
@@ -677,7 +733,7 @@ export function onOutcome(
     if (!patch) throw Error("Missing verified bytes");
     if (t.work) {
       if (operatorBoundary(t, patch)) {
-        save(q,"security-review:"+t.id, "required");
+        save(q, "security-review:" + t.id, "required");
         save(q, "human:" + (f?.root ?? t.id), "required");
       } else if (cantoriWork(t) || localOnly(t))
         save(
@@ -2056,9 +2112,11 @@ function processFlow(
     )
       throw Error("Invalid review request");
     guards(t.project);
-    io.inspect({ ...dest, base: tip }, api, t.base);
-    beginPublication(q, f, api);
-    toggle({ ...dest, base: tip }, api, true, t.base);
+    const pull = io.inspect({ ...dest, base: tip }, api, t.base);
+    requireRedraft(api);
+    checkRecovery(q, f, active);
+    beginPublication(q, f, api, "publishDraft");
+    redraft(q, f, api, active, pull);
     save(q, "draft:" + f.root, "yes");
     stage(
       q,
@@ -2086,8 +2144,10 @@ function processFlow(
       if (conflicting(pull)) return holdConflict(q, f);
       if (!pull.node_id) throw Error("Missing PR node");
       if (!active()) return;
-      beginPublication(q, f, api);
-      changeDraft(pull, api, true);
+      requireRedraft(api);
+      checkRecovery(q, f, active);
+      beginPublication(q, f, api, "publishDraft");
+      redraft(q, f, api, active, pull);
       q.tx(() => {
         save(q, "draft:" + f.root, "yes");
         q.db
@@ -2246,6 +2306,8 @@ function processFlow(
           throw Error("Published conflict authority changed");
       };
       gate(t, f, io.assertBoardCurrent);
+      if (!dest.draft) requireRedraft(api);
+      checkRecovery(q, f, active);
       api.prepareWrite?.();
       const { pull } = inspectResolution(dest, api, previous);
       if (
@@ -2253,6 +2315,7 @@ function processFlow(
         !reviewedRevision(q, f, t.id, t.base, f.digest!, change.tree)
       )
         throw Error("Published conflict authority changed");
+      checkRecovery(q, f, active);
       beginPublication(q, f, api, "publishDraft");
       if (!dest.draft) {
         const live = flow(q, t);
@@ -2264,7 +2327,7 @@ function processFlow(
           conflictSource(q, t, live)?.hash !== original.hash
         )
           throw Error("Draft conversion authority changed");
-        changeDraft(pull, guardedWrites(q, f, "publishDraft", api), true);
+        redraft(q, f, api, active, pull);
         q.tx(() => {
           save(q, "draft:" + f.root, "yes");
           stage(q, { ...f, stage: "publishing" }, "publish");
@@ -2442,8 +2505,11 @@ function processFlow(
   }
   if (result.advisory) q.event(t.id, result.reason);
   if (result.kind === "repair") {
-    beginPublication(q, f, api);
-    toggle(dest, api, true);
+    requireRedraft(api);
+    const pull = io.inspect(dest, api);
+    checkRecovery(q, f, active);
+    beginPublication(q, f, api, "publishDraft");
+    redraft(q, f, api, active, pull);
     save(q, "draft:" + f.root, "yes");
     save(q, "reported:" + t.id, f.head);
     stage(q, { ...f, stage: "publishing" }, "ci");
@@ -3125,6 +3191,57 @@ function waitForFeedback(q: Queue, f: Flow, reason: string) {
     );
   });
 }
+export function heldReview(
+  q: Queue,
+  f: Flow,
+  active: () => boolean,
+  api: Endpoint,
+  submit: (api: Endpoint) => void,
+) {
+  function check(reserved = false) {
+    checkRecovery(q, f, active, reserved);
+    if (
+      f.stage !== "held" ||
+      !f.head ||
+      !f.pr ||
+      control(q, "draft:" + f.root) !== "yes" ||
+      control(q, "reported:" + f.job) === f.head ||
+      !q.db
+        .prepare("SELECT 1 FROM jobs WHERE id=? AND status='held'")
+        .get(f.job)
+    )
+      throw Error("Held review no longer current");
+  }
+  check();
+  api.prepareWrite?.();
+  q.tx(() => {
+    check();
+    stage(q, f, "publishing");
+  });
+  let sent = false;
+  const guarded: Endpoint = <T>(
+    path: string,
+    method = "GET",
+    body?: unknown,
+  ) => {
+    if (method !== "GET") {
+      check(true);
+      if (
+        sent ||
+        method !== "POST" ||
+        path !== "pulls/" + f.pr + "/reviews" ||
+        (body as { commit_id?: string })?.commit_id !== f.head ||
+        (body as { event?: string })?.event !== "COMMENT"
+      )
+        throw Error("Expected a single review of the held revision");
+      sent = true;
+    }
+    return api<T>(path, method, body);
+  };
+  // A lost reply leaves the reservation for advance() to mark ambiguous.
+  submit(guarded);
+  stage(q, { ...f, stage: "publishing" }, "held");
+}
 export function poll(
   q: Queue,
   t: Task,
@@ -3198,6 +3315,14 @@ export function poll(
   feedbackBoundary(q, f.root);
   const notice = control(q, "pr-action:" + f.root);
   const fresh = refreshDiscussion(q, dest, p, api);
+  if (
+    f.stage === "held" &&
+    (!active() ||
+      q.paused(f.project) ||
+      recoveryRestrictions(q.db, f.project, f.root, f.job).length ||
+      control(q, "ambiguous-notice:" + f.root))
+  )
+    return;
   const correction =
     feedbackStopped(q, f.root) || !!control(q, "feedback-wait:" + f.root);
   if (!fresh.length && !report && !notice && !correction) return;
@@ -3262,9 +3387,9 @@ export function poll(
     !control(q, "freeze:" + f.root) &&
     !control(q, "ambiguous:" + t.id)
   ) {
-    beginPublication(q, f, api);
-    reportBlockers(q, t, f, { ...dest, base: currentBase }, api, patch);
-    stage(q, { ...f, stage: "publishing" }, "held");
+    heldReview(q, f, active, api, (guarded) =>
+      reportBlockers(q, t, f, { ...dest, base: currentBase }, guarded, patch),
+    );
   }
 }
 export function advance(

@@ -21,6 +21,7 @@ import {
   carryRepair,
   finishSync,
   poll,
+  heldReview,
   reportBlockers,
   queueNotice,
   sendNotice,
@@ -495,9 +496,22 @@ test("retired commands leave permissions, attempts and the current PR untouched"
   send(comment(9, "/conductor retry"));
   assert.equal(flow(q, t)?.stage, "held");
   assert.equal(flow(q, t)?.attempt, 3);
-  for (const key of ["approved:", "freeze:", "grant:", "pr-action:", "feedback:"])
+  for (const key of [
+    "approved:",
+    "freeze:",
+    "grant:",
+    "pr-action:",
+    "feedback:",
+  ])
     assert.equal(control(q, key + t.id), undefined);
-  assert.equal(q.db.prepare("SELECT count(*) n FROM discussion WHERE outcome='retired command'").get()?.n, 9);
+  assert.equal(
+    q.db
+      .prepare(
+        "SELECT count(*) n FROM discussion WHERE outcome='retired command'",
+      )
+      .get()?.n,
+    9,
+  );
   assert.equal(q.db.prepare("SELECT count(*) n FROM jobs").get()?.n, 1);
   q.db.close();
 });
@@ -1190,7 +1204,7 @@ test("stale draft repair waits for a verified sync and spends one attempt on the
   assert.equal(flow(q, t)?.stage, "held");
   // A correction recorded before migration retains exactly its original grant.
   save(q, "requested-repair:" + t.id, head);
-  save(q, "grant:" + t.id, head + ":" + flow(q,t)!.digest);
+  save(q, "grant:" + t.id, head + ":" + flow(q, t)!.digest);
   q.db.exec("UPDATE deliveries SET stage='refresh'");
   const prior = flow(q, t)!;
   assert.equal(prior.stage, "refresh");
@@ -1358,10 +1372,22 @@ for (const mode of ["native", "managed"] as const) {
       send();
       assert.deepEqual(writes, []);
       queueNotice(q, t.id, "approve");
-      sendNotice(q, { ...target, head: base, discussion: tracked(q, target) }, api);
+      sendNotice(
+        q,
+        { ...target, head: base, discussion: tracked(q, target) },
+        api,
+      );
       assert.ok(control(q, "pr-action:" + t.id));
       comments[0]!.body = "Edited elsewhere";
-      assert.throws(() => untracked(q, target, comments.map(c => ({ kind: "issue", c }))), /edited/);
+      assert.throws(
+        () =>
+          untracked(
+            q,
+            target,
+            comments.map((c) => ({ kind: "issue", c })),
+          ),
+        /edited/,
+      );
       assert.deepEqual(writes, []);
     },
   );
@@ -1441,6 +1467,8 @@ for (const race of [
   "edited",
   "conflict",
   "lost reply",
+  "unsupported",
+  "moved at conversion",
 ] as const)
   test(
     "a late target push before admission survives restart · " + race,
@@ -1477,17 +1505,6 @@ for (const race of [
       const live = { ...pr, node_id: "PR", base: { ...pr.base, sha: tip } };
       let trusted = base;
       const api = endpoint((url, method = "GET", body) => {
-        if (method === "POST" && url === "graphql") {
-          s.effect("redraft", body);
-          if (race === "lost reply") throw Error("Lost redraft response");
-          return {
-            data: {
-              convertPullRequestToDraft: {
-                pullRequest: { isDraft: true, headRefOid: head },
-              },
-            },
-          };
-        }
         assert.equal(method, "GET");
         if (url === "pulls/73") {
           if (race !== "unconfirmed") trusted = tip;
@@ -1496,6 +1513,19 @@ for (const race of [
         if (url === "pulls/73/reviews?per_page=100") return [];
         return remote(url);
       });
+      if (race !== "unsupported")
+        Object.assign(api, {
+          redraftAtHead: (id: string, expected: string) => {
+            assert.equal(id, "PR");
+            assert.equal(expected, head);
+            if (race === "moved at conversion")
+              live.head = { ...live.head, sha: base };
+            if (expected !== live.head.sha) throw Error("Head changed");
+            s.effect("redraft", expected);
+            if (race === "lost reply") throw Error("Lost redraft response");
+            return { isDraft: true, headRefOid: expected };
+          },
+        });
       const unexpected = () => assert.fail("Unexpected delivery operation");
       const run = () =>
         advance(s.q, () => true, Infinity, false, {
@@ -1543,7 +1573,9 @@ for (const race of [
         assert.equal(stage(), "held");
         assert.equal(
           control(s.q, "ambiguous:" + task.id),
-          race === "lost reply" ? "yes" : undefined,
+          race === "lost reply" || race === "moved at conversion"
+            ? "yes"
+            : undefined,
         );
         run();
         assert.equal(s.effects.length, race === "lost reply" ? 1 : 0);
@@ -1560,10 +1592,7 @@ for (const race of [
       assert.equal(flow(s.q, task)?.pr, 73);
       assert.equal(flow(s.q, task)?.head, head);
       assert.equal(s.effects.length, 1);
-      assert.match(
-        JSON.stringify(s.effects[0]?.value),
-        /convertPullRequestToDraft/,
-      );
+      assert.equal(s.effects[0]?.value, head);
     },
   );
 test("the last managed tip check distinguishes advancement from edits and conflicts", () => {
@@ -1588,3 +1617,99 @@ test("the last managed tip check distinguishes advancement from edits and confli
   assert.throws(() => verify({ ...moved, body: "edited" }), /PR ownership/);
   assert.throws(() => verify({ ...pr, mergeable: false }), MergeConflict);
 });
+
+for (const fault of [
+  "root",
+  "job",
+  "predecessor",
+  "withdrew",
+  "late",
+  "duplicate",
+  "healthy",
+  "lost",
+]) {
+  test(
+    "a held draft review respects lineage and live authority across restart · " +
+      fault,
+    (ctx) => {
+      const s = scenario(ctx);
+      const root = t.id + "-root",
+        prev = t.id + "-prior";
+      for (const id of [t.id, root, prev]) s.q.add({ ...t, id });
+      s.q.db.exec("UPDATE jobs SET status='held'");
+      s.q.db
+        .prepare("INSERT INTO integrations(job,previous) VALUES(?,?)")
+        .run(t.id, prev);
+      s.q.db
+        .prepare(
+          "INSERT INTO deliveries(root,job,project,branch,pr,head,tree,digest,stage,updated,attempt) VALUES(?,?,?,?,73,?,?,?,'held',?,1)",
+        )
+        .run(
+          root,
+          t.id,
+          t.project,
+          target.branch,
+          head,
+          tree,
+          digest("patch"),
+          s.now,
+        );
+      save(s.q, "draft:" + root, "yes");
+      const id = { root, job: t.id, predecessor: prev }[fault];
+      if (id) {
+        save(s.q, "ambiguous:" + id, "yes");
+        save(s.q, "publication:" + root, JSON.stringify(copy));
+        const mock = endpoint((url, method = "GET") => {
+          assert.equal(method, "GET");
+          if (url === "pulls/73")
+            return {
+              ...pr,
+              draft: true,
+              comments: 0,
+              review_comments: 0,
+              base: { ...pr.base, sha: t.base },
+            };
+          if (url.endsWith("?per_page=100")) return [];
+          throw Error("unexpected call " + url);
+        });
+        for (let i = 0; i < 2; i++) {
+          poll(s.q, t, flow(s.q, t)!, () => true, mock);
+          assert.equal(flow(s.q, t)?.stage, "held");
+          s.restart();
+        }
+      }
+      let active = true;
+      const api = endpoint((url, method, body) => {
+        assert.equal(url, "pulls/73/reviews");
+        assert.equal(method, "POST");
+        s.effect("review", body);
+        if (fault === "lost") throw Error("Lost reply");
+      });
+      const run = () =>
+        heldReview(
+          s.q,
+          flow(s.q, t)!,
+          () => active,
+          api,
+          (guarded) => {
+            if (fault === "late") save(s.q, "veto:" + prev, "yes");
+            if (fault === "withdrew") active = false;
+            if (fault === "duplicate") assert.throws(() => run());
+            guarded("pulls/73/reviews", "POST", {
+              commit_id: head,
+              event: "COMMENT",
+            });
+            save(s.q, "reported:" + t.id, head);
+          },
+        );
+      if (fault === "healthy" || fault === "duplicate") run();
+      else assert.throws(run);
+      s.restart();
+      for (let i = 0; i < 2; i++) assert.throws(run);
+      assert.equal(
+        s.effects.length,
+        ["duplicate", "healthy", "lost"].includes(fault) ? 1 : 0,
+      );
+    },
+  );
+}
