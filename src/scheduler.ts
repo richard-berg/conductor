@@ -238,8 +238,6 @@ function step() {
     launch("recovery", "observe-upgrade", 300000, 8);
   launch("meters", "meters", 60000, 1);
   launch("sessions", "sessions", 300000, 3);
-  if (process.platform !== "linux")
-    launch("openrouter", "openrouter", 300000, 3);
   if (
     q.db
       .prepare(

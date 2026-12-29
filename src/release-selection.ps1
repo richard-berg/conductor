@@ -36,15 +36,6 @@ function Assert-ReleaseDrained($Node, $Storage) {
   } catch { throw 'Keep dispatch paused and wait for running and verifying jobs to drain' }
 }
 
-function Assert-ManagedLauncher($Task, $Pythonw, $Launcher, $Node, $Base) {
-  $expected = '-I -S "{0}" "{1}"' -f $Launcher,$Node
-  if (@($Task).Count -ne 1 -or @($Task.Actions).Count -ne 1 -or
-      $Task.Actions[0].WorkingDirectory -ne $Base -or $Task.Actions[0].Execute -ne $Pythonw -or
-      $Task.Actions[0].Arguments -cne $expected -or $Task.State -notin @('Ready','Running')) {
-    throw 'Unexpected managed launcher action or state'
-  }
-}
-
 function Get-ReleaseDashboard {
   Invoke-RestMethod -Uri 'http://127.0.0.1:43127/state?minutes=60' -NoProxy -MaximumRedirection 0 -TimeoutSec 5
 }

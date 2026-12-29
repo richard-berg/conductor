@@ -79,7 +79,7 @@ function fixture(event = "push") {
   const runs = { total_count: 1, workflow_runs: [run] };
   const jobs = {
     total_count: 2,
-    jobs: ["check (ubuntu-24.04)", "check (windows-2025)"].map((name, i) => ({
+    jobs: ["check (ubuntu-24.04)", "lifecycle (ubuntu-24.04)"].map((name, i) => ({
       id: 101 + i,
       name,
       run_id: 51,

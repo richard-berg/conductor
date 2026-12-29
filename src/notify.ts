@@ -1,8 +1,7 @@
-import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Queue } from "./state.ts";
-import { env, root, data } from "./host.ts";
+import { data } from "./host.ts";
 import type { Context } from "./decision.ts";
 import { currentAlert, dailySummary, inbox } from "./inbox.ts";
 import { projectNames } from "./registry.ts";
@@ -62,33 +61,6 @@ type Message = {
   notice: number;
   link: boolean;
 };
-function desktop(m: Message) {
-  const shell = join(
-    process.env.SystemRoot ?? "C:\\Windows",
-    "System32",
-    "WindowsPowerShell",
-    "v1.0",
-    "powershell.exe",
-  );
-  const result = spawnSync(
-    shell,
-    [
-      "-NoProfile",
-      "-NonInteractive",
-      "-WindowStyle",
-      "Hidden",
-      "-File",
-      join(root, "src/notify.ps1"),
-      m.project,
-      m.kind,
-      String(m.notice),
-      m.link ? "yes" : "no",
-    ],
-    { windowsHide: true, stdio: "ignore", timeout: 12000, env: env() },
-  );
-  return !result.error && result.signal === null && result.status === 0;
-}
-
 function summary(rows: Rows, now: number, hour: number | null) {
   const date = new Date(now);
   if (hour === null || date.getHours() < hour) return;
@@ -105,14 +77,14 @@ function summary(rows: Rows, now: number, hour: number | null) {
 }
 
 // The supervisor runs this in its own child. Never hold a queue lock during
-// the history scan or Windows call. Revalidate affected rows on contention.
+// the history scan or notification callback. Revalidate affected rows on contention.
 export async function notify(
   q: Queue,
   context: Context,
   {
     // Linux retains the durable inbox and summaries without claiming
-    // Windows delivery, recording a failed attempt or scheduling retries.
-    send = process.platform === "linux" ? undefined : desktop,
+    // external delivery, recording a failed attempt or scheduling retries.
+    send = undefined,
     policy = notificationPolicy(),
     now = Date.now(),
     active = () => true,

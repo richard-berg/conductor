@@ -2,8 +2,7 @@
 
 Import `scenario` from `test/scenario.ts` inside a Node test and call
 `const s = scenario(t)`. See `test/main-health.test.ts`. Run a single
-replay with `node --test test/main-health.test.ts`. The normal Windows
-and Linux checks discover every top-level `test/*.test.ts`.
+replay with `node --test test/main-health.test.ts`. The Linux checks discover every top-level `test/*.test.ts`.
 
 * Pass `s.q` and `s.now` to production code. Advance milliseconds with
   `s.advance(ms)`. Call `s.restart()` and read `s.q` again to simulate

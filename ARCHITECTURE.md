@@ -6,7 +6,7 @@ The [operator guide](docs/operations.md) covers enrollment, starting and stoppin
 
 ```mermaid
 flowchart TD
-    Timer["Windows login and one-minute watchdog"] --> Cycle["Windowless Node supervisor"]
+    Timer["Linux systemd user service"] --> Cycle["Selected Node supervisor"]
     Cycle --> Planner["Daily read-only strategy and operator goals"]
     Planner -->|explicit bounded goal| Queue
     Cycle --> Capacity["Check reserve every five minutes"]
@@ -46,7 +46,7 @@ flowchart TD
     CI -->|repairable failure| Repair
     Repair -->|fresh build| Queue
     Repair -->|exhausted| Held
-    Held --> Inbox["Local inbox and configurable Windows decision alerts"]
+    Held --> Inbox["Private operator inbox"]
 ```
 
 ## Who decides what
@@ -120,7 +120,7 @@ Conductor owns assignment selection, delegation, review and publication. The wor
 
 ## Execution and verification
 
-Windows owns scheduling, credentials, Git caches, Docker lifecycle and artifacts. The host publisher can use a [dedicated App](docs/operations.md#dedicated-publisher). Without configuration it uses the operator's GitHub CLI identity. Protect the host code and SQLite state. The worker receives no GitHub credentials or desktop checkout. The model service receives prompts, code and tool results. Only the execution guest is offline.
+Linux owns scheduling, credentials, Git caches, Docker lifecycle and artifacts. The host publisher can use a [dedicated App](docs/operations.md#dedicated-publisher). Without configuration it uses the operator's GitHub CLI identity. Protect the host code and SQLite state. The worker receives no GitHub credentials or desktop checkout. The model service receives prompts, code and tool results. Only the execution guest is offline.
 
 Each build uses a disposable non-root [Linux container](validation/start.ps1) with the pinned archive, local dependencies, no external network and no host Docker socket. Tactus uses a dedicated disposable [Linux VM](validation/engine/README.md) for Testcontainers. The builder lists changed paths in its result. The [host](src/scope.ts) resolves file types and creation flags against the Git tree and rejects traversal, ambiguous names and landed migration edits. Only named regular UTF-8 files cross back. The host reconstructs the patch and verifies it in a fresh environment.
 
@@ -147,7 +147,10 @@ A concrete review objection or a failed test, typecheck, lint or format check ca
 
 ## Waiting, failures and handoff
 
-The [scheduled task](deploy.ps1) requires a logged-in operator and awake machine. The windowless [launcher](launch.pyw) checks file hashes before starting the [supervisor](src/supervisor.ts). The [scheduler](src/scheduler.ts) releases the dashboard and queue on replacement so the launcher can start the selected release while earlier children finish under their original watchdogs. Independent children handle discovery, planning, integration, reconciliation and individual jobs. The model limit is 40 minutes and the worker watchdog allows 85 minutes including validation. The [operator dashboard](http://127.0.0.1:43127) shows the current release, phase, capacity, decisions and outcome metrics. The campaign stops accepting work at midnight Eastern on February 23, 2027. A pause stops new turns and lets active work finish.
+The [systemd service](src/conductor.service) starts the
+[trusted launcher](src/linux-launch.ts), which checks the binding, inventory,
+receipt and queue before starting the [supervisor](src/supervisor.ts).
+The [scheduler](src/scheduler.ts) releases the dashboard and queue on replacement so the launcher can start the selected release while earlier children finish under their original watchdogs. Independent children handle discovery, planning, integration, reconciliation and individual jobs. The model limit is 40 minutes and the worker watchdog allows 85 minutes including validation. The [operator dashboard](http://127.0.0.1:43127) shows the current release, phase, capacity, decisions and outcome metrics. The campaign stops accepting work at midnight Eastern on February 23, 2027. A pause stops new turns and lets active work finish.
 
 - **Queued** work waits for eligible capacity, Docker and a matching local image. Dispatch does not install dependencies or buy capacity.
 - **Held** records a failed or rejected attempt. Check delivery status for an active repair before intervening. A held delivery needs operator inspection. Interrupted model jobs are held on recovery after 90 minutes. An unchanged exported patch held before review can be reverified locally. A failed verification cannot authorize publication.

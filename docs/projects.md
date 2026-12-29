@@ -104,7 +104,7 @@ still reserves this name. The [operator publishing procedure](operations.md)
 remains in effect until protected PR cutover.
 
 The [CI workflow](../.github/workflows/check.yml) runs `pnpm check` on
-Windows and Linux with read-only contents access. The pilot needs read
+Linux with read-only contents access. The pilot needs read
 access to issues, comments, metadata, contents and branch rules.
 The separate reporting path needs Issues write permission for the App.
 It requests an issue-only token. The pilot does not require write access
@@ -113,7 +113,7 @@ remain separate cutover requirements.
 
 Use a private source worktree with its own empty `data/` and a verified,
 owner-authored GitHub main commit. Run the following with Node 24.21.0,
-Docker Desktop, the Dev Container CLI and GitHub CLI available. Inspect the
+a native Linux Docker engine, the Dev Container CLI and GitHub CLI available. Inspect the
 guidance pin and install inputs before approving the image in this private
 queue. Stop if the tip changes.
 
@@ -129,8 +129,7 @@ The first diagnostic initializes the private Git mirror and reports the
 missing image. The image uses a digest-pinned Node 24.21.0 base, the
 reviewed package manager and frozen lockfile. The offline trial exports
 one temporary Markdown file, runs the compiler and Node tests in a fresh
-worker, and reconstructs the candidate for review. Only Windows runs the
-windowless launcher test. Check `trial.result` and the run's `tests.log`.
+worker, and reconstructs the candidate for review. The lifecycle job verifies installation and recovery separately. Check `trial.result` and the run's `tests.log`.
 Unmet branch rules still produce a nonzero diagnostic exit even when
 the trial passes. A passing trial grants no dispatch or release authority.
 

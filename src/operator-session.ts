@@ -318,7 +318,7 @@ export function client(mode: string, tree: string, policy: string, now = Date.no
     case "claude":
       return { command: "claude", args: ["--append-system-prompt", policy] };
     case "codex":
-      // Interactive CLI equivalent of exec --service-tier fast (Start-Agent.ps1).
+      // Interactive CLI equivalent of exec --service-tier fast.
       return {
         command: "codex",
         args: [

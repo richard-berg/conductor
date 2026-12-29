@@ -1,18 +1,10 @@
-# Linux operations and migration rehearsal
+# Linux operations
 
-On Linux you can open
-[private operator sessions](#open-two-private-sessions) without a queue
-or service. For migration, [prepare the host](#prepare-a-clean-linux-host),
-[qualify each project](#qualify-each-project) and
-[rehearse offline transfer](#rehearse-offline-transfer). Review the
-[recovery decision](#roll-out-and-recover) before any live switch.
-
-**Stop before installation.** Confirm the selected revision includes
-the serialized Linux deployment procedure from [PR #194](https://github.com/richard-berg/conductor/pull/194).
-Keep the [Windows procedure](operations.md) in effect on Windows. Do not
-start a scheduler from source to stand in for an installed release. Leave
-startup settings, tasks, services, credentials and live state unchanged
-during basic qualification.
+Start with [a private operator session](#open-two-private-sessions) for development.
+For a service host, qualify the projects, [prepare a fresh installation](#roll-out-and-recover)
+and use the [serialized selector](linux-release.md). Keep development checkouts,
+credentials and installed state separate. Never run a scheduler from source as a
+substitute for an installed release.
 
 ## Prepare a clean Linux host
 
@@ -51,14 +43,13 @@ from its root. They require no package install. Stop if any check fails.
 
 ```bash
 node --test test/operator-session.test.ts test/linux-host.test.ts test/writer-admission.test.ts
-node --test test/linux-state.test.ts test/linux-repositories.test.ts test/python-verification.test.ts
+node --test test/linux-release.test.ts test/python-verification.test.ts
 ```
 
 For the full [CI check](../.github/workflows/check.yml), use Corepack and
 the pnpm version in [package.json](../package.json) with a private store. With
 dependency access approved, run `pnpm install --frozen-lockfile --ignore-scripts`
-then `pnpm check`. Record failures and skipped platform tests. A Linux
-pass leaves Windows coverage outstanding.
+then `pnpm check`. Record failures and skipped platform tests. Require both Linux jobs on the candidate and published commit.
 
 Keep a private record per run under ignored
 `data/archive/linux-qualification/RUN/` in a dedicated rehearsal checkout.
@@ -216,7 +207,7 @@ following after restart and again after a supervisor interruption.
   failures. Do not infer readiness from a responsive port.
 
 If lifetime, isolation, restart or required virtualization cannot be
-demonstrated, keep Windows in place. Qualify a dedicated Linux VM with
+demonstrated, keep the service offline. Qualify a dedicated Linux VM with
 persistent native storage and an independently managed lifecycle from
 scratch. Repeat the same gates, including nested virtualization where
 needed. A VM alone does not qualify the host.
@@ -373,106 +364,34 @@ paused if its registration or integration route differs from GitHub. Honest Onio
 [native queue](native-queue.md), group checks, CLA and thread resolution.
 
 Conductor itself remains [directed](projects.md#conductor-dashboard-pilot).
-Preserve `check (ubuntu-24.04)` and `check (windows-2025)`, the pinned
+Preserve `check (ubuntu-24.04)` and `lifecycle (ubuntu-24.04)`, the pinned
 workflow on PRs, merge groups and main pushes, and the existing operator
 publishing procedure. Keep [protected handoffs](protected-cutover.md)
 and [release approvals](release-continuity.md) separate. Qualification
 grants no new publication, integration, activation or rollback permission.
 
-## Rehearse offline transfer
-
-Start with synthetic state. For a separately authorized stopped export,
-follow [state preparation](linux-state.md#prepare-the-input). Keep a
-regular `STOP`, drain jobs and replays, stop all writers including automatic
-relaunchers, and verify that heartbeats have aged out. A pause alone
-does not stop writers. Preserve one immutable, restorable snapshot
-including the database and any WAL, artifacts, `repos/` and
-`work/`. Inventory archived worktrees and external evidence separately.
-
-Screen all contents for secrets before transfer. Exclude credentials and
-host configuration. Transfer privately, preserving names, bytes, modes
-and empty directories. Compare against an independent source inventory.
-Use an offline Linux host and trusted tools. Set `backup` to the
-read-only snapshot and `run` to an existing private parent outside it.
-Use canonical absolute paths without links or trailing slashes. Both
-destinations must be unused. Run one step at a time.
-
-1. [Import state](linux-state.md) and retain the successful receipt and
-   `manifestSha256` through an independent trusted channel.
-
-   ```bash
-   node src/linux-state.ts import "$backup" "$run/state"
-   ```
-
-2. Set `MANIFEST_SHA256` to that original pin. Validate the sealed copy
-   on Linux, including after any transfer. Never derive the expected pin
-   from the received report.
-
-   ```bash
-   node src/linux-state.ts validate "$run/state" "$MANIFEST_SHA256"
-   ```
-
-3. [Stage Git evidence](linux-repositories.md) separately from the same
-   snapshot. If an independently trusted `sourceSha256` exists for this
-   exact inventory, append `--expect-sha256 "$SOURCE_SHA256"`.
-
-   ```bash
-   node src/linux-repositories.ts --offline-backup "$backup" --stage "$run/git"
-   ```
-
-Keep all `STOP` files. Do not combine stages, move rebuilt Git paths,
-point a service at either stage or copy a supervisor binding. Treat
-interruptions, missing receipts, nonzero exits and discrepancies as holds.
-Repository exit 2 can leave partial evidence. Preserve it and retry only
-in new destinations. Never truncate a suspect WAL or reset a dirty tree.
-
-- Require `paused: true` and `authority: none`. Compare
-  `state/linux-state.json` with independent records for WAL recovery,
-  integrity, row counts and digests, receipts, pauses, freezes, pending
-  requests, assignments, deliveries and merge reservations. Account for
-  exclusions, Windows paths and archived manifests. Preserve every hold.
-- Compare `git/repositories.json` against the backup and state in both
-  directions. Match mirrors, refs, partial edits, candidate base, commit,
-  tree and patch digest, job IDs, detached HEADs, saved indexes and working
-  files. Investigate missing objects, untracked changes and orphan links.
-- Reconcile ambiguous requests and remote effects separately against
-  authorized observations of GitHub. Never replay an uncertain write.
-  Where available, run the [offline comparison](https://github.com/richard-berg/conductor/pull/206)
-  on the two stages using independently retained pins. Even a match leaves
-  operator reconciliation outstanding.
-
 ## Roll out and recover
 
-Keep Windows authoritative through synthetic trials, restore drills,
-independent review and restart qualification. Before any switch require
-the merged Linux service procedure, a tested recovery plan, separate
-operator approval and a fresh reconciled stopped snapshot. Prevent every
-Windows writer and automatic restart path from accessing live state or
-issuing remote writes before admitting a Linux writer.
+1. Disable the previous installation and verify no processes, relaunchers or
+   outstanding writes can race the new service. Preserve its private database,
+   sidecars, worktrees, Git objects, manifests, artifacts and unpublished work
+   together in a verified archive. Keep it offline. Never copy an old queue,
+   installation binding, approval or login into a new installation.
+2. Qualify the current Linux tools and a separate candidate on disposable
+   state. Follow [release selection](linux-release.md). Check the running
+   version and commit on the dashboard, one writer and STOP. An empty queue
+   and disabled board intake and delivery are the expected starting state.
+3. Compare the initial GitHub inventory with the archive. Record uncertain
+   effects and private restrictions separately. Old PRs remain under their
+   existing owners. An existing Ready label alone cannot authorize a new
+   attempt. Keep affected projects paused until reviewed.
+4. Enroll approved identities and images separately. Try one explicitly
+   authorized private assignment on one qualified project with delivery off.
+   Verify the candidate, independent review, receipt and restart. Authorize
+   broader intake, draft publication, readiness and integration separately.
+5. Verify the next upgrade and recovery from a current Linux backup. Never
+   resume an old writer after any change or uncertain effect. Reconcile the
+   latest state first. Only the operator can choose rollback.
 
-### If the switch fails
-
-- **Before the first live Linux write**, isolate Linux and retain the
-  evidence. Prove that live state is unchanged and that Linux caused no
-  remote effects. The operator can then return to the original Windows
-  installation while paused, check selection, state and remote outcomes,
-  and decide whether to resume.
-- **After a live write or if uncertain**, keep Windows stopped. Even a
-  paused supervisor can write a pulse or migrate a database. Stop new
-  work, preserve the latest state and logs, and reconcile receipts, jobs,
-  artifacts and remote effects. Recover on Linux or rehearse an explicitly
-  approved reverse migration from the latest consistent state. Never
-  resume a stale Windows copy. Selecting older code cannot undo writes.
-
-### Expand and retire
-
-1. On the approved sole writer, verify the paused installation first.
-   Admit one authorized private assignment on one qualified project with
-   delivery off. Inspect verification, review, holds and recovery. Expand
-   by project only after evidence review. Decide recurring dispatch, draft
-   publication, readiness and merge separately under existing policy.
-2. Retire the old installation only after restart, restore, isolation and
-   project checks pass, outstanding work is accounted for and the operator
-   approves retirement. Preserve backups, audit history and recovery tools.
-   Review obsolete credentials and startup paths separately. Keep Windows
-   guidance and CI until a proven replacement is explicitly approved.
+Record outcomes privately. A signed push and green CI alone never grant
+permission to deploy or dispatch.

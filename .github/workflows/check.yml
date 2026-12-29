@@ -12,12 +12,8 @@ permissions:
 
 jobs:
   check:
-    name: check (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-2025]
-    runs-on: ${{ matrix.os }}
+    name: check (ubuntu-24.04)
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -27,10 +23,27 @@ jobs:
         with:
           node-version-file: .node-version
           package-manager-cache: false
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-        if: runner.os == 'Windows'
-        with:
-          python-version: '3.13'
       - run: corepack enable
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - run: pnpm check
+
+  lifecycle:
+    name: lifecycle (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - name: Verify Linux release lifecycle
+        shell: bash
+        run: |
+          set -euo pipefail
+          pwsh -NoProfile -NonInteractive -Command 'if ($PSVersionTable.PSVersion -lt [version]"7.4") { exit 1 }'
+          node --test --test-reporter=tap test/linux-release.test.ts test/release-isolation.test.ts test/release-selection.test.ts test/writer-admission.test.ts | tee "$RUNNER_TEMP/lifecycle.tap"
+          grep -qx '# skipped 0' "$RUNNER_TEMP/lifecycle.tap"
+          grep -Eq '^# pass [1-9][0-9]*$' "$RUNNER_TEMP/lifecycle.tap"
