@@ -412,7 +412,13 @@ export class Queue {
   }
   // Map labels only during first enrollment. Never move credentials, reassign
   // an existing native profile or change the binding of a disabled profile.
-  connect(lane: Lane, m: Meter, now = Date.now(), source: Lane = lane) {
+  connect(
+    lane: Lane,
+    m: Meter,
+    now = Date.now(),
+    source: Lane = lane,
+    metersOnly = false,
+  ) {
     if (!validReading(m, lane, now)) throw Error("Invalid native reading");
     this.tx(() => {
       this.checkIdentity(lane, m);
@@ -436,12 +442,26 @@ export class Queue {
       if (this.db.prepare("SELECT 1 FROM workers WHERE lane=?").get(lane))
         this.refresh(lane, m);
       else this.enroll(lane, m);
+      // Keep meter-only bindings disabled even for older dispatchers.
+      if (metersOnly && this.routes()?.includes(lane))
+        throw Error("Existing dispatch route requires separate administration");
       this.db
         .prepare(
-          "INSERT INTO native_routes VALUES(?,1) ON CONFLICT(lane) DO UPDATE SET enabled=1",
+          "INSERT INTO native_routes VALUES(?,?) ON CONFLICT(lane) DO UPDATE SET enabled=excluded.enabled",
         )
-        .run(lane);
-      this.event(lane, "native profile connected");
+        .run(lane, metersOnly ? 0 : 1);
+      if (metersOnly)
+        this.db
+          .prepare("INSERT OR REPLACE INTO controls VALUES(?, 'yes')")
+          .run("meter-only:" + lane);
+      else
+        this.db
+          .prepare("DELETE FROM controls WHERE name=?")
+          .run("meter-only:" + lane);
+      this.event(
+        lane,
+        metersOnly ? "native meter connected" : "native profile connected",
+      );
     });
   }
   // Once native routing is configured, an empty set means stay idle. Never
@@ -454,14 +474,24 @@ export class Queue {
       ? lanes.filter((l) => rows.some((r) => r.lane === l && r.enabled === 1))
       : undefined;
   }
+  meterOnly(lane: Lane) {
+    return !!this.db
+      .prepare("SELECT 1 FROM controls WHERE name=? AND value='yes'")
+      .get("meter-only:" + lane);
+  }
   disable(lane: Lane) {
-    if (
-      !this.db
-        .prepare("UPDATE native_routes SET enabled=0 WHERE lane=?")
-        .run(lane).changes
-    )
-      throw Error("No such native profile");
-    this.event(lane, "native profile disabled");
+    this.tx(() => {
+      if (
+        !this.db
+          .prepare("UPDATE native_routes SET enabled=0 WHERE lane=?")
+          .run(lane).changes
+      )
+        throw Error("No such native profile");
+      this.db
+        .prepare("DELETE FROM controls WHERE name=?")
+        .run("meter-only:" + lane);
+      this.event(lane, "native profile disabled");
+    });
   }
   refresh(lane: Lane, m: Meter): boolean {
     // Claims, enrollment and background polls may overlap. A slower probe
@@ -1235,7 +1265,11 @@ export class Queue {
     check: (t: Task) => Promise<void>,
     onPass?: (t: Task) => void,
     register?: () => void,
-    request?: { owns?(): boolean; reserved(): void; settle(passed: boolean): void },
+    request?: {
+      owns?(): boolean;
+      reserved(): void;
+      settle(passed: boolean): void;
+    },
   ) {
     const t = this.tx(() => {
       register?.();
@@ -1274,8 +1308,17 @@ export class Queue {
     const pulse = () => {
       if (!this.db.isOpen || (request?.owns && !request.owns())) return;
       this.db
-        .prepare("INSERT OR REPLACE INTO pulses SELECT ?,?,?,? WHERE EXISTS (SELECT 1 FROM jobs WHERE id=? AND status='verifying' AND task=?)")
-        .run(id, Date.now(), "reverification", process.pid, id, JSON.stringify(t));
+        .prepare(
+          "INSERT OR REPLACE INTO pulses SELECT ?,?,?,? WHERE EXISTS (SELECT 1 FROM jobs WHERE id=? AND status='verifying' AND task=?)",
+        )
+        .run(
+          id,
+          Date.now(),
+          "reverification",
+          process.pid,
+          id,
+          JSON.stringify(t),
+        );
     };
     pulse();
     const timer = setInterval(() => {
@@ -1300,7 +1343,9 @@ export class Queue {
         if (request?.owns && !request.owns())
           throw Error("Lost verification supervisor");
         request?.settle(passed);
-        this.db.prepare("DELETE FROM pulses WHERE id=? AND pid=?").run(id, process.pid);
+        this.db
+          .prepare("DELETE FROM pulses WHERE id=? AND pid=?")
+          .run(id, process.pid);
         const result = this.db
           .prepare(
             "UPDATE jobs SET status=?,reason=?,ended=? WHERE id=? AND status='verifying' AND task=?",

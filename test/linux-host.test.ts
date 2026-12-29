@@ -97,6 +97,7 @@ test("Codex enrollment, status, probe and exec agree on Linux credential storage
   {
     const config = fileStore;
     assert.deepEqual(codexCommand("login"), [...config, "login"]);
+    assert.deepEqual(codexCommand("device-login"), [...config, "login", "--device-auth"]);
     assert.deepEqual(codexCommand("status"), [...config, "login", "status"]);
     assert.deepEqual(codexCommand("app-server"), [
       ...config,

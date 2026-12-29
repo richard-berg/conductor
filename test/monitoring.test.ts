@@ -75,3 +75,41 @@ test("six slots show missing profiles and a cancelled reading cannot refresh one
   assert.equal(q.status().length, 0);
   q.db.close();
 });
+
+test("meter-only enrollment verifies all six accounts without enabling any route", async () => {
+  const q = new Queue(":memory:");
+  for (const lane of lanes) {
+    const windows = [10080, ...(lane.startsWith("standard") ? [300] : [])].map(
+      (windowDurationMins) => ({
+        windowDurationMins,
+        resetsAt: at / 1000 + 500,
+        usedPercent: 10,
+      }),
+    );
+    q.connect(lane, { at, owner: "private-" + lane, windows }, at, lane, true);
+  }
+  assert.deepEqual(q.routes(), []);
+  const results = await pollMeters(
+    q,
+    async (lane) => ({
+      at: at + 60000,
+      owner: "private-" + lane,
+      windows: [10080, ...(lane.startsWith("standard") ? [300] : [])].map(
+        (windowDurationMins) => ({
+          windowDurationMins,
+          resetsAt: at / 1000 + 500,
+          usedPercent: 20,
+        }),
+      ),
+    }),
+    () => at + 60000,
+  );
+  assert.equal(results.verified, 6);
+  assert(
+    snapshot(q, at + 60000).accounts.every((a) => a.status === "meter only"),
+  );
+  assert.deepEqual(q.routes(), []);
+  q.disable("standard-1");
+  assert(!q.meterOnly("standard-1"));
+  q.db.close();
+});

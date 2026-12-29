@@ -189,7 +189,7 @@ if (process.argv[2] === "new-work")
 const [command = "status", arg] = process.argv.slice(2);
 // Stop before a potentially contended or damaged SQLite open.
 if (command === "emergency-stop") {
-  admitWriter(join(data,"conductor.sqlite"));
+  admitWriter(join(data, "conductor.sqlite"));
   changePause(stopAll);
   process.exit(0);
 }
@@ -666,9 +666,15 @@ async function sendAlerts() {
 }
 async function main() {
   if (command === "monitor") {
-    if (arg !== "on" || process.argv.length !== 4) throw Error("Use monitor on or stop");
+    if (arg !== "on" || process.argv.length !== 4)
+      throw Error("Use monitor on or stop");
     changePause(() => {
-      if (db.db.prepare("SELECT 1 FROM jobs WHERE status IN ('running','verifying')").get()) throw Error("Drain active jobs before monitoring");
+      if (
+        db.db
+          .prepare("SELECT 1 FROM jobs WHERE status IN ('running','verifying')")
+          .get()
+      )
+        throw Error("Drain active jobs before monitoring");
       admitWriter(file);
       monitoring().enable();
     });
@@ -676,9 +682,18 @@ async function main() {
     return;
   }
   const grant = monitoring().current();
-  if (grant && !inspect && !["stop","meters","monitor-github","openrouter","sessions"].includes(command))
-    throw Error("Read-only monitoring enabled. Use stop before administration.");
-  const observing = () => !!arg && monitoring().current() === arg && writerAdmitted();
+  if (
+    grant &&
+    !inspect &&
+    !["stop", "meters", "monitor-github", "openrouter", "sessions"].includes(
+      command,
+    )
+  )
+    throw Error(
+      "Read-only monitoring enabled. Use stop before administration.",
+    );
+  const observing = () =>
+    !!arg && monitoring().current() === arg && writerAdmitted();
 
   if (command === "notify") return sendAlerts();
   if (command === "migrate-pr" && arg && process.argv.length === 5) {
@@ -913,11 +928,22 @@ async function main() {
     );
     return;
   }
-  if (command === "connect-all") {
-    if (!process.stdin.isTTY || !process.stdout.isTTY || Date.now() >= cutoff)
+  if (command === "connect-all" || command === "connect-meters") {
+    const metersOnly = command === "connect-meters";
+    const safe = () =>
+      !existsSync(intakeFlag) &&
+      !deliveryEnabled() &&
+      !monitoring().current() &&
+      !db.routes()?.length;
+    if (
+      metersOnly &&
+      (process.argv.length !== 3 || !existsSync(stopFile) || !safe())
+    )
       throw Error(
-        "Use an interactive terminal during the active campaign",
+        "Use connect-meters with STOP, no dispatch routes and all switches off",
       );
+    if (!process.stdin.isTTY || !process.stdout.isTTY || Date.now() >= cutoff)
+      throw Error("Use an interactive terminal during the active campaign");
     if (arg && arg !== "--resume") throw Error("Use connect-all [--resume]");
     if (!existsSync(stopFile)) {
       writeFileSync(stopFile, "Paused for native profile enrollment.", {
@@ -927,6 +953,7 @@ async function main() {
     }
     const stamp = statSync(stopFile, { bigint: true }).mtimeNs;
     const paused = () =>
+      (!metersOnly || safe()) &&
       existsSync(stopFile) &&
       statSync(stopFile, { bigint: true }).mtimeNs === stamp &&
       Date.now() < cutoff;
@@ -935,8 +962,12 @@ async function main() {
     );
     if (db.db.prepare("SELECT 1 FROM jobs WHERE status='running'").get())
       throw Error("Wait for running jobs to finish and rerun enrollment.");
-    const report = await enrollMissing(db, (lane) =>
-      connect(db, lane, paused, true),
+    const report = await enrollMissing(
+      db,
+      (lane) => connect(db, lane, paused, true, metersOnly),
+      probe,
+      Date.now,
+      metersOnly,
     );
     console.table(report);
     admitWriter(file);
@@ -945,6 +976,10 @@ async function main() {
         "Six live identities could not be confirmed or the pause changed. No resume.",
       );
     db.event("scheduler", "all six native profiles verified");
+    if (metersOnly) {
+      console.log("Six meters verified. No dispatch routes enabled.");
+      return;
+    }
     if (arg === "--resume" && report.some((r) => r.status === "ready")) {
       changePause(() => resumeScheduler(stamp, "resumed after enrollment"));
       console.log("Six profiles verified. Recurring dispatch enabled.");
@@ -977,7 +1012,9 @@ async function main() {
     return;
   }
   if (command === "stop") {
-    changePause(() => writeFileSync(stopFile, "Pause new work until explicit resume."));
+    changePause(() =>
+      writeFileSync(stopFile, "Pause new work until explicit resume."),
+    );
     db.event("scheduler", "paused");
     return;
   }
@@ -1052,7 +1089,15 @@ async function main() {
     return;
   }
   if (command === "meters") {
-    if (arg ? observing() : !stopped()) console.log(await pollMeters(db, undefined, Date.now, arg ? observing : () => !stopped()));
+    if (arg ? observing() : !stopped())
+      console.log(
+        await pollMeters(
+          db,
+          undefined,
+          Date.now,
+          arg ? observing : () => !stopped(),
+        ),
+      );
     return;
   }
   if (command === "observe-upgrade" || command === "migrate-recovery") {
@@ -1441,7 +1486,7 @@ async function main() {
     return;
   }
   throw Error(
-    "Use commission-preview, commission-seal SHA256, pilot ISSUE [--scheduled], resume-board BUILD_ID REVIEWED_MAIN_SHA, authorize-repair BUILD_ID PATCH_SHA256 --effort max, approve-pr BUILD_ID PATCH_SHA256, status, report, review-history ROOT, meters, handoffs, strategize [PROJECT], goal FILE, reconcile JOB, inbox --help, delivery on|off, check-project [PROJECT], recheck-ci PROJECT PR... [--resume], check-github, check-routes [--all], connect-all [--resume], connect LANE, disable LANE, once LANE JOB, scan, plan, board-builds on|off, impact-scheduling on|off, add FILE [--deliver | --reviewed-manifest], recover-patches FILE [--deliver], reverify JOB [--inspected-commit FULL_SHA], tick, cycle, monitor on, emergency-stop, stop or resume",
+    "Use commission-preview, commission-seal SHA256, pilot ISSUE [--scheduled], resume-board BUILD_ID REVIEWED_MAIN_SHA, authorize-repair BUILD_ID PATCH_SHA256 --effort max, approve-pr BUILD_ID PATCH_SHA256, status, report, review-history ROOT, meters, handoffs, strategize [PROJECT], goal FILE, reconcile JOB, inbox --help, delivery on|off, check-project [PROJECT], recheck-ci PROJECT PR... [--resume], check-github, check-routes [--all], connect-meters, connect-all [--resume], connect LANE, disable LANE, once LANE JOB, scan, plan, board-builds on|off, impact-scheduling on|off, add FILE [--deliver | --reviewed-manifest], recover-patches FILE [--deliver], reverify JOB [--inspected-commit FULL_SHA], tick, cycle, monitor on, emergency-stop, stop or resume",
   );
 }
 try {
