@@ -226,9 +226,17 @@ export function toggle(
 // Call only after inspecting the owned revision and reserving the effect.
 export function changeDraft(p: Pull, api: Endpoint, draft: boolean) {
   if (!p.node_id) throw Error("Missing PR node");
-  const action = draft
-    ? "convertPullRequestToDraft"
-    : "markPullRequestReadyForReview";
+  if (draft) {
+    if (!api.redraftAtHead)
+      throw Error(
+        "Head-bound draft conversion unavailable. Inspect the PR manually.",
+      );
+    const result = api.redraftAtHead(p.node_id, p.head.sha);
+    if (result.isDraft !== true || result.headRefOid !== p.head.sha)
+      throw Error("PR transition unconfirmed");
+    return;
+  }
+  const action = "markPullRequestReadyForReview";
   const response = api<{
     data: Record<
       string,

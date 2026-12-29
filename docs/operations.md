@@ -1336,3 +1336,19 @@ A missing receipt during an outage leaves the outcome unknown.
 Only these two project controls use this protocol. Reload older dashboard
 pages after upgrading. Other CLI and assignment operations still use their
 existing paths. No GitHub command handling changes here.
+
+## Held PR recovery and draft conversion
+
+A discussion scan can still observe a held PR. Before submitting a review,
+the publisher checks the current job, assignment root and recorded ancestry.
+Any unresolved write, integration reservation, withdrawn permission or pause
+stops publication. Check the exact review, author, PR and commit on GitHub
+before resolving a lost response. Never infer failure from a missing receipt.
+
+For a ready PR that needs to return to draft, the live GitHub transport
+cannot condition the conversion on the reviewed head. Conductor leaves it
+held without submitting that mutation. The operator can inspect the current
+owner, base, head, reviews and queue status, coordinate an exclusive manual
+change if appropriate and verify the resulting head and draft status. Keep
+the assignment held until the new evidence is reconciled. Do not edit the
+queue, clear an ambiguous result or republish based on an old approval.
