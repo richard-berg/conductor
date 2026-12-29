@@ -1,3 +1,5 @@
+import { installed } from "./writer.ts";
+import { inherited } from "./commissioning.ts";
 import { checkExportPin, pinPilot, directedBuild } from "./pilot-scope.ts";
 import { checkIntent, rememberBuild } from "./inflight.ts";
 import { flow } from "./delivery.ts";
@@ -41,6 +43,7 @@ type Row = Omit<
   Unlocks?: number;
 };
 export type Issue = {
+  createdAt?: string;
   number: number;
   title: string;
   body: string;
@@ -64,7 +67,7 @@ type Pull = {
 };
 
 const query =
-  "query($owner:String!,$repo:String!, $n:Int!){repository(owner:$owner,name:$repo){issue(number:$n){number title body state author{login __typename} blockedBy(first:50){totalCount nodes{state}} editor{login} lastEditedAt labels(first:30){totalCount nodes{name}} assignees{totalCount} closedByPullRequestsReferences(first:1){totalCount nodes{number}}}}}";
+  "query($owner:String!,$repo:String!, $n:Int!){repository(owner:$owner,name:$repo){issue(number:$n){number createdAt title body state author{login __typename} blockedBy(first:50){totalCount nodes{state}} editor{login} lastEditedAt labels(first:30){totalCount nodes{name}} assignees{totalCount} closedByPullRequestsReferences(first:1){totalCount nodes{number}}}}}";
 export function detail(project: Project, n: number): Issue {
   return JSON.parse(
     run("gh", [
@@ -945,13 +948,17 @@ export function intake(q: Queue, active?: () => boolean) {
             continue;
           }
           stage = "issue #" + issue;
-          const task = planIssue(
-            project,
-            base,
-            row,
-            detail(project, issue),
-            prs,
-          );
+          const source = detail(project, issue);
+          // Historical sources remain visible in plan and on the board.
+          // Only automatic intake is fenced here. New work has its own
+          // explicit preview, operator confirmation and admission receipt.
+          const hold =
+            installed && inherited(q, project, issue, source.createdAt);
+          if (hold) {
+            result.push({ project, issue, decision: hold });
+            continue;
+          }
+          const task = planIssue(project, base, row, source, prs);
           if (typeof task === "string") {
             result.push({ project, issue, decision: task });
             continue;
