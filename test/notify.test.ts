@@ -22,7 +22,7 @@ import type { Task } from "../src/policy.ts";
 
 const context = { paused: false, delivery: true, release: "fixture" };
 const policy = {
-  windows: "urgent" as const,
+  alerts: "urgent" as const,
   showProject: true,
   link: true,
   reminderHours: 0,
@@ -394,9 +394,9 @@ test("private policy supports silence, missed alerts, reminder cadence, and one 
   const configure = (value: unknown) =>
     writeFileSync(join(dir, "notifications.json"), JSON.stringify(value));
   assert.equal(notificationPolicy(s.root).summaryHour, 9);
-  configure({ link: "yes", windows: "urgent" });
-  assert.equal(notificationPolicy(s.root).windows, "silent");
-  configure({ windows: "silent", summaryHour: 0, reminderHours: 1 });
+  configure({ link: "yes", alerts: "urgent" });
+  assert.equal(notificationPolicy(s.root).alerts, "silent");
+  configure({ alerts: "silent", summaryHour: 0, reminderHours: 1 });
   const calls: unknown[] = [];
   const poll = () =>
     notify(s.q, context, {
@@ -658,7 +658,7 @@ test("recorded review symptoms stay in history without hiding independent warnin
   assert.deepEqual(s.effects, []);
 });
 
-test("default desktop delivery stays inbox-only on Linux and retries Windows failures without leaking evidence", async (t) => {
+test("Linux retains alerts in the inbox across restart without launching desktop processes", async (t) => {
   const s = scenario(t);
   s.q.db
     .prepare("INSERT INTO proposals VALUES(?,?,?,?,?,?)")
@@ -670,48 +670,18 @@ test("default desktop delivery stays inbox-only on Linux and retries Windows fai
       "operator",
       s.now,
     );
-  const calls: {
-    executable: string;
-    args: readonly string[];
-    timeout: number;
-    hidden: boolean;
-    stdio: unknown;
-  }[] = [];
-  const stub = t.mock.method(
-    childProcess,
-    "spawnSync",
-    (...args: unknown[]) => {
-      const options = args[2] as {
-        timeout: number;
-        windowsHide: boolean;
-        stdio: unknown;
-      };
-      calls.push({
-        executable: String(args[0]),
-        args: args[1] as readonly string[],
-        timeout: options.timeout,
-        hidden: options.windowsHide,
-        stdio: options.stdio,
-      });
-      if (calls.length === 1) return { status: 1, signal: null };
-      if (calls.length === 2)
-        return {
-          status: null,
-          signal: "SIGTERM",
-          error: Object.assign(Error(sensitive), { code: "ETIMEDOUT" }),
-        };
-      return { status: 0, signal: null };
-    },
+  const stub = t.mock.method(childProcess, "spawnSync", () =>
+    assert.fail("Unexpected desktop notification"),
   );
   t.after(() => {
     stub.mock.restore();
     syncBuiltinESMExports();
   });
   syncBuiltinESMExports();
-  const poll = (windows: "silent" | "urgent" = "urgent", active = true) =>
+  const poll = (alerts: "silent" | "urgent" = "urgent", active = true) =>
     notify(s.q, context, {
       now: s.now,
-      policy: { ...policy, windows, showProject: false },
+      policy: { ...policy, alerts, showProject: false },
       active: () => active,
     });
   const state = () =>
@@ -723,75 +693,23 @@ test("default desktop delivery stays inbox-only on Linux and retries Windows fai
   await poll("urgent", false);
   assert.equal(s.q.db.prepare("SELECT count(*) n FROM notices").get()!.n, 0);
   await poll("silent");
-  assert.equal(calls.length, 0);
+  assert.equal(stub.mock.callCount(), 0);
   assert.equal(state().retry, 0);
   await poll();
-  if (process.platform === "linux") {
-    s.restart();
-    s.advance(900000);
-    await poll();
-    assert.equal(calls.length, 0);
-    assert.equal(state().retry, 0);
-    assert.equal(state().seen, 0);
-    assert.equal(state().notified, 0);
-    assert.equal(
-      s.q.db.prepare("SELECT count(*) n FROM pending_notices").get()!.n,
-      1,
-    );
-    assert.deepEqual(
-      s.q.db.prepare("SELECT detail FROM events WHERE job='inbox'").all(),
-      [],
-    );
-    return;
-  }
-  assert.equal(calls.length, 1);
-  assert.equal(state().notified, 0);
-  assert.equal(state().retry, s.now + 900000);
   s.restart();
-  s.advance(899999);
-  await poll();
-  assert.equal(calls.length, 1);
-  s.advance(1);
-  await poll();
-  assert.equal(calls.length, 2);
-  assert.equal(state().notified, 0);
-  assert.equal(state().retry, s.now + 900000);
-  await poll();
-  assert.equal(calls.length, 2);
   s.advance(900000);
   await poll();
-  await poll();
-  assert.equal(calls.length, 3);
-  assert.equal(state().notified, 1);
+  assert.equal(stub.mock.callCount(), 0);
+  assert.equal(state().retry, 0);
   assert.equal(state().seen, 0);
-  for (const call of calls) {
-    assert.match(
-      call.executable,
-      /[\\/]WindowsPowerShell[\\/]v1\.0[\\/]powershell\.exe$/i,
-    );
-    assert.deepEqual(call.args.slice(0, 5), [
-      "-NoProfile",
-      "-NonInteractive",
-      "-WindowStyle",
-      "Hidden",
-      "-File",
-    ]);
-    assert.match(call.args[5]!, /[\\/]src[\\/]notify\.ps1$/);
-    assert.deepEqual(call.args.slice(6), ["private", "proposal", "1", "yes"]);
-    assert.equal(call.timeout, 12000);
-    assert.equal(call.hidden, true);
-    assert.equal(call.stdio, "ignore");
-  }
-  assert.doesNotMatch(JSON.stringify(calls), /customer|approve|private-item/);
-  assert.doesNotMatch(
-    JSON.stringify(
-      s.q.db.prepare("SELECT detail FROM events WHERE job='inbox'").all(),
-    ),
-    /customer|approve|ETIMEDOUT/,
-  );
+  assert.equal(state().notified, 0);
   assert.equal(
-    s.q.db.prepare("SELECT count(*) n FROM inbox_alerts").get()!.n,
+    s.q.db.prepare("SELECT count(*) n FROM pending_notices").get()!.n,
     1,
+  );
+  assert.deepEqual(
+    s.q.db.prepare("SELECT detail FROM events WHERE job='inbox'").all(),
+    [],
   );
   assert.deepEqual(s.effects, []);
 });

@@ -80,7 +80,6 @@ export async function recheckHeld(q: Queue, id: string, active: () => boolean) {
         env: env(),
         input: replay.patch,
         stdio: "pipe",
-        windowsHide: true,
       });
       hash = digest(await verifyBuild(t, engineImages(q, t)));
       gate(t, { ...f, job: t.id });

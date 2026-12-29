@@ -6,7 +6,8 @@ import { admitWriter, data, installed } from "./writer.ts";
 // Leave the file in place. SQLite drops the write reservation on close or
 // process death, without holding a transaction on the queue itself.
 export function acquireSupervisorLease() {
-  if (!installed || process.platform !== "linux") return;
+  if (!installed) return;
+  if (process.platform !== "linux") throw Error("Conductor requires Linux");
   const lease = new DatabaseSync(admitWriter(join(data, "supervisor.sqlite")));
   try {
     lease.exec("BEGIN IMMEDIATE");

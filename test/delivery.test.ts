@@ -1106,7 +1106,7 @@ test("pause blocks delivery and interrupted remote writes are held, never replay
         return true;
       },
       policy: {
-        windows: "urgent",
+        alerts: "urgent",
         showProject: true,
         link: false,
         reminderHours: 0,

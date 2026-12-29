@@ -23,7 +23,6 @@ export function replayPatch(
     const options = {
       cwd,
       env: { ...env(), GIT_INDEX_FILE: join(dir, "index") },
-      windowsHide: true,
       encoding: "utf8" as const,
       maxBuffer: 2000000,
     };
@@ -193,7 +192,7 @@ export function applyConflictSeed(
   // Git 2.43 stages deletions with apply --intent-to-add. Keep the index
   // clean and record intent only for new paths in the validated partial.
   const created = checkPartialReplay(t, partial, cwd, conflicts);
-  const opts = { cwd, env: env(), windowsHide: true, stdio: "pipe" as const };
+  const opts = { cwd, env: env(), stdio: "pipe" as const };
   execFileSync("git", ["apply", "--whitespace=error", "-"], {
     ...opts,
     input: partial,

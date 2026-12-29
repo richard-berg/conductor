@@ -17,7 +17,6 @@ export function checkTestRename(
   const options = {
     cwd,
     env: env(),
-    windowsHide: true,
     timeout: 30000,
     maxBuffer: 16000000,
   };

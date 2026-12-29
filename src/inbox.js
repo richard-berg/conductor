@@ -714,6 +714,56 @@ window.onhashchange = () => {
   window.scrollTo(0, 0);
 };
 
+// Tab-local preference. Never copy private text or links onto a lock screen.
+let enabled = false,
+  latest = 0;
+const alerts = $("alerts");
+if (
+  alerts &&
+  typeof window.Notification === "function" &&
+  window.isSecureContext
+) {
+  alerts.hidden = false;
+  alerts.onclick = async () => {
+    alerts.disabled = true;
+    try {
+      enabled =
+        !enabled &&
+        (await window.Notification.requestPermission()) === "granted";
+      alerts.textContent = enabled
+        ? "Disable tab alerts"
+        : window.Notification.permission === "denied"
+          ? "Alerts blocked"
+          : "Enable tab alerts";
+    } catch {
+      enabled = false;
+      alerts.textContent = "Alerts unavailable";
+    } finally {
+      alerts.disabled = false;
+    }
+  };
+}
+function notifyNew(data) {
+  let next = latest,
+    unread = false;
+  for (const row of data.rows)
+    for (const h of row.history) {
+      if (!Number.isSafeInteger(h.notice)) continue;
+      next = Math.max(next, h.notice);
+      if (h.notice > latest && h.alert && h.unread) unread = true;
+    }
+  latest = next;
+  if (!enabled || !unread) return;
+  try {
+    new window.Notification("Conductor", {
+      body: "A new decision is waiting in your inbox.",
+      tag: "conductor-inbox",
+    });
+  } catch {
+    enabled = false;
+    alerts.textContent = "Alerts unavailable";
+  }
+}
 async function refresh() {
   if ($("refresh").disabled) return;
   $("refresh").disabled = true;
@@ -761,8 +811,10 @@ async function refresh() {
     );
     $("project").value = project;
     initialProject = "";
+    const first = !snapshot;
     snapshot = data;
     render();
+    if (!first || !enabled) notifyNew(data);
     $("error").textContent = "";
     $("status").textContent =
       "Updated " + new Date(data.now).toLocaleTimeString();

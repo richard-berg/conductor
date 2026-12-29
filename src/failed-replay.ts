@@ -179,7 +179,6 @@ const checks = {
       cwd: work(t.id),
       input: bytes,
       env: env(),
-      windowsHide: true,
       stdio: "pipe",
     });
     if (t.regression || (!t.manual && t.work !== "issue"))

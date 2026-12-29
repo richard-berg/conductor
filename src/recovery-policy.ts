@@ -270,10 +270,7 @@ function localPolicy() {
   requireValid(
     outside === ".." || outside.startsWith(".." + sep) || isAbsolute(outside),
   );
-  requireValid(
-    directory === data &&
-      (process.platform !== "win32" || /^[A-Za-z]:\\/.test(directory)),
-  );
+  requireValid(directory === data && process.platform === "linux");
   for (let part = directory; ; part = dirname(part)) {
     const stat = lstatSync(part);
     requireValid(stat.isDirectory() && !stat.isSymbolicLink());
@@ -288,7 +285,7 @@ function localPolicy() {
       before.size <= BigInt(limit) &&
       realpathSync.native(file) === file,
   );
-  if (process.platform !== "win32") {
+  {
     const parent = lstatSync(directory);
     requireValid(
       process.getuid &&

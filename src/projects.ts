@@ -610,7 +610,7 @@ function patch(cwd: string, paths: string[]) {
       "--",
       ...paths,
     ],
-    { cwd, env: env(), encoding: "utf8", windowsHide: true },
+    { cwd, env: env(), encoding: "utf8" },
   );
   if (p.status !== 0 || !p.stdout) throw Error("Cannot produce diff");
   return p.stdout;
@@ -716,7 +716,6 @@ function workerCheck(
       {
         cwd: root,
         env: env(),
-        windowsHide: true,
         timeout: (seconds + 20) * 1000,
         maxBuffer: 2000000,
         encoding: "utf8",

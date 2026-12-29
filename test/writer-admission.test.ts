@@ -893,7 +893,7 @@ test("cycle failure reporting and alert scans stop writing on release replacemen
     mkdirSync(join(data, "manifests"));
     writeFileSync(
       join(data, "manifests", "notifications.json"),
-      JSON.stringify({ windows: "silent", summaryHour: 0 }),
+      JSON.stringify({ alerts: "silent", summaryHour: 0 }),
     );
     const result = run(
       active,

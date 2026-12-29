@@ -37,21 +37,13 @@ import { root, data } from "./writer.ts";
 export { root, data };
 export const stopFile = resolve(data, "STOP");
 export const node = realpathSync(process.execPath);
-const linux = process.platform === "linux";
-export const codex = linux
-  ? "codex"
-  : resolve(
-      process.env.LOCALAPPDATA ?? "",
-      "Programs/OpenAI/Codex/bin/codex.exe",
-    );
+export const codex = "codex";
 // Linux validates the lane's auth.json. Override keyring or auto selection
 // on every invocation, including commands that read the profile config.
 export function codexCommand(
   command: "login" | "status" | "app-server" | "exec",
-  platform = process.platform,
 ) {
-  const store =
-    platform === "linux" ? ["-c", 'cli_auth_credentials_store="file"'] : [];
+  const store = ["-c", 'cli_auth_credentials_store="file"'];
   if (command === "exec") return ["exec", ...store];
   if (command === "app-server")
     return [...store, "app-server", "--forced-login-method", "chatgpt"];
@@ -59,17 +51,11 @@ export function codexCommand(
 }
 export function env() {
   const environment = sanitizedEnv();
-  if (linux) {
-    if (!environment.HOME) throw Error("Missing Linux service home");
-    const bin = dirname(node);
-    if (bin.includes(":")) throw Error("Invalid Node executable directory");
-    const paths = new Set([bin, ...environment.PATH!.split(":")]);
-    environment.PATH = [...paths].join(":");
-    return environment;
-  }
-  const key =
-    Object.keys(environment).find((k) => k.toLowerCase() === "path") ?? "Path";
-  environment[key] = dirname(node) + ";" + environment[key];
+  if (!environment.HOME) throw Error("Missing Linux service home");
+  const bin = dirname(node);
+  if (bin.includes(":")) throw Error("Invalid Node executable directory");
+  const paths = new Set([bin, ...environment.PATH!.split(":")]);
+  environment.PATH = [...paths].join(":");
   return environment;
 }
 // Only Codex receives this directory. Never pass it to Git, Docker or test code.
@@ -87,14 +73,12 @@ export function nativeEnv(lane?: Lane): NodeJS.ProcessEnv {
 // to a default login, an API key or an unrelated desktop credential store.
 function signedInEnv(profile?: Lane) {
   const e = nativeEnv(profile);
-  if (linux) {
-    try {
-      if (!e.CODEX_HOME) throw Error();
-      linuxCredentialDirectory(e.CODEX_HOME);
-      if (!privateFile(join(e.CODEX_HOME, "auth.json"))) throw Error();
-    } catch {
-      throw Error("Sign-in required");
-    }
+  try {
+    if (!e.CODEX_HOME) throw Error();
+    linuxCredentialDirectory(e.CODEX_HOME);
+    if (!privateFile(join(e.CODEX_HOME, "auth.json"))) throw Error();
+  } catch {
+    throw Error("Sign-in required");
   }
   return e;
 }
@@ -112,7 +96,6 @@ export function run(cmd: string, args: string[], cwd = root, timeout = 60000) {
     cwd,
     timeout,
     env: env(),
-    windowsHide: true,
     encoding: "utf8",
     maxBuffer: 16000000,
     stdio: ["ignore", "pipe", "pipe"],
@@ -140,9 +123,8 @@ export function parseMeter(
   if (
     !account.email ||
     !account.workspaceName ||
-    (linux &&
-      (typeof account.email !== "string" ||
-        typeof account.workspaceName !== "string"))
+    typeof account.email !== "string" ||
+    typeof account.workspaceName !== "string"
   )
     throw Error("Missing account email or workspace name");
   if (
@@ -162,7 +144,6 @@ export function parseMeter(
   );
   if (!windows.length) throw Error("No live quota");
   if (
-    linux &&
     windows.some(
       (w) =>
         !Number.isFinite(w.windowDurationMins) ||
@@ -173,13 +154,11 @@ export function parseMeter(
     throw Error("Invalid usage counters");
   return {
     owner,
-    windows: linux
-      ? windows.map(({ windowDurationMins, usedPercent, resetsAt }) => ({
-          windowDurationMins,
-          usedPercent,
-          resetsAt,
-        }))
-      : windows,
+    windows: windows.map(({ windowDurationMins, usedPercent, resetsAt }) => ({
+      windowDurationMins,
+      usedPercent,
+      resetsAt,
+    })),
     at: now,
     ...(limits.rateLimitReachedType ? { limited: true } : {}),
   };
@@ -193,7 +172,6 @@ export function probe(
     const p = spawn(codex, codexCommand("app-server"), {
       cwd: root,
       env: signedInEnv(profile),
-      windowsHide: true,
       stdio: ["pipe", "pipe", "ignore"],
     });
     const timeout = setTimeout(() => {
@@ -264,7 +242,7 @@ export function probe(
         p.kill();
         // Parser and protocol type errors can quote the original message.
         fail(
-          linux && (e instanceof SyntaxError || e instanceof TypeError)
+          e instanceof SyntaxError || e instanceof TypeError
             ? Error("Usage read failed")
             : e,
         );
@@ -544,22 +522,16 @@ export function runCodex(
     const child = spawn(codex, args, {
       cwd: root,
       env: signedInEnv(profile),
-      windowsHide: true,
       stdio: "pipe",
     });
     const usage = turnUsage();
     let decline: ReturnType<typeof commandDecline>;
     let completed = false;
-    let bytes = 0,
-      errors = "";
+    let bytes = 0;
     const timer = setTimeout(() => child.kill(), 40 * 60000);
     child.on("error", fail);
     child.stdin.on("error", fail);
-    if (linux) child.stderr.resume();
-    else
-      child.stderr.on("data", (d) => {
-        errors = (errors + d.toString()).slice(-1800);
-      });
+    child.stderr.resume();
     createInterface({ input: child.stdout }).on("line", (s) => {
       bytes += s.length;
       try {
@@ -573,8 +545,6 @@ export function runCodex(
           completed = true;
           usage.add(event.usage);
         }
-        if (!linux && event.type === "error")
-          errors = String(event.message).slice(-500);
       } catch {
         /* Ignore non-protocol messages. */
       }
@@ -602,9 +572,7 @@ export function runCodex(
       if (code !== 0 || !answered) {
         writeFileSync(
           resolve(dir, "failure.txt"),
-          linux
-            ? "Codex did not return a successful answer."
-            : errors.replace(/(?:sk-|ghp_|eyJ)[\w.-]+/g, "[redacted]"),
+          "Codex did not return a successful answer.",
         );
         const message = "Local Codex failed, inspect " + dir;
         fail(

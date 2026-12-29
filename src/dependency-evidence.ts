@@ -172,7 +172,6 @@ export function verifiedFloor(
     const git = (...args: string[]) =>
       execFileSync("git", args, {
         cwd,
-        windowsHide: true,
         env: env(),
         stdio: "pipe",
         maxBuffer: 2000000,

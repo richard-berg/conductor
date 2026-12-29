@@ -155,7 +155,6 @@ async function launchWorker(
     {
       cwd: root,
       env: env(),
-      windowsHide: true,
       timeout: 120000,
       encoding: "utf8",
     },
@@ -356,7 +355,6 @@ export function copyCandidate(
       {
         env: env(),
         cwd: root,
-        windowsHide: true,
         stdio: "pipe",
         timeout: 20000,
         input: bytes,

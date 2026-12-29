@@ -55,17 +55,7 @@ export function releaseApproval(
 // Generic validation can also run against a minimal SQLite fixture. The
 // Linux selector supplies verifyQueue to require the installed schema.
 function releaseQueue(storage: string, check?: (db: DatabaseSync) => void) {
-  if (process.platform === "linux") return inspectQueue(storage, check);
-  const db = new DatabaseSync(join(storage, "conductor.sqlite"), {
-    readOnly: true,
-  });
-  try {
-    if (check) check(db);
-    else if (db.prepare("PRAGMA quick_check").get()?.quick_check !== "ok")
-      throw Error("State integrity failed");
-  } finally {
-    db.close();
-  }
+  return inspectQueue(storage, check);
 }
 
 export function releaseDrained(storage: string, inspect = releaseQueue) {
@@ -86,7 +76,7 @@ export function releaseDrained(storage: string, inspect = releaseQueue) {
   });
   // A full copy and integrity check can take time. Require the original
   // pause to still be in place before reporting a successful Linux drain.
-  if (process.platform === "linux") {
+  {
     const after = lstatSync(pause, { bigint: true });
     if (
       !after.isFile() ||
@@ -166,12 +156,10 @@ function offline(cwd: string, image: string) {
   // Only stdin crosses into the guest. Never mount the release, home, state,
   // local guides or Docker socket. Don't relay untrusted output to the host.
   const input = execFileSync("tar", ["-cf", "-", "-C", cwd, "."], {
-    windowsHide: true,
     maxBuffer: 64 * 1024 * 1024,
   });
   execFileSync("docker", args, {
     input,
-    windowsHide: true,
     timeout: 930000,
     stdio: ["pipe", "ignore", "ignore"],
   });
@@ -192,10 +180,9 @@ export function checkRelease(
   // to execute TypeScript below node_modules, even in a copied release.
   // Use the worker's private /tmp mount for that layout.
   const tempRoot = tmpdir();
-  const parent =
-    process.platform === "linux" && tempRoot.split("/").includes("node_modules")
-      ? "/tmp"
-      : tempRoot;
+  const parent = tempRoot.split("/").includes("node_modules")
+    ? "/tmp"
+    : tempRoot;
   const root = mkdtempSync(join(parent, "conductor-check-"));
   try {
     const cwd = join(root, "release");
@@ -251,29 +238,18 @@ export function checkRelease(
     else {
       const env: NodeJS.ProcessEnv = {
         HOME: home,
-        USERPROFILE: home,
-        APPDATA: home,
-        LOCALAPPDATA: home,
-        TMP: temp,
-        TEMP: temp,
         TMPDIR: temp,
         GIT_TERMINAL_PROMPT: "0",
         GH_PROMPT_DISABLED: "1",
         PYTHONDONTWRITEBYTECODE: "1",
       };
       for (const [key, value] of Object.entries(process.env))
-        if (
-          /^(path|pathext|systemroot|windir|comspec|programfiles|lang)$/i.test(
-            key,
-          )
-        )
-          env[key] = value;
+        if (/^(path|lang)$/i.test(key)) env[key] = value;
       const node = (...args: string[]) =>
         execFileSync(process.execPath, args, {
           cwd,
           env,
           stdio: "inherit",
-          windowsHide: true,
         });
       node("--check", "src/supervisor.ts");
       node("--test", "test/*.test.ts");
@@ -290,7 +266,7 @@ export function checkRelease(
 }
 
 if (import.meta.main) {
-  const inspect = process.platform === "linux" ? verifyQueue : releaseQueue;
+  const inspect = verifyQueue;
   const [version, storage, folder = process.cwd(), image] =
     process.argv.slice(2);
   if (version === "--approval") {

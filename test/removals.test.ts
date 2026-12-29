@@ -448,7 +448,6 @@ test("the isolated Linux Python stream excludes only approved, absent index entr
   let launched = 0;
   const run = (rows: string, task = bound) =>
     runTests(task, cwd, undefined, cwd, {
-      platform: "linux",
       tracked: () => Buffer.from(rows),
       docker(_args, bytes) {
         launched++;

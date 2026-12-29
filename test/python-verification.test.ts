@@ -59,7 +59,6 @@ for (const project of ["monday-to-azure", "cantori-attendance"]) {
         before ? undefined : images,
         before ? baseline : undefined,
         {
-          platform: "linux",
           tracked(dir) {
             assert.equal(dir, checkout);
             return Buffer.from(
@@ -127,15 +126,14 @@ for (const project of ["monday-to-azure", "cantori-attendance"]) {
   });
 }
 
-for (const platform of ["linux", "win32"] as const) {
-  test(platform + " checks authority at Python launch and completion", (t) => {
+{
+  test("Linux checks authority at Python launch and completion", (t) => {
     const { checkout, baseline } = fixture(t);
     for (const source of [checkout, baseline]) {
       for (const duringRun of [false, true]) {
-        let allowed = duringRun || platform === "linux";
+        let allowed = true;
         let launches = 0;
         const host = {
-          platform,
           tracked() {
             allowed = duringRun;
             return Buffer.from(row("app.py"));
@@ -147,9 +145,10 @@ for (const platform of ["linux", "win32"] as const) {
           },
         };
         assert.throws(
-          () => runTests(task, checkout, images, source, host, () => {
-            if (!allowed) throw Error("Withdrawn");
-          }),
+          () =>
+            runTests(task, checkout, images, source, host, () => {
+              if (!allowed) throw Error("Withdrawn");
+            }),
           /Withdrawn/,
         );
         assert.equal(launches, Number(duringRun));
@@ -166,7 +165,6 @@ test("unsafe index entries never reach Docker", (t) => {
   const reject = (index: Buffer, source = checkout) => {
     assert.throws(() =>
       runTests(task, checkout, images, source, {
-        platform: "linux",
         tracked: () => index,
         docker() {
           launched = true;
@@ -210,13 +208,13 @@ test("unsafe index entries never reach Docker", (t) => {
 test("replay distinguishes uncertain completion from test failures", (t) => {
   const { checkout } = fixture(t);
   const host = {
-    platform: "linux" as const,
     tracked: () => Buffer.from(row("app.py")),
     docker: () => ({ ...pass, status: 1 }),
   };
   assert.equal(runTests(task, checkout, images, undefined, host).status, 1);
   assert.throws(
-    () => runTests(task, checkout, { ...images, id: "latest" }, undefined, host),
+    () =>
+      runTests(task, checkout, { ...images, id: "latest" }, undefined, host),
     /exact validation image/,
   );
   for (const result of [
@@ -234,22 +232,4 @@ test("replay distinguishes uncertain completion from test failures", (t) => {
     const normal = runTests(task, checkout, undefined, undefined, interrupted);
     assert.ok(normal.status !== 0 && normal.status !== 1);
   }
-});
-
-test("Windows retains the read-only bind and original image entrypoint", () => {
-  const source = "C:\\private checkout";
-  runTests(task, source, images, undefined, {
-    platform: "win32",
-    tracked: () => assert.fail("unexpected Linux input"),
-    docker(args, input) {
-      assert.equal(input, undefined);
-      assert.deepEqual(args.slice(-3), [
-        "--mount",
-        "type=bind,source=" + source + ",target=/source,readonly",
-        images.id,
-      ]);
-      assert.ok(!args.includes("-i"));
-      return pass;
-    },
-  });
 });

@@ -33,11 +33,8 @@ export function linuxServiceHome(source: NodeJS.ProcessEnv) {
 }
 
 export function conductorHome() {
-  if (process.platform === "linux") {
-    const home = serviceHome(process.env);
-    return home && join(home, ".local", "share", "Conductor");
-  }
-  return process.env.LOCALAPPDATA && join(process.env.LOCALAPPDATA, "Conductor");
+  const home = serviceHome(process.env);
+  return home && join(home, ".local", "share", "Conductor");
 }
 
 // Walk before creating each component so enrollment cannot write through

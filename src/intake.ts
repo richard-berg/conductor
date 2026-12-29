@@ -578,7 +578,6 @@ export function fingerprint(project: Project, base: string, tree: string) {
       ],
       {
         env: env(),
-        windowsHide: true,
         timeout: 30000,
         maxBuffer: 16000000,
         stdio: ["ignore", "pipe", "pipe"],
