@@ -213,6 +213,7 @@ function step() {
     const grant = monitoring().current();
     if (grant) {
       launch("meters","meters",60000,1,grant);
+      launch("sessions","sessions",60000,1,grant);
       launch("openrouter","openrouter",300000,4,grant);
       launch("monitor-github","monitor-github",300000,4,grant);
     }
@@ -257,7 +258,6 @@ function step() {
   )
     launch("recovery", "observe-upgrade", 300000, 8);
   launch("meters", "meters", 60000, 1);
-  launch("sessions", "sessions", 300000, 3);
   if (
     q.db
       .prepare(

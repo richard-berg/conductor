@@ -530,8 +530,9 @@
         <div class="row"></div>
       </details>
       <p class="sub">
-        Local Codex totals include TUI and desktop sessions with recorded usage.
-        Regular ChatGPT chats without local token counts are excluded.
+        Coverage is limited to enrolled environments and recognized usage records.
+        Missing, unsupported or incomplete logs and regular ChatGPT chats can leave gaps.
+        Claude quota is the last status-line observation in each environment.
       </p>
       <section class="timeline">
         <div class="row">
@@ -1262,6 +1263,7 @@
         lastSessions = 0,
         sessions = [],
         checks = [],
+        enrolled = false,
         sessionError = false;
       async function readSessions() {
         if (Date.now() - lastSessions < 60000) return;
@@ -1289,13 +1291,14 @@
             })),
           );
           checks = result.checks;
+          enrolled = result.enrolled;
           workspace = result.workspace;
           sessionError = false;
         } catch {
           sessionError = true;
         }
         const box = $("feeds"),
-          fresh = (c) => c.at && !c.failed && Date.now() - c.at < 600000;
+          fresh = (c) => c.at && !c.failed && Date.now() >= c.at && Date.now() - c.at < 600000;
         const good = checks.filter(fresh);
         box.classList.toggle(
           "stale",
@@ -1303,11 +1306,21 @@
         );
         box.querySelector("summary").textContent = sessionError
           ? "Session refresh failed · Showing last readings"
+          : !enrolled ? "No development environments enrolled · Usage coverage incomplete"
           : "Codex, Claude Code and Pi · " +
             good.length +
             " of " +
             checks.length +
-            " local sources current · Checked every 5 min";
+            " sources recently scanned · Partial coverage";
+        function quota(c) {
+          if (!c.name.endsWith(" · Claude Code")) return "";
+          const q = c.claude;
+          if (!q?.windows.length) return " · Quota unavailable";
+          const stale = sessionError || c.failed || Date.now() - q.at > 600000;
+          return " · Quota " + (stale ? "stale " : "") + stamp(q.at) + " · " +
+            q.windows.map(w => w.hours + "h " + (w.reset * 1000 <= Date.now() ?
+              "expired" : (100 - w.used).toFixed(1) + "% left until " + stamp(w.reset * 1000))).join(" · ");
+        }
         box
           .querySelector(".row")
           .replaceChildren(
@@ -1316,8 +1329,8 @@
                 "span",
                 c.name +
                   " · " +
-                  (fresh(c) ? "" : "stale · ") +
-                  (c.at ? stamp(c.at) : "no reading"),
+                  (c.failed ? "unavailable · " : fresh(c) ? "" : "stale · ") +
+                  (c.at ? stamp(c.at) + " · " + c.records + " records" : "no reading") + quota(c),
               ),
             ),
           );
