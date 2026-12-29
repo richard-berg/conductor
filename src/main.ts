@@ -114,13 +114,7 @@ import {
   pollMeters,
 } from "./router.ts";
 import { exportWorker, inWorker, prewarm, UncertainGuest } from "./linux.ts";
-import {
-  data,
-  stopFile,
-  probe,
-  runCodex,
-  CommandDeclined,
-} from "./host.ts";
+import { data, stopFile, probe, runCodex, CommandDeclined } from "./host.ts";
 import { holdDeclinedCommand } from "./command-hold.ts";
 import {
   assertCurrent,
@@ -171,6 +165,9 @@ import {
   inboxUsage,
   markRead,
 } from "./inbox-cli.ts";
+import { inventory, seal } from "./commissioning.ts";
+import { run as runHost } from "./host.ts";
+import { boardOverview } from "./projects.ts";
 import { githubReport } from "./github.ts";
 import { decisionCli } from "./decision-cli.ts";
 import { privateOutcome } from "./new-work.ts";
@@ -188,6 +185,17 @@ if (process.argv[2] === "decision")
 if (process.argv[2] === "new-work")
   process.exit(await newWorkCli(process.argv.slice(3)));
 const [command = "status", arg] = process.argv.slice(2);
+if (command === "commission-preview") {
+  if (process.argv.length !== 3) throw Error("Use commission-preview");
+  console.log(
+    JSON.stringify(
+      inventory((args) => runHost("gh", args), boardOverview),
+      null,
+      2,
+    ),
+  );
+  process.exit(0);
+}
 const marking = command === "inbox" && (arg === "ack" || arg === "ack-through");
 // Only the installed CLI may address the operator dashboard. A checkout
 // pointed at bound state must fail admission before making a network call.
@@ -198,9 +206,15 @@ const inspect =
   (command === "inbox" && (!marking || liveInbox)) ||
   (command === "main-health" && arg !== "--poll");
 const file = join(data, "conductor.sqlite");
-if (installed && command === "reverify" && !/^replace-[a-f0-9]{32}$/.test(arg ?? "")) {
+if (
+  installed &&
+  command === "reverify" &&
+  !/^replace-[a-f0-9]{32}$/.test(arg ?? "")
+) {
   admitWriter(file);
-  console.error("Use decision ISSUE_URL --reverify through the running supervisor.");
+  console.error(
+    "Use decision ISSUE_URL --reverify through the running supervisor.",
+  );
   process.exit(1);
 }
 if (!inspect && !existsSync(data)) {
@@ -261,7 +275,12 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
   const recovery = flow(db, t)?.root ?? t.id;
   const verifyRepair =
     t.kind === "build"
-      ? repairVerification(db, t, recovery, () => !cancel() && deliveryEnabled())
+      ? repairVerification(
+          db,
+          t,
+          recovery,
+          () => !cancel() && deliveryEnabled(),
+        )
       : undefined;
   const requireRecovery = () => {
     if (
@@ -958,6 +977,32 @@ async function main() {
     else db.disable(lane);
     return;
   }
+  if (command === "commission-seal") {
+    const selection = selectedRelease();
+    const paused = () =>
+      !!selection &&
+      installed &&
+      selectedRelease() === selection &&
+      writerAdmitted() &&
+      existsSync(stopFile) &&
+      !existsSync(intakeFlag) &&
+      !deliveryEnabled();
+    if (
+      !paused() ||
+      process.argv.length !== 4 ||
+      !arg ||
+      !/^[0-9a-f]{64}$/.test(arg)
+    )
+      throw Error(
+        "Use commission-seal SHA256 from a selected, paused release with board intake and delivery off",
+      );
+    const report = inventory((args) => runHost("gh", args), boardOverview);
+    seal(db, report, arg, paused);
+    console.log(
+      "Baseline recorded. No assignment, dispatch or delivery authorized.",
+    );
+    return;
+  }
   if (command === "check-github") {
     const report = githubReport();
     for (const { project, failures, manual, queue, queueProblem } of report) {
@@ -1370,7 +1415,7 @@ async function main() {
     return;
   }
   throw Error(
-    "Use pilot ISSUE [--scheduled], resume-board BUILD_ID REVIEWED_MAIN_SHA, authorize-repair BUILD_ID PATCH_SHA256 --effort max, approve-pr BUILD_ID PATCH_SHA256, status, report, review-history ROOT, meters, handoffs, strategize [PROJECT], goal FILE, reconcile JOB, inbox --help, delivery on|off, check-project [PROJECT], recheck-ci PROJECT PR... [--resume], check-github, check-routes [--all], connect-all [--resume], connect LANE, disable LANE, once LANE JOB, scan, plan, board-builds on|off, impact-scheduling on|off, add FILE [--deliver | --reviewed-manifest], recover-patches FILE [--deliver], reverify JOB [--inspected-commit FULL_SHA], tick, cycle, stop or resume",
+    "Use commission-preview, commission-seal SHA256, pilot ISSUE [--scheduled], resume-board BUILD_ID REVIEWED_MAIN_SHA, authorize-repair BUILD_ID PATCH_SHA256 --effort max, approve-pr BUILD_ID PATCH_SHA256, status, report, review-history ROOT, meters, handoffs, strategize [PROJECT], goal FILE, reconcile JOB, inbox --help, delivery on|off, check-project [PROJECT], recheck-ci PROJECT PR... [--resume], check-github, check-routes [--all], connect-all [--resume], connect LANE, disable LANE, once LANE JOB, scan, plan, board-builds on|off, impact-scheduling on|off, add FILE [--deliver | --reviewed-manifest], recover-patches FILE [--deliver], reverify JOB [--inspected-commit FULL_SHA], tick, cycle, stop or resume",
   );
 }
 try {

@@ -1,3 +1,5 @@
+import { installed } from "./writer.ts";
+import { inherited } from "./commissioning.ts";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { Queue } from "./state.ts";
@@ -249,6 +251,9 @@ export function propose(
     (n) => repo + "/issues/" + n,
   );
   const reasons: string[] = [];
+  const adoption = installed && i && inherited(q, p, i.number, i.createdAt);
+  if (adoption && !adoption.startsWith("Inherited issue"))
+    reasons.push(adoption);
   if (roots.size)
     reasons.push(
       roots.size === 1
@@ -348,9 +353,13 @@ export function propose(
   const boundary = deliver
     ? "Subject to actual file scope, independent review, CI, operator approval and human merge requirements."
     : "No delivery currently eligible. Private work stays private.";
-  const scope = pilot
-    ? "Private dashboard pilot only. No controls or authority changes."
-    : "Approved issue only. Bind files at export. Protected changes stay local pending approval.";
+  const scope =
+    (adoption
+      ? "Inherited issue. Check the offline archive for restrictions and uncertain writes before confirming. "
+      : "") +
+    (pilot
+      ? "Private dashboard pilot only. No controls or authority changes."
+      : "Approved issue only. Bind files at export. Protected changes stay local pending approval.");
   const publicIssue =
     run &&
     !issues.length &&

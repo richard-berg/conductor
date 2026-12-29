@@ -99,7 +99,16 @@ function signedInEnv(profile?: Lane) {
   return e;
 }
 export function run(cmd: string, args: string[], cwd = root, timeout = 60000) {
-  return execFileSync(cmd, args, {
+  // Ubuntu's packaged gh can paginate but predates --slurp. Ask jq to
+  // encode one compact JSON value per page and reject missing pages.
+  const pages =
+    cmd === "gh" &&
+    args[0] === "api" &&
+    args.includes("--paginate") &&
+    args.includes("--slurp");
+  if (pages)
+    args = args.flatMap((a) => (a === "--slurp" ? ["--jq", "@json"] : [a]));
+  const output = execFileSync(cmd, args, {
     cwd,
     timeout,
     env: env(),
@@ -108,6 +117,9 @@ export function run(cmd: string, args: string[], cwd = root, timeout = 60000) {
     maxBuffer: 16000000,
     stdio: ["ignore", "pipe", "pipe"],
   }).trim();
+  return pages
+    ? JSON.stringify(output.split(/\r?\n/).map((line) => JSON.parse(line)))
+    : output;
 }
 export function parseMeter(
   account: {

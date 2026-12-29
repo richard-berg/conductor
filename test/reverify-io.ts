@@ -27,7 +27,11 @@ child.spawnSync = ((cmd: string, args: string[], options: object) => {
 child.execFileSync = ((cmd: string, args: string[], options: object) => {
   if (cmd === "git" && !args.includes("fetch")) return git(cmd, args, options);
   if (cmd === "gh") {
-    if (args.includes("--slurp")) {
+    if (
+      args.includes("--paginate") &&
+      args.includes("graphql") &&
+      args.includes("@json")
+    ) {
       if (change === "retag") Atomics.store(gate, 2, 1);
       const nodes = [
         {
@@ -39,9 +43,9 @@ child.execFileSync = ((cmd: string, args: string[], options: object) => {
           },
         },
       ];
-      return JSON.stringify([
-        { data: { user: { projectV2: { items: { nodes } } } } },
-      ]);
+      return JSON.stringify({
+        data: { user: { projectV2: { items: { nodes } } } },
+      });
     }
     if (args.includes("graphql"))
       return JSON.stringify({ data: { repository: { issue } } });

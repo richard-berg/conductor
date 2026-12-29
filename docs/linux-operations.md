@@ -370,6 +370,35 @@ publishing procedure. Keep [protected handoffs](protected-cutover.md)
 and [release approvals](release-continuity.md) separate. Qualification
 grants no new publication, integration, activation or rollback permission.
 
+## Record a fresh GitHub baseline
+
+Use an authenticated Linux reader with read access to all registered
+repositories, Actions, effective branch rules and the registered boards.
+This is separate from the narrowly scoped release reader. From the selected
+release, with STOP in place and intake and delivery off, save the discovery
+report in a new private file outside the installation.
+
+```bash
+umask 077
+report=$(mktemp "$HOME/commission.XXXXXXXX")
+node src/main.ts commission-preview > "$report"
+```
+
+Inspect the entire report and compare it to the offline archive. Check
+identities, tips, protections, workflow IDs, PR heads, boards and outstanding
+effects. Resolve unexpected results and wait for active queue entries.
+Set `reviewed` to the report's reviewed SHA-256 and run
+`node src/main.ts commission-seal "$reviewed"`. The command repeats discovery,
+requires the same observations and records one baseline in an empty queue.
+If GitHub changes, review a new preview. Never edit a baseline in place.
+
+Automatic issue intake in an installed service requires the baseline and a
+verified issue creation time after commissioning. Old issues, even if reopened
+or relabeled Ready, require an explicit **New work** preview and confirmation.
+Check the archive for private restrictions before each adoption. Start with
+delivery off. A baseline grants no ownership of any PR, dispatch, retry,
+queue change or permission to publish.
+
 ## Roll out and recover
 
 1. Disable the previous installation and verify no processes, relaunchers or
