@@ -26,9 +26,11 @@ async function readings(
   read: (lane: Lane) => Promise<Meter> = probe,
   clock = Date.now,
   failures = new Map<Lane, string>(),
+  active = () => true,
 ) {
   const result = await Promise.all(
     profiles.map(async (lane) => {
+      if (!active()) return;
       const started = clock();
       let m: Meter;
       try {
@@ -36,6 +38,7 @@ async function readings(
       } catch (error) {
         return unavailable(error);
       }
+      if (!active()) return;
       // Keep admission failures outside the profile error handling.
       recheckWriter(db);
       try {
@@ -46,6 +49,7 @@ async function readings(
         return unavailable(error);
       }
       function unavailable(error: unknown) {
+        if (!active()) return;
         recheckWriter(db);
         const detail = error instanceof Error ? error.message : "";
         const reason =
@@ -77,6 +81,7 @@ export async function pollMeters(
   db: Queue,
   read: (lane: Lane) => Promise<Meter> = probe,
   clock = Date.now,
+  active = () => true,
 ) {
   const now = clock();
   const due = (db.routes() ?? []).filter(
@@ -87,7 +92,7 @@ export async function pollMeters(
         )
         .get(lane, now - 45000, now),
   );
-  const live = await readings(db, due, read, clock);
+  const live = await readings(db, due, read, clock, undefined, active);
   return { due: due.length, verified: live.length };
 }
 export async function available(

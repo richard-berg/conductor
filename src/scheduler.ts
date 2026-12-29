@@ -1,3 +1,4 @@
+import { emergencyGeneration, monitoring } from "./monitoring.ts";
 import { pilotObservationDue } from "./pilot-merge.ts";
 import { consumeWakeups } from "./issues.ts";
 import { trackSupervisorPause } from "./assignment-preflight.ts";
@@ -110,7 +111,9 @@ function reserve(key: string) {
     throw error;
   }
 }
-function launch(key: string, command: string, period: number, minutes: number) {
+function launch(key: string, command: string, period: number, minutes: number, grant?: string) {
+  const emergency = emergencyGeneration();
+  if (emergency === "unavailable" || (grant ? monitoring().current() !== grant : existsSync(stopFile))) return;
   if (
     children.has(key) ||
     (clock.get(key) ?? 0) > Date.now() ||
@@ -132,7 +135,7 @@ function launch(key: string, command: string, period: number, minutes: number) {
     node,
     command === "new-work"
       ? ["src/new-work-runner.ts"]
-      : ["src/main.ts", command],
+      : ["src/main.ts", command, ...(grant ? [grant] : [])],
     { env: serviceEnv ?? env(), cwd: root },
     minutes * 60000,
     () => {
@@ -146,12 +149,20 @@ function launch(key: string, command: string, period: number, minutes: number) {
     },
     finished,
   );
+  const guard = setInterval(() => {
+    if (emergencyGeneration() !== emergency ||
+        (grant && (closing || fence.stopping || monitoring().current() !== grant))) {
+      child.cancel();
+      clearInterval(guard);
+    }
+  }, 1000);
   children.set(key, child);
   clock.set(key, Date.now() + period);
   child.on("error", () => {
     if (currentRelease()) q.notice(key, "Cannot launch supervisor child");
   });
   function finished(code: number | null, cleanupUnconfirmed: boolean) {
+    clearInterval(guard);
     lock?.close();
     children.delete(key);
     if (disconnected) {
@@ -198,7 +209,14 @@ function step() {
     if (!children.size) closeDashboard();
     return;
   }
-  if (paused || existsSync(stopFile)) return;
+  if (paused) {
+    const grant = monitoring().current();
+    if (grant) {
+      launch("meters","meters",60000,1,grant);
+    }
+    return;
+  }
+  if (existsSync(stopFile)) return;
   if (installed && pendingWork(q))
     launch("new-work", "new-work", 1000, workLimitMinutes);
   if (now >= nextAlert) {

@@ -1530,7 +1530,7 @@
         lastWindow = renderSnapshot(s) ? (s.now - s.since) / 60000 : undefined;
         $("status").textContent = [
           s.commit ? s.version + " · " + s.commit : s.version,
-          s.readOnly
+          s.monitoring ? "Monitoring · Dispatch paused" : s.readOnly
             ? "Draining · Read-only" + (s.paused ? " · Paused" : "")
             : s.paused
               ? "Paused"
