@@ -62,7 +62,11 @@ export function spawnScheduled(
       start = leaderStart(pid);
     });
 
-  const watchdog = setTimeout(() => {
+  let cancelled = false;
+  function terminate() {
+    if (cancelled) return;
+    cancelled = true;
+    clearTimeout(watchdog);
     if (
       !validPid ||
       child.pid !== pid ||
@@ -89,6 +93,10 @@ export function spawnScheduled(
         child.kill("SIGKILL");
       }
     }
+  }
+  const watchdog = setTimeout(() => {
+    if (child.exitCode !== null || child.signalCode != null) return;
+    terminate();
     onTimeout();
   }, limitMs);
   child.once("exit", () => clearTimeout(watchdog));
@@ -105,5 +113,5 @@ export function spawnScheduled(
     };
     check();
   });
-  return child;
+  return Object.assign(child, { cancel: terminate });
 }

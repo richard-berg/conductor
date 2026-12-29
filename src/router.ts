@@ -26,9 +26,11 @@ async function readings(
   read: (lane: Lane) => Promise<Meter> = probe,
   clock = Date.now,
   failures = new Map<Lane, string>(),
+  active = () => true,
 ) {
   const result = await Promise.all(
     profiles.map(async (lane) => {
+      if (!active()) return;
       const started = clock();
       let m: Meter;
       try {
@@ -36,6 +38,7 @@ async function readings(
       } catch (error) {
         return unavailable(error);
       }
+      if (!active()) return;
       // Keep admission failures outside the profile error handling.
       recheckWriter(db);
       try {
@@ -46,6 +49,7 @@ async function readings(
         return unavailable(error);
       }
       function unavailable(error: unknown) {
+        if (!active()) return;
         recheckWriter(db);
         const detail = error instanceof Error ? error.message : "";
         const reason =
@@ -77,17 +81,21 @@ export async function pollMeters(
   db: Queue,
   read: (lane: Lane) => Promise<Meter> = probe,
   clock = Date.now,
+  active = () => true,
 ) {
   const now = clock();
-  const due = (db.routes() ?? []).filter(
-    (lane) =>
-      !db.db
-        .prepare(
-          "SELECT 1 FROM meter_status WHERE lane=? AND verified>? AND verified<=? AND problem IS NULL",
-        )
-        .get(lane, now - 45000, now),
-  );
-  const live = await readings(db, due, read, clock);
+  const routes = db.routes() ?? [];
+  const due = lanes
+    .filter((lane) => routes.includes(lane) || db.meterOnly(lane))
+    .filter(
+      (lane) =>
+        !db.db
+          .prepare(
+            "SELECT 1 FROM meter_status WHERE lane=? AND verified>? AND verified<=? AND problem IS NULL",
+          )
+          .get(lane, now - 45000, now),
+    );
+  const live = await readings(db, due, read, clock, undefined, active);
   return { due: due.length, verified: live.length };
 }
 export async function available(
@@ -105,8 +113,11 @@ export async function routeReport(
   db: Queue,
   read: (lane: Lane) => Promise<Meter> = probe,
   clock = Date.now,
+  metersOnly = false,
 ) {
-  const profiles = db.routes() ?? [];
+  const profiles = metersOnly
+    ? lanes.filter((lane) => db.meterOnly(lane))
+    : (db.routes() ?? []);
   const failures = new Map<Lane, string>();
   const live = await readings(db, profiles, read, clock, failures);
   return lanes.map((lane) => {
@@ -150,8 +161,9 @@ export async function enrollMissing(
   enroll: (lane: Lane) => Promise<void>,
   read: (lane: Lane) => Promise<Meter> = probe,
   clock = Date.now,
+  metersOnly = false,
 ) {
-  const initial = await routeReport(db, read, clock);
+  const initial = await routeReport(db, read, clock, metersOnly);
   for (const row of initial) {
     if (
       row.verified ||
@@ -161,7 +173,7 @@ export async function enrollMissing(
     recheckWriter(db);
     await enroll(row.lane);
   }
-  return routeReport(db, read, clock);
+  return routeReport(db, read, clock, metersOnly);
 }
 
 export function matchingLane(
@@ -213,6 +225,7 @@ export async function connect(
   lane: Lane,
   paused = () => existsSync(stopFile),
   match = false,
+  metersOnly = false,
 ): Promise<void> {
   if (!existsSync(stopFile) || !process.stdin.isTTY || !process.stdout.isTTY)
     throw Error("Connect in an interactive terminal while stopped");
@@ -238,11 +251,17 @@ export async function connect(
   if (!lstatSync(home).isDirectory())
     throw Error("Unexpected profile directory");
   const cli = (command: "login" | "status") =>
-    spawnSync(codex, codexCommand(command), {
-      env: e,
-      cwd: home,
-      stdio: command === "status" ? "ignore" : "inherit",
-    }).status;
+    spawnSync(
+      codex,
+      codexCommand(
+        metersOnly && command === "login" ? "device-login" : command,
+      ),
+      {
+        env: e,
+        cwd: home,
+        stdio: command === "status" ? "ignore" : "inherit",
+      },
+    ).status;
   console.log(
     "\nConnecting " +
       lane +
@@ -297,7 +316,9 @@ export async function connect(
       );
     const answer = (
       await ask(
-        "Confirm unattended project work, included usage only, credit spending blocked. Type " +
+        (metersOnly
+          ? "Confirm quota reads only. Dispatch stays disabled. Type "
+          : "Confirm unattended project work, included usage only, credit spending blocked. Type ") +
           selected +
           " to enroll, retry to choose another account, or Enter to stop. ",
       )
@@ -321,9 +342,9 @@ export async function connect(
     if (fresh.owner !== m.owner || db.home(lane) !== physical)
       throw Error("Identity changed. Rerun enrollment.");
     checkPause();
-    db.connect(selected, fresh, Date.now(), lane);
+    db.connect(selected, fresh, Date.now(), lane, metersOnly);
     console.log(selected, "connected. Scheduler still paused.");
-    if (selected !== lane) return connect(db, lane, paused, match);
+    if (selected !== lane) return connect(db, lane, paused, match, metersOnly);
     return;
   }
 }

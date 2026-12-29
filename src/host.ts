@@ -41,9 +41,10 @@ export const codex = "codex";
 // Linux validates the lane's auth.json. Override keyring or auto selection
 // on every invocation, including commands that read the profile config.
 export function codexCommand(
-  command: "login" | "status" | "app-server" | "exec",
+  command: "login" | "device-login" | "status" | "app-server" | "exec",
 ) {
   const store = ["-c", 'cli_auth_credentials_store="file"'];
+  if (command === "device-login") return [...store, "login", "--device-auth"];
   if (command === "exec") return ["exec", ...store];
   if (command === "app-server")
     return [...store, "app-server", "--forced-login-method", "chatgpt"];

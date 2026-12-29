@@ -1,4 +1,4 @@
-// Also sent verbatim to a networkless Node container. Built-ins only.
+// Developer-side session metadata parser. Never export raw lines or paths.
 import { createHash } from "node:crypto";
 import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";

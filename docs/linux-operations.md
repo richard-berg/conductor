@@ -249,7 +249,11 @@ regular single-link files (0600). Do not transfer Windows credentials or
 reuse interactive logins. These paths describe the [current code](../src/host.ts).
 They do not provision credentials or isolate processes sharing the UID.
 
-Keep enrollment separate from basic host checks. If approved during the
+For [read-only monitoring](monitoring.md), keep STOP, intake off and delivery
+off. Use the separate reader and meter-only enrollment. No worker, publisher
+or desktop login is required.
+
+Keep worker enrollment separate from basic host checks. If approved during the
 active campaign, use a trusted paused target and run
 `node src/main.ts connect-all` **without** `--resume` and
 `node src/main.ts check-routes --all`. Confirm the six distinct authorized

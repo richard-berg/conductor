@@ -1,3 +1,5 @@
+import { githubInventory } from "./github-monitor.ts";
+import { monitoring } from "./monitoring.ts";
 import { assignmentApi } from "./assignment-api.ts";
 import { registerDashboard } from "./assignment-preflight.ts";
 import { AssignmentRefused } from "./assignment-control.ts";
@@ -58,6 +60,7 @@ import { join } from "node:path";
 import { root, data, stopFile } from "./host.ts";
 import {
   projects,
+  lanes,
   budgetStatus,
   validReading,
   type Lane,
@@ -127,7 +130,7 @@ function references(
   );
 }
 function subscriptions(q: Queue, now: number) {
-  return q.db
+  const accounts = q.db
     .prepare(
       `SELECT w.lane,w.reading,w.owner,m.verified,m.problem,r.enabled,
      EXISTS(SELECT 1 FROM jobs WHERE lane=w.lane AND status='running') AS busy
@@ -142,12 +145,15 @@ function subscriptions(q: Queue, now: number) {
         windows: JSON.parse(String(r.reading)),
       };
       let status = "inactive";
-      if (r.enabled) {
+      const meterOnly = q.meterOnly(lane);
+      if (r.enabled === 1 || meterOnly) {
         if (r.problem && r.problem !== "exhausted") status = String(r.problem);
         else if (!r.verified || !validReading(m, lane, now)) status = "stale";
         else if (r.busy) status = "busy";
         else if (r.problem === "exhausted") status = "exhausted";
         else status = budgetStatus(m, lane, now);
+        if (meterOnly)
+          status = status === "ready" ? "meter only" : "meter only · " + status;
       }
       return {
         lane,
@@ -161,9 +167,32 @@ function subscriptions(q: Queue, now: number) {
               "h",
           )
           .join(" · "),
+        resetsUTC: m.windows
+          .map(
+            (w) =>
+              w.windowDurationMins / 60 +
+              "h " +
+              new Date(w.resetsAt * 1000)
+                .toISOString()
+                .slice(5, 16)
+                .replace("T", " "),
+          )
+          .join(" · "),
         lastVerified: timestamp(r.verified),
       };
     });
+  return [
+    ...accounts,
+    ...lanes
+      .filter((lane) => !accounts.some((a) => a.lane === lane))
+      .map((lane) => ({
+        lane,
+        status: "not enrolled",
+        lastKnown: "–",
+        resetsUTC: "–",
+        lastVerified: null,
+      })),
+  ];
 }
 
 // Only the fixed text report of a recorded issue run is browsable. Never
@@ -544,7 +573,8 @@ function serve(
       return reject();
     try {
       const current = selected();
-      const readOnly = !current;
+      const observing = !!current && !!monitoring().current();
+      const readOnly = !current || observing;
       if (req.method === "GET" && req.url === statusPath) {
         if (!current) return reject(503);
         const jobs = q.db
@@ -718,10 +748,18 @@ function serve(
                     readOnly ? undefined : context(),
                     readOnly,
                   ),
+                  ...(observing ? { service: "paused" } : {}),
+                  monitoring: observing,
+                  inventory:
+                    token === nonce && req.headers["x-inventory"] === "1"
+                      ? githubInventory(q)
+                      : undefined,
                   reverifyProtocol: requests && !readOnly ? 1 : undefined,
                 }
               : {
                   ...activity(),
+                  monitoring: observing,
+                  paused: existsSync(stopFile),
                   accounts: subscriptions(q, Date.now()),
                   repositories,
                 },

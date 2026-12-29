@@ -33,8 +33,8 @@ TypeScript (`tsconfig.json`) and the model response contract
 
 Optimize for elapsed time to reviewed, maintainable changes. Use native Codex first.
 Conductor routes whole jobs to explicitly enrolled native Codex profiles. Each has
-its own login directory under `%LOCALAPPDATA%\Conductor\codex`. Only the trusted
-operator should have access to these directories. Codex stores its own credentials.
+its own login directory under `~/.local/share/Conductor/codex`. Only the service
+account should have access to these directories. Codex stores its own credentials.
 Conductor stores a hash of email and workspace display name, which can change or
 collide. The router covers Conductor jobs only. It never redirects desktop or Pi
 sessions or moves a turn to another identity.
@@ -45,6 +45,9 @@ The job's `usage.json` records the requested tier. Business Fast consumes
 allowance at the [Standard rate during the promotion](https://help.openai.com/en/articles/12003714-chatgpt-business-models-and-limits).
 
 ### Connect profiles
+
+For [monitoring only](monitoring.md) use `connect-meters` instead. The
+following procedure enables worker routes and needs separate authorization.
 
 From a trusted Linux shell run `node src/main.ts connect-all` while stopped.
 Check the identity, workspace and quotas shown locally. Confirm the suggested
@@ -72,7 +75,7 @@ and disabled slots cannot be remapped. Back up the database securely.
    turn. It returns a failure if fewer than six logins verify. The ready
    count includes every idle, verified profile with quota in all windows.
    The `home` column identifies the actual profile directory under
-   `%LOCALAPPDATA%\Conductor\codex`. Status displays cached readings.
+   `~/.local/share/Conductor/codex`. Status displays cached readings.
    Scheduling requires an enabled native
    profile and never falls back to the desktop. Use
    `node src/main.ts disable premium-1` while stopped to withdraw a profile
@@ -119,10 +122,9 @@ input.
 
 - Conductor reads each job's local usage report after Codex exits, falling
   back to queue totals. Historical totals have no inferred breakdown.
-- Every five minutes the supervisor runs `node src/main.ts sessions` in a
-  separate process. It reads the local Linux session metadata. The desktop
-  workspace key collector is retired. Check the coverage and warnings in
-  the activity view before interpreting totals.
+- [Paused monitoring](monitoring.md) imports Linux developer reports every
+  minute and queries OpenRouter workspace analytics every five minutes.
+  Check the source coverage, timestamps and warnings before interpreting totals.
 
 The systemd user service follows the selected release.
 The campaign ends at midnight Eastern on February 23, 2027. The supervisor
@@ -423,7 +425,9 @@ once a minute while the supervisor is enabled, even with an empty queue.
   15 minutes for seven days in case they reopen. An open PR returns to
   manual review.
 
-The global stop switch pauses both checks. The delivery switch controls
+A normal stop pauses both checks. An explicit [monitoring request](monitoring.md)
+enables meters and independent read-only collectors while STOP stays present.
+It leaves handoff reconciliation paused. The delivery switch controls
 publication separately from observation.
 
 With board intake enabled, [background discovery](../src/reserve.ts)

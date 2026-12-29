@@ -97,6 +97,7 @@ test("Codex enrollment, status, probe and exec agree on Linux credential storage
   {
     const config = fileStore;
     assert.deepEqual(codexCommand("login"), [...config, "login"]);
+    assert.deepEqual(codexCommand("device-login"), [...config, "login", "--device-auth"]);
     assert.deepEqual(codexCommand("status"), [...config, "login", "status"]);
     assert.deepEqual(codexCommand("app-server"), [
       ...config,
@@ -271,10 +272,10 @@ if (process.platform === "linux") {
     );
   });
 
-  test("local session metering uses Linux and never consults Windows DPAPI", (t) => {
+  test("local session metering uses Linux and never consults Windows DPAPI", async (t) => {
     fixture(t);
     assert.equal(readWorkspace(), undefined);
-    assert.deepEqual(collectWorkspace(), {
+    assert.deepEqual(await collectWorkspace(), {
       configured: false,
       disabled: "No workspace collector configured",
     });

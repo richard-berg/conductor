@@ -1,3 +1,4 @@
+import { emergencyGeneration, monitoring } from "./monitoring.ts";
 import { pilotObservationDue } from "./pilot-merge.ts";
 import { consumeWakeups } from "./issues.ts";
 import { trackSupervisorPause } from "./assignment-preflight.ts";
@@ -110,7 +111,19 @@ function reserve(key: string) {
     throw error;
   }
 }
-function launch(key: string, command: string, period: number, minutes: number) {
+function launch(
+  key: string,
+  command: string,
+  period: number,
+  minutes: number,
+  grant?: string,
+) {
+  const emergency = emergencyGeneration();
+  if (
+    emergency === "unavailable" ||
+    (grant ? monitoring().current() !== grant : existsSync(stopFile))
+  )
+    return;
   if (
     children.has(key) ||
     (clock.get(key) ?? 0) > Date.now() ||
@@ -132,26 +145,38 @@ function launch(key: string, command: string, period: number, minutes: number) {
     node,
     command === "new-work"
       ? ["src/new-work-runner.ts"]
-      : ["src/main.ts", command],
+      : ["src/main.ts", command, ...(grant ? [grant] : [])],
     { env: serviceEnv ?? env(), cwd: root },
     minutes * 60000,
     () => {
       if (currentRelease())
         q.notice(
           key,
-          command === "new-work"
-            ? "New work checks timed out. Inspect the receipt and validation resources before refreshing the preview."
-            : "Worker exceeded its time limit. Inspect the job and Docker resources.",
+          grant
+            ? "Monitoring timed out. Check coverage and credentials."
+            : command === "new-work"
+              ? "New work checks timed out. Inspect the receipt and validation resources before refreshing the preview."
+              : "Worker exceeded its time limit. Inspect the job and Docker resources.",
         );
     },
     finished,
   );
+  const guard = setInterval(() => {
+    if (
+      emergencyGeneration() !== emergency ||
+      (grant && (closing || fence.stopping || monitoring().current() !== grant))
+    ) {
+      child.cancel();
+      clearInterval(guard);
+    }
+  }, 1000);
   children.set(key, child);
   clock.set(key, Date.now() + period);
   child.on("error", () => {
     if (currentRelease()) q.notice(key, "Cannot launch supervisor child");
   });
   function finished(code: number | null, cleanupUnconfirmed: boolean) {
+    clearInterval(guard);
     lock?.close();
     children.delete(key);
     if (disconnected) {
@@ -176,6 +201,7 @@ function launch(key: string, command: string, period: number, minutes: number) {
     if (code !== 0 && code !== 3) q.event(key, "Child exited " + code);
   }
 }
+let lastGrant: string | undefined;
 let nextAlert = 0;
 function step() {
   const now = Date.now();
@@ -198,7 +224,22 @@ function step() {
     if (!children.size) closeDashboard();
     return;
   }
-  if (paused || existsSync(stopFile)) return;
+  if (paused) {
+    const grant = monitoring().current();
+    if (grant && grant !== lastGrant) {
+      for (const key of ["meters", "sessions", "openrouter", "monitor-github"])
+        clock.delete(key);
+    }
+    lastGrant = grant;
+    if (grant) {
+      launch("meters", "meters", 60000, 1, grant);
+      launch("sessions", "sessions", 60000, 1, grant);
+      launch("openrouter", "openrouter", 300000, 4, grant);
+      launch("monitor-github", "monitor-github", 300000, 4, grant);
+    }
+    return;
+  }
+  if (existsSync(stopFile)) return;
   if (installed && pendingWork(q))
     launch("new-work", "new-work", 1000, workLimitMinutes);
   if (now >= nextAlert) {
@@ -237,7 +278,6 @@ function step() {
   )
     launch("recovery", "observe-upgrade", 300000, 8);
   launch("meters", "meters", 60000, 1);
-  launch("sessions", "sessions", 300000, 3);
   if (
     q.db
       .prepare(

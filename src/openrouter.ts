@@ -1,3 +1,12 @@
+import { lstatSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import {
+  conductorHome,
+  linuxCredentialDirectory,
+  privateFile,
+} from "./host-paths.ts";
+import { data } from "./writer.ts";
+import { savePrivate } from "./monitoring.ts";
 import { createHash } from "node:crypto";
 import type { Point } from "./session-reader.ts";
 const day = 86400000;
@@ -30,7 +39,7 @@ type Page = {
   metadata: { row_count: number; truncated: boolean };
   data: Row[];
 };
-type Query = (from: number, to: number) => Page;
+type Query = (from: number, to: number) => Page | Promise<Page>;
 const count = (n: unknown): n is number =>
   Number.isSafeInteger(n) && Number(n) >= 0;
 
@@ -82,11 +91,11 @@ function generation(row: Row): Generation {
 
 // Recheck recent settlements and rebuild the rolling history daily. An
 // incomplete page must never turn into apparent missing traffic.
-export function refreshWorkspace(
+export async function refreshWorkspace(
   prior: Workspace | undefined,
   now: number,
   read: Query,
-): Workspace {
+): Promise<Workspace> {
   const since = now - 30 * day;
   const rebuild = !prior?.full || now - prior.full >= day || prior.at > now;
   const from = rebuild ? since : Math.max(since, prior.at - day);
@@ -94,8 +103,8 @@ export function refreshWorkspace(
   if (!rebuild)
     for (const e of prior.entries)
       if (e.point[0] >= since && e.point[0] < from) entries.set(e.key, e);
-  function load(start: number, end: number) {
-    const { metadata, data } = read(start, end);
+  async function load(start: number, end: number) {
+    const { metadata, data } = await read(start, end);
     if (
       !Array.isArray(data) ||
       metadata.row_count !== data.length ||
@@ -108,8 +117,8 @@ export function refreshWorkspace(
       const mid = Math.floor((start + end) / 7200000) * 3600000;
       if (mid <= start || mid >= end)
         throw Error("Cannot split analytics page");
-      load(start, mid);
-      load(mid, end);
+      await load(start, mid);
+      await load(mid, end);
       return;
     }
     for (const row of data) {
@@ -117,7 +126,7 @@ export function refreshWorkspace(
       if (e.point[0] >= since && e.point[0] <= now) entries.set(e.key, e);
     }
   }
-  load(from, now);
+  await load(from, now);
   return {
     at: now,
     full: rebuild ? now : prior.full,
@@ -150,8 +159,107 @@ export function compareSummary(
   };
 }
 
-// Historical usage can be compared offline. No desktop key or network collector.
-export function readWorkspace(): Workspace | undefined { return undefined; }
-export function collectWorkspace() {
-  return { configured: false, disabled: "No workspace collector configured" };
+function enrollment() {
+  const base = conductorHome();
+  if (!base) return;
+  try {
+    const folder = join(base, "monitor"),
+      path = join(folder, "openrouter.key");
+    linuxCredentialDirectory(folder);
+    if (!privateFile(path)) return;
+    const stat = lstatSync(path, { bigint: true });
+    return { path, version: [stat.dev, stat.ino, stat.ctimeNs].join(":") };
+  } catch {
+    return;
+  }
+}
+const cache = join(data, "openrouter-usage.json");
+export function readWorkspace(file = cache): Workspace | undefined {
+  const config = enrollment();
+  if (!config) return;
+  try {
+    const saved = JSON.parse(readFileSync(file, "utf8"));
+    if (saved.version === config.version && Array.isArray(saved.entries))
+      return saved;
+  } catch {
+    /* Wait for the first verified page. */
+  }
+  return { at: 0, full: 0, failed: true, entries: [] };
+}
+
+export async function collectWorkspace(active = () => true, file = cache) {
+  const config = enrollment(),
+    prior = readWorkspace(file);
+  if (!config || !prior)
+    return { configured: false, disabled: "No workspace collector configured" };
+  const current = () => active() && enrollment()?.version === config.version;
+  let next: Workspace;
+  try {
+    if (!current()) return;
+    const token = readFileSync(config.path, "utf8").trim();
+    if (!/^sk-or-[a-zA-Z0-9_-]+$/.test(token)) throw Error();
+    async function query(
+      from: number,
+      to: number,
+      summary = false,
+    ): Promise<Page> {
+      if (!current()) throw Error();
+      const response = await fetch(
+        "https://openrouter.ai/api/v1/analytics/query",
+        {
+          method: "POST",
+          redirect: "error",
+          signal: AbortSignal.timeout(25000),
+          headers: {
+            Authorization: "Bearer " + token,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            metrics: [
+              "request_count",
+              "tokens_total",
+              ...(summary
+                ? []
+                : [
+                    "tokens_prompt",
+                    "tokens_completion",
+                    "reasoning_tokens",
+                    "cached_tokens",
+                    "total_usage",
+                  ]),
+            ],
+            dimensions: summary ? [] : ["generation_id", "model"],
+            granularity: "hour",
+            limit: 10000,
+            time_range: {
+              start: new Date(Math.floor(from / 1000) * 1000).toISOString(),
+              end: new Date(Math.ceil(to / 1000) * 1000).toISOString(),
+            },
+          }),
+        },
+      );
+      if (!response.ok) throw Error();
+      return ((await response.json()) as { data: Page }).data;
+    }
+    next = await refreshWorkspace(prior, Date.now(), query);
+    if (next.full === next.at) {
+      try {
+        next.difference = compareSummary(
+          next.entries,
+          await query(next.at - 30 * day, next.at, true),
+        );
+      } catch {
+        next.difference = null;
+      }
+    }
+  } catch {
+    next = { ...prior, failed: true };
+  }
+  if (!current()) return;
+  savePrivate(file, { ...next, version: config.version });
+  return {
+    configured: true,
+    verified: !next.failed,
+    generations: next.entries.length,
+  };
 }
