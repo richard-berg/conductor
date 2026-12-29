@@ -235,6 +235,9 @@ needed. A VM alone does not qualify the host.
   Inspect leftover guests by job before cleanup. Hold the job if launch
   or cleanup is uncertain.
 - **Publisher.** Keep GitHub reads under the verified read identity.
+  Release verification uses a [Conductor-only read token](linux-release.md#authenticate-release-checks)
+  issued by the App. A disposable trial needs only public pins and a signed
+  short-lived grant.
   Automated writes require the [dedicated GitHub App](operations.md#dedicated-publisher)
   and short-lived repository-scoped tokens. Only the trusted publisher
   should use the App key. Never fall back to an operator token.

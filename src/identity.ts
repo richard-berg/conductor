@@ -1,5 +1,5 @@
 // Only the trusted publisher receives short-lived repository credentials.
-// All reads and governance checks continue to use the operator's gh identity.
+// Release reads use a separate scope. Other reads retain their existing identity.
 import { sign } from "node:crypto";
 import { readFileSync, lstatSync } from "node:fs";
 import { join } from "node:path";
@@ -87,30 +87,7 @@ export function publisherEnvironment(project: Project, issuesOnly = false) {
   try {
     const key = join(publisherFolder()!, "private-key.pem");
     if (!privateFile(key)) throw Error();
-    const now = Math.floor(Date.now() / 1000);
-    const encode = (value: object) =>
-      Buffer.from(JSON.stringify(value)).toString("base64url");
-    const data =
-      encode({ alg: "RS256", typ: "JWT" }) +
-      "." +
-      encode({ iss: app.appId, iat: now - 60, exp: now + 450 });
-    const jwt =
-      data +
-      "." +
-      sign("RSA-SHA256", Buffer.from(data), readFileSync(key)).toString(
-        "base64url",
-      );
-    const request = (path: string, body?: unknown) =>
-      JSON.parse(
-        execFileSync(process.execPath, [join(root, "src", "app-request.ts")], {
-          env: env(),
-          cwd: root,
-          input: JSON.stringify({ path, jwt, body }),
-          stdio: "pipe",
-          encoding: "utf8",
-          timeout: 20000,
-        }),
-      );
+    const request = appRequest(app.appId, readFileSync(key));
     return {
       ...env(),
       GH_TOKEN: scopedToken(project, app, issuesOnly, request),
@@ -120,7 +97,48 @@ export function publisherEnvironment(project: Project, issuesOnly = false) {
   }
 }
 
-type AppResponse = {
+export function appRequest(appId: number, key: Buffer) {
+  const now = Math.floor(Date.now() / 1000);
+  const encode = (value: object) =>
+    Buffer.from(JSON.stringify(value)).toString("base64url");
+  const data =
+    encode({ alg: "RS256", typ: "JWT" }) +
+    "." +
+    encode({ iss: appId, iat: now - 60, exp: now + 450 });
+  const jwt =
+    data +
+    "." +
+    sign("RSA-SHA256", Buffer.from(data), key).toString("base64url");
+  return (path: string, body?: unknown): AppResponse =>
+    githubRequest({ path, jwt, body });
+}
+
+// The child sees only a single request. Keep authorization out of argv,
+// ambient gh configuration, error messages and descendant environments.
+export function githubRequest<T>(
+  request:
+    | { path: string; jwt: string; body?: unknown }
+    | { path: string; reader: string },
+): T {
+  try {
+    return JSON.parse(
+      execFileSync(process.execPath, [join(root, "src", "app-request.ts")], {
+        env: env(),
+        cwd: root,
+        input: JSON.stringify(request),
+        stdio: "pipe",
+        encoding: "utf8",
+        timeout: 20000,
+        maxBuffer: 16000000,
+      }),
+    );
+  } catch {
+    throw Error("GitHub App request failed");
+  }
+}
+
+export type AppResponse = {
+  expires_at?: string;
   id?: number;
   account?: { login: string; id: number };
   app_id?: number;
@@ -160,18 +178,11 @@ export function scopedToken(
   issuesOnly: boolean,
   request: (path: string, body?: unknown) => AppResponse,
 ) {
-  const { id, account, repository, repoId } = publisherPin(project, app);
-  const path = "app/installations/" + id;
-  const installation = request(path);
-  if (
-    installation.id !== id ||
-    installation.account?.login !== account.login ||
-    installation.account.id !== account.id ||
-    installation.app_id !== app.appId ||
-    installation.app_slug !== app.slug ||
-    installation.suspended_at
-  )
-    throw Error("Unexpected publisher installation");
+  const { path, repository, repoId } = verifiedInstallation(
+    project,
+    app,
+    request,
+  );
   const permissions: Record<string, string> = issuesOnly
     ? { issues: "write" }
     : {
@@ -201,4 +212,24 @@ export function scopedToken(
   )
     throw Error("Unexpected repository token");
   return token.token;
+}
+
+export function verifiedInstallation(
+  project: Project,
+  app: Installation,
+  request: (path: string, body?: unknown) => AppResponse,
+) {
+  const { id, account, repository, repoId } = publisherPin(project, app);
+  const path = "app/installations/" + id;
+  const installation = request(path);
+  if (
+    installation.id !== id ||
+    installation.account?.login !== account.login ||
+    installation.account.id !== account.id ||
+    installation.app_id !== app.appId ||
+    installation.app_slug !== app.slug ||
+    installation.suspended_at
+  )
+    throw Error("Unexpected publisher installation");
+  return { path, repository, repoId };
 }

@@ -39,10 +39,9 @@ function trial() {
   };
 }
 function fixture(event = "push") {
-  const actor = { id: 23229242, login: "richard-berg" };
   const tip = {
     sha: event === "push" ? head : base,
-    author: { login: actor.login },
+    author: { login: "richard-berg", id: 23229242 },
     commit: { verification: { verified: true } },
   };
   const pr = {
@@ -79,19 +78,19 @@ function fixture(event = "push") {
   const runs = { total_count: 1, workflow_runs: [run] };
   const jobs = {
     total_count: 2,
-    jobs: ["check (ubuntu-24.04)", "lifecycle (ubuntu-24.04)"].map((name, i) => ({
-      id: 101 + i,
-      name,
-      run_id: 51,
-      run_attempt: 3,
-      head_sha: head,
-      conclusion: "success",
-    })),
+    jobs: ["check (ubuntu-24.04)", "lifecycle (ubuntu-24.04)"].map(
+      (name, i) => ({
+        id: 101 + i,
+        name,
+        run_id: 51,
+        run_attempt: 3,
+        head_sha: head,
+        conclusion: "success",
+      }),
+    ),
   };
   const get = <T>(key: string): T => {
     switch (key) {
-      case "user":
-        return actor as T;
       case "commits/main":
         return tip as T;
       case "pulls/22":
@@ -108,7 +107,7 @@ function fixture(event = "push") {
         assert.fail("Unexpected read " + key);
     }
   };
-  return { actor, tip, pr, run, runs, jobs, get };
+  return { tip, pr, run, runs, jobs, get };
 }
 type Fixture = ReturnType<typeof fixture>;
 const drift: ((f: Fixture) => void)[] = [
@@ -130,13 +129,18 @@ const drift: ((f: Fixture) => void)[] = [
   (f) => (f.jobs.jobs[0]!.conclusion = "skipped"),
 ];
 
-test("isolated main validation pins operator, signed tip and both jobs on one push attempt", () => {
+test("isolated main validation pins signed owner or publisher tip and both jobs on one push attempt", () => {
   assert.deepEqual(verifiedMain(head, fixture().get), { run: 51, attempt: 3 });
+  const bot = fixture();
+  bot.tip.author.login = "devcontainer-agent[bot]";
+  assert.throws(() => verifiedMain(head, bot.get));
+  bot.tip.author.id = 372672448;
+  assert.deepEqual(verifiedMain(head, bot.get), { run: 51, attempt: 3 });
   const invalid: ((f: Fixture) => void)[] = [
     ...drift,
-    (f) => f.actor.id++,
-    (f) => (f.actor.login = "another"),
+    (f) => (f.tip.author.login = "other[bot]"),
     (f) => (f.tip.author.login = "another"),
+    (f) => f.tip.author.id++,
     (f) => (f.tip.sha = base),
     (f) => (f.tip.commit.verification.verified = false),
     (f) => (f.run.head_branch = "topic"),

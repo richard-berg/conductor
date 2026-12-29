@@ -13,6 +13,11 @@ approval file outside the candidate and inaccessible to workers. The trusted
 Linux service account and installation permissions are part of this boundary.
 A process already running as that account can change the approval file.
 
+Use the [scoped App reader](linux-release.md#authenticate-release-checks) for
+GitHub evidence. Keep the trial verification key independent of the short-lived
+grant. Neither a signed grant nor the App's publishing authority grants
+permission to stage or activate.
+
 After reviewing the exact candidate, including supervisor, validation,
 permissions, deployment, migrations and other authority changes, the operator
 may provision `~/.local/share/Conductor/release-approval.txt` as a regular,

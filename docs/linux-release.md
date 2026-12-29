@@ -40,7 +40,7 @@ Keep these directories outside all worktrees and inaccessible to workers.
 The service account, its user manager and host tools are trusted. Anyone
 with that account's privileges can replace an approval. Protect the Docker
 engine and its credentials accordingly. Use PowerShell Core 7.4 or newer,
-Node 24.21.0 at `/usr/bin/node`, Git, operator-authenticated GitHub CLI,
+Node 24.21.0 at `/usr/bin/node`, Git with public HTTPS access to Conductor,
 tar and an independently reviewed local Docker engine and immutable validation
 image. Provide the supervisor's tools on `/usr/local/bin:/usr/bin:/bin`.
 Provision credentials and any separate project permissions independently.
@@ -116,6 +116,46 @@ Start with an empty paused installation. Keep earlier state offline for recovery
 
 Verify registered project guidance against the approved revisions. The
 installer supplies no profiles, App keys or local guidance overrides.
+
+## Authenticate release checks
+
+Use the trusted tools checkout and the `devcontainer-agent` GitHub App.
+Verify the App installation includes `richard-berg/conductor`. Adding a
+repository to an installation extends its existing permissions and needs
+an independent decision. The [release reader](../src/release-reader.ts)
+checks the pinned App, account, installation and repository. It requests
+only Contents and Actions read access to Conductor and accepts the implicit
+Metadata read permission. It rejects extra grants. Signed main and both
+jobs on one push attempt remain required. No personal GitHub CLI login is
+needed for the selector. Other supervisor operations have their own
+[enrollment requirements](linux-operations.md#separate-the-service-operator-workers-and-publisher).
+
+On a trusted publisher host, use the [existing publisher configuration](operations.md#dedicated-publisher).
+The verifier mints a fresh read token at each check. Keep the installation
+ID in the private configuration. Only the trusted issuer needs the App key.
+
+For a disposable trial under a separate UID, provision the same three pins
+in `~/.local/share/Conductor/publisher/app.json` without any private key.
+Create `~/.local/share/Conductor/release-reader/`. Its presence requires a
+signed trial grant and disables local issuance. Use owned private directories
+(0700) and regular single-link files (0600) for both locations.
+
+1. On the trusted issuer, derive the public key with
+   `openssl pkey -in ~/.local/share/Conductor/publisher/private-key.pem -pubout`.
+   Independently verify and pin that public PEM as `release-reader/public-key.pem`
+   under the trial installation. Recheck it on rotation.
+2. Immediately before validation, run `node src/release-reader.ts --issue`
+   from the trusted issuer's reviewed tools with stdout connected directly to
+   a private authenticated pipe. Receive it under the trial UID in a new
+   private temporary file in `release-reader/`, then rename it to `grant.json`
+   on success. Never display, log, commit or forward the bearer to a guest.
+   Keep it outside the checkout and installation archives. Remove it after
+   use. GitHub's [installation token](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app)
+   expires after one hour. Refresh before repeating a long validation.
+3. In the trial tools checkout run `node src/release-policy.ts "$MAIN_SHA"`.
+   Check the reported push run and attempt independently. An invalid,
+   missing or expired credential blocks release checks. A successful read
+   cannot create an approval or change the active version.
 
 ## Stage and select
 

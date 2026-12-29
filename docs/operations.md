@@ -980,8 +980,9 @@ Place `private-key.pem` and `app.json` in the operator-only directory
 `~/.local/share/Conductor/publisher`. The JSON object needs numeric `appId`
 and `installationId` and the App's lowercase `slug`. Never put keys in this repo.
 Run `node src/main.ts check-github` before resuming. Review any existing
-operator-authored PRs separately before switching authors. Reads still use
-the operator identity. The [publisher](../src/identity.ts) requests a
+operator-authored PRs separately before switching authors. Supervisor reads
+retain the operator identity. The [release verifier](linux-release.md#authenticate-release-checks)
+uses the App with a separate read-only token. The [publisher](../src/identity.ts) requests a
 [repository-scoped installation token](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app)
 for writes and fails closed on a configured App error. Autonomous projects
 also require Issues write permission for initiating product work.
