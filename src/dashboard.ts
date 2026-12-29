@@ -443,7 +443,12 @@ export function dashboard(
   simulation?: ReverifyHost,
   enrollment?: Enrollment,
 ) {
-  if (enrollment && (installed || port !== 0))
+  // Packaged tests also have a manifest. A test listener can serve
+  // only a disposable in-memory queue on loopback and a random local port.
+  if (
+    enrollment &&
+    (q.db.location() !== null || enrollment.bind !== "127.0.0.1" || port !== 0)
+  )
     throw Error("Browser tests require an isolated supervisor");
   // A caller-supplied host is only for disposable source simulations.
   if (simulation && (port !== 0 || existsSync(join(root, "release.json"))))

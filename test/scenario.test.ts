@@ -115,8 +115,14 @@ import { propose, sourceLink, type Facts } from "../src/new-work-plan.ts";
 import { newWorkCli } from "../src/new-work-cli.ts";
 import { projectNames, spec } from "../src/registry.ts";
 
+import { preview as syntheticBaseline } from "./commissioning-fixture.ts";
+import { seal } from "../src/commissioning.ts";
 const intakeRelease = () => "synthetic-intake-release";
 function intakeFixture(s: ReturnType<typeof scenario>, number = 7) {
+  if(!s.q.db.prepare("SELECT 1 FROM controls WHERE name='commissioning:v1'").get()){
+    const report=syntheticBaseline();
+    seal(s.q,report,report.sha256,()=>true);
+  }
   const link = "https://github.com/richard-berg/conductor/issues/" + number;
   const issue: NonNullable<Facts["issue"]> = {
     number,
