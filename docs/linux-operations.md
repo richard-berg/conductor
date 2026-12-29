@@ -252,10 +252,7 @@ active campaign, use a trusted paused target and run
 `node src/main.ts check-routes --all`. Confirm the six distinct authorized
 identities, workspaces, quota windows and [spend controls](operations.md#connect-profiles).
 These commands use live accounts and can write local state. Keep them out
-of offline rehearsals. Linux uses the durable inbox and summaries without
-Windows desktop alerts. Check Linux session readings separately from
-historical Windows counters. Windows DPAPI OpenRouter collection is disabled
-on Linux.
+of offline rehearsals. Use the durable inbox and summaries in [Chrome](#use-chrome-and-read-only-clients). Check Linux session readings separately from historical counters.
 
 ## Qualify each project
 
@@ -369,6 +366,66 @@ workflow on PRs, merge groups and main pushes, and the existing operator
 publishing procedure. Keep [protected handoffs](protected-cutover.md)
 and [release approvals](release-continuity.md) separate. Qualification
 grants no new publication, integration, activation or rollback permission.
+
+## Use Chrome and read-only clients
+
+The installed Linux supervisor can serve its existing dashboard over HTTPS
+with client certificates. Chrome needs a trusted server certificate and the
+operator's client identity. No Windows daemon, CLI, chat client or credentials
+for GitHub or the model providers are needed on the desktop. Keep enrollment,
+release selection and recovery on the trusted Linux host.
+
+The existing HTTP administration listener on `127.0.0.1:43127` is still
+privileged. Isolate it from other users, untrusted processes, containers
+and WSL port forwarding. Never publish, proxy or tunnel that listener.
+Use a dedicated host or VM if the loopback trust boundary cannot be enforced.
+Expose only the authenticated port on a private address with access restricted
+to approved clients. No proxy headers are used.
+
+Without `~/.local/share/Conductor/browser` there is no HTTPS listener.
+Prepare the following files in a private staging directory under the service
+account. Publish the directory as `browser` before the next controlled start.
+The directory must be owned by that account with mode 0700 and each file
+regular, private, owned, single-link and mode 0600. Incomplete enrollment
+stops startup.
+
+- `server.pem` holds the server certificate with the exact DNS name in the
+  subject alternative name and any intermediate certificates.
+- `server.key` holds its matching private key. Keep the signing authority's
+  key and both client keys outside the supervisor.
+- `clients.pem` contains the dedicated client certificate trust chain.
+- `access.json` pins the leaf certificate SHA-256 fingerprints as 64 lowercase
+  hex digits without separators. The observer is optional and must be distinct.
+  Use a private IPv4 bind address, a matching DNS name and an unprivileged
+  port other than 43127. Replace the example values before enrollment.
+
+```json
+{
+  "bind": "192.168.1.20",
+  "host": "conductor.example.test",
+  "port": 8443,
+  "operator": "OPERATOR_CERTIFICATE_SHA256",
+  "observer": "OBSERVER_CERTIFICATE_SHA256"
+}
+```
+
+Verify the enrollment out of band. With STOP in place, confirm the HTTPS
+page reports the selected version and commit. Confirm that unknown clients
+cannot read the page, an observer cannot load the inbox and a stale control
+cannot submit a write. Never bypass certificate validation. Replace pins and
+restart under the normal controls for rotation. If a key is compromised block
+access immediately, then replace that identity before restoring service.
+
+An observer can only `GET /api/v1/status`. The JSON response contains protocol
+version 1, version, commit, paused and aggregate job counts for queued,
+running, verifying and held jobs. Counts include historical jobs. There are
+no assignment details, credentials, nonces or mutation permissions. A client
+with its own observer credentials can check the release as follows.
+
+```bash
+curl --fail --cacert server-ca.pem --cert observer.pem --key observer.key \
+  https://conductor.example.test:8443/api/v1/status
+```
 
 ## Record a fresh GitHub baseline
 
