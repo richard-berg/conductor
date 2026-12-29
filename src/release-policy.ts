@@ -1,15 +1,15 @@
 import { isDeepStrictEqual } from "node:util";
 import { evidence, targetFor, type Summary } from "./watch-main.ts";
+import { operator } from "./identity.ts";
 import { owner } from "./repository-identity.ts";
-import { author, operator } from "./identity.ts";
-import { run } from "./host.ts";
+import { releaseAuthor, releaseReader } from "./release-reader.ts";
 
 type Read = <T>(path: string) => T;
 const target = targetFor("conductor")!;
 const sha = (s: string) => typeof s === "string" && /^[a-f0-9]{40}$/.test(s);
 const positive = (n: number) => Number.isSafeInteger(n) && n > 0;
 
-// Read only from the trusted checkout's pins and the host's GitHub client.
+// Read only from the trusted checkout's pins and the scoped release reader.
 // An arbitrary successful check of the same name is insufficient.
 type RunRef = { ref: string; sha: string; repo: { id: number } };
 type RunSummary = Summary & {
@@ -75,21 +75,18 @@ function checkedRun(
   return { run: r.id, attempt: r.run_attempt };
 }
 
-export function verifiedMain(commit: string, get: Read, publisher?: string) {
-  const actor = get<{ id: number; login: string }>("user");
-  if (actor.id !== operator || actor.login !== owner)
-    throw Error("Operator identity required");
+export function verifiedMain(commit: string, get: Read) {
+  if (!sha(commit)) throw Error("Invalid release revision");
   const tip = get<{
     sha: string;
-    author: { login: string };
+    author: { login: string; id: number };
     commit: { verification: { verified: boolean } };
   }>("commits/main");
   if (
-    !sha(commit) ||
     tip.sha !== commit ||
     tip.commit.verification.verified !== true ||
-    (tip.author.login !== owner &&
-      (!publisher || tip.author.login !== publisher))
+    (!(tip.author.login === owner && tip.author.id === operator) &&
+      !(tip.author.login === releaseAuthor && tip.author.id === 372672448))
   )
     throw Error("Expected current verified Conductor main");
   return checkedRun(get, commit, "push");
@@ -204,18 +201,6 @@ export function routineAssessment(trial: Trial, get: Read) {
 
 if (import.meta.main) {
   const commit = process.argv[2]!;
-  const result = verifiedMain(
-    commit,
-    (path) =>
-      JSON.parse(
-        run("gh", [
-          "api",
-          "--hostname",
-          "github.com",
-          path === "user" ? path : "repos/" + target.repo + "/" + path,
-        ]),
-      ),
-    author(),
-  );
+  const result = verifiedMain(commit, releaseReader());
   console.log(result.run + "/" + result.attempt);
 }
