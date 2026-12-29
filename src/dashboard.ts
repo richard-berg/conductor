@@ -41,7 +41,17 @@ import { ciBlocks } from "./delivery.ts";
 import { activityReader } from "./activity.ts";
 import { sessionReport } from "./sessions.ts";
 import { readWorkspace } from "./openrouter.ts";
-import { createServer } from "node:http";
+import {
+  createServer,
+  type IncomingMessage,
+  type ServerResponse,
+} from "node:http";
+import {
+  attachBrowser,
+  browserConfig,
+  statusPath,
+  type Enrollment,
+} from "./browser.ts";
 import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync, lstatSync } from "node:fs";
 import { join } from "node:path";
@@ -431,7 +441,10 @@ export function dashboard(
     ? selectedRelease
     : () => "development",
   simulation?: ReverifyHost,
+  enrollment?: Enrollment,
 ) {
+  if (enrollment && (installed || port !== 0))
+    throw Error("Browser tests require an isolated supervisor");
   // A caller-supplied host is only for disposable source simulations.
   if (simulation && (port !== 0 || existsSync(join(root, "release.json"))))
     throw Error("Reverification requires an isolated supervisor");
@@ -450,7 +463,7 @@ export function dashboard(
       verify: (task, patch) => simulation.verify(task, patch),
       context,
     });
-  return serve(q, selected, requests, port);
+  return serve(q, selected, requests, port, undefined, enrollment);
 }
 
 export function supervisorDashboard(
@@ -461,7 +474,14 @@ export function supervisorDashboard(
 ) {
   const requests = installedReverifyRequests(q, selected, draining);
   return {
-    server: serve(q, selected, requests, undefined, protectedHandler),
+    server: serve(
+      q,
+      selected,
+      requests,
+      undefined,
+      protectedHandler,
+      installed ? browserConfig() : undefined,
+    ),
     drain: requests.drain,
   };
 }
@@ -472,6 +492,7 @@ function serve(
   requests?: ReturnType<typeof reverifyRequests>,
   port = 43127,
   protectedHandler?: ProtectedHandler,
+  browser?: Enrollment,
 ) {
   const context = () => requests?.context();
   const controlRelease = requests ? () => context()?.release : selected;
@@ -490,14 +511,21 @@ function serve(
       }
     );
   });
-  const server = createServer(async (req, res) => {
-    const address = "127.0.0.1:" + (port || req.socket.localPort);
+  async function handle(
+    req: IncomingMessage,
+    res: ServerResponse,
+    external?: string,
+  ) {
+    const address = external ?? "127.0.0.1:" + (port || req.socket.localPort);
+    const origin = (external ? "https://" : "http://") + address;
     res.setHeader("Cache-Control", "no-store");
     res.setHeader(
       "Content-Security-Policy",
-      "default-src 'none'; script-src 'nonce-" +
-        nonce +
-        "'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'",
+      req.url === statusPath
+        ? "default-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+        : "default-src 'none'; script-src 'nonce-" +
+            nonce +
+            "'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'",
     );
     res.setHeader("X-Content-Type-Options", "nosniff");
     const reject = (status = 403) => {
@@ -506,14 +534,44 @@ function serve(
     };
     if (
       req.headers.host !== address ||
-      (req.headers.origin && req.headers.origin !== "http://" + address)
+      (req.headers.origin && req.headers.origin !== origin)
     )
       return reject();
     try {
-      const readOnly = !selected();
+      const current = selected();
+      const readOnly = !current;
+      if (req.method === "GET" && req.url === statusPath) {
+        if (!current) return reject(503);
+        const jobs = q.db
+          .prepare("SELECT status, count(*) AS count FROM jobs GROUP BY status")
+          .all();
+        const counts: Record<string, number> = {};
+        for (const name of ["queued", "running", "verifying", "held"])
+          counts[name] = Number(
+            jobs.find((j) => j.status === name)?.count ?? 0,
+          );
+        const commit =
+          current === release?.version &&
+          release?.source?.dirty === false &&
+          typeof release.source.commit === "string" &&
+          /^[0-9a-f]{40}$/.test(release.source.commit)
+            ? release.source.commit
+            : null;
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            protocol: 1,
+            version: current,
+            commit,
+            paused: existsSync(stopFile),
+            jobs: counts,
+          }),
+        );
+        return;
+      }
       const control =
         req.method === "POST" &&
-        req.headers.origin === "http://" + address &&
+        req.headers.origin === origin &&
         req.headers["x-control"] === nonce;
       const match = /^\/(pause|resume)\/([a-z][a-z0-9-]*)$/.exec(req.url ?? "");
       // Preserve the project client's stale-preview response without opening
@@ -708,7 +766,7 @@ function serve(
         const token = req.headers["x-control"];
         if (
           token !== nonce ||
-          req.headers.origin !== "http://" + address ||
+          req.headers.origin !== origin ||
           !projectNames.includes(project) ||
           (req.method !== "GET" && !control) ||
           req.headers["transfer-encoding"] !== undefined ||
@@ -811,7 +869,7 @@ function serve(
           req.method ?? "",
           req.headers,
           nonce,
-          "http://" + address,
+          origin,
           () => {
             const release = selected();
             if (release)
@@ -842,8 +900,7 @@ function serve(
         (!readOnly || (req.method === "GET" && request))
       ) {
         if (
-          (req.method !== "GET" &&
-            req.headers.origin !== "http://" + address) ||
+          (req.method !== "GET" && req.headers.origin !== origin) ||
           req.headers["x-control"] !== nonce
         )
           return reject();
@@ -1039,7 +1096,12 @@ function serve(
       res.writeHead(503);
       res.end();
     }
-  });
+  }
+  const server = createServer((req, res) => handle(req, res));
+  if (browser)
+    attachBrowser(server, browser, (req, res) =>
+      handle(req, res, browser.address),
+    );
   registerDashboard(server);
   if (requests) server.once("listening", () => requests.resume());
   return server.listen(port, "127.0.0.1");
