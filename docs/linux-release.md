@@ -104,8 +104,6 @@ Retry after writers drain if capture was unstable. Never delete, truncate or
 checkpoint a suspect WAL to pass verification. A missing WAL or a clean cut
 at a commit boundary without independent evidence can be undetectable.
 Reconcile expected pauses and receipts independently before recovery.
-The [offline importer](linux-state.md) retains its stricter requirement to
-account for every supplied frame.
 
 Inspect any unexpected binding, bootstrap or unit change. Stop if an existing
 state directory has a missing, empty, damaged or incompatible database. Even
@@ -114,10 +112,7 @@ changes and update the trusted bootstrap independently before cutover.
 Recover partial setup under operator control. Never point a second supervisor
 at active state or delete a binding to make a migration pass.
 
-For migration, separately rehearse an authorized consistent offline transfer,
-including path and schema compatibility in both directions. Keep the original
-writers fenced. This procedure does not translate Windows state or credentials,
-move worktrees, or transfer ownership of an existing bound queue.
+Start with an empty paused installation. Keep earlier state offline for recovery.
 
 Verify registered project guidance against the approved revisions. The
 installer supplies no profiles, App keys or local guidance overrides.

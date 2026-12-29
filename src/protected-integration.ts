@@ -640,8 +640,11 @@ function checks(
     const match = attempt.jobs.filter((j) => j.name === name);
     const j = match[0];
     const check = runs.find((r) => r.name === name);
+    const stepName = name === "lifecycle (ubuntu-24.04)"
+      ? "Verify Linux release lifecycle"
+      : "Run pnpm check";
     const verification = Array.isArray(j?.steps)
-      ? j.steps.filter((step) => step.name === "Run pnpm check")
+      ? j.steps.filter((step) => step.name === stepName)
       : [];
     if (
       match.length !== 1 ||
@@ -651,7 +654,7 @@ function checks(
       !Array.isArray(j.labels) ||
       j.labels.length !== 1 ||
       typeof j.labels[0] !== "string" ||
-      name !== "check (" + j.labels[0] + ")" ||
+      j.labels[0] !== "ubuntu-24.04" ||
       verification.length !== 1 ||
       verification[0]?.status !== "completed" ||
       verification[0].conclusion !== "success" ||

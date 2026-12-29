@@ -282,7 +282,7 @@ if (process.platform === "linux") {
     assert.equal(readWorkspace(), undefined);
     assert.deepEqual(collectWorkspace(), {
       configured: false,
-      disabled: "Windows DPAPI unavailable",
+      disabled: "No workspace collector configured",
     });
     const names = sessionReport({}).checks.map((c) => c.name);
     assert(names.includes("Linux · Local Codex"));

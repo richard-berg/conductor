@@ -1,47 +1,38 @@
 # Conductor
 
-Conductor runs a queue of Codex jobs across GitHub repositories. A Windows
-supervisor schedules work, checks changes in isolated Linux workers and
-coordinates review, pull requests and delivery.
+Conductor schedules isolated coding, verification and review jobs on Linux.
+It tracks assignments in SQLite and coordinates delivery through GitHub.
+The operator dashboard runs in a browser. No desktop application or editor
+is required on the service host.
 
-See the [Conductor vocabulary](AGENTS.md#conductor-vocabulary) for how
-objectives, assignments, jobs and pull requests fit together.
+## Develop on Linux
 
-## Linux operator sessions and qualification
+Use a trusted checkout, the Node version in `.node-version` and the pinned
+pnpm version. Start a separate [private session](docs/linux-operator-sessions.md)
+for each change.
 
-From a trusted Linux checkout, run `bash Start-Agent.sh` for a private
-shell or `bash Start-Agent.sh --mode codex` for a private Codex session.
-Each launch starts a separate change. See [Linux operations](docs/linux-operations.md)
-for prerequisites, session recovery, WSL2 qualification and offline migration
-rehearsals. Before installing a service, verify that the selected revision includes
-[PR #194](https://github.com/richard-berg/conductor/pull/194).
-
-## Try it locally on Windows
-
-Use PowerShell 7.4+, Git, Node 24.21.0 (`.node-version`), pnpm and Python
-on Windows. From a fresh clone, run
-
-```powershell
-pnpm install --frozen-lockfile
+```bash
+bash Start-Agent.sh --mode shell
+# Inside the new checkout
+pnpm install --frozen-lockfile --ignore-scripts
 pnpm check
-.\conductor.ps1 stop
-.\conductor.ps1 status
 ```
 
-This leaves dispatch paused. No credentials or running services are needed
-for these checks.
+Use `--mode codex` for a signed-in Linux Codex CLI. The launcher creates
+a private checkout without starting a supervisor or queuing work.
 
-## Run your own queue on Windows
+## Operate a service
 
-Start with [the architecture](ARCHITECTURE.md) and [project adapters](docs/projects.md).
-The GitHub owner (`richard-berg`), [active registrations](projects/), account
-slots and campaign cutoff are specific to this installation. Adapt them
-before starting the scheduler. Keep credentials and `data/` local.
+Use a dedicated non-root account, Linux storage, systemd and a Linux
+container engine. Review the [host requirements](docs/linux-operations.md)
+and [isolated release procedure](docs/linux-release.md). A new installation
+starts with an empty paused queue. Keep historical state offline. Check
+GitHub observations and outstanding decisions before admitting new work.
 
-Live work needs GitHub CLI, Docker with Linux containers, Codex and an
-authorized Business profile. [Enroll a profile](docs/operations.md#connect-profiles),
-[trial one project](docs/operations.md#onboarding-a-project) with delivery off,
-then [install the supervisor](docs/operations.md#continuous-dispatch).
-Open the [local dashboard](http://127.0.0.1:43127/) to follow the queue.
+The [dashboard](http://127.0.0.1:43127/) assumes trusted loopback access.
+Never expose the service port publicly. Keep credentials and private state
+outside source and worker checkouts. The registered projects, account slots,
+campaign cutoff and operator identity are specific to this installation.
 
-[Operator guide](docs/operations.md) · [MIT license](LICENSE)
+[Operator guide](docs/operations.md) · [Architecture](ARCHITECTURE.md) ·
+[Terminology](AGENTS.md#conductor-vocabulary) · [MIT license](LICENSE)

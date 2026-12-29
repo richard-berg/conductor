@@ -3,7 +3,7 @@
   "branch": "main",
   "folder": "conductor",
   "board": 0,
-  "checks": ["check (ubuntu-24.04)", "check (windows-2025)"],
+  "checks": ["check (ubuntu-24.04)", "lifecycle (ubuntu-24.04)"],
   "mode": "active",
   "autonomy": "directed",
   "automaticDelivery": true,
@@ -15,6 +15,7 @@
     {
       "path": "AGENTS.md",
       "sha256": [
+        "4cf6acb25eca8a0fa9dfa29f5823e990f2395deebed9fc89247ce71c75201ae6",
         "115bedffe5c8214cb92ea2f859495891a47347c600529c365a76161524878fc5",
         "c5b8f457635a896c021e9f72c271cab827bd6f1d37ee7eb451f7b32753331859",
         "008ba2139335b1a44d75d52df26e5102eb657d10a958f11fad3bb447d184766f",

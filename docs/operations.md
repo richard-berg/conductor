@@ -1,14 +1,10 @@
 # Operating Conductor
 
-Use [Linux operations](linux-operations.md)
-for private [operator sessions](linux-operator-sessions.md), host and WSL2
-qualification, offline transfer and recovery. For Linux service installation
-and deployment, require a revision that includes
-[PR #194](https://github.com/richard-berg/conductor/pull/194).
-The Windows login task, profile locations and release commands below apply
-only to Windows.
-
-Run commands from the repository root. Keep `data/STOP` in place during enrollment.
+Read [Linux operations](linux-operations.md) and [release selection](linux-release.md)
+first. Run service commands in the selected release as the service user.
+Here `data/` means `~/.local/state/Conductor/` for an installation and the
+private checkout's ignored directory for development. Keep STOP through
+enrollment. Store no service credentials in a repository.
 
 Use the [Conductor vocabulary](../AGENTS.md#conductor-vocabulary) to distinguish
 an operator request from the assignment and candidate it concerns.
@@ -50,13 +46,10 @@ allowance at the [Standard rate during the promotion](https://help.openai.com/en
 
 ### Connect profiles
 
-From an interactive PowerShell in this directory, run
-`node src/main.ts connect-all --resume` for all six profiles. The command
-pauses dispatch, skips active verified profiles and opens one sign-in at a
-time. Check the email, workspace and usage windows displayed locally. Type
-the suggested slot name to confirm, `retry` for a different sign-in or Enter
-to stop. Repeat the command to continue an interrupted enrollment. Omit
-`--resume` to keep dispatch paused even when all six pass.
+From a trusted Linux shell run `node src/main.ts connect-all` while stopped.
+Check the identity, workspace and quotas shown locally. Confirm the suggested
+slot only after checking it. Use `retry` or exit to interrupt enrollment.
+Do not request automatic resumption during setup.
 
 The wizard can pair a first-time sign-in with an open slot of the matching
 tier. The logical slot can differ from its login directory. Conductor records
@@ -68,7 +61,7 @@ and disabled slots cannot be remapped. Back up the database securely.
    usage limits. Confirm that spending from workspace credits is blocked for each
    member. Conductor relies on the workspace to enforce this limit.
 2. For just one slot, stop dispatch and use `node src/main.ts connect premium-1`
-   in an interactive PowerShell. Check
+   in an interactive Linux shell. Check
    the selected workspace during Codex sign-in. Confirm the lane locally. The
    enrollment accepts a weekly window for Premium or both weekly and five-hour
    windows for Standard. Use additional authorized lanes as needed. Each identity
@@ -107,7 +100,7 @@ the model check is incomplete. Wait for fresh capacity before testing again.
 Open [Throughput & queueing](http://127.0.0.1:43127/) for the active version,
 running jobs, queue and throughput. [Project status](http://127.0.0.1:43127/projects)
 has per-project pause switches, plans, decisions, pull requests and the
-operator inbox. Keep the loopback port private. Anyone using this Windows account
+operator inbox. Keep the loopback port private. Anyone with access to the service loopback
 can control dispatch. Read `node src/main.ts status` for the service pulse.
 Use `node src/main.ts stop` to stop new work and `node src/main.ts resume`
 to resume after a capacity check. A pause lets active jobs finish.
@@ -127,45 +120,11 @@ input.
 - Conductor reads each job's local usage report after Codex exits, falling
   back to queue totals. Historical totals have no inferred breakdown.
 - Every five minutes the supervisor runs `node src/main.ts sessions` in a
-  separate process. It scans Windows Claude Code and Pi session directories
-  and their persistent Tactus and Honest Onions devcontainer volumes. The
-  Docker reader uses the locally pinned Node 24 image with networking off
-  and read-only mounts of the session subdirectories. Failed checks retain
-  the last readings and display a warning. The global stop pauses collection.
-- The same scan reads Codex TUI and desktop rollouts under
-  `~/.codex/sessions` and `~/.codex/archived_sessions` on Windows. Filter
-  by harness to separate these from Conductor jobs. The label follows the
-  recorded client, which may stay the same when another client resumes a
-  thread. Repeated cumulative readings count once. Conductor uses
-  `codex exec` with separate profiles, so local imports exclude exec sessions.
-  Regular ChatGPT chats without local Codex counters and activity on other
-  devices are outside this feed. Subscription readings remain separate.
-- Only usage metadata and hashed identifiers are kept in
-  `data/session-usage.json`. Unknown Windows projects are grouped under
-  Other local. Pi's OpenRouter provider and DeepSeek model describe the same
-  response. Local collection requires no provider credentials.
-- With a read-only management key, the supervisor runs `node src/main.ts openrouter`
-  every five minutes. A separate PowerShell process queries the
-  [OpenRouter Analytics API](https://openrouter.ai/blog/announcements/activity-dashboard/).
-  The cache at `data/openrouter-usage.json` contains hashed generation IDs
-  and usage metadata. A matching Pi response keeps its local attribution
-  and uses the provider's counters. Workspace only means no local response
-  matched. This includes other clients and may include off-host requests.
-  Select **All workspace requests** to isolate those reported by OpenRouter.
-  The workspace panel covers the selected time window before other filters.
-  The 30-day view shows discrepancies from a daily summary check separately.
-  Failed refreshes retain the last verified report and display a warning.
+  separate process. It reads the local Linux session metadata. The desktop
+  workspace key collector is retired. Check the coverage and warnings in
+  the activity view before interpreting totals.
 
-To enable workspace reporting with a read-only OpenRouter management key,
-run `pwsh -NoProfile -File .\Save-OpenRouterKey.ps1` as the Windows user
-running Conductor. Paste the key at the masked prompt. The script uses
-Windows DPAPI and writes `%LOCALAPPDATA%\Conductor\secrets\openrouter-readonly.dpapi`.
-Use `-Replace` for rotation. The next scheduled check picks up the key.
-Removing the encrypted key disables workspace queries and hides cached
-workspace data. The global stop pauses refreshes.
-
-Windows starts [the windowless launcher](../launch.pyw) at login and retries
-each minute if it exits. Keep the computer awake and the operator logged in.
+The systemd user service follows the selected release.
 The campaign ends at midnight Eastern on February 23, 2027. The supervisor
 checks dispatch every three seconds, CI every 45 seconds, reconciliation
 every minute, intake every three minutes and planning every five minutes.
@@ -174,56 +133,10 @@ six, twelve and finally fifteen minutes. A change or read error resets it.
 The dashboard displays the most recent decisions and the current delay.
 These are minimum intervals. Slow work can extend them.
 
-For an operator chat, run `./Start-Agent.ps1` for Conductor or
-`./Start-Agent.ps1 -Project tactus` for a managed repository. Use the
-project name from `projects/`. The launcher checks the GitHub origin, pins
-main, creates a unique sibling worktree and starts Codex there with
-workspace writes scoped to that tree. Add `-PrepareOnly` to print the path
-without starting a chat. Keep one owner per tree, including after a resume.
-Retire only your own clean, inactive worktree after publication. Existing
-chats, custom launchers and local overrides must follow the same rules.
-
-Use PowerShell 7.4+ and `fnm use` for Node 24.21.0. Run `pnpm check` and
-commit verified changes in a private worktree. Until Conductor itself is
-managed, fast-forward GitHub main with an ordinary push. Never force an
-update. Fetch and reverify if main advances. Use a clean worktree at the
-published SHA to run `./deploy.ps1`. The script takes an exclusive release
-lock, archives the GitHub main commit, adds only hash-pinned local guides,
-runs checks and rechecks GitHub main immediately before activation. Release
-tests and the dashboard smoke check use a temporary copy of the inventoried
-files with private data, home and temporary directories. A paused supervisor
-can stay paused during validation. The separate SQLite integrity check opens
-the configured database read-only. These checks still run under the operator's
-account, so only run reviewed code.
-
-For isolated validation, use a separate clean, independently trusted tools
-worktree and `./deploy.ps1 -ApprovedCommit SHA -ImageId sha256:DIGEST -StageOnly`.
-Follow the [independent approval and drain procedure](release-continuity.md)
-before staging or selecting an isolated release. The operator approves the
-exact tools revision, current main commit, immutable image, workflow attempt
-and permitted action outside the candidate. Keep the candidate commit
-available in the trusted repository's object database. The exporter compares verification inputs with raw Git
-blobs at the tools commit. Checkout line endings do not affect this check.
-Changed inputs require separate review. The ordinary operator deployment
-path still executes checkout-controlled validation on the host. Routine
-qualification is read-only and grants no integration or release permission.
-
-A busy lock or stale SHA leaves the selected release unchanged. Verify the
-selected version against the dashboard at `http://127.0.0.1:43127/state`.
-Allow a supervisor tick and launcher startup for the switch. The first
-upgrade from an older supervisor still waits for its children to exit.
-Before rolling back to a version without `src/scheduler.ts`, pause and
-let all children finish. Older releases lack cross-release command locks.
-`./deploy.ps1 -StageOnly` validates without activation. Only the operator
-should run `./deploy.ps1 -Rollback VERSION` to select a prior checked release.
-Rollback preserves SQLite, artifacts, jobs and remote changes. The launcher
-checks release file hashes under `%LOCALAPPDATA%\Conductor`.
-Keep the launcher, version pointer and state writable only by trusted users.
-The development checkout and each release share the original `data` directory
-so registered worktrees and queue state stay valid. Run operational commands
-from the selected release directory during development. On a fresh installation
-only, bootstrap the windowless legacy task with `./register.ps1` while paused
-and migrate it with `./deploy.ps1 -Install` once idle.
+For development, use [private Linux operator sessions](linux-operator-sessions.md).
+For installation, staging and activation use [the Linux runbook](linux-release.md)
+and [independent approval](release-continuity.md#independent-approval).
+Do not start a scheduler manually.
 
 ### Which code can open the queue for writing
 
@@ -282,68 +195,11 @@ Keep installed Reverify requests disabled pending separate qualification.
 
 ### Recovering an interrupted release selection
 
-If deployment stops, record the contents of `current.txt` and inspect the
-selected release's `release.json` and inventory. The release lock is held by
-an open file handle. The presence of `deploy.lock` alone does not indicate
-an active deployment. Leave the lock and pointer alone. A staged directory
-or `pointer-*.tmp` file does not establish which version was selected.
-
-Before pointer replacement the prior selection remains in effect. A new
-selection writes `pending-VERSION.json` after the final checks and closes
-it before replacing the pointer. Only a matching `current.txt` proves that
-an interrupted selection crossed that boundary. The next serialized
-activation or rollback finishes that receipt as `selected-VERSION.json`
-before changing the pointer again. Stage-only inspection leaves it intact.
-A pending receipt for any other version grants no rollback permission.
-Never rename receipts, edit the pointer or synthesize missing evidence.
-
-**Operator recovery without a running supervisor**
-
-1. Inspect `%LOCALAPPDATA%\Conductor\current.txt`, the selected directory
-   under `releases`, its manifest, inventory and selection receipt. Check
-   `data/supervisor-home.txt` against the installation and inspect the
-   Windows scheduled task and surviving children. Keep dispatch paused
-   and let active writers drain. Preserve private state and evidence.
-2. From a clean trusted tools worktree, use
-   `./deploy.ps1 -Rollback VERSION -StageOnly` to validate a previously
-   selected compatible version, including the current version after an
-   interrupted handoff. Only the operator may run
-   `./deploy.ps1 -Rollback VERSION` to select it and request launcher startup.
-   For a fresh deployment, recheck current main and repeat the authorized
-   deployment procedure. A version with a selection field and no valid
-   receipt from either supported location requires investigation.
-3. Check the scheduled task and `http://127.0.0.1:43127/state?minutes=60`.
-   Confirm the selected version, exact manifest commit and `readOnly: false`.
-   For a legacy dashboard lacking a commit, verify the SHA manually.
-   A timeout or mismatch leaves handoff unconfirmed. Inspect the pointer
-   again before acting. Never replay jobs or integrations to recover startup.
-
-**State compatibility**
-
-Activation and rollback retain the same state directory, SQLite queue,
-job and assignment records, artifacts, publication evidence and installation
-binding. Neither operation reverses migrations or external writes. Before
-switching versions, review schema and artifact changes in both directions.
-Check the proposed version against a protected disposable copy of a consistent
-state backup, including pending work, holds and uncertain integrations.
-SQLite integrity alone cannot establish compatibility. Drain all writers
-before a switch to older locking behavior. If compatibility is uncertain,
-keep dispatch paused and investigate a compatible release. Restoring an old
-queue can lose newer work or duplicate remote effects and requires separate
-operator reconciliation.
-
-Run `node --test test/release-selection.test.ts test/release-check.test.ts test/release-isolation.test.ts test/release-policy.test.ts`
-with PowerShell 7.4+ for the disposable checks. The selection test uses
-local Git repositories, synthetic release files and a private queue. It
-exercises the deployment lock, both main checks, inventory and validation,
-stage-only mode, interruption on either side of pointer replacement and
-operator rollback. It compares job and integration rows and counts simulated
-launcher handoffs. Linux workers without PowerShell skip the selection test.
-
-See [release continuity](release-continuity.md) for the disposable
-qualification boundaries and remaining operator checks for
-[#22](https://github.com/richard-berg/conductor/issues/22). No test grants
-cutover, integration or release authority.
+Keep STOP present. Follow the [operator recovery procedure](linux-release.md#operator-recovery)
+to inspect the binding, selection pointer, inventory, receipts, systemd manager,
+writer status and queue. Preserve all evidence. Never repeat an unresolved
+GitHub write, promote a pending receipt by hand or roll back the queue with
+the software.
 
 ### Onboarding a project
 
@@ -392,7 +248,7 @@ no model calls, queues no jobs and publishes nothing. A passing trial can
 still report unresolved GitHub protections. Check those separately.
 
 To start local work, review the registration, set `mode` to `active`,
-commit it and run `./deploy.ps1`. Keep delivery off through a real local
+commit it and use the reviewed Linux release procedure. Keep delivery off through a real local
 build and independent review. Enabling `automaticDelivery` is a separate
 decision requiring named checks and the usual publication safeguards.
 Use `.\conductor.ps1 check-project` to inspect all registered projects.
@@ -805,7 +661,7 @@ continues to generate read-only audits.
   Neither command revokes an HTTP request already sent.
 - Open the [private inbox](http://127.0.0.1:43127/inbox) for outstanding
   work across all projects, including assignments without a PR or board
-  issue. See [inbox search and Windows alerts](inbox.md) for filters,
+  issue. See [inbox search](inbox.md) for filters,
   acknowledgement and private policy. **Changed** — `inbox ack ID` marks
   only that notice read. Use `inbox ack-through ID` for every project
   through that ID.
@@ -1121,7 +977,7 @@ pause and drain the affected project, then install the publisher App on the sele
 repositories with Contents and Pull requests write permissions. Allow that
 App on the separate Conductor branch lock only. Preserve all main protections.
 Place `private-key.pem` and `app.json` in the operator-only directory
-`%LOCALAPPDATA%\Conductor\publisher`. The JSON object needs numeric `appId`
+`~/.local/share/Conductor/publisher`. The JSON object needs numeric `appId`
 and `installationId` and the App's lowercase `slug`. Never put keys in this repo.
 Run `node src/main.ts check-github` before resuming. Review any existing
 operator-authored PRs separately before switching authors. Reads still use
@@ -1315,7 +1171,7 @@ operation is replayed.
 - For a prospective Linux host, [qualify each project](linux-operations.md#qualify-each-project)
   separately. A passing offline worker test leaves dispatch, publication and
   release decisions with their existing owners.
-- Prefer Linux devcontainers for product edits and tests. Windows owns scheduling,
+- Prefer Linux devcontainers for product edits and tests. The Linux host owns scheduling,
   Docker lifecycle, private Git caches and artifact review. Keep model authentication
   and publication authority outside untrusted code. Native builds use a
   job-specific MCP tool to edit and test inside Linux. The supervisor exports

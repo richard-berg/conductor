@@ -85,10 +85,7 @@ function Set-ReleasePointer($Temporary, $Pointer) {
 }
 function Initialize-ReleaseLauncher($Version, $Isolated) {
   if (!$Isolated) { throw 'Missing managed launcher check' }
-  $action = @{ WorkingDirectory=$base; Execute='private-pythonw'; Arguments=('-I -S "private-launcher" "{0}"' -f $Node) }
-  $task = @{ State='Ready'; Actions=@($action) }
-  if ($fault -eq 'launcher') { $action.Arguments = 'unexpected' }
-  Assert-ManagedLauncher $task 'private-pythonw' 'private-launcher' $Node $base
+  if ($fault -eq 'launcher') { throw 'Unexpected managed launcher' }
   $false
 }
 function Start-ReleaseLauncher {

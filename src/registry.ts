@@ -74,7 +74,7 @@ const fields =
 export function validateConfig(name: string, raw: unknown): Entry {
   const p = raw as Entry;
   // Reserve the supervisor name for directed builds and source-only reports.
-  // Publication still requires an eligible assignment and both platform checks.
+  // Publication still requires an eligible assignment and both Linux checks.
   const self = name === "conductor";
   const invalid = () => {
     throw Error("Invalid project registration: " + name);
@@ -94,7 +94,7 @@ export function validateConfig(name: string, raw: unknown): Entry {
         (p.automaticDelivery &&
           (!strings(p.checks) ||
             !p.checks.includes("check (ubuntu-24.04)") ||
-            !p.checks.includes("check (windows-2025)"))) ||
+            !p.checks.includes("lifecycle (ubuntu-24.04)"))) ||
         p.autonomy !== "directed" ||
         p.adapter !== "typescript" ||
         p.board !== 0 ||

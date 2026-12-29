@@ -19,7 +19,7 @@ type Source = Target & { repositoryId: number; project: string };
 const pushJobs: Record<string, string[]> = {
   "beancount-household:main": ["lint", "test", "typecheck"],
   "cantori-attendance:main": ["typecheck", "lint", "test"],
-  "conductor:main": ["check (ubuntu-24.04)", "check (windows-2025)"],
+  "conductor:main": ["check (ubuntu-24.04)", "lifecycle (ubuntu-24.04)"],
   "honest-onions:main": [
     "typecheck",
     "lint",

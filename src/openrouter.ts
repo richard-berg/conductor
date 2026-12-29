@@ -1,21 +1,6 @@
-import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync, renameSync, writeFileSync, statSync } from "node:fs";
-import { join } from "node:path";
-import { root, data, env } from "./host.ts";
 import type { Point } from "./session-reader.ts";
-
 const day = 86400000;
-const cache = join(data, "openrouter-usage.json");
-const secret =
-  process.platform === "linux"
-    ? undefined
-    : join(
-        process.env.LOCALAPPDATA ?? "",
-        "Conductor",
-        "secrets",
-        "openrouter-readonly.dpapi",
-      );
 export type Generation = {
   key: string;
   model: string;
@@ -48,36 +33,6 @@ type Page = {
 type Query = (from: number, to: number) => Page;
 const count = (n: unknown): n is number =>
   Number.isSafeInteger(n) && Number(n) >= 0;
-
-function query(from: number, to: number, summary = false): Page {
-  if (!secret) throw Error("OpenRouter collection requires Windows DPAPI");
-  const output = execFileSync(
-    join(
-      process.env.ProgramFiles ?? "C:\\Program Files",
-      "PowerShell",
-      "7",
-      "pwsh.exe",
-    ),
-    [
-      "-NoProfile",
-      "-NonInteractive",
-      "-File",
-      join(root, "src/openrouter.ps1"),
-      String(Math.floor(from / 1000)),
-      String(Math.ceil(to / 1000)),
-      ...(summary ? ["-Summary"] : []),
-    ],
-    {
-      env: env(),
-      windowsHide: true,
-      timeout: 35000,
-      stdio: "pipe",
-      maxBuffer: 16 * 1024 * 1024,
-      encoding: "utf8",
-    },
-  );
-  return JSON.parse(output);
-}
 
 function generation(row: Row): Generation {
   const {
@@ -130,7 +85,7 @@ function generation(row: Row): Generation {
 export function refreshWorkspace(
   prior: Workspace | undefined,
   now: number,
-  read: Query = query,
+  read: Query,
 ): Workspace {
   const since = now - 30 * day;
   const rebuild = !prior?.full || now - prior.full >= day || prior.at > now;
@@ -195,50 +150,8 @@ export function compareSummary(
   };
 }
 
-function version() {
-  if (!secret) return;
-  return statSync(secret, { throwIfNoEntry: false })?.mtimeMs;
-}
-export function readWorkspace(): Workspace | undefined {
-  const keyVersion = version();
-  if (!keyVersion) return;
-  try {
-    const saved = JSON.parse(readFileSync(cache, "utf8"));
-    if (saved.version === keyVersion && Array.isArray(saved.entries))
-      return saved;
-  } catch {
-    /* Not collected yet. */
-  }
-  return { at: 0, full: 0, failed: true, entries: [] };
-}
+// Historical usage can be compared offline. No desktop key or network collector.
+export function readWorkspace(): Workspace | undefined { return undefined; }
 export function collectWorkspace() {
-  if (!secret)
-    return { configured: false, disabled: "Windows DPAPI unavailable" };
-  const stamp = version(),
-    prior = readWorkspace();
-  if (!stamp || !prior) return { configured: false };
-  let next: Workspace;
-  try {
-    next = refreshWorkspace(prior, Date.now());
-    if (next.full === next.at || prior.difference === undefined) {
-      try {
-        next.difference = compareSummary(
-          next.entries,
-          query(next.at - 30 * day, next.at, true),
-        );
-      } catch {
-        next.difference = null;
-      }
-    }
-  } catch {
-    next = { ...prior, failed: true };
-  }
-  const temp = cache + "." + process.pid + ".tmp";
-  writeFileSync(temp, JSON.stringify({ ...next, version: stamp }));
-  renameSync(temp, cache);
-  return {
-    configured: true,
-    verified: !next.failed,
-    generations: next.entries.length,
-  };
+  return { configured: false, disabled: "No workspace collector configured" };
 }

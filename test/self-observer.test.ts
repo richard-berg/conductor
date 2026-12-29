@@ -45,7 +45,7 @@ test("only the canonical directed registration may use the supervisor name and c
     productGuidance({ project, base: "a".repeat(40), kind: "build" }, root),
     /Isolate every change/,
   );
-  assert.deepEqual(p.checks, ["check (ubuntu-24.04)", "check (windows-2025)"]);
+  assert.deepEqual(p.checks, ["check (ubuntu-24.04)", "lifecycle (ubuntu-24.04)"]);
 });
 
 test("the dashboard shows directed mode and the queue refuses unapproved builds", (t) => {

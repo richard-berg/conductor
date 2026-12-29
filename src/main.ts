@@ -176,6 +176,7 @@ import { decisionCli } from "./decision-cli.ts";
 import { privateOutcome } from "./new-work.ts";
 import { newWorkCli } from "./new-work-cli.ts";
 import { admitWriter, installed } from "./writer.ts";
+if (process.platform !== "linux") throw Error("Conductor requires Linux");
 if (process.argv[2] === "assignment" || process.argv[2]?.startsWith("https://"))
   process.exit(
     await assignmentCli(

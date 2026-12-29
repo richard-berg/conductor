@@ -1,8 +1,7 @@
 # Linux operator sessions
 
 Run `bash Start-Agent.sh` from a trusted Conductor checkout. The Linux launcher
-opens an interactive Bash shell by default. The existing Windows entry point
-is [Start-Agent.ps1](../Start-Agent.ps1). Neither launcher queues a Conductor
+opens an interactive Bash shell by default. The launcher never queues a Conductor
 assignment or grants publication or deployment permission.
 
 Use Linux with Bash, Git 2.31+ and the Node version in `.node-version`. The

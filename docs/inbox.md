@@ -1,4 +1,4 @@
-# Private inbox and Windows alerts
+# Private inbox
 
 Open [Inbox](http://127.0.0.1:43127/inbox) from any dashboard section.
 From **Project status → Needs attention**, open **Inbox and history** on an
@@ -121,49 +121,12 @@ node src/main.ts assignment https://github.com/richard-berg/cantori-attendance/p
   A missing boundary ID is refused. Later IDs are unaffected.
 - Installed acknowledgements use the authenticated active dashboard. If
   interrupted, refresh to check read status. Repeating the same selection is
-  safe. Reading, marking read and dismissing Windows alerts never resolve a
+  safe. Reading and marking read never resolve a
   question, clear review feedback, grant authority or control work.
 
-## Private policy
+## Notifications
 
-The unpaused supervisor checks for decisions about every 30 seconds. Its
-notification child reads optional `data/manifests/notifications.json` in
-the private state directory on each run. Keep it out of version control.
-These are the defaults.
-
-```json
-{
-  "windows": "urgent",
-  "showProject": true,
-  "link": false,
-  "reminderHours": 0,
-  "summaryHour": 9
-}
-```
-
-- **urgent** submits a Windows popup for an operator decision, such as
-  a scoped product question or a proposal awaiting input. Only a registered
-  project label, fixed decision wording and a numeric notice reference cross
-  the desktop boundary. Set `showProject` to false to substitute “private”.
-  Set `link` to true to allow a click to open the exact notice on the
-  loopback dashboard. No sign-in token, job name or free text is in the URL.
-- **silent** keeps decisions in the dashboard. Re-enabling Windows delivery
-  can submit outstanding unread alerts. A malformed file disables desktop
-  delivery, reminders and summaries until corrected.
-- `reminderHours` is an integer from 0 to 8760. Zero disables reminders.
-  A nonzero value renews a still-open request after that interval, even
-  if you read it. Multiple missed intervals produce one reminder.
-- `summaryHour` is an integer from 0 to 23 in the host's local time, or
-  `null` to disable. The first poll at or after that hour records one
-  private inbox summary for the day. Summaries and routine updates do
-  not trigger Windows alerts.
-
-The supervisor tracks one current alert per item. A changed decision,
-revision or outstanding feedback version can replace it. Observation times
-and repeated symptoms do not renew the alert. A confirmed outcome retires
-the request while retaining its evidence. Unrelated safety notices may still
-be unread. Submission to Windows never marks a notice read. Windows may
-suppress a submitted popup. A failed or interrupted submission stays in the
-inbox and can retry after 15 minutes. A crash after submission and before
-recording its result can repeat that popup. There is no email or public
-notification channel.
+The supervisor keeps notices in the private inbox. Reading a notification
+does not clear its underlying hold or grant approval. The optional
+`summaryHour` in `data/manifests/notifications.json` controls the local
+daily summary. Use an integer hour from 0 to 23 or null to disable it.

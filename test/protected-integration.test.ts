@@ -183,7 +183,7 @@ function fixture(ctx: TestContext) {
     merged_by: user,
     merge_commit_sha: landed,
   } satisfies Pull & { merged_by: typeof user; merge_commit_sha: string };
-  const names = ["check (ubuntu-24.04)", "check (windows-2025)"];
+  const names = ["check (ubuntu-24.04)", "lifecycle (ubuntu-24.04)"];
   const rules = {
     strict_required_status_checks_policy: true,
     required_status_checks: names.map((context) => ({
@@ -223,10 +223,10 @@ function fixture(ctx: TestContext) {
     ...r,
     run_id: run.id,
     run_attempt: run.run_attempt,
-    labels: [r.name.slice(7, -1)],
+    labels: ["ubuntu-24.04"],
     runner_group_name: "GitHub Actions",
     steps: [
-      { name: "Run pnpm check", status: "completed", conclusion: "success" },
+      { name: r.name.startsWith("lifecycle") ? "Verify Linux release lifecycle" : "Run pnpm check", status: "completed", conclusion: "success" },
     ],
   }));
   const inputs = [
@@ -577,7 +577,7 @@ test("no live route, automatic submission, private upgrade or authority inferred
   assert.equal(s.effects.length, 0);
 });
 
-test("strict effective protection, installation and the exact combined Linux and Windows workflow are mandatory", (ctx) => {
+test("strict effective protection, installation and both Linux verification and release lifecycle jobs are mandatory", (ctx) => {
   const { s, remote: r, advance, host, grantAction } = fixture(ctx);
   grantAction();
   const guards = host.guards;
@@ -665,6 +665,7 @@ test("green check names cannot replace the qualified workflow, runner and verifi
       { steps: undefined },
       { steps: [] },
       { steps: [step, step] },
+      { steps: [{ ...step, name: "Run something else" }] },
       { steps: [{ ...step, status: "in_progress" }] },
       { steps: [{ ...step, conclusion: "skipped" }] },
       { steps: [{ ...step, conclusion: "failure" }] },

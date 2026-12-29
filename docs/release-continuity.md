@@ -1,8 +1,7 @@
 # Isolated release continuity
 
-The ordinary trusted-main operator procedure and the pre-cutover publishing
-exception remain in effect. Never run the ordinary deployment path on an
-untrusted candidate. Managed selection is a separate operator action.
+Use only the [Linux selector](linux-release.md) with a separately reviewed tools
+revision. Keep the current publishing exception until protected cutover.
 Routine qualification remains read-only and has no delivery or release switch.
 
 ## Independent approval
@@ -11,12 +10,12 @@ Use a separately reviewed clean tools worktree. Verify its actual contents,
 Git configuration, host tools, local Docker engine, immutable image and
 installed launcher independently. Keep the operator's installation and
 approval file outside the candidate and inaccessible to workers. The trusted
-Windows account and installation permissions are part of this boundary.
+Linux service account and installation permissions are part of this boundary.
 A process already running as that account can change the approval file.
 
 After reviewing the exact candidate, including supervisor, validation,
 permissions, deployment, migrations and other authority changes, the operator
-may provision `%LOCALAPPDATA%\Conductor\release-approval.txt` as a regular,
+may provision `~/.local/share/Conductor/release-approval.txt` as a regular,
 single-link UTF-8 file without a BOM. Use one line with single spaces.
 
 ```text
@@ -87,7 +86,7 @@ refusal before any remote read.
 These tests use simulated remote responses and launcher operations. They
 exercise the current queue implementation and compatible synthetic versions.
 They do not prove compatibility of arbitrary historical binaries, a real
-Windows task restart, a live dashboard SHA, remote exactly-once execution,
+systemd restart, a live dashboard SHA, remote exactly-once execution,
 power-loss durability or exclusion of main movement after the last read.
 Before cutover, independently exercise the reviewed image and actual launcher
 with disposable infrastructure, rehearse both schema directions on an
