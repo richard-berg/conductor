@@ -1,3 +1,4 @@
+import { githubInventory } from "./github-monitor.ts";
 import { monitoring } from "./monitoring.ts";
 import { assignmentApi } from "./assignment-api.ts";
 import { registerDashboard } from "./assignment-preflight.ts";
@@ -724,6 +725,7 @@ function serve(
                     readOnly,
                   ),
                   monitoring: observing,
+                  inventory: token === nonce && req.headers["x-inventory"] === "1" ? githubInventory(q) : undefined,
                   reverifyProtocol: requests && !readOnly ? 1 : undefined,
                 }
               : {

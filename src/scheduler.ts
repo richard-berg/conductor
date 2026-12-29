@@ -213,6 +213,7 @@ function step() {
     const grant = monitoring().current();
     if (grant) {
       launch("meters","meters",60000,1,grant);
+      launch("monitor-github","monitor-github",300000,4,grant);
     }
     return;
   }

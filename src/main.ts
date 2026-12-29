@@ -1,3 +1,4 @@
+import { observeGithub } from "./github-monitor.ts";
 import { changePause, monitoring, stopAll } from "./monitoring.ts";
 import { saveFeedback } from "./autonomy-report.ts";
 import { assignmentCli } from "./assignment-cli.ts";
@@ -675,7 +676,7 @@ async function main() {
     return;
   }
   const grant = monitoring().current();
-  if (grant && !inspect && !["stop","meters"].includes(command))
+  if (grant && !inspect && !["stop","meters","monitor-github"].includes(command))
     throw Error("Read-only monitoring enabled. Use stop before administration.");
   const observing = () => !!arg && monitoring().current() === arg && writerAdmitted();
 
@@ -1036,6 +1037,10 @@ async function main() {
     }
     if (report.some((r) => r.failures.length || r.manual || r.queueProblem))
       process.exitCode = 1;
+    return;
+  }
+  if (command === "monitor-github") {
+    if (observing()) await observeGithub(observing);
     return;
   }
   if (command === "openrouter") {

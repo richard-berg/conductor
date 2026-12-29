@@ -1497,3 +1497,26 @@ test("Pull requests keeps search and sort when a malformed delivery list recover
   view.search().input("");
   assert.match(view.body(name).textContent, /PR #15/);
 });
+
+test("GitHub observations remain separate from intake and follow project selection", async t => {
+  const view = await page(t);
+  Object.assign(view.data, {monitoring:true, readOnly:true, inventory:[
+    {project:"demo",route:"native",at:10000,stale:true,reservations:[],
+      view:{issues:[{number:42,title:"<script>untrusted</script>"}],pulls:[
+        {number:7,title:"Outside draft",draft:true,head:"b".repeat(40),ci:"PENDING"}
+      ],queue:[{number:7,position:1,state:"QUEUED"}]}},
+    {project:"hidden",route:"managed",at:0,reservations:[]}
+  ]});
+  await view.poll();
+  const box = view.get("inventory");
+  view.select("hidden",true);
+  assert.match(box.textContent,/Stale/);
+  assert.match(box.textContent,/Outside draft/);
+  assert.match(box.textContent,/QUEUED/);
+  assert.match(box.textContent,/No reading/);
+  assert.match(box.textContent,/<script>untrusted/);
+  assert.equal(box.querySelectorAll("script").length,0);
+  assert.doesNotMatch(view.issues.textContent,/Outside draft/);
+  view.select("demo",false);
+  assert.doesNotMatch(box.textContent,/Outside draft/);
+});

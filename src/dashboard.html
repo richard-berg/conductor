@@ -614,6 +614,9 @@
       <div id="projectChoices"></div>
       <small id="selectedCount" aria-live="polite"></small>
     </div>
+    <div id="inventory" hidden>
+      <small>Read-only GitHub observations across selected projects. CI shows the check rollup for each commit. Local reservations belong to this installation only.</small>
+    </div>
     <section id="issues" aria-labelledby="issueTitle">
       <div class="bar">
         <h2 id="issueTitle">Issue status</h2>
@@ -1321,6 +1324,51 @@
       ];
     }
 
+    let inventoryGrids;
+    function renderInventory(selected) {
+      const box = $("inventory");
+      if (!Array.isArray(selected.inventory) || !box) return;
+      box.hidden = false;
+      if (!inventoryGrids) {
+        inventoryGrids = ["GitHub inventory", "Open GitHub issues and PRs"].map(title => {
+          const grid = tableTools.grid(title,
+            (item, keys) => ({ item, values: keys.map(k => item[k]) }),
+            (item, key, value) => {
+              const repo = repoFor(item.project);
+              const cell = el("td");
+              if (key === "project") cell.append(github.link(repo, value));
+              else if (key === "number") cell.append(github.link(repo, "#" + value, item.kind === "Issue" ? "issues" : "pull", value));
+              else if (key === "commit" && value) cell.append(github.link(repo, value.slice(0,8), "commit", value));
+              else cell.textContent = value ?? "–";
+              return cell;
+            });
+          box.append(grid.box);
+          return grid;
+        });
+      }
+      const visible = new Set(selected.projects.map(p => p.name));
+      const projects = selected.inventory.filter(r => visible.has(r.project));
+      const freshness = r => !r.at ? "No reading" :
+        (r.stale ? "Stale · " : "") + new Date(r.at).toLocaleString();
+      inventoryGrids[0].update(projects.map(r => ({
+        project:r.project, observed:freshness(r), branch:r.view?.branch,
+        commit:r.view?.tip, CI:r.view?.ci, issues:r.view?.issues.length,
+        PRs:r.view?.pulls.length, route:r.route,
+        nativeQueue:r.route==="native" ? r.view?.queue.length : null,
+        localReservations:r.reservations.map(e=>e.mode+" #"+e.number+" @ "+e.head.slice(0,8)).join(", ") || "None",
+      })));
+      inventoryGrids[1].update(projects.flatMap(r => {
+        if (!r.view) return [];
+        const rows = [...r.view.pulls, ...r.view.issues];
+        return rows.map(item => {
+          const queued = r.view.queue.find(e=>e.number===item.number);
+          return {project:r.project,kind:!item.head?"Issue":item.draft?"Draft PR":"PR",
+            number:item.number,title:item.title,base:item.base,commit:item.head,CI:item.ci,
+            mergeable:item.mergeable,queue:queued ? queued.position+" · "+queued.state : null,
+            observed:freshness(r)};
+        });
+      }));
+    }
     function renderProjects(raw, previousWindow) {
       // Don't let a shorter list clamp the issue page before a new range
       // has been accepted. A failed layout must keep the old page usable.
@@ -1329,6 +1377,7 @@
           ? { ...raw, issues: issuesUnavailable ? [] : previousWindow.issues }
           : raw,
       );
+      renderPanel(() => renderInventory({...selected,inventory:raw.inventory}));
       if (previousWindow) renderProjectControls(selected);
       else
         renderPanel(
@@ -1507,7 +1556,7 @@
       try {
         const response = await fetch(
           "/state?minutes=" + dashboardWindow.minutes,
-          { headers: { "x-control": "NONCE_VALUE" } },
+          { headers: { "x-control": "NONCE_VALUE", "x-inventory": projectsPage ? "1" : "0" } },
         );
         if (response.status === 403 && id === request) return location.reload();
         if (!response.ok) throw Error();
