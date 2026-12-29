@@ -676,7 +676,7 @@ async function main() {
     return;
   }
   const grant = monitoring().current();
-  if (grant && !inspect && !["stop","meters","monitor-github"].includes(command))
+  if (grant && !inspect && !["stop","meters","monitor-github","openrouter"].includes(command))
     throw Error("Read-only monitoring enabled. Use stop before administration.");
   const observing = () => !!arg && monitoring().current() === arg && writerAdmitted();
 
@@ -1044,7 +1044,7 @@ async function main() {
     return;
   }
   if (command === "openrouter") {
-    if (!stopped()) console.log(collectWorkspace());
+    if (observing()) console.log(await collectWorkspace(observing));
     return;
   }
   if (command === "sessions") {

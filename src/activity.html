@@ -746,8 +746,11 @@
         };
       }
       function displayWorkspace() {
-        $("workspace").hidden = !workspace;
+        $("workspace").hidden = false;
+        $("workspaceFilter").hidden = $("unmatchedFilter").hidden = !workspace;
         if (!workspace) {
+          $("volume").textContent = "No enrolled workspace reader";
+          $("spend").textContent = $("sync").textContent = $("comparison").textContent = "";
           scope = "";
           return;
         }
@@ -782,7 +785,7 @@
         $("sync").textContent =
           (stale ? "Refresh unavailable · " : "") +
           (workspace.at
-            ? "Entire " +
+            ? "Recorded requests · " +
               dashboardWindow.label +
               " window · " +
               number(rows.length - only.length) +

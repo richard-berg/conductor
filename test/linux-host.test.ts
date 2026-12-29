@@ -271,10 +271,10 @@ if (process.platform === "linux") {
     );
   });
 
-  test("local session metering uses Linux and never consults Windows DPAPI", (t) => {
+  test("local session metering uses Linux and never consults Windows DPAPI", async (t) => {
     fixture(t);
     assert.equal(readWorkspace(), undefined);
-    assert.deepEqual(collectWorkspace(), {
+    assert.deepEqual(await collectWorkspace(), {
       configured: false,
       disabled: "No workspace collector configured",
     });
