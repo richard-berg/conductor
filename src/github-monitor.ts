@@ -280,12 +280,20 @@ export async function observeProject(
 type Reading = {
   at: number;
   failed: boolean;
+  problem?: string;
   view?: Awaited<ReturnType<typeof observeProject>>;
 };
 const path = (project: string) => join(data, "github-" + project + ".json");
 function cached(project: string): Reading {
   try {
     const row = JSON.parse(readFileSync(path(project), "utf8")) as Reading;
+    if (
+      !row.view &&
+      row.failed === true &&
+      row.at === 0 &&
+      typeof row.problem === "string"
+    )
+      return { at: 0, failed: true, problem: row.problem };
     if (
       row.view?.repository === spec(project).repository &&
       row.view.branch === spec(project).branch &&
@@ -302,14 +310,17 @@ export async function observeGithub(active: () => boolean) {
   for (const project of projectNames) {
     if (!active()) return;
     let row: Reading;
+    let problem = "Check App enrollment and permissions";
     try {
+      const read = reader(project, active);
+      problem = "Check GitHub access, identity and pagination";
       row = {
-        view: await observeProject(project, active),
+        view: await observeProject(project, active, read),
         at: Date.now(),
         failed: false,
       };
     } catch {
-      row = { ...cached(project), failed: true };
+      row = { ...cached(project), failed: true, problem };
     }
     if (active()) savePrivate(path(project), row);
   }

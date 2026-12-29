@@ -111,9 +111,19 @@ function reserve(key: string) {
     throw error;
   }
 }
-function launch(key: string, command: string, period: number, minutes: number, grant?: string) {
+function launch(
+  key: string,
+  command: string,
+  period: number,
+  minutes: number,
+  grant?: string,
+) {
   const emergency = emergencyGeneration();
-  if (emergency === "unavailable" || (grant ? monitoring().current() !== grant : existsSync(stopFile))) return;
+  if (
+    emergency === "unavailable" ||
+    (grant ? monitoring().current() !== grant : existsSync(stopFile))
+  )
+    return;
   if (
     children.has(key) ||
     (clock.get(key) ?? 0) > Date.now() ||
@@ -142,16 +152,20 @@ function launch(key: string, command: string, period: number, minutes: number, g
       if (currentRelease())
         q.notice(
           key,
-          command === "new-work"
-            ? "New work checks timed out. Inspect the receipt and validation resources before refreshing the preview."
-            : "Worker exceeded its time limit. Inspect the job and Docker resources.",
+          grant
+            ? "Monitoring timed out. Check coverage and credentials."
+            : command === "new-work"
+              ? "New work checks timed out. Inspect the receipt and validation resources before refreshing the preview."
+              : "Worker exceeded its time limit. Inspect the job and Docker resources.",
         );
     },
     finished,
   );
   const guard = setInterval(() => {
-    if (emergencyGeneration() !== emergency ||
-        (grant && (closing || fence.stopping || monitoring().current() !== grant))) {
+    if (
+      emergencyGeneration() !== emergency ||
+      (grant && (closing || fence.stopping || monitoring().current() !== grant))
+    ) {
       child.cancel();
       clearInterval(guard);
     }
@@ -187,6 +201,7 @@ function launch(key: string, command: string, period: number, minutes: number, g
     if (code !== 0 && code !== 3) q.event(key, "Child exited " + code);
   }
 }
+let lastGrant: string | undefined;
 let nextAlert = 0;
 function step() {
   const now = Date.now();
@@ -211,11 +226,16 @@ function step() {
   }
   if (paused) {
     const grant = monitoring().current();
+    if (grant && grant !== lastGrant) {
+      for (const key of ["meters", "sessions", "openrouter", "monitor-github"])
+        clock.delete(key);
+    }
+    lastGrant = grant;
     if (grant) {
-      launch("meters","meters",60000,1,grant);
-      launch("sessions","sessions",60000,1,grant);
-      launch("openrouter","openrouter",300000,4,grant);
-      launch("monitor-github","monitor-github",300000,4,grant);
+      launch("meters", "meters", 60000, 1, grant);
+      launch("sessions", "sessions", 60000, 1, grant);
+      launch("openrouter", "openrouter", 300000, 4, grant);
+      launch("monitor-github", "monitor-github", 300000, 4, grant);
     }
     return;
   }

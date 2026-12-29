@@ -137,6 +137,8 @@ if (import.meta.main) {
     const [name, project, ...extra] = process.argv.slice(2);
     if (name === "--claude-status" && !project)
       console.log(captureStatus(readFileSync(0, "utf8")));
+    else if (name === "--stdout" && !extra.length && !process.stdout.isTTY)
+      process.stdout.write(JSON.stringify(exportUsage(project)));
     else if (name && label.test(name) && !extra.length) {
       const folder = join(drop, name),
         info = lstatSync(folder);

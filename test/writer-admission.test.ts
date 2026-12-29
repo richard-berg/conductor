@@ -1768,3 +1768,67 @@ test(
     }
   },
 );
+
+test("installed monitoring starts only four readers, fences writes and cancels in-flight observations", t => {
+  const {active,data,run,main,file}=fixture(t,true);
+  const stop = join(data,"STOP");
+  writeFileSync(stop,"private hold");
+  main(active,"monitor","on");
+  assert.equal(readFileSync(stop,"utf8"),"private hold");
+  assert.match(main(active,"status"),/paused \(monitoring\)/);
+  for(const args of [["resume"],["delivery","on"],["board-builds","on"],["once","premium-1","unowned"]]){
+    const denied=run(active,"src/main.ts",...args);
+    assert.notEqual(denied.status,0);
+    assert.match(denied.stderr,/Read-only monitoring/);
+  }
+  const script = `
+    import assert from "node:assert/strict";
+    import processes from "node:child_process";
+    import {EventEmitter} from "node:events";
+    import {Server} from "node:http";
+    import {syncBuiltinESMExports} from "node:module";
+    import {mock} from "node:test";
+    import {stopAll} from "./src/monitoring.ts";
+    const launched=[],cancelled=[];
+    mock.timers.enable({apis:["setInterval","setTimeout"]});
+    processes.spawn=(_,args)=>{
+      const [,name,grant]=args;
+      assert.ok(grant);
+      launched.push(name);
+      const child=new EventEmitter();
+      return Object.assign(child,{pid:99999999,exitCode:null,signalCode:null,kill(signal){
+        assert.equal(signal,"SIGKILL");
+        cancelled.push(name);
+        child.emit("close",null);
+      }});
+    };
+    syncBuiltinESMExports();
+    Server.prototype.listen=function(){
+      setImmediate(()=>{
+        this.emit("listening");
+        const expected=["meters","monitor-github","openrouter","sessions"];
+        assert.deepEqual(launched.sort(),expected);
+        stopAll();
+        mock.timers.tick(1000);
+        assert.deepEqual(cancelled.sort(),expected);
+        mock.timers.tick(310000);
+        assert.deepEqual(launched.sort(),expected);
+        process.exit(0);
+      });
+      return this;
+    };
+    await import("./src/scheduler.ts");
+  `;
+  const result=run(active,"--input-type=module","-e",script);
+  assert.equal(result.status,0,result.stderr);
+  assert.ok(existsSync(stop));
+  for(const flag of ["board-builds","delivery"]) assert(!existsSync(join(data,flag)));
+  const db=new DatabaseSync(file);
+  try{
+    for(const table of ["jobs","deliveries","merge_entries","proposals","native_routes"])
+      assert.equal(db.prepare("SELECT count(*) n FROM "+table).get()?.n,0);
+    db.exec("BEGIN IMMEDIATE");
+    main(active,"emergency-stop");
+  }finally{db.close();}
+  assert.doesNotMatch(main(active,"status"),/\(monitoring\)/);
+});

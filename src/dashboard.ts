@@ -748,6 +748,7 @@ function serve(
                     readOnly ? undefined : context(),
                     readOnly,
                   ),
+                  ...(observing ? { service: "paused" } : {}),
                   monitoring: observing,
                   inventory:
                     token === nonce && req.headers["x-inventory"] === "1"
@@ -757,6 +758,8 @@ function serve(
                 }
               : {
                   ...activity(),
+                  monitoring: observing,
+                  paused: existsSync(stopFile),
                   accounts: subscriptions(q, Date.now()),
                   repositories,
                 },

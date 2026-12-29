@@ -193,6 +193,23 @@ if (command === "emergency-stop") {
   changePause(stopAll);
   process.exit(0);
 }
+// File-only readers never open the assignment database or run migrations.
+if (["monitor-github", "openrouter", "sessions"].includes(command)) {
+  admitWriter(join(data, "conductor.sqlite"));
+  const current = () => !!arg && monitoring().current() === arg;
+  if (!current()) process.exit(0);
+  try {
+    if (command === "monitor-github") await observeGithub(current);
+    else if (command === "openrouter") await collectWorkspace(current);
+    else collectSessions(current);
+  } catch {
+    console.error(
+      "Observation unavailable. Check the private cache and enrollment.",
+    );
+    process.exit(1);
+  }
+  process.exit(0);
+}
 if (command === "commission-preview") {
   if (process.argv.length !== 3) throw Error("Use commission-preview");
   console.log(
@@ -682,13 +699,7 @@ async function main() {
     return;
   }
   const grant = monitoring().current();
-  if (
-    grant &&
-    !inspect &&
-    !["stop", "meters", "monitor-github", "openrouter", "sessions"].includes(
-      command,
-    )
-  )
+  if (grant && !inspect && !["stop", "meters"].includes(command))
     throw Error(
       "Read-only monitoring enabled. Use stop before administration.",
     );
@@ -965,7 +976,10 @@ async function main() {
     const report = await enrollMissing(
       db,
       (lane) => connect(db, lane, paused, true, metersOnly),
-      probe,
+      (lane) => {
+        if (!paused()) throw Error("Pause changed during enrollment");
+        return probe(lane);
+      },
       Date.now,
       metersOnly,
     );
@@ -1074,18 +1088,6 @@ async function main() {
     }
     if (report.some((r) => r.failures.length || r.manual || r.queueProblem))
       process.exitCode = 1;
-    return;
-  }
-  if (command === "monitor-github") {
-    if (observing()) await observeGithub(observing);
-    return;
-  }
-  if (command === "openrouter") {
-    if (observing()) console.log(await collectWorkspace(observing));
-    return;
-  }
-  if (command === "sessions") {
-    if (observing()) collectSessions(observing);
     return;
   }
   if (command === "meters") {
