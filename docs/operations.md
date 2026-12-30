@@ -34,7 +34,9 @@ TypeScript (`tsconfig.json`) and the model response contract
 Optimize for elapsed time to reviewed, maintainable changes. Use native Codex first.
 Conductor routes whole jobs to explicitly enrolled native Codex profiles. Each has
 its own login directory under `~/.local/share/Conductor/codex`. Only the service
-account should have access to these directories. Codex stores its own credentials.
+account should have access to these directories. Codex stores the native login
+used by the host probe. For future work, use a separate
+[plan grant and isolated runtime](linux-isolation.md#agent-runtime).
 Conductor stores a hash of email and workspace display name, which can change or
 collide. The router covers Conductor jobs only. It never redirects desktop or Pi
 sessions or moves a turn to another identity.
@@ -76,12 +78,15 @@ and disabled slots cannot be remapped. Back up the database securely.
    count includes every idle, verified profile with quota in all windows.
    The `home` column identifies the actual profile directory under
    `~/.local/share/Conductor/codex`. Status displays cached readings.
-   Scheduling requires an enabled native
+   This count measures login and quota only. Before any turn, separately
+   [enroll plan access](linux-isolation.md#future-plan-consent) for the physical
+   profile and qualify its isolated runtime. Scheduling requires an enabled native
    profile and never falls back to the desktop. Use
    `node src/main.ts disable premium-1` while stopped to withdraw a profile
    from dispatch. This leaves its Codex session intact.
    To sign out, run `codex logout` in a separate terminal with `CODEX_HOME` set to
-   that profile's actual home directory, then close that terminal.
+   that profile's actual home directory, then close that terminal. Revoke
+   the separate plan grant as well.
 4. With explicit operator approval, `node src/main.ts once LANE JOB` authorizes
    only that queued job while keeping the timer paused. A new stop cancels
    pending dispatch. Running turns finish. Use `resume` only for recurring work.
