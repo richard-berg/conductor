@@ -6,6 +6,9 @@ Installation, selection, enrollment and starting observations are separate
 operator decisions. Keep the original installation offline. Start from fresh
 state without importing a database, old queue or prior authority.
 
+Review [who can use each credential and where it is stored](trust-and-storage.md)
+before choosing sources. Meter-only Codex enrollment stores reusable logins.
+
 ## Choose what to observe
 
 Run the following checks as the dedicated service user in the selected release

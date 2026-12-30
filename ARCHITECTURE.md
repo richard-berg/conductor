@@ -2,6 +2,8 @@
 
 The [operator guide](docs/operations.md) covers enrollment, starting and stopping, project autonomy, and diagnostics.
 
+See [where Conductor runs](docs/trust-and-storage.md) for the paused monitoring architecture, WSL and Linux isolation, credential storage and the additional permissions this pipeline needs.
+
 **Eligible changes can move from the board through CI to a squash merge.** GitHub Project status `Ready` signals intake. SQLite job status `ready` records local approval. The separate delivery stage records publication, CI and merge. Required specialist reviews and deployment remain independent.
 
 ```mermaid

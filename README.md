@@ -28,6 +28,8 @@ container engine. Review the [host requirements](docs/linux-operations.md)
 and [isolated release procedure](docs/linux-release.md). A new installation
 starts with an empty paused queue. Keep historical state offline. Check
 GitHub observations and outstanding decisions before admitting new work.
+Review [trust boundaries, credentials and storage](docs/trust-and-storage.md)
+before enrolling accounts.
 [Read-only monitoring](docs/monitoring.md) can refresh GitHub, quota and
 usage reports while STOP remains in place.
 
