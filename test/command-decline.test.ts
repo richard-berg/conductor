@@ -77,15 +77,18 @@ function replay(ctx: TestContext, dir: string, events: unknown[], code = 0) {
   try {
     assert.equal(spawn, fake);
     if (!code)
-      writeFileSync(
-        join(dir, "answer.json"),
-        JSON.stringify({
-          report: "A synthetic reviewer requests a concrete product repair.",
-          edits: [],
-          verdict: "changes",
-          disposition: "repair",
-        }),
-      );
+      events = [
+        ...events,
+        {
+          type: "conductor.answer",
+          answer: JSON.stringify({
+            report: "A synthetic reviewer requests a concrete product repair.",
+            edits: [],
+            verdict: "changes",
+            disposition: "repair",
+          }),
+        },
+      ];
     return runCodex(task, root, dir, "", "premium-1");
   } finally {
     fake.mock.restore();

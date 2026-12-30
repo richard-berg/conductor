@@ -182,6 +182,7 @@ async function isolatedRepair(
     export const engineImages = () => live.images?.();
     export const checkout = () => live.checkout();
     export const assertCurrent = () => {};
+    export const session = () => {};
     export const refreshBrief = () => {};
     export const dispatchImages = () => { live.images(); return {}; };
     export const current = () => {};
@@ -220,6 +221,7 @@ async function isolatedRepair(
   live.tip = next;
   if (queue) live.queue = queue;
   const overrides = new Map([
+    [main + "./plan-bridge.ts", "session"],
     [main + "./intake.ts", "refreshBrief,engineImages"],
     [main + "./projects.ts", "assertCurrent,checkout"],
     [main + "./linux.ts", "inWorker"],
