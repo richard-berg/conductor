@@ -1,3 +1,4 @@
+import { emergencyGeneration } from "./monitoring.ts";
 import { benefitPrompt, priorGuidance } from "./benefit.ts";
 import { historicalPrompt } from "../adapters/historical.ts";
 import { isolatedEngine, spec } from "./registry.ts";
@@ -428,6 +429,7 @@ export function runCodex(
   worker?: { id: string; images: GuestImages | undefined },
   effort?: Effort,
   started?: () => void,
+  owner?: string,
 ): Promise<number> {
   if (!lanes.includes(profile) || (t.kind === "build" && !worker))
     throw Error(
@@ -520,14 +522,30 @@ export function runCodex(
     );
   }
   return new Promise((ok, fail) => {
-    const child = spawn(codex, args, {
-      cwd: root,
-      env: signedInEnv(profile),
-      stdio: "pipe",
-    });
+    // Launch only the trusted relay here. Codex runs in a new namespace.
+    signedInEnv(profile);
+    const child = spawn(
+      node,
+      [
+        join(root, "src/agent-turn.ts"),
+        JSON.stringify({
+          args,
+          profile,
+          owner,
+          parent: process.pid,
+          generation: emergencyGeneration(),
+        }),
+      ],
+      {
+        cwd: root,
+        env: env(),
+        stdio: "pipe",
+      },
+    );
     const usage = turnUsage();
     let decline: ReturnType<typeof commandDecline>;
     let completed = false;
+    let answer: string | undefined;
     let bytes = 0;
     const timer = setTimeout(() => child.kill(), 40 * 60000);
     child.on("error", fail);
@@ -537,6 +555,12 @@ export function runCodex(
       bytes += s.length;
       try {
         const event = JSON.parse(s);
+        if (
+          event.type === "conductor.answer" &&
+          typeof event.answer === "string" &&
+          event.answer.length <= 2000000
+        )
+          answer = event.answer;
         if (event.type === "turn.started" && started) {
           started();
           started = undefined;
@@ -568,8 +592,14 @@ export function runCodex(
         }),
       );
       if (decline) return fail(new CommandDeclined(tokens));
-      const answered =
-        existsSync(output) && !!readFileSync(output, "utf8").trim();
+      const answered = !!answer?.trim();
+      if (code === 0 && answered) {
+        try {
+          writeFileSync(output, answer!, { mode: 0o600, flag: "wx" });
+        } catch {
+          return fail(Error("Unexpected existing turn output"));
+        }
+      }
       if (code !== 0 || !answered) {
         writeFileSync(
           resolve(dir, "failure.txt"),

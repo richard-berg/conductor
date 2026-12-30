@@ -28,7 +28,8 @@ import {
   linuxCredentialDirectory,
   linuxServiceHome,
 } from "../src/host-paths.ts";
-import { publisherApp, publisherEnvironment } from "../src/identity.ts";
+import { requestPublication } from "../src/publication-client.ts";
+import { publisherApp } from "../src/identity.ts";
 import { collectWorkspace, readWorkspace } from "../src/openrouter.ts";
 import { lanes, sanitizedEnv } from "../src/policy.ts";
 import { sessionReport } from "../src/sessions.ts";
@@ -97,7 +98,11 @@ test("Codex enrollment, status, probe and exec agree on Linux credential storage
   {
     const config = fileStore;
     assert.deepEqual(codexCommand("login"), [...config, "login"]);
-    assert.deepEqual(codexCommand("device-login"), [...config, "login", "--device-auth"]);
+    assert.deepEqual(codexCommand("device-login"), [
+      ...config,
+      "login",
+      "--device-auth",
+    ]);
     assert.deepEqual(codexCommand("status"), [...config, "login", "status"]);
     assert.deepEqual(codexCommand("app-server"), [
       ...config,
@@ -246,7 +251,7 @@ if (process.platform === "linux") {
     const home = fixture(t);
     const folder = join(home, ".local/share/Conductor/publisher");
     const file = join(folder, "app.json");
-    const publish = () => publisherEnvironment("conductor");
+    const publish = () => requestPublication("conductor", false);
     delete process.env.HOME;
     assert.equal(conductorHome(), undefined);
     assert.equal(publisherApp(), undefined);

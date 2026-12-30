@@ -765,6 +765,8 @@ test("release switches during enrollment, resume and once block stale work and p
         let source = 'export * from "' + real.url + '";';
         if (specifier === "./host.ts" && (main || context.parentURL?.endsWith("/router.ts")))
           source += 'export const probe = globalThis.testProbe, runCodex = globalThis.testWorker;';
+        else if (main && specifier === "./plan-bridge.ts")
+          source += 'export const session = () => {};';
         else if (main && specifier === "./projects.ts")
           source += 'export const assertCurrent = () => {}, checkout = globalThis.testCheckout;';
         else return real;

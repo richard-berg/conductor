@@ -1,3 +1,6 @@
+import { readyQuery } from "./publication-queries.ts";
+import { threadsQuery } from "./publication-queries.ts";
+import { resolveQuery } from "./publication-queries.ts";
 import { commandOnly } from "./legacy-input.ts";
 import { author, operator } from "./identity.ts";
 import {
@@ -243,10 +246,7 @@ export function changeDraft(p: Pull, api: Endpoint, draft: boolean) {
       { pullRequest: { isDraft: boolean; headRefOid: string } }
     >;
   }>("graphql", "POST", {
-    query:
-      "mutation($id:ID!){" +
-      action +
-      "(input:{pullRequestId:$id}){pullRequest{isDraft headRefOid}}}",
+    query: readyQuery,
     variables: { id: p.node_id },
   });
   const result = response.data[action]?.pullRequest;
@@ -371,8 +371,7 @@ export function resolveAddressed(q: Queue, t: Target, api: Endpoint) {
       };
     };
   }>("graphql", "POST", {
-    query:
-      "query($id:ID!){node(id:$id){... on PullRequest{reviewThreads(first:100){pageInfo{hasNextPage} nodes{id isResolved comments(first:1){totalCount nodes{databaseId}}}}}}}",
+    query: threadsQuery,
     variables: { id: p.node_id },
   }).data.node.reviewThreads;
   if (threads.pageInfo.hasNextPage) throw Error("Incomplete review threads");
@@ -386,8 +385,7 @@ export function resolveAddressed(q: Queue, t: Target, api: Endpoint) {
     const r = api<{
       data: { resolveReviewThread: { thread: { isResolved: boolean } } };
     }>("graphql", "POST", {
-      query:
-        "mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}",
+      query: resolveQuery,
       variables: { id: thread.id },
     });
     if (!r.data.resolveReviewThread.thread.isResolved)

@@ -81,22 +81,6 @@ export function publisherApp(): Installation | undefined {
 export function author(app = publisherApp()) {
   return app ? app.slug + "[bot]" : "richard-berg";
 }
-export function publisherEnvironment(project: Project, issuesOnly = false) {
-  const app = publisherApp();
-  if (!app) throw Error("GitHub App required for automated writes");
-  try {
-    const key = join(publisherFolder()!, "private-key.pem");
-    if (!privateFile(key)) throw Error();
-    const request = appRequest(app.appId, readFileSync(key));
-    return {
-      ...env(),
-      GH_TOKEN: scopedToken(project, app, issuesOnly, request),
-    };
-  } catch {
-    throw Error("Dedicated publisher unavailable. No credential fallback.");
-  }
-}
-
 export function appRequest(appId: number, key: Buffer) {
   const now = Math.floor(Date.now() / 1000);
   const encode = (value: object) =>

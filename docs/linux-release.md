@@ -32,7 +32,7 @@ the systemd configuration directories.
 | --- | --- |
 | Installation, release lock, pointers, approvals and receipts | `.local/share/Conductor` |
 | Trusted bootstrap and inventoried releases | `.local/share/Conductor/{bootstrap,releases}` |
-| Private Codex lanes and GitHub App configuration | `.local/share/Conductor/{codex,publisher}` |
+| Native logins, optional plan grants and public App pins | `.local/share/Conductor/{codex,plans,publisher}` |
 | Queue, STOP, artifacts and supervisor-home.txt | `.local/state/Conductor` |
 | User service | `.config/systemd/user/conductor.service` |
 
@@ -130,7 +130,7 @@ jobs on one push attempt remain required. No personal GitHub CLI login is
 needed for the selector. Other supervisor operations have their own
 [enrollment requirements](linux-operations.md#separate-the-service-operator-workers-and-publisher).
 
-On a trusted publisher host, use the [existing publisher configuration](operations.md#dedicated-publisher).
+On the trusted release issuer account, use the [App configuration format](operations.md#dedicated-publisher) with a dedicated issuer key. Keep automated publication on its own UID with its own key.
 The verifier mints a fresh read token at each check. Keep the installation
 ID in the private configuration. Only the trusted issuer needs the App key.
 

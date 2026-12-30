@@ -34,7 +34,9 @@ TypeScript (`tsconfig.json`) and the model response contract
 Optimize for elapsed time to reviewed, maintainable changes. Use native Codex first.
 Conductor routes whole jobs to explicitly enrolled native Codex profiles. Each has
 its own login directory under `~/.local/share/Conductor/codex`. Only the service
-account should have access to these directories. Codex stores its own credentials.
+account should have access to these directories. Codex stores the native login
+used by the host probe. For future work, use a separate
+[plan grant and isolated runtime](linux-isolation.md#agent-runtime).
 Conductor stores a hash of email and workspace display name, which can change or
 collide. The router covers Conductor jobs only. It never redirects desktop or Pi
 sessions or moves a turn to another identity.
@@ -76,12 +78,15 @@ and disabled slots cannot be remapped. Back up the database securely.
    count includes every idle, verified profile with quota in all windows.
    The `home` column identifies the actual profile directory under
    `~/.local/share/Conductor/codex`. Status displays cached readings.
-   Scheduling requires an enabled native
+   This count measures login and quota only. Before any turn, separately
+   [enroll plan access](linux-isolation.md#future-plan-consent) for the physical
+   profile and qualify its isolated runtime. Scheduling requires an enabled native
    profile and never falls back to the desktop. Use
    `node src/main.ts disable premium-1` while stopped to withdraw a profile
    from dispatch. This leaves its Codex session intact.
    To sign out, run `codex logout` in a separate terminal with `CODEX_HOME` set to
-   that profile's actual home directory, then close that terminal.
+   that profile's actual home directory, then close that terminal. Revoke
+   the separate plan grant as well.
 4. With explicit operator approval, `node src/main.ts once LANE JOB` authorizes
    only that queued job while keeping the timer paused. A new stop cancels
    pending dispatch. Running turns finish. Use `resume` only for recurring work.
@@ -980,8 +985,9 @@ Automated writes require the configured GitHub App. To configure it,
 pause and drain the affected project, then install the publisher App on the selected
 repositories with Contents and Pull requests write permissions. Allow that
 App on the separate Conductor branch lock only. Preserve all main protections.
-Place `private-key.pem` and `app.json` in the operator-only directory
-`~/.local/share/Conductor/publisher`. The JSON object needs numeric `appId`
+Follow the [separate publisher setup](linux-isolation.md#independent-publisher).
+Only the publisher account holds its write key in
+`~/.local/share/Conductor/publisher`. The service receives public pins in `app.json`. The JSON object needs numeric `appId`
 and `installationId` and the App's lowercase `slug`. Never put keys in this repo.
 Run `node src/main.ts check-github` before resuming. Review any existing
 operator-authored PRs separately before switching authors. Supervisor reads
@@ -994,7 +1000,7 @@ also require Issues write permission for initiating product work.
 For the [organization rollout](native-queue.md), keep `installationId` for
 the personal account. After each approved transfer, install the same App on
 only the transferred repository. Add its numeric installation ID under
-`organizations` in the operator's local `app.json`. For example, a partial
+`organizations` in the publisher and service public `app.json` files. For example, a partial
 rollout might use `"organizations": {"honest-onions": 12345}` with an
 illustrative ID. The second key is `tactus-project`. Missing, reused or
 unexpected installations block credential issuance for the affected scope.

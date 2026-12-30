@@ -226,6 +226,10 @@ needed. A VM alone does not qualify the host.
   `pwsh` (7.4+), `tar`, Docker and the Dev Container CLI there as needed.
   Shell aliases, Windows tools and forwarded tokens cannot establish
   service readiness. Treat Docker control as privileged.
+- **Model client.** Run unattended Codex in its own
+  [network-isolated namespace](linux-isolation.md#agent-runtime). Use a
+  fresh empty home, a per-turn provider connection and at most one job tool.
+  The native login and the separate plan grant stay on the trusted host.
 - **Offline worker.** Give each build a disposable non-root guest with
   approved local images and scoped files. Keep external networking,
   host sockets, home mounts, credentials and publisher access out.
@@ -244,7 +248,8 @@ needed. A VM alone does not qualify the host.
 
 Under the service home, Linux uses `~/.local/share/Conductor/codex/LANE/auth.json`
 for file-based Codex logins and `~/.local/share/Conductor/publisher/` for
-`app.json` and `private-key.pem`. Use owned private directories (0700) and
+public `app.json` pins. Keep private signing keys outside the service.
+See [Linux identity separation](linux-isolation.md). Use owned private directories (0700) and
 regular single-link files (0600). Do not transfer Windows credentials or
 reuse interactive logins. These paths describe the [current code](../src/host.ts).
 They do not provision credentials or isolate processes sharing the UID.

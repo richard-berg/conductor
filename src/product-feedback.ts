@@ -1,3 +1,4 @@
+import { feedbackQuery } from "./publication-queries.ts";
 import { legacyInput, productText } from "./legacy-input.ts";
 import { operator } from "./identity.ts";
 import { identities } from "./repository-identity.ts";
@@ -33,17 +34,7 @@ type Details = {
     reviewThreads: Connection<Thread>;
   };
 };
-const query = `query($owner:String!,$name:String!,$pr:Int!){
-  repository(owner:$owner,name:$name){databaseId nameWithOwner pullRequest(number:$pr){
-    number headRefOid
-    reviews(first:100){totalCount nodes{databaseId state submittedAt lastEditedAt
-      author{__typename login ... on User{databaseId}} commit{oid}
-      comments(first:100){totalCount nodes{databaseId}}}}
-    reviewThreads(first:100){totalCount nodes{id isResolved
-      resolvedBy{__typename login ... on User{databaseId}}
-      comments(first:100){totalCount nodes{databaseId}}}}
-  }}
-}`;
+const query = feedbackQuery;
 function complete<T>(page: Connection<T>) {
   if (page.nodes.length !== page.totalCount)
     throw Error("Incomplete PR review context");

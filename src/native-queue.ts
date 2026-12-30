@@ -52,7 +52,7 @@ export function route(project: string): Route {
 }
 
 const receiptFields = "id enqueuedAt enqueuer{... on Node{id}} mergeQueue{id}";
-const query = `query($owner:String!,$name:String!,$pr:Int!){
+export const query = `query($owner:String!,$name:String!,$pr:Int!){
   repository(owner:$owner,name:$name){
     databaseId nameWithOwner owner{__typename}
     pullRequest(number:$pr){
@@ -273,7 +273,7 @@ export function nativeState(
     throw Error("Native queue capability or reviewed revision changed");
   return p;
 }
-const enqueueQuery =
+export const enqueueQuery =
   "mutation($input:EnqueuePullRequestInput!){enqueuePullRequest(input:$input){mergeQueueEntry{" +
   receiptFields +
   "}}}";

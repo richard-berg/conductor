@@ -74,7 +74,12 @@ Each job starts with a fresh pinned checkout. Earlier ready patches do not accum
 
 ## Routing six subscriptions
 
-The [router](src/router.ts) selects a native `CODEX_HOME` for an entire turn. There is no subscription proxy, API-key fallback or need to assign projects to seats. Desktop sessions are outside this scheduler.
+The [router](src/router.ts) selects one verified native profile for a turn.
+Its login stays with the host quota probe. The [isolated client](src/agent-turn.ts)
+has a fresh empty home. A [host relay](src/plan-bridge.ts) authenticates
+streaming model requests with a separately consented ChatGPT grant.
+See the [trust boundaries and enrollment procedure](docs/linux-isolation.md#agent-runtime).
+No API key or desktop fallback is available.
 
 1. Probe available native profiles in parallel via Codex app-server. Check Business login, enrolled identity fingerprint and fresh usage windows. Four Premium profiles have weekly meters. Both Standard profiles also have five-hour meters. A changed identity, unknown window or reading older than two minutes disqualifies a profile.
 2. Take the highest-priority eligible job, honoring explicit pins. Prioritize board work ahead of reserve planning. By default, promote an issue one priority level if it is the last open dependency of another same-repository board item. At equal priority, prefer the issues with the most distinct downstream dependents in the latest intake graph. Break remaining ties at positive priority by project recency, then queue order. Urgent reviews and repairs with equal impact use FIFO ordering. The [opt-in impact trial](docs/operations.md#comparing-impact-scheduling) shares [ranking and explanations](src/ranking.ts) across intake, dashboard preview and worker claims. The queue stores the rollout choice separately from permissions. Score profiles by usable weekly headroom. Give Standard a [five-hour preference](docs/operations.md#current-execution-decision) when that window is plentiful, plus weight for approaching resets and weekly capacity that could be lost by waiting. Estimate each Standard profile's exchange rate between windows from its last seven days of paired deltas. Recompute the ordering with current reservation floors inside the SQLite claim transaction.
@@ -120,7 +125,7 @@ Conductor owns assignment selection, delegation, review and publication. The wor
 
 ## Execution and verification
 
-Linux owns scheduling, credentials, Git caches, Docker lifecycle and artifacts. The host publisher can use a [dedicated App](docs/operations.md#dedicated-publisher). Without configuration it uses the operator's GitHub CLI identity. Protect the host code and SQLite state. The worker receives no GitHub credentials or desktop checkout. The model service receives prompts, code and tool results. Only the execution guest is offline.
+Linux owns scheduling, credentials, Git caches, Docker lifecycle and artifacts. Writes require the [separate publisher](docs/linux-isolation.md#independent-publisher) and a dedicated App. No operator fallback is available. Protect the host code and SQLite state. The worker receives no GitHub credentials or desktop checkout. The model service receives prompts, code and tool results. Both the model client and the execution guest lack external networking.
 
 Each build uses a disposable non-root [Linux container](validation/start.ps1) with the pinned archive, local dependencies, no external network and no host Docker socket. Tactus uses a dedicated disposable [Linux VM](validation/engine/README.md) for Testcontainers. The builder lists changed paths in its result. The [host](src/scope.ts) resolves file types and creation flags against the Git tree and rejects traversal, ambiguous names and landed migration edits. Only named regular UTF-8 files cross back. The host reconstructs the patch and verifies it in a fresh environment.
 

@@ -1,3 +1,4 @@
+import { session as planSession } from "./plan-bridge.ts";
 import { observeGithub } from "./github-monitor.ts";
 import { changePause, monitoring, stopAll } from "./monitoring.ts";
 import { saveFeedback } from "./autonomy-report.ts";
@@ -350,6 +351,11 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
       rememberBuild(db, t);
     }
     measure(db.db, t.id, "preflight", () => {
+      try {
+        planSession(db.home(lane), before.owner);
+      } catch {
+        throw Error("Separate plan enrollment required before dispatch");
+      }
       if (!conflicts) refreshBrief(db, t);
       if (!t.boardDigest) assertCurrent(t);
       requireRecovery();
@@ -405,6 +411,7 @@ async function execute(t: Task, lane: Lane, before: Meter, cancel = stopped) {
             worker ? { id: worker, images } : undefined,
             effort,
             started,
+            before.owner,
           ),
         );
       } catch (e) {
