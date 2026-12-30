@@ -13,7 +13,10 @@ StandardError=null
 ProtectSystem=strict
 ProtectHome=tmpfs
 BindReadOnlyPaths=/home/conductor-publisher
-InaccessiblePaths=/mnt -/init -/run/WSL -/usr/lib/wsl
+# WSL routes /etc/resolv.conf through /mnt/wsl. Expose only that file.
+TemporaryFileSystem=/mnt:ro
+BindReadOnlyPaths=/mnt/wsl/resolv.conf
+InaccessiblePaths=-/init -/run/WSL -/usr/lib/wsl
 PrivateDevices=yes
 PrivateTmp=yes
 NoNewPrivileges=yes

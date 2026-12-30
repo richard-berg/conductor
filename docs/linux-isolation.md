@@ -13,7 +13,15 @@ Use a dedicated non-login service UID. Install the root-owned
 `/etc/systemd/system/user@UID.service.d/` for **only** that UID, alongside
 the dedicated outbound setup. It hides mounted Windows drives, WSL helpers,
 interop sockets and standard host engine sockets in the manager's mount
-namespace. Validate any additional drive roots or nonstandard sockets
+namespace. The WSL templates cover the manager, publisher and interactive
+enrollment. Each mounts an empty read-only tmpfs over `/mnt` and binds back
+only the root-owned regular file `/mnt/wsl/resolv.conf` read-only.
+In this distribution `/etc/resolv.conf` is a symlink to that file.
+Blocking all of `/mnt` also breaks DNS. Verify the symlink and ownership
+before installation. Where DNS lives entirely outside `/mnt`, omit that
+single file binding. Do not expose `/mnt/wsl` or change the distro resolver.
+If WSL replaces the file, recheck DNS and the bound inode before the next
+controlled manager restart. Validate additional drive roots or nonstandard sockets
 separately. Keep the existing private network and privileged HTTP port
 inside the manager. Check the [systemd namespace options](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html)
 against the installed version.
@@ -22,9 +30,9 @@ Before a controlled restart, check that the service is inactive, unselected
 on first installation, has no other sessions or jobs, and inspect other
 processes under that UID. Reload systemd and restart only this manager and
 its dedicated outbound helper. From a transient user unit verify the actual
-network namespace, failed access to Windows paths and interop, no service
-access to any general host engine socket, native binary resolution, outbound
-TLS and the original pause. Verify other users retain their mounts. Do not
+network namespace, read-only resolver, DNS and TLS, failed access to Windows
+paths and interop, no service access to general host engine sockets, native
+binary resolution and the original pause. Verify other users retain their mounts. Do not
 change global WSL interop, shared mounts, Docker Desktop or other distros.
 
 The drop-in covers descendants of that manager. A direct WSL launch under
@@ -195,7 +203,8 @@ Live compatibility requires a separate authorized qualification.
      --working-directory="$PWD" --setenv=HOME=/home/conductor-svc \
      --setenv=PATH=/usr/local/bin:/usr/bin:/bin \
      -p NoNewPrivileges=yes -p PrivateTmp=yes -p UMask=0077 \
-     -p 'InaccessiblePaths=/mnt -/run/WSL -/init -/usr/lib/wsl -/run/docker.sock -/run/containerd' \
+     -p TemporaryFileSystem=/mnt:ro -p BindReadOnlyPaths=/mnt/wsl/resolv.conf \
+     -p 'InaccessiblePaths=-/run/WSL -/init -/usr/lib/wsl -/run/docker.sock -/run/containerd' \
      -p 'UnsetEnvironment=WSL_INTEROP WSLENV WSL_DISTRO_NAME WSL2_GUI_APPS_ENABLED' \
      /usr/bin/node src/plan-enrollment.ts premium-1
    ```
