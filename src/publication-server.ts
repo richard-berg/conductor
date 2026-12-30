@@ -303,8 +303,12 @@ async function publish() {
 if (import.meta.main) {
   try {
     const value = await publish();
-    process.stdout.end(JSON.stringify({ value }) + "\n");
+    process.stdout.write(JSON.stringify({ value }) + "\n", () =>
+      process.exit(0),
+    );
   } catch {
-    process.exitCode = 1;
+    // The client may still be waiting for ready or the final response.
+    // Close both accepted descriptors immediately on denial.
+    process.exit(1);
   }
 }

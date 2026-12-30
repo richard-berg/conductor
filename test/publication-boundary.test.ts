@@ -1,3 +1,6 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { Readable } from "node:stream";
@@ -133,4 +136,18 @@ test("publisher framing permits split records and rejects unbounded input", asyn
     messages(Readable.from(["x".repeat(4100001)])).next(),
     /Oversize/,
   );
+});
+
+test("denial closes a publisher connection without waiting for caller EOF", async () => {
+  const child = spawn(
+    process.execPath,
+    [fileURLToPath(new URL("../src/publication-server.ts", import.meta.url))],
+    { env: {}, stdio: "pipe", timeout: 5000 },
+  );
+  const result = once(child, "close");
+  let out = "";
+  child.stdout.on("data", (chunk) => (out += chunk));
+  child.stdin.write(JSON.stringify(request) + "\n");
+  assert.deepEqual(await result, [1, null]);
+  assert.equal(out, "");
 });

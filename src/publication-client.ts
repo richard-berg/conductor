@@ -7,6 +7,7 @@ import { env } from "./host.ts";
 import { data, root, selectedRelease } from "./writer.ts";
 import { conductorHome } from "./host-paths.ts";
 import type { Operation, Request } from "./publication-server.ts";
+import { emergencyGeneration } from "./monitoring.ts";
 import { messages } from "./publication-wire.ts";
 
 function admitted() {
@@ -30,6 +31,8 @@ export function requestPublication<T>(
   try {
     if (existsSync(join(conductorHome()!, "publisher", "private-key.pem")))
       throw Error();
+    const generation = emergencyGeneration();
+    if (generation === "unavailable") throw Error();
     const input: Request = {
       project,
       issuesOnly,
@@ -43,7 +46,7 @@ export function requestPublication<T>(
       execFileSync(process.execPath, [import.meta.filename], {
         env: env(),
         cwd: root,
-        input: JSON.stringify(input),
+        input: JSON.stringify({ input, generation }),
         encoding: "utf8",
         stdio: "pipe",
         timeout: 80000,
@@ -59,7 +62,12 @@ export function requestPublication<T>(
 if (import.meta.main) {
   try {
     const raw = readFileSync(0, "utf8");
-    const r: Request = JSON.parse(raw);
+    const { input: r, generation }: { input: Request; generation: string } =
+      JSON.parse(raw);
+    const active = () =>
+      generation !== "unavailable" &&
+      generation === emergencyGeneration() &&
+      r.commit === admitted();
     const path = "/run/conductor-publisher.sock";
     const st = lstatSync(path);
     if (
@@ -67,7 +75,7 @@ if (import.meta.main) {
       st.uid !== 0 ||
       st.gid !== process.getgid!() ||
       (st.mode & 0o777) !== 0o660 ||
-      r.commit !== admitted()
+      !active()
     )
       throw Error();
     const socket = createConnection(path);
@@ -75,8 +83,7 @@ if (import.meta.main) {
     try {
       const lines = messages(socket);
       socket.write(JSON.stringify(r) + "\n");
-      if ((await lines.next()).value !== "ready" || r.commit !== admitted())
-        throw Error();
+      if ((await lines.next()).value !== "ready" || !active()) throw Error();
       socket.write("confirm\n");
       const response = JSON.parse((await lines.next()).value!);
       if (!Object.hasOwn(response, "value")) throw Error();
