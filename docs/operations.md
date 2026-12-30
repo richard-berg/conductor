@@ -980,8 +980,9 @@ Automated writes require the configured GitHub App. To configure it,
 pause and drain the affected project, then install the publisher App on the selected
 repositories with Contents and Pull requests write permissions. Allow that
 App on the separate Conductor branch lock only. Preserve all main protections.
-Place `private-key.pem` and `app.json` in the operator-only directory
-`~/.local/share/Conductor/publisher`. The JSON object needs numeric `appId`
+Follow the [separate publisher setup](linux-isolation.md#independent-publisher).
+Only the publisher account holds its write key in
+`~/.local/share/Conductor/publisher`. The service receives public pins in `app.json`. The JSON object needs numeric `appId`
 and `installationId` and the App's lowercase `slug`. Never put keys in this repo.
 Run `node src/main.ts check-github` before resuming. Review any existing
 operator-authored PRs separately before switching authors. Supervisor reads
@@ -994,7 +995,7 @@ also require Issues write permission for initiating product work.
 For the [organization rollout](native-queue.md), keep `installationId` for
 the personal account. After each approved transfer, install the same App on
 only the transferred repository. Add its numeric installation ID under
-`organizations` in the operator's local `app.json`. For example, a partial
+`organizations` in the publisher and service public `app.json` files. For example, a partial
 rollout might use `"organizations": {"honest-onions": 12345}` with an
 illustrative ID. The second key is `tactus-project`. Missing, reused or
 unexpected installations block credential issuance for the affected scope.

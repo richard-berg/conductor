@@ -1,0 +1,12 @@
+[Unit]
+Description=Conductor publication requests
+[Socket]
+ListenStream=/run/conductor-publisher.sock
+SocketUser=root
+SocketGroup=conductor-svc
+SocketMode=0660
+Accept=yes
+MaxConnections=4
+RemoveOnStop=yes
+[Install]
+WantedBy=sockets.target

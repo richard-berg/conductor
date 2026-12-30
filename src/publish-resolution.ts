@@ -1,3 +1,4 @@
+import { refsQuery } from "./publication-queries.ts";
 import { ciExceptions } from "../adapters/review.ts";
 import type { Candidate, Check, Endpoint, Target } from "./publisher.ts";
 import { inspect } from "./publisher.ts";
@@ -142,8 +143,7 @@ export function publishResolution(
     errors?: unknown[];
     data?: { updateRefs?: { clientMutationId: string } };
   }>("graphql", "POST", {
-    query:
-      "mutation($input:UpdateRefsInput!){updateRefs(input:$input){clientMutationId}}",
+    query: refsQuery,
     variables: {
       input: {
         repositoryId,

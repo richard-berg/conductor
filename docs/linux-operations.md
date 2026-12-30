@@ -244,7 +244,8 @@ needed. A VM alone does not qualify the host.
 
 Under the service home, Linux uses `~/.local/share/Conductor/codex/LANE/auth.json`
 for file-based Codex logins and `~/.local/share/Conductor/publisher/` for
-`app.json` and `private-key.pem`. Use owned private directories (0700) and
+public `app.json` pins. Keep private signing keys outside the service.
+See [Linux identity separation](linux-isolation.md). Use owned private directories (0700) and
 regular single-link files (0600). Do not transfer Windows credentials or
 reuse interactive logins. These paths describe the [current code](../src/host.ts).
 They do not provision credentials or isolate processes sharing the UID.

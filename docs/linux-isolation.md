@@ -45,3 +45,48 @@ to prevent ownership transfer. Verify the resulting groups, shell, lock,
 expiry and absence of processes. This disables ordinary login. It does not
 prevent access by a Windows administrator or revoke provider sessions.
 Review any old credentials separately with their owners.
+
+## Independent publisher
+
+Leave both units uninstalled for monitoring. For later, separately approved
+delivery, create a dedicated non-login publisher UID with no extra groups.
+The templates use `conductor-publisher` and the existing private service
+group `conductor-svc`. Only the service may belong to the latter. Keep
+the developer, release issuer, publisher and service UIDs distinct.
+
+Install an independently reviewed root-owned checkout including source,
+adapters and registrations at `/opt/conductor-publisher`. Use a private
+publisher home with `.local/share/Conductor/publisher/` mode 0700. Put its
+own App key, matching public pins and publisher-controlled `allow.json` there
+as 0600 files. Use a distinct new key, never the issuer's copy. Keys of
+the same App still carry the App's full authority. The service gets only
+the public pins and the separate release verification public key.
+
+An example **closed** permission record follows. Grant only reviewed project
+names with arrays of allowed scopes (`issues` for issue-only requests and
+`delivery` for the regular delivery workflow, including authorized initiative
+issues), an exact service source commit and a future Unix millisecond expiry.
+
+```json
+{"commit":"0000000000000000000000000000000000000000","expires":0,"projects":{}}
+```
+
+Install the [socket](../ops/conductor-publisher.socket) and
+[per-connection service](../ops/conductor-publisher@.service) as root in
+the system unit directory only when ready. Verify the runtime ownership
+and permissions, service account, tools digest and isolation separately.
+The socket is root-owned and group-restricted. The service child checks
+selection, STOP and delivery before connecting and again after publisher
+preparation. The publisher checks its permission file and pins twice.
+Only the publisher requests an installation token and makes the fixed
+GitHub operation. No token or general HTTP or Git interface crosses back.
+
+The supervisor is trusted to authorize each exact candidate, target and
+effect. The publisher limits the available operations and validates the
+declared commit against policy. It cannot attest the caller's running code
+or independently read the service's private queue. A compromised service
+UID could request allowed operations during an active grant. Workers and
+agent sandboxes must have no path to the socket. Withhold the socket and
+grant outside approved delivery. A lost response requires reconciliation.
+Never retry ambiguous writes. Withdraw permissions, stop the socket and
+drain per-connection instances before rotating or retiring the publisher.

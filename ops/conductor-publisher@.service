@@ -1,0 +1,23 @@
+[Unit]
+Description=One Conductor publication request
+[Service]
+Type=exec
+User=conductor-publisher
+Group=conductor-publisher
+Environment=HOME=/home/conductor-publisher PATH=/usr/bin:/bin
+WorkingDirectory=/opt/conductor-publisher
+ExecStart=/usr/bin/node /opt/conductor-publisher/src/publication-server.ts
+StandardInput=socket
+StandardOutput=socket
+StandardError=null
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindReadOnlyPaths=/home/conductor-publisher
+InaccessiblePaths=/mnt -/init -/run/WSL -/usr/lib/wsl
+PrivateDevices=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+LimitCORE=0
+UMask=0077
+RuntimeMaxSec=80

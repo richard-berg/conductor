@@ -1,10 +1,11 @@
+import { commitQuery } from "./publication-queries.ts";
 import { checkTestRename } from "./test-rename.ts";
-import { enqueueRefusal } from "./native-queue.ts";
+import { requestPublication } from "./publication-client.ts";
 import { ciExceptions } from "../adapters/review.ts";
 export { rescanWarning } from "../adapters/review.ts";
 import { assertFixture, checkPythonChanges } from "../adapters/historical.ts";
 export { assertFixture, checkPythonChanges } from "../adapters/historical.ts";
-import { author, operator, publisherEnvironment } from "./identity.ts";
+import { author, operator } from "./identity.ts";
 import { branch, pythonProject, spec } from "./registry.ts";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -376,10 +377,11 @@ export function github(
   active: () => boolean,
   issuesOnly = false,
 ): Endpoint {
-  let writes: NodeJS.ProcessEnv | undefined;
+  let prepared = false;
   const prepareWrite = () => {
     if (!active()) throw Error("Delivery paused");
-    writes ??= publisherEnvironment(project, issuesOnly);
+    if (!prepared) requestPublication(project, issuesOnly);
+    prepared = true;
     if (!active()) throw Error("Delivery paused");
   };
   const send = <T>(path: string, method = "GET", body?: unknown): T => {
@@ -390,7 +392,10 @@ export function github(
       (path !== "issues" || method !== "POST")
     )
       throw Error("Expected issue creation");
-    if (method !== "GET") prepareWrite();
+    if (method !== "GET") {
+      prepareWrite();
+      return requestPublication<T>(project, issuesOnly, { path, method, body });
+    }
     if (!active()) throw Error("Delivery paused");
     const url =
       path === "graphql" || path === "user"
@@ -411,7 +416,7 @@ export function github(
           ],
           {
             cwd: root,
-            env: method === "GET" ? env() : writes!,
+            env: env(),
             encoding: "utf8",
             input: body ? JSON.stringify(body) : undefined,
             stdio: "pipe",
@@ -420,11 +425,7 @@ export function github(
           },
         ),
       );
-    } catch (error) {
-      if (path === "graphql" && method === "POST") {
-        const refusal = enqueueRefusal(body, error);
-        if (refusal) return refusal as T;
-      }
+    } catch {
       throw Error(
         "GitHub " + method + " failed; inspect remote state before retrying",
       );
@@ -587,8 +588,7 @@ export function publish(
       createCommitOnBranch: { commit: { oid: string; tree: { oid: string } } };
     };
   }>("graphql", "POST", {
-    query:
-      "mutation($input:CreateCommitOnBranchInput!){createCommitOnBranch(input:$input){commit{oid tree{oid}}}}",
+    query: commitQuery,
     variables: {
       input: {
         branch: {

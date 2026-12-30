@@ -120,7 +120,7 @@ Conductor owns assignment selection, delegation, review and publication. The wor
 
 ## Execution and verification
 
-Linux owns scheduling, credentials, Git caches, Docker lifecycle and artifacts. The host publisher can use a [dedicated App](docs/operations.md#dedicated-publisher). Without configuration it uses the operator's GitHub CLI identity. Protect the host code and SQLite state. The worker receives no GitHub credentials or desktop checkout. The model service receives prompts, code and tool results. Only the execution guest is offline.
+Linux owns scheduling, credentials, Git caches, Docker lifecycle and artifacts. Writes require the [separate publisher](docs/linux-isolation.md#independent-publisher) and a dedicated App. No operator fallback is available. Protect the host code and SQLite state. The worker receives no GitHub credentials or desktop checkout. The model service receives prompts, code and tool results. Only the execution guest is offline.
 
 Each build uses a disposable non-root [Linux container](validation/start.ps1) with the pinned archive, local dependencies, no external network and no host Docker socket. Tactus uses a dedicated disposable [Linux VM](validation/engine/README.md) for Testcontainers. The builder lists changed paths in its result. The [host](src/scope.ts) resolves file types and creation flags against the Git tree and rejects traversal, ambiguous names and landed migration edits. Only named regular UTF-8 files cross back. The host reconstructs the patch and verifies it in a fresh environment.
 
