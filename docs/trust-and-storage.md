@@ -294,6 +294,36 @@ isolated engine before relying on that separation. This guard is deployment
 work. The user unit does not provision it. Keep Docker Desktop and existing
 devcontainers out of this path.
 
+### Where agent code runs
+
+Assume the Windows owner, local administrators and the deterministic
+supervisor are trusted. Treat unattended agents and repository code as
+untrusted. **Today the build shell is isolated, but the agent client runs
+on the Linux host.** A dedicated WSL distro is compatible with this trust
+model for monitoring. Container-only agent execution remains future work.
+
+| Activity | Process and authority in the current implementation |
+| --- | --- |
+| Paused monitoring | The [scheduler](../src/scheduler.ts) starts fixed readers. For an enrolled meter, [the probe](../src/host.ts) briefly starts native `codex app-server`, requests account and rate-limit data and closes the pipe. It starts no model turn and provides no coding tools. |
+| Unattended model turn | The [host launcher](../src/host.ts) starts ephemeral `codex exec` as the service UID with one selected profile. It requests a read-only sandbox and disables the built-in shell, unified execution, apps, plugins, subagents and web search. These settings limit model actions. They do not give the client process its own OS identity or isolate the other profiles from that UID. Repeated short turns still count as unattended execution. |
+| Build and debug | The [shell bridge](../src/linux-tool.ts) checks the supervisor-selected container and sends scripts there over stdin. It requires a non-root user, dropped capabilities, no privilege escalation, offline networking, a read-only root and only temporary mounts. The model cannot choose a host command or a different worker through this tool. |
+| Review and planning | Supply evidence and, where enabled, a [bounded source reader](../src/source-tool.ts) pinned to the chosen repository and commit. No build shell. Treat tool results and verdicts as untrusted input. |
+
+**Target before unattended dispatch.** Put the agent client in a disposable
+sandbox separate from both the supervisor and the offline code container.
+Allow only the selected provider session and job-specific tools. Keep
+authentication and engine control in trusted helpers. A builder can submit
+a script to its assigned worker and receive bounded output. A reviewer can
+read selected evidence. Neither role needs arbitrary host file access,
+Windows interop, shared drives, service loopback, Docker sockets, unrelated
+profiles or GitHub keys. Do not pass reusable credentials to repository code.
+
+Verify those limits on the actual deployment before enabling jobs. Test that
+an agent cannot reach another job, a host or Windows path, the private
+dashboard or a credential outside its assignment. Require the same checks
+for any independently managed devcontainer before treating it as isolated.
+Conductor cannot enforce how other agents are launched.
+
 ### If automation is ever authorized
 
 ```mermaid
@@ -309,7 +339,7 @@ flowchart TB
   pr --> managed["Conductor-managed integration"]
 ```
 
-The host model client can communicate with its provider. The offline
+The diagram shows the current host client and its build tool. The offline
 [worker](../src/linux.ts) gets scoped source, dependencies and job tools.
 Keep credentials, GitHub access, host engine sockets and home mounts out.
 The [Tactus fixture VM](../validation/engine/README.md) is an additional
